@@ -1274,6 +1274,8 @@ pub struct PairwiseConsistencyCheck {
 pub enum ComplaintReason {
     InvalidEnvelopeMac,
     CorruptedPayload,
+    /// C-05: Commit deadline elapsed with no Commit envelope received from `dealer_id`.
+    MissingEnvelope,
     PairwiseMismatch { peer_id: u32 },
     /// C-08: Carries the blinded IC-MAC transcript `(challenge_c, masked_m, masked_tag)` so
     /// the dispute is resolved via `IcMacResolution` WITHOUT ever revealing another holder's
@@ -1284,6 +1286,40 @@ pub enum ComplaintReason {
         masked_m: u128,
         masked_tag: u128,
     },
+}
+
+/// Non-repudiably signed withdrawal of a direct Commit-envelope complaint (`InvalidEnvelopeMac`,
+/// `CorruptedPayload`, or `MissingEnvelope`) emitted by `accuser_id` strictly after successfully
+/// receiving and verifying a retransmitted Commit envelope from `dealer_id` (`M-05`).
+///
+/// Allows an honest dealer and honest complainant to recover from a dropped or corrupted Commit
+/// packet with ZERO public share disclosure and ZERO Byzantine resolution votes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComplaintWithdrawal {
+    pub epoch: u64,
+    pub dealer_id: u32,
+    pub accuser_id: u32,
+    pub sig: crate::safety_finality::ValidatorVoteSig,
+}
+
+impl ComplaintWithdrawal {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48);
+        out.extend_from_slice(b"VRNM_BEACON_COMPLAINT_WITHDRAW_V1");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.dealer_id.to_le_bytes());
+        out.extend_from_slice(&self.accuser_id.to_le_bytes());
+        out
+    }
+
+    pub fn signed_with(
+        mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Self {
+        let msg = self.sign_bytes();
+        self.sig = signer.sign_message(&msg);
+        self
+    }
 }
 
 /// Zero-leakage, dealer-signed resolution for a `PairwiseMismatch` dispute
@@ -1439,6 +1475,7 @@ impl CommitComplaint {
         match &self.reason {
             ComplaintReason::InvalidEnvelopeMac => out.push(1),
             ComplaintReason::CorruptedPayload => out.push(2),
+            ComplaintReason::MissingEnvelope => out.push(5),
             ComplaintReason::PairwiseMismatch { peer_id } => {
                 out.push(3);
                 out.extend_from_slice(&peer_id.to_le_bytes());
@@ -1862,8 +1899,15 @@ pub struct VernamBeacon {
     /// Distinct accusers who complained per dealer: `dealer_id -> set of accuser_ids`.
     complaint_accusers_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
     /// Direct envelope/payload row-polynomial resolution targets per dealer (`InvalidEnvelopeMac` /
-    /// `CorruptedPayload` ONLY; NEVER populated by `PairwiseMismatch` or `InvalidIcMac`, C-08, C-10).
+    /// `CorruptedPayload` / `MissingEnvelope` ONLY; NEVER populated by `PairwiseMismatch` or `InvalidIcMac`, C-08, C-10).
     complaints_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
+    /// Authenticated withdrawals `(dealer_id, accuser_id)` clearing direct envelope complaints after
+    /// successful Commit-envelope retransmission (`M-05`).
+    withdrawn_direct_complaints: BTreeSet<(u32, u32)>,
+    /// Encoded per-recipient Commit share records retained ONLY during `BeaconPhase::Commit` to
+    /// support zero-leakage authenticated Commit-envelope retransmission (`M-05`), volatile-zeroized
+    /// on `lock_commit_phase` and `Drop`.
+    local_dealer_encoded_records: BTreeMap<u32, Vec<u8>>,
     /// Zero-leak pairwise mismatch disputes `(dealer_id, accuser_id, peer_id)` (C-10, C-11).
     pairwise_disputes: BTreeSet<(u32, u32, u32)>,
     /// Authenticated pairwise cross-point resolution votes:
@@ -1909,9 +1953,9 @@ pub struct VernamBeacon {
 
     /// Verified direct reveals from qualified dealers: `dealer_id -> s_dealer`.
     verified_reveals: BTreeMap<u32, u128>,
-    /// Write-once buffered authenticated `SecretReveal` polynomials awaiting enough verified
-    /// recovery points (`min_required`) to promote into `verified_reveals` (H-08).
-    pending_reveals: BTreeMap<u32, Vec<u128>>,
+    /// Bounded buffered authenticated `SecretReveal` candidate polynomials per dealer awaiting
+    /// enough verified recovery points (`min_required`) to promote into `verified_reveals` (H-08, H-07).
+    pending_reveals: BTreeMap<u32, Vec<Vec<u128>>>,
     /// Verified recovery shares per dealer: `dealer_id -> (holder_id -> y_holder)`.
     verified_recovery_shares: BTreeMap<u32, BTreeMap<u32, u128>>,
     /// Verified recovery row polynomials per dealer: `dealer_id -> (holder_id -> row_poly)` (C-09).
@@ -1942,6 +1986,8 @@ impl VernamBeacon {
             local_complaint_keys: BTreeSet::new(),
             complaint_accusers_by_dealer: BTreeMap::new(),
             complaints_by_dealer: BTreeMap::new(),
+            withdrawn_direct_complaints: BTreeSet::new(),
+            local_dealer_encoded_records: BTreeMap::new(),
             pairwise_disputes: BTreeSet::new(),
             pairwise_resolutions: BTreeMap::new(),
             pairwise_signed_by_dealer: BTreeMap::new(),
@@ -2157,7 +2203,7 @@ impl VernamBeacon {
                 ic_holder_tags: std::mem::take(&mut all_holder_tags[j]),
                 ic_verifier_keys: std::mem::take(&mut all_verifier_keys[j]),
             };
-            let mut encoded = record.encode();
+            let encoded = record.encode();
             let key = key_map[&recipient_id];
             let env_res = ShareEnvelope::seal_extract_auth(
                 self.epoch,
@@ -2166,15 +2212,18 @@ impl VernamBeacon {
                 &encoded,
                 key,
             );
-            zeroize_slice(&mut encoded);
             match env_res {
                 Ok((env, auth)) => {
                     // C-12 + MED-09: Capture outbound pairwise auth pair atomically while consuming
                     // and zeroizing the single-use OTP pad.
                     self.outbound_pairwise_auth.insert(recipient_id, auth);
+                    // M-05: Retain encoded record strictly during Commit for zero-leakage retransmission.
+                    self.local_dealer_encoded_records.insert(recipient_id, encoded);
                     envelopes.push(env);
                 }
                 Err(err) => {
+                    let mut encoded_wipe = encoded;
+                    zeroize_slice(&mut encoded_wipe);
                     seal_err = Some(err);
                     break;
                 }
@@ -2251,32 +2300,40 @@ impl VernamBeacon {
 
         match decoded {
             Ok(record) => {
-                // H-02: If a spoofed network packet previously triggered a tentative
-                // `InvalidEnvelopeMac` complaint before the honest dealer's real envelope arrived,
-                // clear that tentative complaint now that the authenticated envelope succeeded!
-                if self
+                // H-02 / C-05 / M-05: Clear any tentative local direct envelope complaints
+                // (`InvalidEnvelopeMac`, `CorruptedPayload`, `MissingEnvelope`) now that an
+                // authenticated valid Commit envelope from `envelope.dealer_id` has succeeded!
+                let cleared_mac = self
                     .local_complaint_keys
-                    .remove(&(envelope.dealer_id, 1, self.validator_id))
-                {
+                    .remove(&(envelope.dealer_id, 1, self.validator_id));
+                let cleared_corrupt = self
+                    .local_complaint_keys
+                    .remove(&(envelope.dealer_id, 2, self.validator_id));
+                let cleared_missing = self
+                    .local_complaint_keys
+                    .remove(&(envelope.dealer_id, 5, self.validator_id));
+                if cleared_mac || cleared_corrupt || cleared_missing {
                     self.local_complaints.retain(|c| {
                         !(c.dealer_id == envelope.dealer_id
                             && c.accuser_id == self.validator_id
-                            && matches!(c.reason, ComplaintReason::InvalidEnvelopeMac))
+                            && matches!(
+                                c.reason,
+                                ComplaintReason::InvalidEnvelopeMac
+                                    | ComplaintReason::CorruptedPayload
+                                    | ComplaintReason::MissingEnvelope
+                            ))
                     });
-                    if !self
-                        .local_complaint_keys
-                        .contains(&(envelope.dealer_id, 2, self.validator_id))
-                    {
-                        if let Some(s) = self.complaints_by_dealer.get_mut(&envelope.dealer_id) {
-                            s.remove(&self.validator_id);
-                        }
+                    if let Some(s) = self.complaints_by_dealer.get_mut(&envelope.dealer_id) {
+                        s.remove(&self.validator_id);
                     }
-                    let has_any_local = self
-                        .local_complaints
-                        .iter()
-                        .any(|c| c.dealer_id == envelope.dealer_id && c.accuser_id == self.validator_id);
+                    let has_any_local = self.local_complaints.iter().any(|c| {
+                        c.dealer_id == envelope.dealer_id && c.accuser_id == self.validator_id
+                    });
                     if !has_any_local {
-                        if let Some(s) = self.complaint_accusers_by_dealer.get_mut(&envelope.dealer_id) {
+                        if let Some(s) = self
+                            .complaint_accusers_by_dealer
+                            .get_mut(&envelope.dealer_id)
+                        {
                             s.remove(&self.validator_id);
                         }
                     }
@@ -2289,6 +2346,143 @@ impl VernamBeacon {
                 Err(err)
             }
         }
+    }
+
+    /// Retransmit this dealer's exact already-committed Commit `ShareEnvelope` to `recipient_id`
+    /// under a fresh single-use [`OtpChannelKey`] (`M-05`).
+    ///
+    /// Allows an honest dealer and honest recipient to recover from a dropped or corrupted Commit
+    /// envelope privately with ZERO public share disclosure and ZERO Byzantine resolution votes.
+    pub fn retransmit_commit_envelope(
+        &mut self,
+        recipient_id: u32,
+        fresh_key: &OtpChannelKey,
+    ) -> Result<ShareEnvelope, BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.config.check_validator(recipient_id)?;
+        let encoded = self
+            .local_dealer_encoded_records
+            .get(&recipient_id)
+            .ok_or(BeaconError::InsufficientShares {
+                dealer: self.validator_id,
+                have: 0,
+                need: 1,
+            })?;
+        let (env, auth) = ShareEnvelope::seal_extract_auth(
+            self.epoch,
+            self.validator_id,
+            recipient_id,
+            encoded,
+            fresh_key,
+        )?;
+        self.outbound_pairwise_auth.insert(recipient_id, auth);
+        Ok(env)
+    }
+
+    /// Emit non-repudiably signed `MissingEnvelope` [`CommitComplaint`]s for every dealer `d`
+    /// from whom this validator has neither received a valid Commit envelope nor adopted a public
+    /// resolution prior to the Commit deadline (`C-05`).
+    ///
+    /// Calling this at the Commit deadline and broadcasting the returned complaints guarantees
+    /// that a single Byzantine dealer silently withholding an envelope from one honest validator
+    /// can NEVER split `qualified_dealers` or fork `EpochBeaconOutput.gamma`.
+    pub fn complain_missing_envelopes(
+        &mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<Vec<CommitComplaint>, BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        let mut emitted = Vec::new();
+        for dealer_id in 0..self.config.num_validators as u32 {
+            if self.received_shares.contains_key(&dealer_id)
+                || self
+                    .public_resolved_shares
+                    .contains_key(&(dealer_id, self.validator_id))
+            {
+                continue;
+            }
+            self.record_local_complaint(dealer_id, ComplaintReason::MissingEnvelope);
+            emitted.push(
+                CommitComplaint {
+                    epoch: self.epoch,
+                    dealer_id,
+                    accuser_id: self.validator_id,
+                    reason: ComplaintReason::MissingEnvelope,
+                    sig: crate::safety_finality::ValidatorVoteSig {
+                        validator_id: self.validator_id as u64,
+                        ots_sig_bytes: Vec::new(),
+                        uss_tag: None,
+                    },
+                }
+                .signed_with(signer),
+            );
+        }
+        Ok(emitted)
+    }
+
+    /// Emit a signed [`ComplaintWithdrawal`] clearing our prior direct Commit-envelope complaint
+    /// against `dealer_id` after receiving a valid retransmitted Commit envelope (`M-05`).
+    pub fn generate_complaint_withdrawal(
+        &mut self,
+        dealer_id: u32,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<ComplaintWithdrawal, BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.config.check_validator(dealer_id)?;
+        if !self.received_shares.contains_key(&dealer_id) {
+            return Err(BeaconError::InsufficientShares {
+                dealer: dealer_id,
+                have: 0,
+                need: 1,
+            });
+        }
+        let withdrawal = ComplaintWithdrawal {
+            epoch: self.epoch,
+            dealer_id,
+            accuser_id: self.validator_id,
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: self.validator_id as u64,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        }
+        .signed_with(signer);
+        self.withdrawn_direct_complaints
+            .insert((dealer_id, self.validator_id));
+        if let Some(s) = self.complaints_by_dealer.get_mut(&dealer_id) {
+            s.remove(&self.validator_id);
+        }
+        Ok(withdrawal)
+    }
+
+    /// Authenticate and record a peer's broadcast [`ComplaintWithdrawal`] clearing that accuser's
+    /// direct Commit-envelope complaint against `withdrawal.dealer_id` (`M-05`).
+    pub fn register_complaint_withdrawal(
+        &mut self,
+        withdrawal: &ComplaintWithdrawal,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<(), BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.require_epoch(withdrawal.epoch)?;
+        self.config.check_validator(withdrawal.dealer_id)?;
+        self.config.check_validator(withdrawal.accuser_id)?;
+        if withdrawal.sig.validator_id != withdrawal.accuser_id as u64
+            || !verifier.verify_validator_vote_non_repudiable(
+                withdrawal.accuser_id as u64,
+                &withdrawal.sign_bytes(),
+                &withdrawal.sig,
+            )
+        {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: withdrawal.dealer_id,
+                recipient: withdrawal.accuser_id,
+            });
+        }
+        self.withdrawn_direct_complaints
+            .insert((withdrawal.dealer_id, withdrawal.accuser_id));
+        if let Some(s) = self.complaints_by_dealer.get_mut(&withdrawal.dealer_id) {
+            s.remove(&withdrawal.accuser_id);
+        }
+        Ok(())
     }
 
     /// Generate pairwise-authenticated, zero-leakage symmetry checks `g_me(x_peer)` for every dealer
@@ -2375,6 +2569,7 @@ impl VernamBeacon {
         }
 
         let Some(record) = self.received_shares.get(&check.dealer_id) else {
+            self.record_local_complaint(check.dealer_id, ComplaintReason::MissingEnvelope);
             return Ok(false);
         };
         let expected = record.eval_at_peer(check.from_id);
@@ -2607,6 +2802,7 @@ impl VernamBeacon {
             ));
         };
         let Some(record) = self.received_shares.get(&response.dealer_id) else {
+            self.record_local_complaint(response.dealer_id, ComplaintReason::MissingEnvelope);
             return Ok(false);
         };
         let key = &record.ic_verifier_keys[response.holder_id as usize];
@@ -2636,6 +2832,7 @@ impl VernamBeacon {
             ComplaintReason::CorruptedPayload => (dealer_id, 2u8, self.validator_id),
             ComplaintReason::PairwiseMismatch { peer_id } => (dealer_id, 3u8, *peer_id),
             ComplaintReason::InvalidIcMac { holder_id, .. } => (dealer_id, 4u8, *holder_id),
+            ComplaintReason::MissingEnvelope => (dealer_id, 5u8, self.validator_id),
         };
         if !self.local_complaint_keys.insert(dedup_key) {
             return;
@@ -2675,7 +2872,9 @@ impl VernamBeacon {
                 self.pairwise_disputes
                     .insert((dealer_id, self.validator_id, peer_id));
             }
-            ComplaintReason::InvalidEnvelopeMac | ComplaintReason::CorruptedPayload => {
+            ComplaintReason::InvalidEnvelopeMac
+            | ComplaintReason::CorruptedPayload
+            | ComplaintReason::MissingEnvelope => {
                 self.complaints_by_dealer
                     .entry(dealer_id)
                     .or_default()
@@ -2753,15 +2952,22 @@ impl VernamBeacon {
                 self.pairwise_disputes
                     .insert((complaint.dealer_id, complaint.accuser_id, peer_id));
             }
-            ComplaintReason::InvalidEnvelopeMac | ComplaintReason::CorruptedPayload => {
+            ComplaintReason::InvalidEnvelopeMac
+            | ComplaintReason::CorruptedPayload
+            | ComplaintReason::MissingEnvelope => {
                 self.complaint_accusers_by_dealer
                     .entry(complaint.dealer_id)
                     .or_default()
                     .insert(complaint.accuser_id);
-                self.complaints_by_dealer
-                    .entry(complaint.dealer_id)
-                    .or_default()
-                    .insert(complaint.accuser_id);
+                if !self
+                    .withdrawn_direct_complaints
+                    .contains(&(complaint.dealer_id, complaint.accuser_id))
+                {
+                    self.complaints_by_dealer
+                        .entry(complaint.dealer_id)
+                        .or_default()
+                        .insert(complaint.accuser_id);
+                }
             }
         }
         Ok(())
@@ -3380,7 +3586,16 @@ impl VernamBeacon {
             let direct_targets: Vec<u32> = self
                 .complaints_by_dealer
                 .get(&dealer_id)
-                .map(|s| s.iter().copied().collect())
+                .map(|s| {
+                    s.iter()
+                        .copied()
+                        .filter(|&accuser_id| {
+                            !self
+                                .withdrawn_direct_complaints
+                                .contains(&(dealer_id, accuser_id))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             let mut dealer_ok = direct_targets.len() <= self.config.max_faults;
 
@@ -3599,14 +3814,25 @@ impl VernamBeacon {
                 }
             }
 
-            // Must hold a share (or staged public resolution) for this dealer to participate.
-            let has_local_share = self.received_shares.contains_key(&dealer_id)
-                || staged_rows.contains_key(&self.validator_id)
-                || self
-                    .public_resolved_shares
-                    .contains_key(&(dealer_id, self.validator_id));
-            if !has_local_share {
-                dealer_ok = false;
+            // C-05: Never allow a purely local missing share (`has_local_share == false`) to
+            // silently flip a broadcast-qualified dealer to `disqualified` and split
+            // `qualified_dealers` across honest validators! If the broadcast transcript did not
+            // disqualify `dealer_id`, yet this validator lacks a share for `dealer_id`, fail
+            // closed so the caller must emit `complain_missing_envelopes` and resolve via
+            // broadcast before locking Commit.
+            if dealer_ok {
+                let has_local_share = self.received_shares.contains_key(&dealer_id)
+                    || staged_rows.contains_key(&self.validator_id)
+                    || self
+                        .public_resolved_shares
+                        .contains_key(&(dealer_id, self.validator_id));
+                if !has_local_share {
+                    return Err(BeaconError::InsufficientShares {
+                        dealer: dealer_id,
+                        have: 0,
+                        need: 1,
+                    });
+                }
             }
 
             if dealer_ok {
@@ -3643,10 +3869,14 @@ impl VernamBeacon {
             });
         }
 
-        // Purge any share material for disqualified dealers immediately.
+        // Purge any share material for disqualified dealers and Commit-only retransmission cache.
         for &bad_dealer in &disqualified {
             self.received_shares.remove(&bad_dealer);
         }
+        for mut buf in self.local_dealer_encoded_records.values_mut().map(std::mem::take) {
+            zeroize_slice(&mut buf);
+        }
+        self.local_dealer_encoded_records.clear();
 
         self.qualified_dealers = qualified;
         self.disqualified_dealers = disqualified;
@@ -3776,7 +4006,8 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        // C-05: Cryptographically authenticate `dealer_id` authorship of `SecretReveal`!
+        // C-05 / H-07: Cryptographically authenticate `dealer_id` authorship of `SecretReveal`!
+        let mut sig_verified = false;
         if let Some(v) = verifier {
             let Some(ref sig) = reveal.sig else {
                 return Err(BeaconError::MacVerificationFailed {
@@ -3796,6 +4027,7 @@ impl VernamBeacon {
                     recipient: self.validator_id,
                 });
             }
+            sig_verified = true;
         }
         if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&reveal.dealer_id) {
             if reveal.peer_auth_tags.len() != self.config.num_validators {
@@ -3815,6 +4047,14 @@ impl VernamBeacon {
             ) {
                 return Ok(false);
             }
+        } else if !sig_verified {
+            // H-07: Fail closed when neither a verified non-repudiable `ValidatorVoteSig` nor an
+            // established `inbound_pairwise_auth` channel exists (e.g., share obtained via public
+            // `DealerResolution`). Prevents unauthenticated `pending_reveals` squatting!
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: reveal.dealer_id,
+                recipient: self.validator_id,
+            });
         }
 
         // C-05: Forbid overwriting an already-verified reveal with a conflicting secret!
@@ -3838,27 +4078,33 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        // H-08: Buffer authenticated `SecretReveal`s matching `expected_my_share` write-once in
-        // `pending_reveals` so out-of-order arrival before `RecoveryShare`s never drops an honest
-        // dealer's reveal or causes an f-Byzantine liveness halt in `finalize_epoch`.
-        self.pending_reveals
-            .entry(reveal.dealer_id)
-            .or_insert_with(|| reveal.univariate_poly.clone());
+        // H-07: Immediately promote this authenticated reveal if enough verified share points
+        // already exist so an unpromoted earlier entry can NEVER block a valid reveal!
+        if self.try_promote_reveal_poly(reveal.dealer_id, &reveal.univariate_poly)? {
+            return Ok(true);
+        }
+
+        // H-08 / H-07: Buffer authenticated `SecretReveal` candidates matching `expected_my_share`
+        // (capped at 2 distinct candidates per dealer) so out-of-order arrival before
+        // `RecoveryShare`s never drops an honest dealer's reveal and an unpromoted candidate
+        // cannot squat and block a subsequent valid authenticated reveal.
+        let candidates = self.pending_reveals.entry(reveal.dealer_id).or_default();
+        if !candidates.iter().any(|p| p == &reveal.univariate_poly) && candidates.len() < 2 {
+            candidates.push(reveal.univariate_poly.clone());
+        }
 
         self.try_promote_pending_reveal(reveal.dealer_id)
     }
 
-    /// Promote a buffered authenticated `SecretReveal` for `dealer_id` into `verified_reveals`
-    /// once `>= min_required` verified share points agree on the degree-`(t - 1)` polynomial (H-08).
-    fn try_promote_pending_reveal(&mut self, dealer_id: u32) -> Result<bool, BeaconError> {
+    fn try_promote_reveal_poly(
+        &mut self,
+        dealer_id: u32,
+        poly: &[u128],
+    ) -> Result<bool, BeaconError> {
         if self.verified_reveals.contains_key(&dealer_id) {
             self.pending_reveals.remove(&dealer_id);
             return Ok(true);
         }
-        let Some(poly) = self.pending_reveals.get(&dealer_id) else {
-            return Ok(false);
-        };
-
         // C-05, C-07 & C-09: Verify `poly` (degree d = f) against collected bivariate + IC-MAC
         // verified share points. Require at least `quorum - 1 = 2f` matching verified non-dealer
         // points (or `quorum = 2f + 1` when `self.validator_id == dealer_id`).
@@ -3894,6 +4140,25 @@ impl VernamBeacon {
         self.verified_reveals.insert(dealer_id, secret);
         self.pending_reveals.remove(&dealer_id);
         Ok(true)
+    }
+
+    /// Promote any buffered authenticated `SecretReveal` candidate for `dealer_id` into
+    /// `verified_reveals` once `>= min_required` verified share points agree on its degree-`(t - 1)`
+    /// polynomial (H-08, H-07).
+    fn try_promote_pending_reveal(&mut self, dealer_id: u32) -> Result<bool, BeaconError> {
+        if self.verified_reveals.contains_key(&dealer_id) {
+            self.pending_reveals.remove(&dealer_id);
+            return Ok(true);
+        }
+        let Some(candidates) = self.pending_reveals.get(&dealer_id).cloned() else {
+            return Ok(false);
+        };
+        for poly in &candidates {
+            if self.try_promote_reveal_poly(dealer_id, poly)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// List qualified dealers who have not yet produced a valid direct reveal
@@ -4470,9 +4735,15 @@ impl Drop for VernamBeacon {
         for c in self.sent_ic_challenges.values_mut() {
             zeroize_u128(c);
         }
-        for poly in self.pending_reveals.values_mut() {
-            for c in poly.iter_mut() {
-                zeroize_u128(c);
+        for buf in self.local_dealer_encoded_records.values_mut() {
+            zeroize_slice(buf);
+        }
+        self.local_dealer_encoded_records.clear();
+        for candidates in self.pending_reveals.values_mut() {
+            for poly in candidates.iter_mut() {
+                for c in poly.iter_mut() {
+                    zeroize_u128(c);
+                }
             }
         }
     }
@@ -7542,5 +7813,234 @@ mod tests {
         assert_eq!(out0.gamma, out1.gamma);
         assert_eq!(out1.gamma, out2.gamma);
         assert_eq!(out0.qualified_validators, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_r12_c05_h07_m05_silent_withholding_reveal_squatting_and_retransmission_recovery() {
+        let config = BeaconConfig::bft(4).unwrap();
+        let epoch = 1205u64;
+        let (bkeys, bauth) = make_beacon_auth(4, 105);
+
+        // =====================================================================
+        // 1. C-05: Byzantine dealer 3 deals valid Commit envelopes to {0, 2, 3}
+        //    and silently omits honest validator 1.
+        //    (a) Calling lock_commit_phase on V1 without complaining MUST fail
+        //        closed instead of silently forking qualified_dealers / gamma.
+        //    (b) Calling complain_missing_envelopes() on V1 and broadcasting
+        //        disqualifies dealer 3 identically across ALL honest nodes {0,1,2}!
+        // =====================================================================
+        let secrets = [111u128, 222, 333, 444];
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 3 && r == 1 {
+                    // Byzantine dealer 3 silently withholds Commit envelope from honest V1!
+                    continue;
+                }
+                nodes[r].receive_commit_envelope(&env, &rk[r][d]).unwrap();
+            }
+        }
+        // (a) Before V1 complains, lock_commit_phase on V1 MUST fail closed (never fork!).
+        assert!(
+            matches!(
+                nodes[1].lock_commit_phase(),
+                Err(BeaconError::InsufficientShares { dealer: 3, .. })
+            ),
+            "C-05: V1 must fail closed instead of silently diverging qualified_dealers"
+        );
+        // (b) V1 emits signed MissingEnvelope complaint at Commit deadline and broadcasts.
+        let missing_complaints = nodes[1].complain_missing_envelopes(&bkeys[1]).unwrap();
+        assert_eq!(missing_complaints.len(), 1);
+        assert_eq!(missing_complaints[0].dealer_id, 3);
+        assert_eq!(missing_complaints[0].reason, ComplaintReason::MissingEnvelope);
+        for h in 0..3 {
+            for c in &missing_complaints {
+                nodes[h].register_complaint(c.clone(), &bauth).unwrap();
+            }
+        }
+        // Dealer 3 refuses to resolve -> ALL honest validators {0, 1, 2} disqualify dealer 3!
+        for h in 0..3 {
+            let q = nodes[h].lock_commit_phase().unwrap();
+            assert_eq!(q, vec![0, 1, 2], "C-05: all honest nodes must agree on qualified_dealers");
+        }
+        exchange_committee_recovery_shares(&mut nodes, &[0, 1, 2], &[0, 1, 2], &[0, 1, 2]);
+        let revs: Vec<SecretReveal> = (0..3)
+            .map(|h| nodes[h].generate_reveal().unwrap())
+            .collect();
+        for h in 0..3 {
+            for r in &revs {
+                assert!(nodes[h].receive_reveal(r).unwrap());
+            }
+        }
+        let g0 = nodes[0].finalize_epoch().unwrap();
+        let g1 = nodes[1].finalize_epoch().unwrap();
+        let g2 = nodes[2].finalize_epoch().unwrap();
+        assert_eq!(g0.gamma, g1.gamma);
+        assert_eq!(g1.gamma, g2.gamma);
+        assert_eq!(g0.gamma, add_mod(add_mod(111, 222), 333));
+
+        // =====================================================================
+        // 2. H-07: Validator V2 obtained its share for dealer 0 via public
+        //    DealerResolution (`inbound_pairwise_auth.get(&0)` is None).
+        //    An unauthenticated forged SecretReveal MUST fail closed instead of
+        //    squatting `pending_reveals[0]` and bricking `finalize_epoch()`.
+        // =====================================================================
+        let epoch_h07 = 1207u64;
+        let (bkeys2, bauth2) = make_beacon_auth(4, 107);
+        let (sk2, rk2) = make_pairwise_otp_matrix(&config);
+        let mut nodes2: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch_h07, id).unwrap())
+            .collect();
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk2[d][r])).collect();
+            let envs = nodes2[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 2 {
+                    // Simulate V2 missing dealer 0's envelope so it resolves via public DealerResolution.
+                    continue;
+                }
+                nodes2[r].receive_commit_envelope(&env, &rk2[r][d]).unwrap();
+            }
+        }
+        let c_v2 = nodes2[2].complain_missing_envelopes(&bkeys2[2]).unwrap();
+        for n in &mut nodes2 {
+            for c in &c_v2 {
+                n.register_complaint(c.clone(), &bauth2).unwrap();
+            }
+        }
+        let res_d0_v2 = nodes2[0]
+            .generate_complaint_resolution(2, &bkeys2[0])
+            .unwrap();
+        for voter in [0usize, 1, 3] {
+            let rv = nodes2[voter]
+                .verify_complaint_resolution(&res_d0_v2, &bkeys2[voter], &bauth2)
+                .unwrap();
+            assert!(rv.valid);
+            for n in &mut nodes2 {
+                n.register_resolution_vote(&res_d0_v2, rv.clone(), &bauth2)
+                    .unwrap();
+            }
+        }
+        for v in 0..3 {
+            assert_eq!(nodes2[v].lock_commit_phase().unwrap(), vec![0, 1, 2, 3]);
+        }
+        assert!(!nodes2[2].inbound_pairwise_auth.contains_key(&0));
+        // Attacker crafts bogus degree-1 polynomial g(x) != f_0(x) matching public y_2 = res_d0_v2.row_poly[0].
+        let y2 = res_d0_v2.row_poly[0];
+        let x2 = validator_eval_x(2);
+        let bogus_slope = 999_999u128;
+        let bogus_s0 = crate::field::sub_mod(y2, mul_mod(bogus_slope, x2));
+        let forged_reveal = SecretReveal {
+            epoch: epoch_h07,
+            dealer_id: 0,
+            univariate_poly: vec![bogus_s0, bogus_slope],
+            peer_auth_tags: Vec::new(),
+            sig: None,
+        };
+        assert!(
+            matches!(
+                nodes2[2].receive_reveal(&forged_reveal),
+                Err(BeaconError::MacVerificationFailed { dealer: 0, recipient: 2 })
+            ),
+            "H-07: unauthenticated SecretReveal must fail closed when inbound_pairwise_auth is absent"
+        );
+        // Honest dealer 0's signed reveal succeeds via receive_reveal_verified, and V2 finalizes!
+        let honest_rev0 = nodes2[0].generate_reveal_signed(&bkeys2[0]).unwrap();
+        let _ = nodes2[2]
+            .receive_reveal_verified(&honest_rev0, &bauth2)
+            .unwrap();
+        for d in 1..3usize {
+            let rev = nodes2[d].generate_reveal_signed(&bkeys2[d]).unwrap();
+            for v in 0..3usize {
+                let _ = nodes2[v].receive_reveal_verified(&rev, &bauth2).unwrap();
+            }
+        }
+        for v in 0..2usize {
+            let _ = nodes2[v]
+                .receive_reveal_verified(&honest_rev0, &bauth2)
+                .unwrap();
+        }
+        for d in 0..4u32 {
+            for h in 0..3usize {
+                let rs = nodes2[h]
+                    .generate_recovery_share_signed(d, &bkeys2[h])
+                    .unwrap();
+                for v in 0..3usize {
+                    assert!(nodes2[v].receive_recovery_share_verified(&rs, &bauth2).unwrap());
+                }
+            }
+        }
+        let out2_0 = nodes2[0].finalize_epoch().unwrap();
+        let out2_1 = nodes2[1].finalize_epoch().unwrap();
+        let out2_2 = nodes2[2].finalize_epoch().unwrap();
+        assert_eq!(out2_0.gamma, out2_1.gamma);
+        assert_eq!(out2_1.gamma, out2_2.gamma);
+
+        // =====================================================================
+        // 3. M-05: Honest dealer 0's initial envelope to honest V1 is corrupted
+        //    in transit AND Byzantine V3 completely abstains from voting.
+        //    Honest dealer 0 retransmits under a fresh OtpChannelKey, V1 opens
+        //    it and broadcasts ComplaintWithdrawal -> ALL honest nodes qualify
+        //    dealer 0 with ZERO Byzantine votes and ZERO public share leakage!
+        // =====================================================================
+        let epoch_m05 = 1208u64;
+        let (bkeys3, bauth3) = make_beacon_auth(4, 108);
+        let (sk3, rk3) = make_pairwise_otp_matrix(&config);
+        let mut nodes3: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch_m05, id).unwrap())
+            .collect();
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk3[d][r])).collect();
+            let envs = nodes3[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, mut env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 1 {
+                    // Corrupt initial envelope MAC in transit!
+                    env.mac_tag[0] ^= 0xFF;
+                    assert!(nodes3[r].receive_commit_envelope(&env, &rk3[r][d]).is_err());
+                    continue;
+                }
+                nodes3[r].receive_commit_envelope(&env, &rk3[r][d]).unwrap();
+            }
+        }
+        // V1 broadcasts its direct complaint against honest dealer 0.
+        let c_v1 = nodes3[1].sign_local_complaints(&bkeys3[1]);
+        assert_eq!(c_v1.len(), 1);
+        for h in 0..3 {
+            nodes3[h].register_complaint(c_v1[0].clone(), &bauth3).unwrap();
+        }
+        // Byzantine V3 abstains completely! Honest dealer 0 retransmits privately to honest V1.
+        let (fresh_sk, fresh_rk) = OtpChannelKey::generate_pair_for_config(&config);
+        let retrans_env = nodes3[0].retransmit_commit_envelope(1, &fresh_sk).unwrap();
+        nodes3[1]
+            .receive_commit_envelope(&retrans_env, &fresh_rk)
+            .unwrap();
+        let withdrawal = nodes3[1]
+            .generate_complaint_withdrawal(0, &bkeys3[1])
+            .unwrap();
+        for h in 0..3 {
+            nodes3[h]
+                .register_complaint_withdrawal(&withdrawal, &bauth3)
+                .unwrap();
+        }
+        // All 3 honest nodes qualify dealer 0 with 0 Byzantine votes and 0 public shares leaked!
+        for h in 0..3 {
+            let q = nodes3[h].lock_commit_phase().unwrap();
+            assert_eq!(q, vec![0, 1, 2, 3]);
+            assert!(nodes3[h].public_resolved_shares.is_empty());
+        }
     }
 }
