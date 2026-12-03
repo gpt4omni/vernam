@@ -1641,22 +1641,44 @@ impl CommitComplaint {
 /// zero new information (the Byzantine node already possessed `g_target(y)`), while
 /// all honest peers independently verify `sig` from `dealer_id` and check
 /// `eval_poly(&row_poly, x_peer) == g_peer(x_target)`.
+/// Derive a domain-separated SHA3-256 commitment binding a qualified dealer's Commit-phase
+/// `DealerResolution` to its exact Phase-2 `SecretReveal` univariate polynomial `f_dealer(x)`
+/// (R16 HIGH-14 / MED-02).
+fn compute_reveal_commitment(epoch: u64, dealer_id: u32, univariate_poly: &[u128]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(48 + univariate_poly.len() * 16);
+    pre.extend_from_slice(b"VRNM_BEACON_REVEAL_COMMIT_V1");
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&dealer_id.to_le_bytes());
+    pre.extend_from_slice(&(univariate_poly.len() as u32).to_le_bytes());
+    for &c in univariate_poly {
+        pre.extend_from_slice(&c.to_le_bytes());
+    }
+    let digest = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    digest
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DealerResolution {
     pub epoch: u64,
     pub dealer_id: u32,
     pub target_id: u32,
     pub row_poly: Vec<u128>,
+    /// SHA3-256 commitment to `f_dealer(x) = F_dealer(x, 0)` signed by `dealer_id` so a publicly
+    /// resolved validator without `inbound_pairwise_auth[dealer_id]` can still authenticate
+    /// `SecretReveal` in `receive_reveal` without halting `finalize_epoch` (R16 HIGH-14).
+    pub reveal_commitment: [u8; 32],
     pub sig: crate::safety_finality::ValidatorVoteSig,
 }
 
 impl DealerResolution {
     pub fn sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(48 + self.row_poly.len() * 16);
-        out.extend_from_slice(b"VRNM_BEACON_DEALER_RES_V1");
+        let mut out = Vec::with_capacity(80 + self.row_poly.len() * 16);
+        out.extend_from_slice(b"VRNM_BEACON_DEALER_RES_V2");
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.dealer_id.to_le_bytes());
         out.extend_from_slice(&self.target_id.to_le_bytes());
+        out.extend_from_slice(&self.reveal_commitment);
         out.extend_from_slice(&(self.row_poly.len() as u32).to_le_bytes());
         for &c in &self.row_poly {
             out.extend_from_slice(&c.to_le_bytes());
@@ -2055,6 +2077,10 @@ pub struct VernamBeacon {
     /// Distinct dealer-signed `DealerResolution` row polynomials observed per `(dealer_id,
     /// target_id)` (H-01: `len() > 1` proves dealer equivocation -> disqualify dealer!).
     dealer_resolution_signed_by_dealer: BTreeMap<(u32, u32), BTreeSet<Vec<u128>>>,
+    /// Distinct dealer-signed `DealerResolution.reveal_commitment`s observed per `dealer_id`
+    /// (R16 HIGH-14: `len() > 1` proves dealer equivocation; unique value authenticates
+    /// `SecretReveal` for publicly resolved validators lacking `inbound_pairwise_auth`).
+    dealer_resolution_reveal_commits: BTreeMap<u32, BTreeSet<[u8; 32]>>,
     /// Blinded IC-MAC disputes `(dealer_id, holder_id, accuser_id) -> (c, masked_m, masked_tag)` (C-08).
     ic_mac_disputes: BTreeMap<(u32, u32, u32), (u128, u128, u128)>,
     /// Published dealer-signed IC-MAC resolutions keyed per candidate `(vk.r, vk.a1, vk.a2)` ->
@@ -2076,6 +2102,8 @@ pub struct VernamBeacon {
     public_resolved_shares: BTreeMap<(u32, u32), u128>,
     /// Publicly resolved row polynomials `(dealer_id, target_id) -> row_poly` (C-09).
     public_resolved_rows: BTreeMap<(u32, u32), Vec<u128>>,
+    /// Consensus-adopted `DealerResolution.reveal_commitment` per dealer (R16 HIGH-14).
+    public_resolved_reveal_commits: BTreeMap<u32, [u8; 32]>,
 
     /// Locked qualified dealer set `C` (populated in `lock_commit_phase`).
     qualified_dealers: BTreeSet<u32>,
@@ -2084,6 +2112,9 @@ pub struct VernamBeacon {
 
     /// Verified direct reveals from qualified dealers: `dealer_id -> s_dealer`.
     verified_reveals: BTreeMap<u32, u128>,
+    /// Verified direct reveal polynomials `dealer_id -> f_dealer(x)` (R16 MED-02: used to reject
+    /// and retroactively purge forged `RecoveryShare`s on publicly resolved validators).
+    verified_reveal_polys: BTreeMap<u32, Vec<u128>>,
     /// Bounded buffered authenticated `SecretReveal` candidate polynomials per dealer awaiting
     /// enough verified recovery points (`min_required`) to promote into `verified_reveals` (H-08, H-07).
     pending_reveals: BTreeMap<u32, Vec<Vec<u128>>>,
@@ -2124,6 +2155,7 @@ impl VernamBeacon {
             pairwise_signed_by_dealer: BTreeMap::new(),
             equivocating_voters: BTreeSet::new(),
             dealer_resolution_signed_by_dealer: BTreeMap::new(),
+            dealer_resolution_reveal_commits: BTreeMap::new(),
             ic_mac_disputes: BTreeMap::new(),
             ic_mac_resolutions: BTreeMap::new(),
             ic_mac_signed_by_dealer: BTreeMap::new(),
@@ -2132,9 +2164,11 @@ impl VernamBeacon {
             resolution_voters: BTreeMap::new(),
             public_resolved_shares: BTreeMap::new(),
             public_resolved_rows: BTreeMap::new(),
+            public_resolved_reveal_commits: BTreeMap::new(),
             qualified_dealers: BTreeSet::new(),
             disqualified_dealers: BTreeSet::new(),
             verified_reveals: BTreeMap::new(),
+            verified_reveal_polys: BTreeMap::new(),
             pending_reveals: BTreeMap::new(),
             verified_recovery_shares: BTreeMap::new(),
             verified_recovery_rows: BTreeMap::new(),
@@ -3563,11 +3597,15 @@ impl VernamBeacon {
                 have: 0,
                 need: 1,
             })?;
+        let reveal_poly = contrib.secret_univariate_poly();
+        let reveal_commitment =
+            compute_reveal_commitment(self.epoch, self.validator_id, &reveal_poly);
         Ok(DealerResolution {
             epoch: self.epoch,
             dealer_id: self.validator_id,
             target_id,
             row_poly: contrib.row_poly_for_validator(target_id),
+            reveal_commitment,
             sig: crate::safety_finality::ValidatorVoteSig {
                 validator_id: self.validator_id as u64,
                 ots_sig_bytes: Vec::new(),
@@ -3692,7 +3730,8 @@ impl VernamBeacon {
             return Ok(());
         }
 
-        // H-01: Track distinct dealer-signed `row_poly`s (cap at 2; >= 2 proves dealer equivocation!).
+        // H-01 / R16 HIGH-14: Track distinct dealer-signed `row_poly`s and `reveal_commitment`s
+        // (cap at 2; >= 2 proves dealer equivocation!).
         let key = (resolution.dealer_id, resolution.target_id);
         let signed_rows = self
             .dealer_resolution_signed_by_dealer
@@ -3700,6 +3739,13 @@ impl VernamBeacon {
             .or_default();
         if signed_rows.len() < 2 {
             signed_rows.insert(resolution.row_poly.clone());
+        }
+        let signed_commits = self
+            .dealer_resolution_reveal_commits
+            .entry(resolution.dealer_id)
+            .or_default();
+        if signed_commits.len() < 2 {
+            signed_commits.insert(resolution.reveal_commitment);
         }
 
         if vote.valid {
@@ -3738,6 +3784,7 @@ impl VernamBeacon {
         // R15 MED-06: Stage all per-dealer row and IC-VK mutations locally until EVERY fallible
         // check across all dealers succeeds, keeping `self` 100% atomic on error.
         let mut commit_staged_rows: Vec<(u32, BTreeMap<u32, Vec<u128>>)> = Vec::new();
+        let mut commit_reveal_commits: Vec<(u32, [u8; 32])> = Vec::new();
         let mut commit_ic_vk_updates: Vec<(u32, Vec<(u32, IcVerifierKey)>)> = Vec::new();
 
         for dealer_id in 0..self.config.num_validators as u32 {
@@ -3767,14 +3814,18 @@ impl VernamBeacon {
                 dealer_ok = false;
             }
 
-            // H-01 / C-01: Disqualify immediately if `dealer_id` equivocated by signing >= 2
-            // distinct `DealerResolution` row polynomials for any target OR >= 2 distinct
-            // `PairwiseDisputeResolution` cross-points for any canonical unordered pair `{a, p}`.
+            // H-01 / C-01 / R16 HIGH-14: Disqualify immediately if `dealer_id` equivocated by
+            // signing >= 2 distinct `DealerResolution` row polynomials, >= 2 distinct
+            // `reveal_commitment`s, OR >= 2 distinct `PairwiseDisputeResolution` cross-points.
             if dealer_ok
                 && (self
                     .dealer_resolution_signed_by_dealer
                     .iter()
                     .any(|(&(d, _), rows)| d == dealer_id && rows.len() > 1)
+                    || self
+                        .dealer_resolution_reveal_commits
+                        .get(&dealer_id)
+                        .is_some_and(|cs| cs.len() > 1)
                     || self
                         .pairwise_signed_by_dealer
                         .iter()
@@ -4020,6 +4071,12 @@ impl VernamBeacon {
 
             if dealer_ok {
                 if !staged_rows.is_empty() {
+                    if let Some(commits) = self.dealer_resolution_reveal_commits.get(&dealer_id)
+                        && commits.len() == 1
+                        && let Some(&c) = commits.iter().next()
+                    {
+                        commit_reveal_commits.push((dealer_id, c));
+                    }
                     commit_staged_rows.push((dealer_id, staged_rows));
                 }
                 if !pending_ic_vk_updates.is_empty() {
@@ -4053,6 +4110,10 @@ impl VernamBeacon {
                     rec.row_poly = row_poly;
                 }
             }
+        }
+        for (dealer_id, rev_commit) in commit_reveal_commits {
+            self.public_resolved_reveal_commits
+                .insert(dealer_id, rev_commit);
         }
         for (dealer_id, pending_ic_vk_updates) in commit_ic_vk_updates {
             if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
@@ -4246,10 +4307,31 @@ impl VernamBeacon {
                 ) {
                     return Ok(false);
                 }
+            } else if self
+                .public_resolved_rows
+                .contains_key(&(reveal.dealer_id, self.validator_id))
+                && let Some(&expected_commit) =
+                    self.public_resolved_reveal_commits.get(&reveal.dealer_id)
+            {
+                // R16 HIGH-14: Authenticate `SecretReveal` against the dealer's WOTS+-signed
+                // Commit-phase `DealerResolution.reveal_commitment` when `inbound_pairwise_auth`
+                // is absent. Rejects forged reveals with `MacVerificationFailed` (preserving H-07)
+                // while preventing permanent per-validator `finalize_epoch` halts on `receive_reveal`!
+                let actual_commit = compute_reveal_commitment(
+                    reveal.epoch,
+                    reveal.dealer_id,
+                    &reveal.univariate_poly,
+                );
+                if !vernam_mem::ct_eq_bytes_barrier(&actual_commit, &expected_commit) {
+                    return Err(BeaconError::MacVerificationFailed {
+                        dealer: reveal.dealer_id,
+                        recipient: self.validator_id,
+                    });
+                }
             } else {
-                // H-07: Fail closed when neither a verified non-repudiable `ValidatorVoteSig` nor an
-                // established `inbound_pairwise_auth` channel exists (e.g., share obtained via public
-                // `DealerResolution`). Prevents unauthenticated `pending_reveals` squatting!
+                // H-07: Fail closed when neither a verified non-repudiable `ValidatorVoteSig`,
+                // an established `inbound_pairwise_auth` channel, nor a signed `DealerResolution`
+                // reveal commitment exists. Prevents unauthenticated `pending_reveals` squatting!
                 return Err(BeaconError::MacVerificationFailed {
                     dealer: reveal.dealer_id,
                     recipient: self.validator_id,
@@ -4322,9 +4404,11 @@ impl VernamBeacon {
         }
 
         let mut matching_xy = Vec::with_capacity(holder_points.len());
-        for &(_holder_id, x_h, y_h) in &holder_points {
+        let mut matching_holders = Vec::with_capacity(holder_points.len());
+        for &(holder_id, x_h, y_h) in &holder_points {
             if eval_poly(poly, x_h) == y_h {
                 matching_xy.push((x_h, y_h));
+                matching_holders.push((holder_id, x_h));
             }
         }
         if matching_xy.len() < min_required {
@@ -4335,10 +4419,54 @@ impl VernamBeacon {
         {
             return Ok(false);
         }
+        // R16 MED-02: When verifying without local IC-MAC keys (publicly resolved validator),
+        // require mutual bivariate row symmetry across the matching recovery holders before
+        // promoting `poly`.
+        if self.received_shares.get(&dealer_id).is_none() {
+            for i in 0..matching_holders.len() {
+                let (hi, xi) = matching_holders[i];
+                let Some(ri) = self.verified_row_poly_for(dealer_id, hi) else {
+                    continue;
+                };
+                for &(hj, xj) in &matching_holders[i + 1..] {
+                    if let Some(rj) = self.verified_row_poly_for(dealer_id, hj)
+                        && eval_poly(ri, xj) != eval_poly(rj, xi)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
 
         let secret = poly[0];
         self.verified_reveals.insert(dealer_id, secret);
+        self.verified_reveal_polys.insert(dealer_id, poly.to_vec());
         self.pending_reveals.remove(&dealer_id);
+        // R16 MED-02: On a publicly resolved validator lacking private IC-MAC verifier keys for
+        // `dealer_id`, retroactively purge any previously buffered forged `RecoveryShare`s whose
+        // `share_y` contradicts the dealer-authenticated `SecretReveal` polynomial `poly`!
+        if self.received_shares.get(&dealer_id).is_none() {
+            let mut bad_holders = Vec::new();
+            if let Some(smap) = self.verified_recovery_shares.get(&dealer_id) {
+                for (&h_id, &y_h) in smap {
+                    if eval_poly(poly, validator_eval_x(h_id)) != y_h {
+                        bad_holders.push(h_id);
+                    }
+                }
+            }
+            if !bad_holders.is_empty() {
+                if let Some(smap) = self.verified_recovery_shares.get_mut(&dealer_id) {
+                    for &h_id in &bad_holders {
+                        smap.remove(&h_id);
+                    }
+                }
+                if let Some(rmap) = self.verified_recovery_rows.get_mut(&dealer_id) {
+                    for &h_id in &bad_holders {
+                        rmap.remove(&h_id);
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -4624,10 +4752,31 @@ impl VernamBeacon {
             if tag_for_me >= PRIME_P || !key.verify_share_tag(recovery.share_y, tag_for_me) {
                 return Ok(false);
             }
-        } else if !self
+        } else if self
             .public_resolved_rows
             .contains_key(&(recovery.dealer_id, self.validator_id))
         {
+            // R16 MED-02: Without private IC-MAC verifier keys (publicly resolved validator),
+            // bind recovery share admission to BOTH all known publicly resolved rows for
+            // `dealer_id` AND the dealer-authenticated `verified_reveal_polys[dealer_id]`
+            // whenever available (rejecting forged `Delta(x, y)` perturbations immediately!).
+            let x_holder = validator_eval_x(recovery.holder_id);
+            for (&(d, pub_h), pub_row) in &self.public_resolved_rows {
+                if d != recovery.dealer_id {
+                    continue;
+                }
+                if eval_poly(&recovery.row_poly, validator_eval_x(pub_h))
+                    != eval_poly(pub_row, x_holder)
+                {
+                    return Ok(false);
+                }
+            }
+            if let Some(f_dealer) = self.verified_reveal_polys.get(&recovery.dealer_id)
+                && eval_poly(f_dealer, x_holder) != recovery.share_y
+            {
+                return Ok(false);
+            }
+        } else {
             return Ok(false);
         }
 
@@ -4946,6 +5095,12 @@ impl VernamBeacon {
             }
         }
         self.pending_reveals.clear();
+        for poly in self.verified_reveal_polys.values_mut() {
+            for c in poly.iter_mut() {
+                zeroize_u128(c);
+            }
+        }
+        self.verified_reveal_polys.clear();
 
         self.phase = BeaconPhase::Finalized;
         self.finalized_output = Some(output.clone());
@@ -4983,6 +5138,11 @@ impl Drop for VernamBeacon {
                 for c in poly.iter_mut() {
                     zeroize_u128(c);
                 }
+            }
+        }
+        for poly in self.verified_reveal_polys.values_mut() {
+            for c in poly.iter_mut() {
+                zeroize_u128(c);
             }
         }
     }
@@ -6233,6 +6393,7 @@ mod tests {
             dealer_id: 0,
             target_id: 3,
             row_poly: vec![999, 888],
+            reveal_commitment: [0u8; 32],
             sig: crate::safety_finality::ValidatorVoteSig {
                 validator_id: 0,
                 ots_sig_bytes: vec![0xEE; 64],
@@ -6982,6 +7143,7 @@ mod tests {
             dealer_id: 0,
             target_id: 3,
             row_poly: vec![1, 2],
+            reveal_commitment: [0u8; 32],
             sig: crate::safety_finality::ValidatorVoteSig {
                 validator_id: 0,
                 ots_sig_bytes: vec![0xBB; 64],
@@ -8762,6 +8924,217 @@ mod tests {
         assert!(
             nodes2[1].public_resolved_rows.is_empty(),
             "MED-06: failed lock_commit_phase must NOT leak partial public_resolved_rows!"
+        );
+    }
+
+    #[test]
+    fn test_r16_high14_receive_reveal_after_dealer_resolution_and_med02_forged_recovery_purge() {
+        // =====================================================================
+        // 1. HIGH-14: Honest validator V2 resolves honest dealer D=0 via
+        //    Commit-phase DealerResolution (so `inbound_pairwise_auth[0]` is
+        //    absent). Byzantine V3 withholds Phase-2 RecoveryShares for D=0.
+        //    Calling plain `receive_reveal(&honest_rev0)` MUST authenticate via
+        //    DealerResolution.reveal_commitment, reject forged reveals, and
+        //    let V2 finalize the EXACT same Gamma_e as V0 and V1 (no halt!).
+        // =====================================================================
+        let config = BeaconConfig::new(2, 4).unwrap();
+        let epoch = 1614u64;
+        let secrets = [101u128, 202, 303, 404];
+        let (bkeys, bauth) = make_beacon_auth(4, 164);
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 2 {
+                    // Drop D=0's Commit envelope to V2 -> V2 resolves via DealerResolution.
+                    continue;
+                }
+                nodes[r].receive_commit_envelope(&env, &rk[r][d]).unwrap();
+            }
+        }
+        let c_v2 = nodes[2].complain_missing_envelopes(&bkeys[2]).unwrap();
+        for n in &mut nodes {
+            for c in &c_v2 {
+                n.register_complaint(c.clone(), &bauth).unwrap();
+            }
+        }
+        let res_d0_v2 = nodes[0]
+            .generate_complaint_resolution(2, &bkeys[0])
+            .unwrap();
+        for voter in [0usize, 1, 3] {
+            let rv = nodes[voter]
+                .verify_complaint_resolution(&res_d0_v2, &bkeys[voter], &bauth)
+                .unwrap();
+            assert!(rv.valid);
+            for n in &mut nodes {
+                n.register_resolution_vote(&res_d0_v2, rv.clone(), &bauth)
+                    .unwrap();
+            }
+        }
+        for v in 0..3 {
+            assert_eq!(nodes[v].lock_commit_phase().unwrap(), vec![0, 1, 2, 3]);
+        }
+        assert!(!nodes[2].inbound_pairwise_auth.contains_key(&0));
+
+        // Forged reveal MUST STILL be rejected with MacVerificationFailed!
+        let y2 = res_d0_v2.row_poly[0];
+        let x2 = validator_eval_x(2);
+        let bogus_slope = 555_555u128;
+        let bogus_s0 = crate::field::sub_mod(y2, mul_mod(bogus_slope, x2));
+        let forged_rev = SecretReveal {
+            epoch,
+            dealer_id: 0,
+            univariate_poly: vec![bogus_s0, bogus_slope],
+            peer_auth_tags: vec![[0u8; 16]; 4],
+            sig: None,
+        };
+        assert!(matches!(
+            nodes[2].receive_reveal(&forged_rev),
+            Err(BeaconError::MacVerificationFailed { dealer: 0, recipient: 2 })
+        ));
+
+        // Plain `receive_reveal` (NOT `receive_reveal_verified`!) on honest dealer reveals MUST
+        // authenticate D=0 on V2 via `reveal_commitment`!
+        let honest_revs: Vec<SecretReveal> = (0..3usize)
+            .map(|d| nodes[d].generate_reveal().unwrap())
+            .collect();
+        for rev in &honest_revs {
+            for v in 0..3usize {
+                let _ = nodes[v].receive_reveal(rev).unwrap();
+            }
+        }
+        // Phase 2 recovery shares: Byzantine V3 completely withholds RecoveryShares!
+        // Honest V0, V1, V2 send signed RecoveryShares (for D=0, V0's self-share is excluded,
+        // leaving 2f = 2 honest non-dealer points {V1, V2} on V2). Without the HIGH-14 fix,
+        // plain `receive_reveal(&honest_revs[0])` failed on V2 -> `min_clique` stayed `2f + 1 = 3`
+        // -> V2 halted permanently with `InsufficientShares { dealer: 0, have: 2, need: 3 }`!
+        for d in 0..4u32 {
+            for h in 0..3usize {
+                let rs = nodes[h]
+                    .generate_recovery_share_signed(d, &bkeys[h])
+                    .unwrap();
+                for v in 0..3usize {
+                    assert!(
+                        nodes[v]
+                            .receive_recovery_share_verified(&rs, &bauth)
+                            .unwrap(),
+                        "honest recovery share from h={h} for d={d} must verify on v={v}"
+                    );
+                }
+            }
+        }
+        let o0 = nodes[0].finalize_epoch().unwrap();
+        let o1 = nodes[1].finalize_epoch().unwrap();
+        let o2 = nodes[2].finalize_epoch().unwrap();
+        assert_eq!(o0.gamma, o1.gamma);
+        assert_eq!(
+            o1.gamma, o2.gamma,
+            "HIGH-14: publicly resolved V2 using receive_reveal must finalize identical Gamma_e without halting!"
+        );
+
+        // =====================================================================
+        // 2. MED-02: On publicly resolved V2 (missing private IcVerifierKeys for D=0),
+        //    Byzantine V3 perturbs its share by Delta(x, y) = alpha * (x - x_2) * (y - x_2)
+        //    so it passes V2's bivariate check `g'_3(x_2) == g_2(x_3)`!
+        //    (a) If V3's forged RecoveryShare arrives BEFORE D=0's SecretReveal promotes,
+        //        promoting D=0's reveal MUST retroactively purge V3's forged share!
+        //    (b) If V3's forged RecoveryShare arrives AFTER D=0's SecretReveal promotes,
+        //        `receive_recovery_share` MUST immediately reject it with `Ok(false)`!
+        // =====================================================================
+        let epoch_m02 = 1615u64;
+        let (bkeys_m, bauth_m) = make_beacon_auth(4, 165);
+        let (sk_m, rk_m) = make_pairwise_otp_matrix(&config);
+        let mut nm: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch_m02, id).unwrap())
+            .collect();
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk_m[d][r])).collect();
+            let envs = nm[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 2 {
+                    continue;
+                }
+                nm[r].receive_commit_envelope(&env, &rk_m[r][d]).unwrap();
+            }
+        }
+        let cm = nm[2].complain_missing_envelopes(&bkeys_m[2]).unwrap();
+        for n in &mut nm {
+            for c in &cm {
+                n.register_complaint(c.clone(), &bauth_m).unwrap();
+            }
+        }
+        let res_m = nm[0].generate_complaint_resolution(2, &bkeys_m[0]).unwrap();
+        for voter in [0usize, 1, 3] {
+            let rv = nm[voter]
+                .verify_complaint_resolution(&res_m, &bkeys_m[voter], &bauth_m)
+                .unwrap();
+            for n in &mut nm {
+                n.register_resolution_vote(&res_m, rv.clone(), &bauth_m)
+                    .unwrap();
+            }
+        }
+        for v in 0..4 {
+            assert_eq!(nm[v].lock_commit_phase().unwrap(), vec![0, 1, 2, 3]);
+        }
+        // Construct exact MED-02 forged RecoveryShare from V3 for dealer 0:
+        // Delta(x, y) = alpha * (x - x_2) * (y - x_2), where x_2 = validator_eval_x(2), x_3 = validator_eval_x(3).
+        let x2_m = validator_eval_x(2);
+        let x3_m = validator_eval_x(3);
+        let alpha = 777_777u128;
+        let factor_x3 = crate::field::sub_mod(x3_m, x2_m);
+        let delta_const = mul_mod(alpha, mul_mod(factor_x3, crate::field::sub_mod(0, x2_m)));
+        let delta_slope = mul_mod(alpha, factor_x3);
+        let mut forged_rs = nm[3].generate_recovery_share(0).unwrap();
+        forged_rs.row_poly[0] = add_mod(forged_rs.row_poly[0], delta_const);
+        forged_rs.row_poly[1] = add_mod(forged_rs.row_poly[1], delta_slope);
+        forged_rs.share_y = forged_rs.row_poly[0];
+        // Re-sign forged_rs with V3's key so holder auth passes!
+        let forged_rs_signed = forged_rs.signed_with(&bkeys_m[3]);
+        assert_eq!(
+            eval_poly(&forged_rs_signed.row_poly, x2_m),
+            eval_poly(&res_m.row_poly, x3_m),
+            "MED-02 setup: forged share must satisfy bivariate check against V2's public row"
+        );
+
+        // (a) Forged share arrives BEFORE D=0's reveal promotes, then V1's honest share + D=0's reveal arrive!
+        let _ = nm[2]
+            .receive_recovery_share_verified(&forged_rs_signed, &bauth_m)
+            .unwrap();
+        let honest_rs_v1 = nm[1]
+            .generate_recovery_share_signed(0, &bkeys_m[1])
+            .unwrap();
+        assert!(
+            nm[2]
+                .receive_recovery_share_verified(&honest_rs_v1, &bauth_m)
+                .unwrap()
+        );
+        let rev0_m = nm[0].generate_reveal_signed(&bkeys_m[0]).unwrap();
+        assert!(nm[2].receive_reveal_verified(&rev0_m, &bauth_m).unwrap());
+        assert!(
+            !nm[2]
+                .verified_recovery_shares
+                .get(&0)
+                .is_some_and(|m| m.contains_key(&3)),
+            "MED-02: promoting D=0's authenticated SecretReveal MUST retroactively purge V3's forged RecoveryShare!"
+        );
+
+        // (b) Re-submitting V3's forged RecoveryShare AFTER D=0's reveal promoted MUST be rejected immediately!
+        assert!(
+            !nm[2]
+                .receive_recovery_share_verified(&forged_rs_signed, &bauth_m)
+                .unwrap(),
+            "MED-02: forged RecoveryShare arriving after verified reveal MUST be rejected with Ok(false)!"
         );
     }
 }

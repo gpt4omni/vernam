@@ -1972,6 +1972,17 @@ pub fn max_public_blinding_complaints(helper_count: usize, threshold: usize) -> 
     f_max.min(threshold.saturating_sub(2))
 }
 
+/// Returns `true` iff full-row public escalation (`BlindingResolution`) is forbidden under
+/// Byzantine faults for `(helper_count, threshold)` (`H-08`, `HIGH-19`, `R16 HIGH-08`).
+#[inline]
+fn is_full_row_escalation_forbidden(helper_count: usize, threshold: usize) -> bool {
+    let f_max = helper_count.saturating_sub(threshold) / 2;
+    f_max > 0
+        && (threshold < 3
+            || f_max > threshold.saturating_sub(2)
+            || helper_count < threshold + 2 * f_max + 1)
+}
+
 /// Sealed witness produced by [`resolve_distributed_blinding_round_verified`] proving that every
 /// qualified row for `own_x` was authenticated (either via pairwise channel MAC or via a
 /// non-repudiably WOTS+-signed [`BlindingResolution`]) and passed Byzantine-tolerant symmetry
@@ -2038,21 +2049,47 @@ pub fn answer_blinding_complaints(
     verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     dealer_signer: &crate::safety_finality::HashOtsValidatorKey,
 ) -> Result<Vec<BlindingResolution>, VaultRecoveryError> {
-    let max_public = max_public_blinding_complaints(helper_xs.len(), threshold);
+    // R16 HIGH-08: NEVER emit signed full-row `BlindingResolution`s in forbidden-escalation
+    // regimes (`m < t + 2*f_max + 1` or `f_max > t - 2` or `t < 3`); emitting one would either
+    // leak `delta_k(Y)` or cause honest dealers to self-disqualify on a single Byzantine spammer!
+    if is_full_row_escalation_forbidden(helper_xs.len(), threshold) {
+        return Ok(Vec::new());
+    }
+    let m = helper_xs.len();
+    let f_max = m.saturating_sub(threshold) / 2;
+    let max_public = max_public_blinding_complaints(m, threshold);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+
+    // R16 HIGH-08: Identify proven Byzantine escalators (`> f_max` distinct dealers targeted by
+    // direct complaints in the broadcast transcript) BEFORE signing any full-row resolution!
+    let mut direct_dealers_by_accuser: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut complainants = BTreeSet::new();
     for c in complaints {
         if c.round_id != round_id
-            || c.dealer_x != dealer_x
-            || c.accuser_x == dealer_x
-            || matches!(c.peer_x, Some(px) if px != dealer_x)
+            || c.accuser_x == c.dealer_x
+            || matches!(c.peer_x, Some(px) if px != c.dealer_x)
+            || !helper_set.contains(&c.dealer_x)
             || !helper_set.contains(&c.accuser_x)
         {
             continue;
         }
-        if c.verify_auth(verifier) {
+        if !c.verify_auth(verifier) {
+            continue;
+        }
+        direct_dealers_by_accuser
+            .entry(c.accuser_x)
+            .or_default()
+            .insert(c.dealer_x);
+        if c.dealer_x == dealer_x {
             complainants.insert(c.accuser_x);
         }
+    }
+    if f_max > 0 {
+        complainants.retain(|acc| {
+            direct_dealers_by_accuser
+                .get(acc)
+                .map_or(true, |ds| ds.len() <= f_max)
+        });
     }
     // C-04: Never publicly reveal > min(f_max, threshold - 2) rows. If more helpers complain,
     // broadcasting would leak `delta_k(Y)` completely (or the dealer is already disqualified).
@@ -2153,15 +2190,24 @@ pub fn answer_escalated_pairwise_blinding_complaints(
     verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     dealer_signer: &crate::safety_finality::HashOtsValidatorKey,
 ) -> Result<Vec<BlindingResolution>, VaultRecoveryError> {
-    let max_public = max_public_blinding_complaints(helper_xs.len(), threshold);
+    // R16 HIGH-08: NEVER emit full-row escalations when full-row escalation is forbidden!
+    if is_full_row_escalation_forbidden(helper_xs.len(), threshold) {
+        return Ok(Vec::new());
+    }
+    let m = helper_xs.len();
+    let f_max = m.saturating_sub(threshold) / 2;
+    let max_public = max_public_blinding_complaints(m, threshold);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
 
-    let mut targets: BTreeSet<u64> = BTreeSet::new();
-    let mut pw_disputes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // Compute per-dealer required full-row targets across ALL dealers so proven `byzantine_escalators`
+    // (`cnt > f_max`) are stripped identically to `resolve_distributed_blinding_round_verified`
+    // BEFORE signing any full-row resolution (R16 HIGH-08).
+    let mut direct_by_dealer: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut pw_disputes_by_dealer: BTreeMap<u64, BTreeSet<(u64, u64)>> = BTreeMap::new();
     for c in complaints {
         if c.round_id != round_id
-            || c.dealer_x != dealer_x
-            || c.accuser_x == dealer_x
+            || c.accuser_x == c.dealer_x
+            || !helper_set.contains(&c.dealer_x)
             || !helper_set.contains(&c.accuser_x)
         {
             continue;
@@ -2171,26 +2217,35 @@ pub fn answer_escalated_pairwise_blinding_complaints(
         }
         match c.peer_x {
             None => {
-                targets.insert(c.accuser_x);
+                direct_by_dealer
+                    .entry(c.dealer_x)
+                    .or_default()
+                    .insert(c.accuser_x);
             }
-            Some(px) if px == dealer_x => {
-                targets.insert(c.accuser_x);
+            Some(px) if px == c.dealer_x => {
+                direct_by_dealer
+                    .entry(c.dealer_x)
+                    .or_default()
+                    .insert(c.accuser_x);
             }
             Some(px) if px != c.accuser_x && helper_set.contains(&px) => {
-                pw_disputes.insert((c.accuser_x, px));
+                pw_disputes_by_dealer
+                    .entry(c.dealer_x)
+                    .or_default()
+                    .insert((c.accuser_x, px));
             }
             _ => {}
         }
     }
 
-    // Collect authenticated dealer-signed pairwise resolutions for `dealer_x`.
-    let mut pw_res_value: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
+    // Collect authenticated dealer-signed pairwise resolutions across all dealers.
+    let mut pw_res_value: BTreeMap<(u64, u64, u64), Option<u128>> = BTreeMap::new();
     for pr in pairwise_resolutions {
         if pr.round_id != round_id
-            || pr.dealer_x != dealer_x
-            || pr.accuser_x == dealer_x
-            || pr.peer_x == dealer_x
+            || pr.accuser_x == pr.dealer_x
+            || pr.peer_x == pr.dealer_x
             || pr.accuser_x == pr.peer_x
+            || !helper_set.contains(&pr.dealer_x)
             || !helper_set.contains(&pr.accuser_x)
             || !helper_set.contains(&pr.peer_x)
             || pr.cross_value >= PRIME_P
@@ -2200,26 +2255,27 @@ pub fn answer_escalated_pairwise_blinding_complaints(
         if !pr.verify_auth(verifier) {
             continue;
         }
-        match pw_res_value.get(&(pr.accuser_x, pr.peer_x)) {
+        match pw_res_value.get(&(pr.dealer_x, pr.accuser_x, pr.peer_x)) {
             None => {
-                pw_res_value.insert((pr.accuser_x, pr.peer_x), Some(pr.cross_value));
+                pw_res_value.insert((pr.dealer_x, pr.accuser_x, pr.peer_x), Some(pr.cross_value));
             }
             Some(Some(prev)) if *prev == pr.cross_value => {}
             _ => {
-                pw_res_value.insert((pr.accuser_x, pr.peer_x), None);
+                pw_res_value.insert((pr.dealer_x, pr.accuser_x, pr.peer_x), None);
             }
         }
     }
 
     // Order-independent join-semilattice `(saw_true, saw_false)` per participant.
-    let mut pw_vote_lat: BTreeMap<(u64, u64, u128), ((bool, bool), (bool, bool))> = BTreeMap::new();
+    let mut pw_vote_lat: BTreeMap<(u64, u64, u64, u128), ((bool, bool), (bool, bool))> =
+        BTreeMap::new();
     for pv in pairwise_votes {
         if pv.round_id != round_id
-            || pv.dealer_x != dealer_x
-            || pv.accuser_x == dealer_x
-            || pv.peer_x == dealer_x
+            || pv.accuser_x == pv.dealer_x
+            || pv.peer_x == pv.dealer_x
             || pv.accuser_x == pv.peer_x
             || (pv.voter_x != pv.accuser_x && pv.voter_x != pv.peer_x)
+            || !helper_set.contains(&pv.dealer_x)
             || !helper_set.contains(&pv.accuser_x)
             || !helper_set.contains(&pv.peer_x)
         {
@@ -2229,7 +2285,7 @@ pub fn answer_escalated_pairwise_blinding_complaints(
             continue;
         }
         let entry = pw_vote_lat
-            .entry((pv.accuser_x, pv.peer_x, pv.cross_value))
+            .entry((pv.dealer_x, pv.accuser_x, pv.peer_x, pv.cross_value))
             .or_insert(((false, false), (false, false)));
         if pv.voter_x == pv.accuser_x {
             if pv.valid {
@@ -2255,28 +2311,46 @@ pub fn answer_escalated_pairwise_blinding_complaints(
         }
     };
 
-    for (acc_x, px) in pw_disputes {
-        let Some(Some(cv)) = pw_res_value.get(&(acc_x, px)) else {
-            targets.insert(acc_x);
-            targets.insert(px);
-            continue;
-        };
-        let proj = pw_vote_lat
-            .get(&(acc_x, px, *cv))
-            .map(|&(a, p)| (project(a), project(p)));
-        match proj {
-            Some((Some(true), Some(true))) => {}
-            Some((Some(true), Some(false))) | Some((Some(true), None)) => {
-                targets.insert(px);
-            }
-            Some((Some(false), Some(true))) | Some((None, Some(true))) => {
-                targets.insert(acc_x);
-            }
-            _ => {
-                targets.insert(acc_x);
-                targets.insert(px);
+    let mut per_dealer_targets: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for &dx in helper_xs {
+        let mut req = direct_by_dealer.remove(&dx).unwrap_or_default();
+        if let Some(pw_disputes) = pw_disputes_by_dealer.remove(&dx) {
+            for (acc_x, px) in pw_disputes {
+                let Some(Some(cv)) = pw_res_value.get(&(dx, acc_x, px)) else {
+                    req.insert(acc_x);
+                    req.insert(px);
+                    continue;
+                };
+                let proj = pw_vote_lat
+                    .get(&(dx, acc_x, px, *cv))
+                    .map(|&(a, p)| (project(a), project(p)));
+                match proj {
+                    Some((Some(true), Some(true))) => {}
+                    Some((Some(true), Some(false))) | Some((Some(true), None)) => {
+                        req.insert(px);
+                    }
+                    Some((Some(false), Some(true))) | Some((None, Some(true))) => {
+                        req.insert(acc_x);
+                    }
+                    _ => {
+                        req.insert(acc_x);
+                        req.insert(px);
+                    }
+                }
             }
         }
+        per_dealer_targets.insert(dx, req);
+    }
+
+    let mut targets = per_dealer_targets.get(&dealer_x).cloned().unwrap_or_default();
+    if f_max > 0 {
+        let mut demand_count_by_helper: BTreeMap<u64, usize> = BTreeMap::new();
+        for tset in per_dealer_targets.values() {
+            for &h in tset {
+                *demand_count_by_helper.entry(h).or_insert(0) += 1;
+            }
+        }
+        targets.retain(|h| demand_count_by_helper.get(h).copied().unwrap_or(0) <= f_max);
     }
 
     if targets.len() > max_public {
@@ -2543,13 +2617,20 @@ pub fn resolve_distributed_blinding_round_verified(
         }
     }
 
-    // H-20: Do NOT inspect unauthenticated `resolutions` or abort globally before authenticating
-    // all messages! Record whether full-row public escalation is disallowed under Byzantine faults
-    // so offending dealers are disqualified individually below.
-    let full_row_escalation_forbidden = f_max > 0
-        && (threshold < 3
-            || f_max > threshold.saturating_sub(2)
-            || m < threshold + 2 * f_max + 1);
+    // H-20 / R16 HIGH-09: Record whether full-row public escalation is disallowed under Byzantine
+    // faults. Under `f_max >= 2`, forbidden-escalation regimes (`threshold < f_max + 2` or
+    // `m < threshold + 2 * f_max + 1`, e.g. `(7, 3, f=2)` or `(8, 4, f=2)`) suffer quadratic
+    // `f_max^2` direct-complaint amplification where `f_max` Byzantine helpers each target `f_max`
+    // disjoint honest dealers and withhold their own rows, disqualifying `f_max*(f_max + 1)`
+    // dealers and aborting recovery. Reject `f_max >= 2` forbidden-escalation regimes fail-closed
+    // upfront so Byzantine-resilient `f_max >= 2` rounds always have full-row escalation enabled!
+    let full_row_escalation_forbidden = is_full_row_escalation_forbidden(m, threshold);
+    if f_max >= 2 && full_row_escalation_forbidden {
+        return Err(VaultRecoveryError::InvalidParameters(format!(
+            "HIGH-09: Byzantine-resilient distributed blinding with f_max={f_max} >= 2 requires \
+             m >= threshold + 2*f_max + 1 and threshold >= f_max + 2 (got m={m}, threshold={threshold})"
+        )));
+    }
 
     // H-08 / LOW-05: Collect authenticated dealer-signed pairwise cross-point resolutions & detect equivocation.
     let mut pw_signed_by_dealer: BTreeMap<(u64, u64, u64), BTreeSet<u128>> = BTreeMap::new();
@@ -5503,18 +5584,19 @@ mod tests {
         }
 
         // =====================================================================
-        // 2. H-08: Unverified pairwise complaint griefing at f = 1 (t = 2, m = 4)
-        //    and f = 2 (t = 3, m = 7) is resolved via zero-leakage
-        //    PairwiseBlindingResolution + PairwiseBlindingVote (0 rows revealed!),
-        //    while full-row escalation on invalid (m = 4, t = 2) is rejected!
+        // 2. H-08 + R16 HIGH-09: Unverified pairwise complaint griefing at f = 2
+        //    on valid Byzantine-resilient (m = 9, t = 4, f_max = 2) is resolved via
+        //    zero-leakage PairwiseBlindingResolution + PairwiseBlindingVote (0 rows
+        //    revealed!), while forbidden-escalation f_max >= 2 regime (m = 7, t = 3)
+        //    is rejected fail-closed by HIGH-09!
         // =====================================================================
         {
             let target_x = 1u64;
-            let helper_xs = [2u64, 3, 4, 5, 6, 7, 8]; // m = 7, t = 3, f_max = 2 == t - 1
-            let threshold = 3usize;
+            let helper_xs = [2u64, 3, 4, 5, 6, 7, 8, 9, 10]; // m = 9, t = 4, f_max = 2, m == t + 2*f_max + 1
+            let threshold = 4usize;
             let round_id = 1208u64;
             let secret = 0x1337_C0DE_9988_7766u128;
-            let shares = shamir_split(secret, &[1, 2, 3, 4, 5, 6, 7, 8], threshold);
+            let shares = shamir_split(secret, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], threshold);
             let expected_target = shares[0].1;
 
             let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
@@ -5584,11 +5666,11 @@ mod tests {
                 );
             }
 
-            // f = 2 Byzantine helpers (7, 8) file 2 pairwise complaints (peer_x = Some(2)) against
-            // EVERY honest dealer {2..=6} (exceeding max_public = 1)!
+            // f = 2 Byzantine helpers (9, 10) file 2 pairwise complaints against EVERY honest
+            // dealer {2..=8} (zero full rows revealed!).
             let mut pw_complaints = Vec::new();
-            for &dx in &[2u64, 3, 4, 5, 6] {
-                for &byz in &[7u64, 8] {
+            for &dx in &[2u64, 3, 4, 5, 6, 7, 8] {
+                for &byz in &[9u64, 10] {
                     let peer = if dx == 2 { 3 } else { 2 };
                     pw_complaints.push(BlindingComplaint::new_signed(
                         round_id,
@@ -5601,7 +5683,7 @@ mod tests {
             }
             // Honest dealers answer ONLY with single cross-point scalars (0 full rows revealed!).
             let mut pw_res = Vec::new();
-            for &dx in &[2u64, 3, 4, 5, 6] {
+            for &dx in &[2u64, 3, 4, 5, 6, 7, 8] {
                 pw_res.extend(
                     answer_pairwise_blinding_complaints(
                         dx,
@@ -5634,7 +5716,7 @@ mod tests {
             }
 
             let mut blinded_shares = Vec::new();
-            for (idx, &hx) in [2u64, 3, 4, 5, 6].iter().enumerate() {
+            for (idx, &hx) in [2u64, 3, 4, 5, 6, 7, 8].iter().enumerate() {
                 let resolved = resolve_distributed_blinding_round_verified(
                     hx,
                     target_x,
@@ -5652,7 +5734,7 @@ mod tests {
                     &verifier,
                 )
                 .unwrap();
-                assert_eq!(resolved.qualified_rows().len(), 7);
+                assert_eq!(resolved.qualified_rows().len(), 9);
                 let bs = compute_blinded_helper_share_from_resolved(shares[idx + 1].1, &resolved)
                     .unwrap();
                 blinded_shares.push((hx, bs));
@@ -5662,34 +5744,28 @@ mod tests {
                 expected_target
             );
 
-            // Attempting direct full-row public escalation on (m = 7, t = 3, f_max = 2 > t - 2)
-            // MUST disqualify ONLY the escalated dealer rather than aborting the whole round (H-08/H-20)!
-            let direct_bad = vec![BlindingComplaint::new_signed(
-                round_id,
-                2,
-                7,
-                None,
-                &signers[&7],
-            )];
-            let res_h20 = resolve_distributed_blinding_round_verified(
+            // R16 HIGH-09: Forbidden-escalation f_max >= 2 regime (m = 7, t = 3, f_max = 2)
+            // MUST fail closed upfront with InvalidParameters to prevent quadratic f_max^2 DoS!
+            let bad_7_3 = resolve_distributed_blinding_round_verified(
                 2,
                 target_x,
                 round_id,
-                &helper_xs,
-                threshold,
-                &per_helper_rows[&2],
-                &all_cross,
-                &direct_bad,
+                &[2u64, 3, 4, 5, 6, 7, 8],
+                3,
+                &[],
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
                 &[],
                 &pairwise_maps[&2],
                 &verifier,
-            )
-            .expect("H-20: forbidden full-row escalation must disqualify offending dealer, not abort entire round");
-            assert!(res_h20.disqualified_dealers().contains(&2));
-            assert_eq!(res_h20.qualified_rows().len(), 6);
+            );
+            assert!(
+                matches!(bad_7_3, Err(VaultRecoveryError::InvalidParameters(_))),
+                "HIGH-09: (m=7, t=3, f_max=2) forbidden-escalation regime must be rejected upfront"
+            );
         }
     }
 
@@ -6274,14 +6350,14 @@ mod tests {
             (pairwise_maps, signers, verifier, dealer_rows, per_helper_rows, all_cross)
         };
 
-        // --- Part 1 (HIGH-11): `full_row_escalation_forbidden == true` regimes ---
-        // Test (m=4, t=2, f_max=1), (m=5, t=3, f_max=1), AND (m=7, t=3, f_max=2)!
+        // --- Part 1 (HIGH-11): `full_row_escalation_forbidden == true` (`f_max == 1`) regimes ---
+        // Test (m=4, t=2, f_max=1), (m=5, t=3, f_max=1), AND (m=6, t=4, f_max=1)!
         // A single Byzantine helper B = last helper files direct complaints against ALL honest
         // dealers. Previously this disqualified 100% of honest dealers and aborted recovery!
         for (idx, (helper_xs, threshold)) in [
             (vec![2u64, 3, 4, 5], 2usize),
             (vec![2u64, 3, 4, 5, 6], 3usize),
-            (vec![2u64, 3, 4, 5, 6, 7, 8], 3usize),
+            (vec![2u64, 3, 4, 5, 6, 7], 4usize),
         ]
         .into_iter()
         .enumerate()
@@ -6509,6 +6585,316 @@ mod tests {
             assert!(r_fwd.disqualified_dealers().contains(&7));
             assert!(r_fwd.disqualified_dealers().contains(&6));
             assert!(!r_fwd.disqualified_dealers().contains(&2));
+        }
+    }
+
+    #[test]
+    fn test_r16_high08_high09_no_self_disqualification_and_no_quadratic_amplification() {
+        let target_x = 1u64;
+
+        let setup_round = |round_id: u64, helper_xs: &[u64], threshold: usize| {
+            let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+            let mut signers: BTreeMap<u64, crate::safety_finality::HashOtsValidatorKey> =
+                BTreeMap::new();
+            let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+            for &hx in helper_xs {
+                let mut m = BTreeMap::new();
+                for &peer in helper_xs {
+                    let lo = hx.min(peer);
+                    let hi = hx.max(peer);
+                    let mut pre = [0u8; 16];
+                    pre[0..8].copy_from_slice(&lo.to_le_bytes());
+                    pre[8..16].copy_from_slice(&hi.to_le_bytes());
+                    m.insert(peer, sha3_256_domain(b"TEST_VR_R16", &pre));
+                }
+                pairwise_maps.insert(hx, m);
+                let signer = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    hx,
+                    [0xC0u8.wrapping_add(hx as u8); 32],
+                    7,
+                );
+                verifier.register_public_key(signer.public_key());
+                signers.insert(hx, signer);
+            }
+            let mut dealer_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for &dx in helper_xs {
+                dealer_rows.insert(
+                    dx,
+                    prepare_authenticated_recovery_blinding(
+                        dx,
+                        target_x,
+                        round_id,
+                        helper_xs,
+                        threshold,
+                        &pairwise_maps[&dx],
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut per_helper_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for (idx, &hx) in helper_xs.iter().enumerate() {
+                per_helper_rows.insert(
+                    hx,
+                    helper_xs.iter().map(|dx| dealer_rows[dx][idx].clone()).collect(),
+                );
+            }
+            let mut all_cross = Vec::new();
+            for &hx in helper_xs {
+                all_cross.extend(
+                    emit_authenticated_peer_cross_evaluations(
+                        hx,
+                        round_id,
+                        helper_xs,
+                        &per_helper_rows[&hx],
+                        &pairwise_maps[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            (pairwise_maps, signers, verifier, dealer_rows, per_helper_rows, all_cross)
+        };
+
+        // 1. HIGH-08: On forbidden-escalation regimes (5, 3) and (6, 4) where `max_public >= 1`,
+        //    1 Byzantine helper spams direct complaints against all `m - 1` honest dealers.
+        //    Honest dealers calling BOTH `answer_blinding_complaints` AND
+        //    `answer_escalated_pairwise_blinding_complaints` MUST return empty `Vec` (never
+        //    self-disqualify!), leaving 100% of honest dealers qualified!
+        for (idx, (helper_xs, threshold)) in [
+            (vec![2u64, 3, 4, 5, 6], 3usize),
+            (vec![2u64, 3, 4, 5, 6, 7], 4usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let round_id = 8800 + idx as u64;
+            let byz_x = *helper_xs.last().unwrap();
+            let honest_xs: Vec<u64> = helper_xs.iter().copied().filter(|&x| x != byz_x).collect();
+            let (pairwise_maps, signers, verifier, dealer_rows, per_helper_rows, all_cross) =
+                setup_round(round_id, &helper_xs, threshold);
+
+            let spam: Vec<BlindingComplaint> = honest_xs
+                .iter()
+                .map(|&dx| BlindingComplaint::new_signed(round_id, dx, byz_x, None, &signers[&byz_x]))
+                .collect();
+
+            let mut all_resolutions = Vec::new();
+            for &dx in &honest_xs {
+                let r1 = answer_blinding_complaints(
+                    dx,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &dealer_rows[&dx],
+                    &spam,
+                    &verifier,
+                    &signers[&dx],
+                )
+                .unwrap();
+                assert!(
+                    r1.is_empty(),
+                    "HIGH-08: answer_blinding_complaints must return empty in forbidden-escalation regime"
+                );
+                let r2 = answer_escalated_pairwise_blinding_complaints(
+                    dx,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &dealer_rows[&dx],
+                    &spam,
+                    &[],
+                    &[],
+                    &verifier,
+                    &signers[&dx],
+                )
+                .unwrap();
+                assert!(
+                    r2.is_empty(),
+                    "HIGH-08: answer_escalated_pairwise_blinding_complaints must return empty in forbidden-escalation regime"
+                );
+                all_resolutions.extend(r1);
+                all_resolutions.extend(r2);
+            }
+
+            for &hx in &honest_xs {
+                let resolved = resolve_distributed_blinding_round_verified(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &spam,
+                    &all_resolutions,
+                    &[],
+                    &[],
+                    &[],
+                    &pairwise_maps[&hx],
+                    &verifier,
+                )
+                .expect("HIGH-08: honest dealers must NEVER self-disqualify on Byzantine direct complaint spam");
+                assert_eq!(resolved.disqualified_dealers(), &[byz_x]);
+                assert_eq!(resolved.qualified_rows().len(), honest_xs.len());
+            }
+        }
+
+        // 2. HIGH-09: Reject f_max >= 2 forbidden-escalation regimes `(7, 3)` and `(8, 4)` upfront,
+        //    and prove quadratic f_max^2 = 4 disjoint direct complaints + 2 Byzantine dealer
+        //    withholdings on valid `(m = 9, t = 4, f_max = 2)` keeps ALL 7 honest dealers qualified!
+        for (bad_xs, bad_t) in [
+            (vec![2u64, 3, 4, 5, 6, 7, 8], 3usize),
+            (vec![2u64, 3, 4, 5, 6, 7, 8, 9], 4usize),
+        ] {
+            let verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+            let pm = BTreeMap::new();
+            let err = resolve_distributed_blinding_round_verified(
+                2,
+                target_x,
+                8900,
+                &bad_xs,
+                bad_t,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &pm,
+                &verifier,
+            );
+            assert!(
+                matches!(err, Err(VaultRecoveryError::InvalidParameters(_))),
+                "HIGH-09: f_max >= 2 forbidden-escalation ({}, {bad_t}) must fail closed",
+                bad_xs.len()
+            );
+        }
+
+        {
+            let helper_xs = [2u64, 3, 4, 5, 6, 7, 8, 9, 10]; // m = 9, t = 4, f_max = 2
+            let threshold = 4usize;
+            let round_id = 8901u64;
+            let secret = 0x55AA_1234_9988_7766u128;
+            let all_coords = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            let shares = shamir_split(secret, &all_coords, threshold);
+            let expected_target = shares[0].1;
+
+            let (pairwise_maps, signers, verifier, dealer_rows, mut per_helper_rows, _) =
+                setup_round(round_id, &helper_xs, threshold);
+            let honest_xs = [2u64, 3, 4, 5, 6, 7, 8];
+            let byz_xs = [9u64, 10];
+            // Byzantine dealers 9 and 10 withhold their rows from honest helpers!
+            for &hx in &honest_xs {
+                per_helper_rows
+                    .get_mut(&hx)
+                    .unwrap()
+                    .retain(|r| !byz_xs.contains(&r.dealer_x));
+            }
+            let mut all_cross = Vec::new();
+            for &hx in &honest_xs {
+                all_cross.extend(
+                    emit_authenticated_peer_cross_evaluations(
+                        hx,
+                        round_id,
+                        &helper_xs,
+                        &per_helper_rows[&hx],
+                        &pairwise_maps[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            // Honest helpers complain against withholding Byzantine dealers 9 and 10.
+            let mut complaints = Vec::new();
+            for &hx in &honest_xs {
+                complaints.extend(
+                    emit_blinding_complaints(
+                        hx,
+                        target_x,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &per_helper_rows[&hx],
+                        &all_cross,
+                        &pairwise_maps[&hx],
+                        &signers[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            // Quadratic f_max^2 = 4 disjoint direct complaints: B9 targets {2, 3}, B10 targets {4, 5}!
+            complaints.push(BlindingComplaint::new_signed(round_id, 2, 9, None, &signers[&9]));
+            complaints.push(BlindingComplaint::new_signed(round_id, 3, 9, None, &signers[&9]));
+            complaints.push(BlindingComplaint::new_signed(round_id, 4, 10, None, &signers[&10]));
+            complaints.push(BlindingComplaint::new_signed(round_id, 5, 10, None, &signers[&10]));
+
+            // Targeted honest dealers answer via `answer_blinding_complaints` (1 row <= max_public=2)!
+            let mut resolutions = Vec::new();
+            for &dx in &honest_xs {
+                resolutions.extend(
+                    answer_blinding_complaints(
+                        dx,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &dealer_rows[&dx],
+                        &complaints,
+                        &verifier,
+                        &signers[&dx],
+                    )
+                    .unwrap(),
+                );
+            }
+            assert_eq!(resolutions.len(), 4);
+            let mut res_votes = Vec::new();
+            for &hx in &honest_xs {
+                res_votes.extend(
+                    emit_blinding_resolution_votes(
+                        hx,
+                        target_x,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &per_helper_rows[&hx],
+                        &resolutions,
+                        &pairwise_maps[&hx],
+                        &verifier,
+                        &signers[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut blinded_shares = Vec::new();
+            for (idx, &hx) in honest_xs.iter().enumerate() {
+                let resolved = resolve_distributed_blinding_round_verified(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &complaints,
+                    &resolutions,
+                    &res_votes,
+                    &[],
+                    &[],
+                    &pairwise_maps[&hx],
+                    &verifier,
+                )
+                .expect("HIGH-09: valid (9, 4, f=2) round must survive f_max^2 direct-complaint attack");
+                assert_eq!(resolved.disqualified_dealers(), &[9, 10]);
+                assert_eq!(resolved.qualified_rows().len(), honest_xs.len());
+                let bs = compute_blinded_helper_share_from_resolved(shares[idx + 1].1, &resolved)
+                    .unwrap();
+                blinded_shares.push((hx, bs));
+            }
+            // Add 2 garbage blinded shares from Byzantine helpers 9 and 10 -> Berlekamp-Welch recovers exact share!
+            blinded_shares.push((9, 0xDEADu128));
+            blinded_shares.push((10, 0xBEEFu128));
+            let rec = recover_with_byzantine_filtering(target_x, &blinded_shares, threshold)
+                .expect("HIGH-09: exact target share recovery must succeed under f=2");
+            assert_eq!(rec.recovered_share, expected_target);
+            assert_eq!(rec.byzantine_helper_xs, vec![9, 10]);
         }
     }
 }

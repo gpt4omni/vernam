@@ -580,6 +580,7 @@ pub struct AuthBeaverTriple {
     #[cfg(not(feature = "mainnet"))]
     pub c: AuthValue,
     sacrifice_seal: Option<[u8; 32]>,
+    sacrifice_started: AtomicBool,
 }
 
 impl AuthBeaverTriple {
@@ -594,6 +595,7 @@ impl AuthBeaverTriple {
             b,
             c,
             sacrifice_seal: None,
+            sacrifice_started: AtomicBool::new(false),
         })
     }
 
@@ -657,6 +659,7 @@ pub struct AuthBeaverSquare {
     pub(crate) a: AuthValue,
     pub(crate) a_sq: AuthValue,
     sacrifice_seal: Option<[u8; 32]>,
+    sacrifice_started: AtomicBool,
 }
 
 impl AuthBeaverSquare {
@@ -670,6 +673,7 @@ impl AuthBeaverSquare {
             a,
             a_sq,
             sacrifice_seal: None,
+            sacrifice_started: AtomicBool::new(false),
         })
     }
 
@@ -1644,6 +1648,7 @@ impl SpdzProtocolEngine {
             b,
             c,
             sacrifice_seal: None,
+            sacrifice_started: AtomicBool::new(false),
         })
     }
 
@@ -1675,6 +1680,7 @@ impl SpdzProtocolEngine {
             a,
             a_sq,
             sacrifice_seal: None,
+            sacrifice_started: AtomicBool::new(false),
         })
     }
 
@@ -2293,6 +2299,40 @@ impl SpdzProtocolEngine {
         if t_chal == 0 || t_chal >= PRIME_P {
             return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
         }
+        // R16 HIGH-13: Single-sacrifice latch (matching `turbo_spdz.rs`). NEVER re-open
+        // `rho = t*a - a'` / `sigma = s*b - b'` on an already-sacrificed or previously-attempted
+        // `primary` (blocks correlated-sacrifice Beaver mask recovery of `(a, b)`).
+        // - If `primary` already carries a valid, unmutated seal from THIS engine `self`, return
+        //   `Ok(primary)` immediately with ZERO openings (`sacrifice` is dropped unused).
+        // - If `primary` carries a tampered/cross-engine seal, or already started a sacrifice,
+        //   or `sacrifice` was already used/sealed against another triple, fail closed immediately!
+        if primary.is_sacrificed() {
+            return if self.verify_triple_sacrificed(&primary) {
+                Ok(primary)
+            } else {
+                Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::BeaverSacrificeFailed,
+                    b"RE_SACRIFICE_INVALID_TRIPLE_SEAL".to_vec(),
+                )
+                .into())
+            };
+        }
+        if primary.sacrifice_started.swap(true, Ordering::AcqRel)
+            || sacrifice.is_sacrificed()
+            || sacrifice.sacrifice_started.swap(true, Ordering::AcqRel)
+        {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                b"DOUBLE_SACRIFICE_TRIPLE_ATTEMPT".to_vec(),
+            )
+            .into());
+        }
         // H-10 / R15 HIGH-08: Mix caller challenge with TWO independent post-input
         // commit-then-reveal joint coin flips `(effective_t, effective_s)` in `F_p^*` scaling BOTH
         // `rho = t * primary.a - sacrifice.a` AND `sigma = s * primary.b - sacrifice.b`, closing
@@ -2387,6 +2427,36 @@ impl SpdzProtocolEngine {
         self.ensure_not_tainted(session_id)?;
         if t_chal == 0 || t_chal >= PRIME_P {
             return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
+        }
+        // R16 HIGH-13: Single-sacrifice latch (matching `turbo_spdz.rs`). NEVER re-open
+        // `rho = t*a - a'` on an already-sacrificed or previously-attempted `primary` (blocks
+        // correlated-sacrifice Beaver mask recovery of `a`).
+        if primary.is_sacrificed() {
+            return if self.verify_square_sacrificed(&primary) {
+                Ok(primary)
+            } else {
+                Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::BeaverSacrificeFailed,
+                    b"RE_SACRIFICE_INVALID_SQUARE_SEAL".to_vec(),
+                )
+                .into())
+            };
+        }
+        if primary.sacrifice_started.swap(true, Ordering::AcqRel)
+            || sacrifice.is_sacrificed()
+            || sacrifice.sacrifice_started.swap(true, Ordering::AcqRel)
+        {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                b"DOUBLE_SACRIFICE_SQUARE_ATTEMPT".to_vec(),
+            )
+            .into());
         }
         let mut rands: Vec<u128> = (0..self.config.num_parties)
             .map(|_| random_field_elem())
@@ -3746,5 +3816,147 @@ mod tests {
         let mut bad_mode2 = canon.clone();
         bad_mode2[18] = 2;
         assert!(BlameCertificate::from_compact_fraud_bytes(&bad_mode2).is_none());
+    }
+
+    #[test]
+    fn test_r16_high13_single_sacrifice_latch_blocks_correlated_mask_recovery() {
+        struct CountingCommitScheme {
+            inner: ItCwCommitmentScheme,
+            commits: AtomicU64,
+        }
+        impl SpdzCommitmentScheme for CountingCommitScheme {
+            type Commitment = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Commitment;
+            type Opening = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Opening;
+            fn commit(
+                &self,
+                session_id: u64,
+                party_id: u16,
+                value: u128,
+            ) -> (Self::Commitment, Self::Opening) {
+                self.commits.fetch_add(1, Ordering::Relaxed);
+                self.inner.commit(session_id, party_id, value)
+            }
+            fn verify_opening(
+                &self,
+                session_id: u64,
+                party_id: u16,
+                commitment: &Self::Commitment,
+                opening: &Self::Opening,
+            ) -> Result<u128, BlameCertificate> {
+                self.inner
+                    .verify_opening(session_id, party_id, commitment, opening)
+            }
+        }
+
+        let cfg = SpdzCommitteeConfig::new(4, 32).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let other_engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = CountingCommitScheme {
+            inner: ItCwCommitmentScheme::new_random(),
+            commits: AtomicU64::new(0),
+        };
+
+        // 1. Triple: first sacrifice performs openings; correlated re-sacrifice performs ZERO openings!
+        let primary = engine.generate_unverified_beaver_triple().unwrap();
+        let sac1 = engine.generate_unverified_beaver_triple().unwrap();
+        let delta = 0x1234_5678u128;
+        // Build correlated triple sac2 = ([a1] + delta, [b1], [c1] + delta * [b1]) linearly!
+        let sac2_a = sac1.a.add_const(delta, engine.party_keys()).unwrap();
+        let sac2_b = sac1.b.clone();
+        let sac2_c = sac1.c.add(&sac1.b.scale(delta).unwrap()).unwrap();
+        let sac2 = AuthBeaverTriple::from_unverified(sac2_a, sac2_b, sac2_c).unwrap();
+
+        let sealed = engine
+            .sacrifice_verify_triple(9913, primary, sac1, 41, &commit)
+            .expect("first triple sacrifice must succeed");
+        let after_first = commit.commits.load(Ordering::Relaxed);
+        assert!(after_first > 0, "first sacrifice must perform openings");
+
+        let re_res = engine
+            .sacrifice_verify_triple(9914, sealed, sac2, 73, &commit)
+            .expect("validly sealed triple returns immediately without re-opening");
+        assert_eq!(
+            commit.commits.load(Ordering::Relaxed),
+            after_first,
+            "HIGH-13: re-sacrificing an already-sealed triple MUST perform 0 openings!"
+        );
+        assert!(engine.verify_triple_sacrificed(&re_res));
+
+        // Tampered or cross-engine sealed triple MUST fail closed with 0 openings!
+        let before_tamper = commit.commits.load(Ordering::Relaxed);
+        let sac_dummy = engine.generate_unverified_beaver_triple().unwrap();
+        let err_cross = other_engine
+            .sacrifice_verify_triple(9915, re_res, sac_dummy, 97, &commit)
+            .unwrap_err();
+        assert!(matches!(
+            err_cross,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+        assert_eq!(
+            commit.commits.load(Ordering::Relaxed),
+            before_tamper,
+            "HIGH-13: cross-engine sealed triple MUST fail closed with 0 openings!"
+        );
+
+        // Unsacrificed primary paired with an already-sacrificed sacrifice MUST fail closed with 0 openings!
+        let unsac_p = engine.generate_unverified_beaver_triple().unwrap();
+        let already_sac = engine.generate_beaver_triple().unwrap();
+        let err_used_sac = engine
+            .sacrifice_verify_triple(9916, unsac_p, already_sac, 53, &commit)
+            .unwrap_err();
+        assert!(matches!(
+            err_used_sac,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+        assert_eq!(commit.commits.load(Ordering::Relaxed), before_tamper);
+
+        // 2. Square: first sacrifice performs openings; correlated re-sacrifice performs ZERO openings!
+        let p_sq = engine.generate_unverified_beaver_square().unwrap();
+        let s_sq1 = engine.generate_unverified_beaver_square().unwrap();
+        let s_sq2_a = s_sq1.a.add_const(delta, engine.party_keys()).unwrap();
+        let two_delta = add_mod(delta, delta);
+        let delta_sq = mul_mod(delta, delta);
+        let s_sq2_asq = s_sq1
+            .a_sq
+            .add(&s_sq1.a.scale(two_delta).unwrap())
+            .unwrap()
+            .add_const(delta_sq, engine.party_keys())
+            .unwrap();
+        let s_sq2 = AuthBeaverSquare::from_unverified(s_sq2_a, s_sq2_asq).unwrap();
+
+        let sealed_sq = engine
+            .sacrifice_verify_square(9920, p_sq, s_sq1, 61, &commit)
+            .expect("first square sacrifice must succeed");
+        let after_sq_first = commit.commits.load(Ordering::Relaxed);
+        assert!(after_sq_first > before_tamper);
+
+        let re_sq = engine
+            .sacrifice_verify_square(9921, sealed_sq, s_sq2, 83, &commit)
+            .expect("validly sealed square returns immediately without re-opening");
+        assert_eq!(
+            commit.commits.load(Ordering::Relaxed),
+            after_sq_first,
+            "HIGH-13: re-sacrificing an already-sealed square MUST perform 0 openings!"
+        );
+        assert!(engine.verify_square_sacrificed(&re_sq));
+
+        let s_sq_dummy = engine.generate_unverified_beaver_square().unwrap();
+        let err_sq_cross = other_engine
+            .sacrifice_verify_square(9922, re_sq, s_sq_dummy, 89, &commit)
+            .unwrap_err();
+        assert!(matches!(
+            err_sq_cross,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+        assert_eq!(commit.commits.load(Ordering::Relaxed), after_sq_first);
     }
 }

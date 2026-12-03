@@ -1034,8 +1034,18 @@ impl BeaverPool {
                 return Err(MpcError::FieldElementOutOfRange);
             }
         }
+        // R16 MED-03: Verify Shamir degree-(t - 1) consistency on all six share vectors BEFORE
+        // opening any linear combination (zero leakage, catches parity-error vectors E_b on t1/t2).
+        cache.verify_shares(&t1.a)?;
+        cache.verify_shares(&t1.b)?;
+        cache.verify_shares(&t1.c)?;
+        cache.verify_shares(&t2.a)?;
+        cache.verify_shares(&t2.b)?;
+        cache.verify_shares(&t2.c)?;
 
-        // Commit to both triples BEFORE sampling post-input random challenge `t_chal in F_p^*`.
+        // Commit to both triples BEFORE sampling TWO independent post-input random challenges
+        // `(t_chal, s_chal)` in `F_p^*` (R16 MED-03: independent scaling of both `rho` and `sigma`
+        // closes probability-1 cancellation attacks on `t1.b - t2.b`).
         let mut h_in = crate::keccak::Sha3_256::new();
         h_in.update(b"VRNM_BEAVER_SAC_INPUTS_V2");
         for slice in [&t1.a, &t1.b, &t1.c, &t2.a, &t2.b, &t2.c] {
@@ -1049,12 +1059,18 @@ impl BeaverPool {
             b"VRNM_BEAVER_SAC_CHAL_V2",
             &transcript_commit,
         )?;
+        let s_chal = joint_commit_then_reveal_challenge(
+            n,
+            b"VRNM_BEAVER_SAC_CHAL_S_V2",
+            &transcript_commit,
+        )?;
+        let ts_chal = mul_mod(t_chal, s_chal);
 
         let mut rho_shares = ZeroizeVecGuard(Vec::with_capacity(n));
         let mut sigma_shares = ZeroizeVecGuard(Vec::with_capacity(n));
         for i in 0..n {
             rho_shares.push(sub_mod(mul_mod(t_chal, t1.a[i]), t2.a[i]));
-            sigma_shares.push(sub_mod(t1.b[i], t2.b[i]));
+            sigma_shares.push(sub_mod(mul_mod(s_chal, t1.b[i]), t2.b[i]));
         }
         let rho = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_RHO", &rho_shares)?;
         drop(rho_shares);
@@ -1064,8 +1080,8 @@ impl BeaverPool {
         let rho_sigma = mul_mod(rho, sigma);
         let mut check_shares = ZeroizeVecGuard(Vec::with_capacity(n));
         for i in 0..n {
-            // (t_chal * c1 - c2) - rho * b2 - sigma * a2 - rho * sigma
-            let diff_c = sub_mod(mul_mod(t_chal, t1.c[i]), t2.c[i]);
+            // (t_chal * s_chal * c1 - c2) - rho * b2 - sigma * a2 - rho * sigma
+            let diff_c = sub_mod(mul_mod(ts_chal, t1.c[i]), t2.c[i]);
             let rb2 = mul_mod(rho, t2.b[i]);
             let sa2 = mul_mod(sigma, t2.a[i]);
             let res = sub_mod(sub_mod(sub_mod(diff_c, rb2), sa2), rho_sigma);
@@ -3572,5 +3588,51 @@ mod tests {
         assert!(g1 != 0 && g1 < PRIME_P);
         assert!(g2 != 0 && g2 < PRIME_P);
         assert_ne!(g1, g2);
+    }
+
+    #[test]
+    fn test_r16_med03_beaver_sacrifice_blocks_unrandomized_sigma_parity_bypass() {
+        let cache = LagrangeCache::new_2_of_4();
+        // Reconstruct exact MED-03 exploit: a1 = 0, t1.b = valid_b1 + E_b, t2.b = valid_b2 + E_b,
+        // t2.c = valid_c2 + a2 * E_b with E_b[0..t] = 0 and E_b[t..] != 0.
+        // Previously passed verify_sacrifice_triple with probability 1!
+        let a1 = 0u128;
+        let b1 = 777u128;
+        let c1 = mul_mod(a1, b1);
+        let a2 = 1_234_567u128;
+        let b2 = 888u128;
+        let c2 = mul_mod(a2, b2);
+
+        let a1_s = split_secret(a1, 2, 4).unwrap();
+        let mut b1_s = split_secret(b1, 2, 4).unwrap();
+        let c1_s = split_secret(c1, 2, 4).unwrap();
+        let a2_s = split_secret(a2, 2, 4).unwrap();
+        let mut b2_s = split_secret(b2, 2, 4).unwrap();
+        let mut c2_s = split_secret(c2, 2, 4).unwrap();
+
+        let e_b = [0u128, 0u128, 0xCAFE_BABEu128, 0x1337_BEEFu128];
+        for i in 0..4 {
+            b1_s[i] = add_mod(b1_s[i], e_b[i]);
+            b2_s[i] = add_mod(b2_s[i], e_b[i]);
+            c2_s[i] = add_mod(c2_s[i], mul_mod(a2_s[i], e_b[i]));
+        }
+
+        let t1 = BeaverTriple {
+            a: a1_s,
+            b: b1_s,
+            c: c1_s,
+            threshold: 2,
+        };
+        let t2 = BeaverTriple {
+            a: a2_s,
+            b: b2_s,
+            c: c2_s,
+            threshold: 2,
+        };
+        assert_eq!(
+            BeaverPool::verify_sacrifice_triple(t1, t2, &cache).unwrap_err(),
+            MpcError::InconsistentShares,
+            "MED-03: parity-corrupted t1.b/t2.b/t2.c must be rejected with InconsistentShares"
+        );
     }
 }
