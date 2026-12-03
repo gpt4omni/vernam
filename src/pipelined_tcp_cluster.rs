@@ -1820,6 +1820,7 @@ const MAX_QC_CANDIDATES_PER_WAVE: usize = 4;
 /// Maximum distinct split-tag override batch candidates buffered per wave_id (H-28).
 const MAX_OVERRIDE_CANDIDATES_PER_WAVE: usize = 4;
 
+#[allow(dead_code)]
 #[inline]
 fn qc_voter_count(payload: &[u8]) -> u32 {
     if payload.len() != DAG_QC_PAYLOAD_LEN {
@@ -1833,9 +1834,28 @@ fn qc_voter_count(payload: &[u8]) -> u32 {
     mask.count_ones()
 }
 
-/// M-13: Pre-verify a buffered QC candidate's `view`, `voter_mask`, leader pairwise MAC, and peer
-/// pairwise MACs BEFORE admitting it into `pending_precommits` or `pending_commits` so poisoned
-/// bogus QCs can NEVER fill all `MAX_QC_CANDIDATES_PER_WAVE` slots and shadow genuine 4-voter QCs!
+/// R16 MED-01: Cryptographically verified metadata for a buffered QC candidate.
+/// Used to deduplicate bogus-tag variants and rank/evict strictly by verified remote MAC count
+/// rather than unverified `voter_mask.count_ones()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedQcMeta {
+    digest: [u8; 32],
+    verified_remote_mask: u32,
+    verified_remote_count: u32,
+    max_achievable: u32,
+}
+
+impl VerifiedQcMeta {
+    #[inline]
+    fn rank(&self) -> (u32, u32) {
+        (self.verified_remote_count, self.max_achievable)
+    }
+}
+
+/// M-13 / R16 MED-01: Pre-verify a buffered QC candidate's `view`, `voter_mask`, leader pairwise
+/// MAC, and peer pairwise MACs BEFORE admitting it into `pending_precommits` or `pending_commits`
+/// so poisoned bogus QCs can NEVER fill all `MAX_QC_CANDIDATES_PER_WAVE` slots and shadow genuine
+/// 3-voter H-20 override QCs or clean 4-voter QCs!
 #[allow(clippy::too_many_arguments)]
 fn preverify_qc_for_buffering(
     my_vid: u32,
@@ -1844,7 +1864,7 @@ fn preverify_qc_for_buffering(
     expected_phase: u8,
     qc_payload: &[u8],
     inbound_pair_keys: &[(u128, u128); 4],
-) -> Result<u32, PipelinedTcpError> {
+) -> Result<VerifiedQcMeta, PipelinedTcpError> {
     if qc_payload.len() != DAG_QC_PAYLOAD_LEN {
         return Err(PipelinedTcpError::InvalidFrame("invalid DAG QC length"));
     }
@@ -1935,17 +1955,69 @@ fn preverify_qc_for_buffering(
         }
     }
 
+    let verified_remote_count = verified_remote.count_ones();
     let local_potential = if (voter_mask & (1u32 << my_vid)) != 0 { 1 } else { 0 };
-    let max_achievable = verified_remote.count_ones() + local_potential;
+    let max_achievable = verified_remote_count + local_potential;
     if max_achievable < 3 {
         return Err(PipelinedTcpError::InvalidMac);
     }
-    Ok(max_achievable)
+    Ok(VerifiedQcMeta {
+        digest: qc_digest,
+        verified_remote_mask: verified_remote,
+        verified_remote_count,
+        max_achievable,
+    })
+}
+
+fn insert_qc_candidate_into_vec(
+    candidates: &mut Vec<(VerifiedQcMeta, Vec<u8>)>,
+    meta: VerifiedQcMeta,
+    payload: &[u8],
+) -> isize {
+    // R16 MED-01: Deduplicate by `(digest, verified_remote_mask)` so bogus-tag variants
+    // claiming identical verified remote MACs collapse into a single slot!
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|(m, _)| m.digest == meta.digest && m.verified_remote_mask == meta.verified_remote_mask)
+    {
+        if meta.rank() > existing.0.rank() {
+            let delta = payload.len() as isize - existing.1.len() as isize;
+            *existing = (meta, payload.to_vec());
+            candidates.sort_by(|a, b| b.0.rank().cmp(&a.0.rank()));
+            return delta;
+        }
+        return 0;
+    }
+    let delta = if candidates.len() < MAX_QC_CANDIDATES_PER_WAVE {
+        candidates.push((meta, payload.to_vec()));
+        payload.len() as isize
+    } else if let Some((min_idx, min_rank)) = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (m, _))| (i, m.rank()))
+        .min_by_key(|&(_, r)| r)
+    {
+        if meta.rank() > min_rank {
+            let d = payload.len() as isize - candidates[min_idx].1.len() as isize;
+            candidates[min_idx] = (meta, payload.to_vec());
+            d
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    };
+    // H-27 / R16 MED-01: Try highest cryptographically verified QC candidates first
+    // (`(verified_remote_count, max_achievable)`), so clean 4-voter QCs `(3, 4)` and genuine
+    // 3-voter H-20 override QCs `(3, 3)` always preempt poisoned candidates `(2, 3)`.
+    candidates.sort_by(|a, b| b.0.rank().cmp(&a.0.rank()));
+    delta
 }
 
 fn insert_qc_candidate(
-    map: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+    map: &mut BTreeMap<u64, Vec<(VerifiedQcMeta, Vec<u8>)>>,
     wave_id: u64,
+    meta: VerifiedQcMeta,
     payload: &[u8],
     max_waves: usize,
     cap_err_msg: &'static str,
@@ -1954,28 +2026,93 @@ fn insert_qc_candidate(
         return Err(PipelinedTcpError::InvalidFrame(cap_err_msg));
     }
     let candidates = map.entry(wave_id).or_default();
-    if candidates.iter().any(|existing| existing.as_slice() == payload) {
-        return Ok(());
-    }
-    if candidates.len() < MAX_QC_CANDIDATES_PER_WAVE {
-        candidates.push(payload.to_vec());
-    } else {
-        let incoming_voters = qc_voter_count(payload);
-        if let Some((min_idx, min_voters)) = candidates
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i, qc_voter_count(c)))
-            .min_by_key(|&(_, v)| v)
-        {
-            if incoming_voters > min_voters {
-                candidates[min_idx] = payload.to_vec();
-            }
+    let _ = insert_qc_candidate_into_vec(candidates, meta, payload);
+    Ok(())
+}
+
+/// R16 LOW-06: Dedicated byte budget for ahead-of-window deferred QCs so QC traffic can never
+/// starve `deferred_batches` or exhaust the follower's 16 MiB batch buffer.
+const MAX_DEFERRED_QC_BYTES: usize = 1024 * 1024;
+
+/// R16 LOW-06: Bounded, cryptographically preverified, `BTreeMap`-indexed queue for ahead-of-window
+/// PreCommit/Commit QCs (eliminates `wave_id = u64::MAX` poisoning, unverified QC admission, shared
+/// batch-budget exhaustion, and `O(N^2)` scans in `replay_deferred`).
+struct DeferredQcQueue {
+    entries: BTreeMap<(u64, u8), Vec<(VerifiedQcMeta, Vec<u8>)>>,
+    total_bytes: usize,
+    max_lookahead_waves: u64,
+    max_keys: usize,
+}
+
+impl DeferredQcQueue {
+    fn new(max_staged_waves: usize) -> Self {
+        let lookahead = (max_staged_waves as u64).saturating_mul(8).max(64);
+        let max_keys = (lookahead as usize).saturating_mul(2);
+        Self {
+            entries: BTreeMap::new(),
+            total_bytes: 0,
+            max_lookahead_waves: lookahead,
+            max_keys,
         }
     }
-    // H-27: Try highest-voter-count QC candidates first (so clean 4-voter H-18 recovery QCs
-    // are never shadowed by buffered poisoned 3-voter QCs!).
-    candidates.sort_by(|a, b| qc_voter_count(b).cmp(&qc_voter_count(a)));
-    Ok(())
+
+    fn try_push(&mut self, state: &FollowerConsensusState, kind: u8, payload: &[u8]) -> bool {
+        if payload.len() != DAG_QC_PAYLOAD_LEN {
+            return false;
+        }
+        let wave_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+        if wave_id < state.next_commit_wave
+            || wave_id >= state.next_commit_wave.saturating_add(self.max_lookahead_waves)
+        {
+            return false;
+        }
+        let Ok(meta) = state.preverify_deferred_qc(kind, payload) else {
+            return false;
+        };
+        let key = (wave_id, kind);
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= self.max_keys {
+                return false;
+            }
+            if self.total_bytes.saturating_add(payload.len()) > MAX_DEFERRED_QC_BYTES {
+                return false;
+            }
+        }
+        let candidates = self.entries.entry(key).or_default();
+        let will_grow = !candidates
+            .iter()
+            .any(|(m, _)| m.digest == meta.digest && m.verified_remote_mask == meta.verified_remote_mask)
+            && candidates.len() < MAX_QC_CANDIDATES_PER_WAVE;
+        if will_grow && self.total_bytes.saturating_add(payload.len()) > MAX_DEFERRED_QC_BYTES {
+            return false;
+        }
+        let delta = insert_qc_candidate_into_vec(candidates, meta, payload);
+        if delta >= 0 {
+            self.total_bytes = self.total_bytes.saturating_add(delta as usize);
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub((-delta) as usize);
+        }
+        true
+    }
+
+    fn drain_ready(&mut self, next_commit_wave: u64, window_end: u64) -> Vec<(u8, Vec<u8>)> {
+        let mut ready = Vec::new();
+        while let Some((&(w, _), _)) = self.entries.first_key_value() {
+            if w >= window_end {
+                break;
+            }
+            let Some(((w_id, kind), cands)) = self.entries.pop_first() else {
+                break;
+            };
+            for (_, payload) in cands {
+                self.total_bytes = self.total_bytes.saturating_sub(payload.len());
+                if w_id >= next_commit_wave {
+                    ready.push((kind, payload));
+                }
+            }
+        }
+        ready
+    }
 }
 
 /// M-26: Total byte cap across all buffered future-wave `pending_batches` payloads on a follower
@@ -2012,10 +2149,12 @@ pub struct FollowerConsensusState {
     pending_batches: BTreeMap<u64, BTreeMap<[u8; 32], (Vec<u8>, Arc<[[u8; 32]]>, u128, u128)>>,
     pending_batches_bytes: usize,
     cached_sender_keys: Option<Arc<[[u8; 32]]>>,
-    /// H-27: Multi-candidate out-of-order PrepareQC buffer (sorted descending by voter count).
-    pending_precommits: BTreeMap<u64, Vec<Vec<u8>>>,
-    /// H-27: Multi-candidate out-of-order CommitQC buffer (sorted descending by voter count).
-    pending_commits: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// H-27 / R16 MED-01: Multi-candidate out-of-order PrepareQC buffer (deduplicated by
+    /// `(digest, verified_remote_mask)` and sorted descending by `(verified_remote_count, max_achievable)`).
+    pending_precommits: BTreeMap<u64, Vec<(VerifiedQcMeta, Vec<u8>)>>,
+    /// H-27 / R16 MED-01: Multi-candidate out-of-order CommitQC buffer (deduplicated by
+    /// `(digest, verified_remote_mask)` and sorted descending by `(verified_remote_count, max_achievable)`).
+    pending_commits: BTreeMap<u64, Vec<(VerifiedQcMeta, Vec<u8>)>>,
     pub next_stage_wave: u64,
     pub next_commit_wave: u64,
     max_staged_waves: usize,
@@ -2409,9 +2548,10 @@ impl FollowerConsensusState {
             let _ = self.drain_ready_qcs(&mut out);
             return Ok(out);
         }
-        // M-13: Cryptographically verify view, canonical voter_mask, leader MAC, and peer MACs
-        // BEFORE buffering into `pending_precommits` so bogus QCs can never shadow genuine QCs!
-        preverify_qc_for_buffering(
+        // M-13 / R16 MED-01: Cryptographically verify view, canonical voter_mask, leader MAC,
+        // and peer MACs BEFORE buffering into `pending_precommits`, and retain `VerifiedQcMeta`
+        // so bogus-tag variants cannot shadow genuine 3-voter override or 4-voter QCs!
+        let meta = preverify_qc_for_buffering(
             self.validator_id,
             self.shard_id,
             self.view,
@@ -2422,6 +2562,7 @@ impl FollowerConsensusState {
         insert_qc_candidate(
             &mut self.pending_precommits,
             wave_id,
+            meta,
             payload,
             self.max_staged_waves,
             "pending_precommits buffer cap exceeded (M-13)",
@@ -2454,9 +2595,9 @@ impl FollowerConsensusState {
                 "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
             ));
         }
-        // M-13: Cryptographically verify view, canonical voter_mask, leader MAC, and peer MACs
-        // BEFORE buffering into `pending_commits` so bogus QCs can never shadow genuine QCs!
-        preverify_qc_for_buffering(
+        // M-13 / R16 MED-01: Cryptographically verify view, canonical voter_mask, leader MAC,
+        // and peer MACs BEFORE buffering into `pending_commits`, and retain `VerifiedQcMeta`!
+        let meta = preverify_qc_for_buffering(
             self.validator_id,
             self.shard_id,
             self.view,
@@ -2467,6 +2608,7 @@ impl FollowerConsensusState {
         insert_qc_candidate(
             &mut self.pending_commits,
             wave_id,
+            meta,
             payload,
             self.max_staged_waves,
             "pending_commits buffer cap exceeded (M-13)",
@@ -2480,6 +2622,28 @@ impl FollowerConsensusState {
             return Err(err);
         }
         Ok(out)
+    }
+
+    /// R16 LOW-06: Cryptographically pre-verify an ahead-of-window QC before admitting it into
+    /// `DeferredQcQueue`.
+    fn preverify_deferred_qc(
+        &self,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<VerifiedQcMeta, PipelinedTcpError> {
+        let phase = match kind {
+            KIND_DAG_PRECOMMIT => PHASE_PREPARE,
+            KIND_DAG_COMMIT => PHASE_COMMIT,
+            _ => return Err(PipelinedTcpError::InvalidFrame("unexpected deferred QC kind")),
+        };
+        preverify_qc_for_buffering(
+            self.validator_id,
+            self.shard_id,
+            self.view,
+            phase,
+            payload,
+            &self.inbound_pair_keys,
+        )
     }
 
     /// Drain all buffered PreCommit QCs for staged waves (locking them and emitting Phase-2 Commit
@@ -2520,7 +2684,7 @@ impl FollowerConsensusState {
                     continue;
                 }
                 let mut verified = false;
-                for pre_bytes in candidates {
+                for (_, pre_bytes) in candidates {
                     match verify_follower_qc(
                         self.validator_id,
                         self.shard_id,
@@ -2584,7 +2748,7 @@ impl FollowerConsensusState {
                         (st.digest, st.voted_commit)
                     };
                     let mut verified = false;
-                    for commit_bytes in candidates {
+                    for (_, commit_bytes) in candidates {
                         match verify_follower_qc(
                             self.validator_id,
                             self.shard_id,
@@ -2630,8 +2794,8 @@ impl FollowerConsensusState {
                     // H-20 & H-28: Match each buffered CommitQC's digest against stashed split-tag
                     // candidates for `w`, requiring >= 3 OTHER verified voters (`local_voted = false`)!
                     let mut committed_override = false;
-                    let mut unmatched_qcs: Vec<Vec<u8>> = Vec::new();
-                    for commit_bytes in candidates {
+                    let mut unmatched_qcs: Vec<(VerifiedQcMeta, Vec<u8>)> = Vec::new();
+                    for (meta, commit_bytes) in candidates {
                         let mut qc_digest = [0u8; 32];
                         qc_digest.copy_from_slice(&commit_bytes[8..40]);
                         let maybe_payload = self
@@ -2642,7 +2806,7 @@ impl FollowerConsensusState {
                         let Some(cand_payload) = maybe_payload else {
                             // Keep unmatched CommitQC buffered in case the matching split-tag batch
                             // arrives after a bogus shadow batch.
-                            unmatched_qcs.push(commit_bytes);
+                            unmatched_qcs.push((meta, commit_bytes));
                             continue;
                         };
                         match verify_follower_qc(
@@ -3076,15 +3240,17 @@ pub fn run_pipelined_tcp_consensus(
                         true
                     };
 
-                    // R15 MED-08: Bounded per-follower overflow queues prevent a transiently slow
-                    // 3rd follower from silently dropping `next_stage_wave` batches or ahead-of-window
-                    // QCs when `staged_waves` hits `max_staged_waves` while 2 fast followers advance.
+                    // R15 MED-08 / R16 LOW-06: Bounded per-follower overflow queues prevent a
+                    // transiently slow 3rd follower from dropping batches or ahead-of-window QCs,
+                    // while `DeferredQcQueue` cryptographically preverifies every ahead-of-window
+                    // QC, enforces a strict wave lookahead bound + dedicated byte cap separate
+                    // from `deferred_batches`, and replays in `O(k log N)` via `BTreeMap`.
                     let mut deferred_batches: VecDeque<Vec<u8>> = VecDeque::new();
-                    let mut deferred_qcs: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
+                    let mut deferred_qcs = DeferredQcQueue::new(state.max_staged_waves);
                     let mut deferred_bytes: usize = 0;
                     let replay_deferred = |state: &mut FollowerConsensusState,
                                                deferred_batches: &mut VecDeque<Vec<u8>>,
-                                               deferred_qcs: &mut VecDeque<(u8, Vec<u8>)>,
+                                               deferred_qcs: &mut DeferredQcQueue,
                                                deferred_bytes: &mut usize,
                                                emit: &mut dyn FnMut(FollowerStepOutput) -> bool|
                      -> bool {
@@ -3110,22 +3276,9 @@ pub fn run_pipelined_tcp_consensus(
                             let window_end = state
                                 .next_commit_wave
                                 .saturating_add(state.max_staged_waves as u64);
-                            let qc_count = deferred_qcs.len();
-                            for _ in 0..qc_count {
-                                let Some((kind, qc_payload)) = deferred_qcs.pop_front() else {
-                                    break;
-                                };
-                                let w_id = if qc_payload.len() >= 8 {
-                                    u64::from_le_bytes(qc_payload[0..8].try_into().unwrap())
-                                } else {
-                                    *deferred_bytes = deferred_bytes.saturating_sub(qc_payload.len());
-                                    continue;
-                                };
-                                if w_id >= window_end {
-                                    deferred_qcs.push_back((kind, qc_payload));
-                                    continue;
-                                }
-                                *deferred_bytes = deferred_bytes.saturating_sub(qc_payload.len());
+                            for (kind, qc_payload) in
+                                deferred_qcs.drain_ready(state.next_commit_wave, window_end)
+                            {
                                 let res = if kind == KIND_DAG_PRECOMMIT {
                                     state.on_precommit(&qc_payload)
                                 } else {
@@ -3220,14 +3373,11 @@ pub fn run_pipelined_tcp_consensus(
                                     Err(PipelinedTcpError::InvalidFrame(
                                         "KIND_DAG_PRECOMMIT wave_id exceeds max_staged_waves window (M-17)",
                                     )) => {
-                                        if deferred_bytes.saturating_add(payload.len())
-                                            <= MAX_PENDING_BATCH_TOTAL_BYTES
-                                        {
-                                            deferred_bytes =
-                                                deferred_bytes.saturating_add(payload.len());
-                                            deferred_qcs
-                                                .push_back((KIND_DAG_PRECOMMIT, payload.to_vec()));
-                                        }
+                                        let _ = deferred_qcs.try_push(
+                                            &state,
+                                            KIND_DAG_PRECOMMIT,
+                                            payload,
+                                        );
                                     }
                                     // H-18: Discard poisoned peer PrepareQC and stay alive for the
                                     // clean 4-voter PrepareQC when the 4th vote arrives!
@@ -3255,14 +3405,11 @@ pub fn run_pipelined_tcp_consensus(
                                     Err(PipelinedTcpError::InvalidFrame(
                                         "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
                                     )) => {
-                                        if deferred_bytes.saturating_add(payload.len())
-                                            <= MAX_PENDING_BATCH_TOTAL_BYTES
-                                        {
-                                            deferred_bytes =
-                                                deferred_bytes.saturating_add(payload.len());
-                                            deferred_qcs
-                                                .push_back((KIND_DAG_COMMIT, payload.to_vec()));
-                                        }
+                                        let _ = deferred_qcs.try_push(
+                                            &state,
+                                            KIND_DAG_COMMIT,
+                                            payload,
+                                        );
                                     }
                                     // H-18: Discard poisoned peer CommitQC and stay alive for the
                                     // clean 4-voter CommitQC when the 4th vote arrives!
@@ -5185,5 +5332,220 @@ mod tests {
             matches!(err, PipelinedTcpError::InvalidFrame(m) if m.contains("M-26")),
             "LOW-08: future wave 6 must still be rejected by M-26 gate, got {err:?}"
         );
+    }
+
+    #[test]
+    fn test_r16_med01_verified_qc_eviction_and_low06_bounded_deferred_qc_queue() {
+        let shard_id = 0u32;
+        let view = 1u64;
+        let pair_keys = [[(11u128, 22u128); 4]; 4];
+        let mut pk = pair_keys;
+        for src in 0..4usize {
+            for dst in 0..4usize {
+                pk[src][dst] = (101 + (src as u128) * 17 + (dst as u128) * 3, 202 + (src as u128) * 19 + (dst as u128) * 7);
+            }
+        }
+        let inbound_v1 = [pk[0][1], pk[1][1], pk[2][1], pk[3][1]];
+        let accounts: Vec<AccountSlot> = (0..4)
+            .map(|_| AccountSlot {
+                balance: 100_000,
+                last_page: 0,
+            })
+            .collect();
+        let sender_keys = vec![[0x33u8; 32]; 4];
+        let (rm, sm) = (777u128, 888u128);
+        let mut f1 = FollowerConsensusState::new(
+            1,
+            shard_id,
+            view,
+            accounts,
+            inbound_v1,
+            pk[1][2],
+            pk[1][3],
+            4,
+        );
+
+        let build_qc = |phase: u8,
+                        wave_id: u64,
+                        digest: &[u8; 32],
+                        voter_mask: u32,
+                        peer_a: u32,
+                        tag_a: [u8; 16],
+                        peer_b: u32,
+                        tag_b: [u8; 16]|
+         -> [u8; DAG_QC_PAYLOAD_LEN] {
+            let mut out = [0u8; DAG_QC_PAYLOAD_LEN];
+            out[0..8].copy_from_slice(&wave_id.to_le_bytes());
+            out[8..40].copy_from_slice(digest);
+            out[40..48].copy_from_slice(&view.to_le_bytes());
+            out[48..52].copy_from_slice(&voter_mask.to_le_bytes());
+            out[52..56].copy_from_slice(&peer_a.to_le_bytes());
+            out[56..72].copy_from_slice(&tag_a);
+            out[72..76].copy_from_slice(&peer_b.to_le_bytes());
+            out[76..92].copy_from_slice(&tag_b);
+            let lt = compute_pairwise_wave_vote_tag(
+                pk[0][1].0,
+                pk[0][1].1,
+                0,
+                1,
+                shard_id,
+                view,
+                phase,
+                wave_id,
+                digest,
+            );
+            out[92..108].copy_from_slice(&lt);
+            out
+        };
+
+        // MED-01: Byzantine leader V0 holds 1 valid peer MAC (V2) and floods 4 distinct garbage
+        // `peer_b_tag` variants claiming `voter_mask = 0b1111` (voter_count = 4, verified_remote = 2).
+        // All 4 MUST collapse into a single slot via `(digest, verified_remote_mask)` dedup, and a
+        // subsequent genuine 3-voter H-20 override CommitQC (V0+V2+V3, verified_remote = 3) MUST
+        // preempt them and commit wave 0 cleanly!
+        let mut payload = Vec::new();
+        let bad_tag = [0xEEu8; 16];
+        encode_soa_dag_batch_payload(
+            shard_id,
+            0,
+            0,
+            &[0u32],
+            &[1u32],
+            &[10u64],
+            &[bad_tag],
+            &mut payload,
+        )
+        .unwrap();
+        let dig = compute_soa_batch_content_digest(&payload).unwrap();
+
+        let valid_v2_commit = compute_pairwise_wave_vote_tag(
+            pk[2][1].0,
+            pk[2][1].1,
+            2,
+            1,
+            shard_id,
+            view,
+            PHASE_COMMIT,
+            0,
+            &dig,
+        );
+        let valid_v3_commit = compute_pairwise_wave_vote_tag(
+            pk[3][1].0,
+            pk[3][1].1,
+            3,
+            1,
+            shard_id,
+            view,
+            PHASE_COMMIT,
+            0,
+            &dig,
+        );
+        for variant in 0..4u8 {
+            let poisoned = build_qc(
+                PHASE_COMMIT,
+                0,
+                &dig,
+                0b1111,
+                2,
+                valid_v2_commit,
+                3,
+                [0xAA ^ variant; 16], // bogus peer_b tag!
+            );
+            let _ = f1.on_commit(&poisoned).unwrap();
+        }
+        assert_eq!(
+            f1.pending_commits.get(&0).map(Vec::len),
+            Some(1),
+            "MED-01: 4 bogus peer_b_tag variants with identical (digest, verified_remote_mask) must dedup to 1 slot"
+        );
+        // Now deliver genuine 3-voter H-20 override CommitQC (mask = 0b1101: V0+V2+V3, verified_remote = 3)!
+        let genuine_override = build_qc(
+            PHASE_COMMIT,
+            0,
+            &dig,
+            0b1101,
+            2,
+            valid_v2_commit,
+            3,
+            valid_v3_commit,
+        );
+        let _ = f1.on_commit(&genuine_override).unwrap();
+        // Genuine override (rank (3, 3)) MUST sort ahead of poisoned 4-voter (rank (2, 3))!
+        assert_eq!(f1.pending_commits[&0][0].0.verified_remote_count, 3);
+        // Now deliver the split-tag batch; drain_ready_qcs must commit wave 0 via the genuine override!
+        let _ = f1.on_batch(&payload, &sender_keys, rm, sm);
+        let out = f1.on_commit(&genuine_override).unwrap();
+        assert!(
+            f1.next_commit_wave == 1 || !out.commit_acks.is_empty(),
+            "MED-01: genuine 3-voter H-20 override CommitQC must not be shadowed by poisoned 4-voter QCs"
+        );
+        assert_eq!(f1.committed_accounts[0].balance, 100_000 - 10);
+        assert_eq!(f1.committed_accounts[1].balance, 100_000 + 10);
+
+        // LOW-06: DeferredQcQueue must reject wave_id = u64::MAX and unverified garbage QCs,
+        // while admitting genuinely verified ahead-of-window QCs within lookahead and draining in order.
+        let mut dq = DeferredQcQueue::new(f1.max_staged_waves);
+        let max_wave_qc = build_qc(
+            PHASE_COMMIT,
+            u64::MAX,
+            &dig,
+            0b1101,
+            2,
+            [0x11; 16],
+            3,
+            [0x22; 16],
+        );
+        assert!(
+            !dq.try_push(&f1, KIND_DAG_COMMIT, &max_wave_qc),
+            "LOW-06: wave_id = u64::MAX must be rejected by DeferredQcQueue"
+        );
+        let forged_near_qc = [0x55u8; DAG_QC_PAYLOAD_LEN];
+        assert!(
+            !dq.try_push(&f1, KIND_DAG_COMMIT, &forged_near_qc),
+            "LOW-06: unverified garbage QC must be rejected by DeferredQcQueue"
+        );
+        assert_eq!(dq.total_bytes, 0);
+
+        let w_future = 10u64;
+        let v2_future = compute_pairwise_wave_vote_tag(
+            pk[2][1].0,
+            pk[2][1].1,
+            2,
+            1,
+            shard_id,
+            view,
+            PHASE_COMMIT,
+            w_future,
+            &dig,
+        );
+        let v3_future = compute_pairwise_wave_vote_tag(
+            pk[3][1].0,
+            pk[3][1].1,
+            3,
+            1,
+            shard_id,
+            view,
+            PHASE_COMMIT,
+            w_future,
+            &dig,
+        );
+        let valid_future_qc = build_qc(
+            PHASE_COMMIT,
+            w_future,
+            &dig,
+            0b1101,
+            2,
+            v2_future,
+            3,
+            v3_future,
+        );
+        assert!(
+            dq.try_push(&f1, KIND_DAG_COMMIT, &valid_future_qc),
+            "LOW-06: cryptographically verified ahead-of-window QC within lookahead must be admitted"
+        );
+        assert!(dq.drain_ready(1, 5).is_empty());
+        let drained = dq.drain_ready(1, 11);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(dq.total_bytes, 0);
     }
 }

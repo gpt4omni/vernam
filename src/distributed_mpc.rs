@@ -2830,6 +2830,9 @@ struct BrachaCoordinatorState {
     /// tombstone unseen future keys (`H-10`).
     unseen_sync_reqs_by_peer: [VecDeque<(u64, u8)>; DIST_NUM_VALIDATORS],
     unseen_sync_req_set_by_peer: [HashSet<(u64, u8)>; DIST_NUM_VALIDATORS],
+    /// R16 CRIT-09: Tracks distinct peers requesting `UNREADY_PENDING` sync on an unready
+    /// `sync_log` entry so a single Byzantine peer cannot unilaterally latch `promised_unready`.
+    unready_sync_reqs: HashMap<(u64, u8), [bool; DIST_NUM_VALIDATORS]>,
 }
 
 impl BrachaCoordinatorState {
@@ -2843,6 +2846,7 @@ impl BrachaCoordinatorState {
             promised_absent_count_by_peer: [0; DIST_NUM_VALIDATORS],
             unseen_sync_reqs_by_peer: std::array::from_fn(|_| VecDeque::new()),
             unseen_sync_req_set_by_peer: std::array::from_fn(|_| HashSet::new()),
+            unready_sync_reqs: HashMap::new(),
         }
     }
 
@@ -4185,18 +4189,68 @@ fn send_bracha_sync_req(inner: &DaemonInner, key: u64, ready_round: u8) {
     let _ = broadcast_to_peers_best_effort(inner, MSG_PEER_BRACHA_SYNC_REQ, &enc);
 }
 
-/// HIGH-11: Dispatch peer state-sync requests for every unresolved entry in `bracha_state`.
+/// Map a Bracha `ready_msg_type` to its corresponding `echo_msg_type`.
+#[inline]
+fn echo_msg_type_for_ready(ready_msg_type: u8) -> u8 {
+    match ready_msg_type {
+        MSG_PEER_TX_READY => MSG_PEER_TX_ECHO,
+        MSG_PEER_MINT_READY => MSG_PEER_MINT_ECHO,
+        MSG_PEER_PSS_READY => MSG_PEER_PSS_ECHO,
+        other => other,
+    }
+}
+
+/// HIGH-11 / R16 CRIT-09: Dispatch peer state-sync requests for every unresolved entry in
+/// `bracha_state`, and re-broadcast `ECHO`/`READY` for asymmetric `sent_ready` entries so
+/// honest peers holding the same digest converge to commit instead of deadlocking in quarantine!
 fn request_peer_bracha_sync_for_all(inner: &DaemonInner) -> usize {
-    let keys: Vec<(u64, u8)> = {
+    let my_id = inner.validator_id;
+    let mut keys: Vec<(u64, u8)> = Vec::new();
+    let mut rebroadcasts: Vec<(u8, BrachaDigestPayload)> = Vec::new();
+    {
         let st = lock_recover(&inner.bracha_state);
-        let mut keys: Vec<(u64, u8)> = st.pending.keys().copied().collect();
-        for &k in st.sync_log.keys() {
-            if !keys.contains(&k) {
-                keys.push(k);
+        keys.extend(st.pending.keys().copied());
+        for (&(key, ready_round), entry) in &st.sync_log {
+            if !keys.contains(&(key, ready_round)) {
+                keys.push((key, ready_round));
+            }
+            let pkt = BrachaDigestPayload {
+                id: key,
+                decision_digest: entry.decision_digest,
+            };
+            if entry.sent_ready {
+                rebroadcasts.push((
+                    echo_msg_type_for_ready(entry.ready_msg_type),
+                    BrachaDigestPayload {
+                        id: key,
+                        decision_digest: entry.decision_digest,
+                    },
+                ));
+                rebroadcasts.push((entry.ready_msg_type, pkt));
+            } else if !entry.promised_unready && !entry.passive_only {
+                let has_peer_ready = {
+                    let map = lock_recover(&inner.mailboxes);
+                    map.get(&(key, ready_round)).is_some_and(|mb| {
+                        (0..DIST_NUM_VALIDATORS).any(|pid| {
+                            pid != my_id
+                                && mb.received[pid]
+                                    .as_ref()
+                                    .and_then(PeerRoundMsg::decision_digest)
+                                    .is_some_and(|d| ct_eq_32(d, &entry.decision_digest))
+                        })
+                    })
+                };
+                if has_peer_ready {
+                    rebroadcasts.push((echo_msg_type_for_ready(entry.ready_msg_type), pkt));
+                }
             }
         }
-        keys
-    };
+    }
+    for (msg_type, pkt) in rebroadcasts {
+        let mut enc = pkt.encode();
+        let _ = broadcast_to_peers_best_effort(inner, msg_type, &enc);
+        zeroize_slice(&mut enc);
+    }
     let count = keys.len();
     for (key, ready_round) in keys {
         if try_resolve_pending_bracha_commit(inner, key, ready_round).is_none() {
@@ -4250,12 +4304,58 @@ fn handle_peer_bracha_sync_req(inner: &DaemonInner, peer_id: usize, req: BrachaS
             (BRACHA_SYNC_STATUS_COMMITTED, d)
         } else if st.active.contains(&lookup_key) {
             (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
-        } else if let Some(entry) = st.sync_log.get_mut(&lookup_key) {
-            if entry.sent_ready || entry.ever_emitted_ready || entry.ready_broadcast_in_flight {
-                (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+        } else if st.sync_log.contains_key(&lookup_key) {
+            let (already_ready_or_inflight, already_promised, entry_digest) = {
+                let entry = st.sync_log.get(&lookup_key).expect("sync_log checked");
+                (
+                    entry.sent_ready || entry.ever_emitted_ready || entry.ready_broadcast_in_flight,
+                    entry.promised_unready,
+                    entry.decision_digest,
+                )
+            };
+            let peer_sent_matching_ready = if !already_ready_or_inflight && !already_promised {
+                let map = lock_recover(&inner.mailboxes);
+                map.get(&lookup_key).is_some_and(|mb| {
+                    (0..DIST_NUM_VALIDATORS).any(|pid| {
+                        pid != inner.validator_id
+                            && mb.received[pid]
+                                .as_ref()
+                                .and_then(PeerRoundMsg::decision_digest)
+                                .is_some_and(|d| ct_eq_32(d, &entry_digest))
+                    })
+                })
             } else {
-                entry.promised_unready = true;
+                false
+            };
+            if already_ready_or_inflight || peer_sent_matching_ready {
+                (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+            } else if already_promised {
                 (BRACHA_SYNC_STATUS_UNREADY_PENDING, [0u8; 32])
+            } else {
+                // R16 CRIT-09: Require `>= 2` (`f + 1`) distinct requesting peers before latching
+                // `promised_unready` so a single Byzantine peer cannot unilaterally freeze an
+                // honest `sync_log` entry and block asymmetric `sent_ready` commit convergence!
+                let req_mask = st
+                    .unready_sync_reqs
+                    .entry(lookup_key)
+                    .or_insert([false; DIST_NUM_VALIDATORS]);
+                req_mask[peer_id] = true;
+                let req_count = req_mask.iter().filter(|&&b| b).count();
+                if req_count >= 2 {
+                    let prev_requesters = *req_mask;
+                    st.unready_sync_reqs.remove(&lookup_key);
+                    if let Some(entry) = st.sync_log.get_mut(&lookup_key) {
+                        entry.promised_unready = true;
+                    }
+                    for (p, &requested) in prev_requesters.iter().enumerate() {
+                        if requested && p != peer_id && p != inner.validator_id {
+                            notify_extra_peers.push(p);
+                        }
+                    }
+                    (BRACHA_SYNC_STATUS_UNREADY_PENDING, [0u8; 32])
+                } else {
+                    (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+                }
             }
         } else if st.pending.contains_key(&lookup_key) {
             (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
@@ -4393,6 +4493,7 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
             if absent_count >= needed
                 && let Some(removed) = st.sync_log.remove(&(key, ready_round))
             {
+                st.unready_sync_reqs.remove(&(key, ready_round));
                 if removed.supply_reserved
                     && let PendingBrachaDelta::Mint { public_amount, .. } = removed.delta
                 {
@@ -4627,7 +4728,14 @@ fn try_resolve_bracha_in_state(
     };
 
     // Phase 1: Inspect whether we need to broadcast READY BEFORE mutating `sent_ready` or committing (`H-11` / `CRIT-18`).
-    let (my_digest, echo_round, ready_msg_type, need_broadcast_ready, immediate_commit_bundle) = {
+    let (
+        my_digest,
+        echo_round,
+        ready_msg_type,
+        need_broadcast_ready,
+        need_echo_with_ready,
+        immediate_commit_bundle,
+    ) = {
         let mut st = lock_recover(&inner.bracha_state);
         let entry = if is_sync_log {
             st.sync_log.get_mut(&(key, ready_round))?
@@ -4651,13 +4759,13 @@ fn try_resolve_bracha_in_state(
             )
         };
         let echo_total = 1 + peer_echo_matches;
-        let can_amplify = if passive_only {
-            peer_ready_matches >= 2
-        } else {
-            echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2
-        };
+        // R16 CRIT-09: Even in `passive_only` mode, `peer_echo_matches >= 2` (`echo_total >= 3`)
+        // proves `>= 1` honest peer already verified full agreement on `my_digest`, so amplify
+        // BOTH `ECHO` and `READY` to eliminate Byzantine kingmaker deadlocks!
+        let can_amplify = echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2;
         let need_broadcast_ready =
             !sent_ready && !promised_unready && !ready_in_flight && can_amplify;
+        let need_echo_with_ready = need_broadcast_ready && passive_only;
         if need_broadcast_ready {
             entry.ready_broadcast_in_flight = true;
         }
@@ -4676,6 +4784,7 @@ fn try_resolve_bracha_in_state(
             removed.map(|rem| {
                 let guard = InFlightApplyGuard::new(inner, &rem.delta);
                 st.active.remove(&(key, ready_round));
+                st.unready_sync_reqs.remove(&(key, ready_round));
                 st.completed.insert((key, echo_round), my_digest);
                 st.completed.insert((key, ready_round), my_digest);
                 (rem, guard)
@@ -4683,7 +4792,14 @@ fn try_resolve_bracha_in_state(
         } else {
             None
         };
-        (my_digest, echo_round, ready_msg_type, need_broadcast_ready, bundle)
+        (
+            my_digest,
+            echo_round,
+            ready_msg_type,
+            need_broadcast_ready,
+            need_echo_with_ready,
+            bundle,
+        )
     };
 
     if let Some((entry, apply_guard)) = immediate_commit_bundle {
@@ -4736,6 +4852,13 @@ fn try_resolve_bracha_in_state(
         decision_digest: my_digest,
     };
     let mut ready_enc = pkt.encode();
+    if need_echo_with_ready {
+        let _ = broadcast_to_peers_best_effort(
+            inner,
+            echo_msg_type_for_ready(ready_msg_type),
+            &ready_enc,
+        );
+    }
     let (delivered, _bcast_err) =
         broadcast_to_peers_best_effort_count(inner, ready_msg_type, &ready_enc);
     zeroize_slice(&mut ready_enc);
@@ -4797,6 +4920,7 @@ fn try_resolve_bracha_in_state(
             removed.map(|rem| {
                 let guard = InFlightApplyGuard::new(inner, &rem.delta);
                 st.active.remove(&lookup_key);
+                st.unready_sync_reqs.remove(&lookup_key);
                 st.completed.insert((key, echo_round), my_digest);
                 st.completed.insert(lookup_key, my_digest);
                 (rem, guard)
@@ -5423,22 +5547,22 @@ fn bracha_commit_agreement_ex(
         }
 
         let echo_total = 1 + peer_echo_matches;
-        // C-05 / C-06 / C-08:
-        // - If `promised_absent`, NEVER emit READY (honor our ABSENT promise; only passively commit
-        //   if all 3 other peers emit READY for `my_digest`).
-        // - If `passive_only`, NEVER emit READY from ECHOes; amplify READY ONLY once `>= 2` peers
-        //   (`>= 1` honest) emit READY for `my_digest`.
-        // - Otherwise, emit READY at standard Bracha threshold `echo_total >= 3 || peer_ready >= 2`.
+        // C-05 / C-06 / C-08 / R16 CRIT-09:
+        // - If `promised_absent`, NEVER emit ECHO or READY (honor our ABSENT promise; only
+        //   passively commit if all 3 other peers emit READY for `my_digest`).
+        // - If `passive_only`, do NOT emit ECHO unilaterally upfront; however, once `>= 2` peers
+        //   (`>= 1` honest) emit ECHO (`echo_total >= DIST_THRESHOLD`) OR `>= 2` peers emit READY
+        //   for `my_digest`, amplify BOTH ECHO and READY so a single Byzantine validator can NEVER
+        //   act as kingmaker to split `V_0` (`sent_ready`) from `V_1, V_2` (`unready`)!
         let should_send_ready = !sent_ready
             && !promised_absent
-            && if passive_only {
-                peer_ready_matches >= 2
-            } else {
-                echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2
-            };
+            && (echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2);
         if should_send_ready {
             drop(map);
             let mut ready_enc = pkt.encode();
+            if passive_only {
+                let _ = broadcast_to_peers_best_effort(inner, echo_msg_type, &ready_enc);
+            }
             let (delivered, bcast_err) =
                 broadcast_to_peers_best_effort_count(inner, ready_msg_type, &ready_enc);
             zeroize_slice(&mut ready_enc);
@@ -6075,20 +6199,21 @@ fn handle_client_mint(
         && proposed_mint_seq > 0
         && proposed_mint_seq != u64::MAX
         && proposed_mint_seq <= quorum_floor.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD);
+    let can_emit_mint_seq_echo = v0_within_lookahead && mismatched_peers == 0;
     let mint_echo_pkt = MintSeqPayload {
         mint_key,
         client_id: client_id as u16,
         bucket_id: bucket_id as u32,
         slot: slot as u8,
         public_amount,
-        bucket_seq: if v0_within_lookahead {
+        bucket_seq: if can_emit_mint_seq_echo {
             proposed_mint_seq
         } else {
             0
         },
         local_turn_seq: my_local_turn_seq,
     };
-    if v0_within_lookahead {
+    if can_emit_mint_seq_echo {
         let mint_echo_bytes = mint_echo_pkt.encode();
         if let Err(e) =
             broadcast_to_peers_best_effort(inner, MSG_PEER_MINT_SEQ_ECHO, &mint_echo_bytes)
@@ -6964,52 +7089,75 @@ fn execute_daemon_transfer(
     drop(rtt2a_pkt);
     rtt2a_bcast?;
 
+    let compute_local_z_blind = |cand_alpha_z: u128, cand_beta_z: u128| -> u128 {
+        add_mod(
+            add_mod(
+                bundle.triple.tc_i,
+                mul_mod(cand_alpha_z, bundle.triple.tb_i),
+            ),
+            add_mod(
+                mul_mod(cand_beta_z, bundle.triple.ta_i),
+                mul_mod(cand_alpha_z, cand_beta_z),
+            ),
+        )
+    };
+
     let (mut rtt2a_mb, missing_rtt2a) = wait_for_peer_round_with_3of4_hint(
         inner,
         tx_id,
         ROUND_RTT2A,
         ROUND_RTT2B,
         |mb, nmb, missing| {
-            let valid_next = (0..DIST_NUM_VALIDATORS)
-                .filter(|&pid| {
-                    pid != my_id
-                        && matches!(
-                            nmb.received[pid].as_ref(),
-                            Some(PeerRoundMsg::Rtt2b(p)) if p.z_blind_i < PRIME_P
-                        )
-                })
-                .count();
-            if valid_next < DIST_THRESHOLD - 1 {
-                return false;
-            }
+            // R16 HIGH-12: Replace tautological 3-of-4 `complete_degree2_share` + `reconstruct_4_verified`
+            // check with a cryptographic zero-check! Reconstruct candidate `(alpha_z, beta_z)` from
+            // `my_id` + the 2 arrived `RTT2A` peers, compute our secret-share-dependent `cand_z_blind_i`
+            // using `(ta_i, tb_i, tc_i)` (unknown to any single Byzantine peer!), and verify that
+            // `[cand_z_blind_i, z_blind_p1, z_blind_p2]` from the EXACT SAME 2 non-missing peers in
+            // `ROUND_RTT2B` completes to `Z_blind(0) == 0` (forgery probability `<= 2^-127`)!
             let mut a_shares = [0u128; DIST_NUM_VALIDATORS];
             let mut b_shares = [0u128; DIST_NUM_VALIDATORS];
+            let mut z_shares = [0u128; DIST_NUM_VALIDATORS];
             a_shares[my_id] = alpha_z_i.0;
             b_shares[my_id] = beta_z_i.0;
             for pid in 0..DIST_NUM_VALIDATORS {
                 if pid == my_id || pid == missing {
                     continue;
                 }
-                match mb.received[pid].as_ref() {
-                    Some(PeerRoundMsg::Rtt2a(p))
-                        if p.alpha_z_i < PRIME_P && p.beta_z_i < PRIME_P =>
+                match (mb.received[pid].as_ref(), nmb.received[pid].as_ref()) {
+                    (
+                        Some(PeerRoundMsg::Rtt2a(pa)),
+                        Some(PeerRoundMsg::Rtt2b(pb)),
+                    ) if pa.alpha_z_i < PRIME_P
+                        && pa.beta_z_i < PRIME_P
+                        && pb.z_blind_i < PRIME_P =>
                     {
-                        a_shares[pid] = p.alpha_z_i;
-                        b_shares[pid] = p.beta_z_i;
+                        a_shares[pid] = pa.alpha_z_i;
+                        b_shares[pid] = pa.beta_z_i;
+                        z_shares[pid] = pb.z_blind_i;
                     }
                     _ => {
                         zeroize_u128_slice(&mut a_shares);
                         zeroize_u128_slice(&mut b_shares);
+                        zeroize_u128_slice(&mut z_shares);
                         return false;
                     }
                 }
             }
-            let ok = complete_degree2_share(&mut a_shares, missing).is_ok()
+            let ok = if complete_degree2_share(&mut a_shares, missing).is_ok()
                 && complete_degree2_share(&mut b_shares, missing).is_ok()
-                && reconstruct_4_verified(&a_shares).is_ok()
-                && reconstruct_4_verified(&b_shares).is_ok();
+                && let (Ok(cand_a), Ok(cand_b)) = (
+                    reconstruct_4_verified(&a_shares),
+                    reconstruct_4_verified(&b_shares),
+                ) {
+                z_shares[my_id] = compute_local_z_blind(cand_a, cand_b);
+                complete_degree2_share(&mut z_shares, missing).is_ok()
+                    && matches!(reconstruct_4_verified(&z_shares), Ok(0))
+            } else {
+                false
+            };
             zeroize_u128_slice(&mut a_shares);
             zeroize_u128_slice(&mut b_shares);
+            zeroize_u128_slice(&mut z_shares);
             ok
         },
     )?;
@@ -7040,20 +7188,94 @@ fn execute_daemon_transfer(
         complete_degree2_share(&mut beta_z_shares.0, miss)?;
     }
 
-    let alpha_z = reconstruct_4_verified(&alpha_z_shares.0)?;
-    let beta_z = reconstruct_4_verified(&beta_z_shares.0)?;
+    let (alpha_z, beta_z) = match (
+        reconstruct_4_verified(&alpha_z_shares.0),
+        reconstruct_4_verified(&beta_z_shares.0),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => {
+            // R16 HIGH-12: Byzantine peer sent corrupted `RTT2A'` to us while sending honest
+            // `RTT2A` to the other 2 honest peers. Wait (without popping `ROUND_RTT2B`) until
+            // peers' `RTT2B` shares identify the unique excluded peer `cand_bad` whose recovered
+            // `(alpha_z, beta_z)` yields `Z_blind(0) == 0`!
+            let recover_deadline = Instant::now() + inner.io_timeout;
+            let mut map = lock_recover(&inner.mailboxes);
+            loop {
+                if inner.shutdown.load(Ordering::Acquire) {
+                    return Err(DistributedMpcError::Shutdown);
+                }
+                if let Some(mb2b) = map.get(&(tx_id, ROUND_RTT2B)) {
+                    let mut matched_pair: Option<(u128, u128)> = None;
+                    let mut match_count = 0usize;
+                    for cand_bad in 0..DIST_NUM_VALIDATORS {
+                        if cand_bad == my_id {
+                            continue;
+                        }
+                        let mut a_c = alpha_z_shares.0;
+                        let mut b_c = beta_z_shares.0;
+                        let mut z_c = [0u128; DIST_NUM_VALIDATORS];
+                        let mut peers_ready = true;
+                        for pid in 0..DIST_NUM_VALIDATORS {
+                            if pid == my_id || pid == cand_bad {
+                                continue;
+                            }
+                            match mb2b.received[pid].as_ref() {
+                                Some(PeerRoundMsg::Rtt2b(pb)) if pb.z_blind_i < PRIME_P => {
+                                    z_c[pid] = pb.z_blind_i;
+                                }
+                                _ => {
+                                    peers_ready = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if peers_ready
+                            && complete_degree2_share(&mut a_c, cand_bad).is_ok()
+                            && complete_degree2_share(&mut b_c, cand_bad).is_ok()
+                            && let (Ok(ca), Ok(cb)) = (
+                                reconstruct_4_verified(&a_c),
+                                reconstruct_4_verified(&b_c),
+                            )
+                        {
+                            z_c[my_id] = compute_local_z_blind(ca, cb);
+                            if complete_degree2_share(&mut z_c, cand_bad).is_ok()
+                                && matches!(reconstruct_4_verified(&z_c), Ok(0))
+                            {
+                                matched_pair = Some((ca, cb));
+                                match_count += 1;
+                            }
+                        }
+                        zeroize_u128_slice(&mut a_c);
+                        zeroize_u128_slice(&mut b_c);
+                        zeroize_u128_slice(&mut z_c);
+                    }
+                    if match_count == 1
+                        && let Some(pair) = matched_pair
+                    {
+                        break pair;
+                    }
+                    if mb2b.count >= DIST_NUM_VALIDATORS - 1 {
+                        return Err(DistributedMpcError::InconsistentShares);
+                    }
+                }
+                let now = Instant::now();
+                if now >= recover_deadline {
+                    return Err(DistributedMpcError::InconsistentShares);
+                }
+                let (g, _) = inner
+                    .mailbox_cv
+                    .wait_timeout(map, recover_deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                map = g;
+            }
+        }
+    };
     drop(alpha_z_shares);
     drop(beta_z_shares);
 
     // Local share of `[Z_blind] = [rho] * [Z]`:
     // `tc_i + alpha_z * tb_i + beta_z * ta_i + alpha_z * beta_z (mod PRIME_P)`.
-    let z_blind_i = ZeroizeU128(add_mod(
-        add_mod(bundle.triple.tc_i, mul_mod(alpha_z, bundle.triple.tb_i)),
-        add_mod(
-            mul_mod(beta_z, bundle.triple.ta_i),
-            mul_mod(alpha_z, beta_z),
-        ),
-    ));
+    let z_blind_i = ZeroizeU128(compute_local_z_blind(alpha_z, beta_z));
 
     // ---- Network RTT #2b: Tiny 1-field blinded zero-check opening `Z_blind` ----
     let rtt2b_pkt = Rtt2bPayload {
@@ -7124,13 +7346,13 @@ fn execute_daemon_transfer(
         complete_degree2_share(&mut z_blind_shares.0, miss)?;
     }
 
-    // C-06: Byzantine-tolerant 3-of-4 recovery before Bracha in RTT #2b!
+    // C-06 / R16 CRIT-09: Byzantine-tolerant 3-of-4 recovery before Bracha in RTT #2b!
     // If 1 Byzantine peer sent honest `z_blind` to the other 2 honest peers and a corrupted
     // `z_blind'` to us, 4-of-4 `reconstruct_4_verified` fails. Test the 3 subsets excluding each
-    // peer: when a unique subset yields `z_blind == 0`, reconstruct its exact 4th share and enter
-    // Bracha in `passive_only = true` mode (never emitting ECHO unilaterally; amplifying READY
-    // ONLY once `>= 2` peers emit READY for that exact digest!).
-    let mut passive_tx_bracha = false;
+    // peer: when a unique subset yields `z_blind == 0`, reconstruct its exact 4th share and
+    // participate actively in Bracha (`passive_tx_bracha = false`) so ALL 3 honest validators
+    // emit `TX_ECHO` and `TX_READY` and a single Byzantine validator can NEVER force quarantine!
+    let passive_tx_bracha = false;
     match reconstruct_4_verified(&z_blind_shares.0) {
         Ok(0) => {}
         Ok(z_nonzero) => {
@@ -7157,7 +7379,6 @@ fn execute_daemon_transfer(
                 && let Some(cand) = matched_cand
             {
                 z_blind_shares.0 = cand;
-                passive_tx_bracha = true;
             } else {
                 return Err(DistributedMpcError::InconsistentShares);
             }
@@ -7623,7 +7844,10 @@ fn handle_client_pss_refresh(
             break;
         }
     }
-    let mut passive_pss_bracha = false;
+    // R16 CRIT-09: After unique C-06 3-of-4 degree-2 zero-check recovery (`match_count == 1`),
+    // keep `passive_pss_bracha = false` so ALL 3 honest validators broadcast `PSS_ECHO` and
+    // commit cleanly without allowing a single Byzantine peer to freeze the entire cluster!
+    let passive_pss_bracha = false;
     if !all_four_ok {
         let mut matched_mat: Option<[[u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS]> = None;
         let mut match_count = 0usize;
@@ -7661,7 +7885,6 @@ fn handle_client_pss_refresh(
             && let Some(cand_mat) = matched_mat
         {
             all_rlc_evals.0 = cand_mat;
-            passive_pss_bracha = true;
         } else {
             return send_client_error(
                 stream,
@@ -12346,6 +12569,397 @@ mod tests {
             missing2,
             Some(3),
             "CRIT-07: genuine 3-of-4 withholding shortcut must still succeed immediately"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r16_crit09_bracha_no_quarantine_deadlock_and_high12_rtt2a_nontautological_3of4() {
+        // =====================================================================
+        // 1. CRIT-09 Part A: Passive ECHO amplification eliminates Byzantine
+        //    kingmaker deadlock when V_3 suppresses V_2 into `passive_only = true`,
+        //    sends ECHO only to V_0, and drops all READY and SYNC messages!
+        // =====================================================================
+        let config = DistributedClusterConfig {
+            num_buckets: 2,
+            beaver_tx_capacity: 8,
+            num_clients: 1,
+            io_timeout: Duration::from_millis(600),
+        };
+        let (cluster, _clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        // Stop Byzantine V_3 so it never sends READY or SYNC responses!
+        cluster.stop_daemon(3);
+        let key_a = 916_001u64;
+        let digest_a = [0x91u8; 32];
+        // Byzantine V_3 sends ECHO ONLY to V_0 (kingmaker setup!).
+        deposit_peer_round_msg(
+            &cluster.daemon(0).inner,
+            key_a,
+            ROUND_MINT_ECHO,
+            3,
+            PeerRoundMsg::BrachaDigest(digest_a),
+        );
+        let mut handles = Vec::new();
+        for vid in 0..3usize {
+            let d = Arc::clone(&cluster.daemon(vid).inner);
+            let passive = vid == 2; // V_2 is in passive_only mode!
+            handles.push(thread::spawn(move || {
+                bracha_commit_agreement_ex(
+                    &d,
+                    key_a,
+                    MSG_PEER_MINT_ECHO,
+                    MSG_PEER_MINT_READY,
+                    ROUND_MINT_ECHO,
+                    ROUND_MINT_READY,
+                    digest_a,
+                    PendingBrachaDelta::Mint {
+                        bucket_id: 1,
+                        slot: 0,
+                        public_amount: 333,
+                    },
+                    None,
+                    passive,
+                )
+            }));
+        }
+        for (vid, h) in handles.into_iter().enumerate() {
+            h.join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("CRIT-09 Part A: honest V{vid} must commit cleanly without quarantine, got {e:?}"));
+            assert_eq!(cluster.daemon(vid).pending_sync_log_len(), 0);
+            assert!(!cluster.daemon(vid).is_bucket_quarantined(1));
+        }
+
+        // =====================================================================
+        // 2. CRIT-09 Part B: Asymmetric `sync_log` state (V_0 `sent_ready = true`,
+        //    V_1 `sent_ready = false`, V_2 `passive_only = true, sent_ready = false`,
+        //    V_3 silent). Single Byzantine SYNC_REQ from V_3 MUST NOT latch
+        //    `promised_unready`, and state-sync MUST converge all 3 honest nodes
+        //    to commit and lift global PSS quarantine!
+        // =====================================================================
+        let key_b = 916_002u64;
+        let digest_b = [0x92u8; 32];
+        let total_accounts = 2 * DIST_BUCKET_SIZE;
+        for vid in 0..3usize {
+            let dv = &cluster.daemon(vid).inner;
+            let mut st = lock_recover(&dv.bracha_state);
+            st.sync_log.insert(
+                (key_b, ROUND_PSS_READY),
+                PendingBrachaEntry {
+                    decision_digest: digest_b,
+                    echo_round: ROUND_PSS_ECHO,
+                    ready_msg_type: MSG_PEER_PSS_READY,
+                    sent_ready: vid == 0,
+                    ever_emitted_ready: vid == 0,
+                    ready_broadcast_in_flight: false,
+                    passive_only: vid == 2,
+                    promised_unready: false,
+                    created_at: Instant::now() - dv.io_timeout.saturating_mul(20),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    committed_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::PssRefresh {
+                        total_deltas: vec![0u128; total_accounts],
+                    },
+                },
+            );
+            drop(st);
+            recompute_quarantine_flags(dv);
+        }
+        // Single Byzantine SYNC_REQ from V_3 to V_1 and V_2 MUST NOT latch `promised_unready`!
+        for vid in [1usize, 2] {
+            handle_peer_bracha_sync_req(
+                &cluster.daemon(vid).inner,
+                3,
+                BrachaSyncReqPayload {
+                    key: key_b,
+                    ready_round: ROUND_PSS_READY,
+                },
+            );
+            let st = lock_recover(&cluster.daemon(vid).inner.bracha_state);
+            assert!(
+                !st.sync_log[&(key_b, ROUND_PSS_READY)].promised_unready,
+                "CRIT-09: single Byzantine SYNC_REQ must NOT unilaterally latch promised_unready on V{vid}"
+            );
+        }
+        // Run periodic state-sync on V_0, V_1, V_2: all 3 MUST converge and lift global PSS quarantine!
+        let sync_deadline = Instant::now() + Duration::from_secs(3);
+        while (0..3).any(|v| {
+            cluster.daemon(v).pending_sync_log_len() > 0
+                || cluster
+                    .daemon(v)
+                    .inner
+                    .global_pss_quarantined
+                    .load(Ordering::Acquire)
+        }) && Instant::now() < sync_deadline
+        {
+            for v in 0..3 {
+                let _ = request_peer_bracha_sync_for_all(&cluster.daemon(v).inner);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        for v in 0..3 {
+            assert_eq!(
+                cluster.daemon(v).pending_sync_log_len(),
+                0,
+                "CRIT-09 Part B: honest V{v} must converge out of asymmetric sent_ready sync_log deadlock!"
+            );
+            assert!(
+                !cluster
+                    .daemon(v)
+                    .inner
+                    .global_pss_quarantined
+                    .load(Ordering::Acquire),
+                "CRIT-09 Part B: honest V{v} must lift global_pss_quarantined!"
+            );
+        }
+
+        // =====================================================================
+        // 3. HIGH-12: Non-tautological RTT #2a 3-of-4 early-exit MUST reject
+        //    corrupted RTT2A' + dummy RTT2B' from Byzantine V_3, wait for
+        //    honest V_2's RTT2A, and isolate V_3 via C-06 RTT2A recovery!
+        // =====================================================================
+        let d0 = Arc::clone(&cluster.daemon(0).inner);
+        let my_id = 0usize;
+        let eval_deg2 = |c0: u128, c1: u128, c2: u128| -> [u128; DIST_NUM_VALIDATORS] {
+            let mut out = [0u128; DIST_NUM_VALIDATORS];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let x = (i + 1) as u128;
+                let x2 = mul_mod(x, x);
+                *slot = add_mod(c0, add_mod(mul_mod(c1, x), mul_mod(c2, x2)));
+            }
+            out
+        };
+        let ta_val = 42u128;
+        let tb_val = 99u128;
+        let tc_val = mul_mod(ta_val, tb_val);
+        let rho_val = 12345u128;
+        let z_val = 0u128; // valid transfer has Z == 0!
+        let ta = eval_deg2(ta_val, 111, 222);
+        let tb = eval_deg2(tb_val, 333, 444);
+        let tc = eval_deg2(tc_val, 555, 666);
+        let rho = eval_deg2(rho_val, 777, 888);
+        let z_s = eval_deg2(z_val, 999, 1010);
+        let mut alpha_s = [0u128; DIST_NUM_VALIDATORS];
+        let mut beta_s = [0u128; DIST_NUM_VALIDATORS];
+        for i in 0..DIST_NUM_VALIDATORS {
+            alpha_s[i] = sub_mod(rho[i], ta[i]);
+            beta_s[i] = sub_mod(z_s[i], tb[i]);
+        }
+        let true_alpha = reconstruct_4_verified(&alpha_s).unwrap();
+        let true_beta = reconstruct_4_verified(&beta_s).unwrap();
+        let mut z_blind_s = [0u128; DIST_NUM_VALIDATORS];
+        for i in 0..DIST_NUM_VALIDATORS {
+            z_blind_s[i] = add_mod(
+                add_mod(tc[i], mul_mod(true_alpha, tb[i])),
+                add_mod(mul_mod(true_beta, ta[i]), mul_mod(true_alpha, true_beta)),
+            );
+        }
+        assert_eq!(reconstruct_4_verified(&z_blind_s).unwrap(), 0);
+
+        let compute_z0 = |ca: u128, cb: u128| -> u128 {
+            add_mod(
+                add_mod(tc[0], mul_mod(ca, tb[0])),
+                add_mod(mul_mod(cb, ta[0]), mul_mod(ca, cb)),
+            )
+        };
+        let tx_h12 = 5u64;
+        // V_1 delivers honest RTT2A + honest RTT2B.
+        deposit_peer_round_msg(
+            &d0,
+            tx_h12,
+            ROUND_RTT2A,
+            1,
+            PeerRoundMsg::Rtt2a(Rtt2aPayload {
+                tx_id: tx_h12,
+                alpha_z_i: alpha_s[1],
+                beta_z_i: beta_s[1],
+            }),
+        );
+        deposit_peer_round_msg(
+            &d0,
+            tx_h12,
+            ROUND_RTT2B,
+            1,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id: tx_h12,
+                z_blind_i: z_blind_s[1],
+            }),
+        );
+        // Byzantine V_3 delivers CORRUPTED RTT2A' + dummy RTT2B' immediately!
+        deposit_peer_round_msg(
+            &d0,
+            tx_h12,
+            ROUND_RTT2A,
+            3,
+            PeerRoundMsg::Rtt2a(Rtt2aPayload {
+                tx_id: tx_h12,
+                alpha_z_i: add_mod(alpha_s[3], 99_999),
+                beta_z_i: add_mod(beta_s[3], 77_777),
+            }),
+        );
+        deposit_peer_round_msg(
+            &d0,
+            tx_h12,
+            ROUND_RTT2B,
+            3,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id: tx_h12,
+                z_blind_i: 0xDEAD_BEEFu128,
+            }),
+        );
+        // Honest V_2's RTT2A arrives 40 ms later!
+        let d0_feeder = Arc::clone(&d0);
+        let feeder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            deposit_peer_round_msg(
+                &d0_feeder,
+                tx_h12,
+                ROUND_RTT2A,
+                2,
+                PeerRoundMsg::Rtt2a(Rtt2aPayload {
+                    tx_id: tx_h12,
+                    alpha_z_i: alpha_s[2],
+                    beta_z_i: beta_s[2],
+                }),
+            );
+            deposit_peer_round_msg(
+                &d0_feeder,
+                tx_h12,
+                ROUND_RTT2B,
+                2,
+                PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                    tx_id: tx_h12,
+                    z_blind_i: z_blind_s[2],
+                }),
+            );
+        });
+        let (_mb_h12, missing_h12) = wait_for_peer_round_with_3of4_hint(
+            &d0,
+            tx_h12,
+            ROUND_RTT2A,
+            ROUND_RTT2B,
+            |mb, nmb, missing| {
+                let mut a_sh = [0u128; DIST_NUM_VALIDATORS];
+                let mut b_sh = [0u128; DIST_NUM_VALIDATORS];
+                let mut z_sh = [0u128; DIST_NUM_VALIDATORS];
+                a_sh[my_id] = alpha_s[my_id];
+                b_sh[my_id] = beta_s[my_id];
+                for pid in 0..DIST_NUM_VALIDATORS {
+                    if pid == my_id || pid == missing {
+                        continue;
+                    }
+                    match (mb.received[pid].as_ref(), nmb.received[pid].as_ref()) {
+                        (Some(PeerRoundMsg::Rtt2a(pa)), Some(PeerRoundMsg::Rtt2b(pb)))
+                            if pa.alpha_z_i < PRIME_P
+                                && pa.beta_z_i < PRIME_P
+                                && pb.z_blind_i < PRIME_P =>
+                        {
+                            a_sh[pid] = pa.alpha_z_i;
+                            b_sh[pid] = pa.beta_z_i;
+                            z_sh[pid] = pb.z_blind_i;
+                        }
+                        _ => return false,
+                    }
+                }
+                if complete_degree2_share(&mut a_sh, missing).is_ok()
+                    && complete_degree2_share(&mut b_sh, missing).is_ok()
+                    && let (Ok(ca), Ok(cb)) = (
+                        reconstruct_4_verified(&a_sh),
+                        reconstruct_4_verified(&b_sh),
+                    )
+                {
+                    z_sh[my_id] = compute_z0(ca, cb);
+                    complete_degree2_share(&mut z_sh, missing).is_ok()
+                        && matches!(reconstruct_4_verified(&z_sh), Ok(0))
+                } else {
+                    false
+                }
+            },
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(
+            missing_h12, None,
+            "HIGH-12: poisoned RTT2A' + dummy RTT2B' from V_3 MUST NOT trigger tautological 3-of-4 early exit!"
+        );
+
+        // Honest withholding case: V_3 silent, V_1 + V_2 send honest RTT2A + honest RTT2B -> exits at 3-of-4!
+        let tx_h12_ok = 6u64;
+        for pid in [1usize, 2] {
+            deposit_peer_round_msg(
+                &d0,
+                tx_h12_ok,
+                ROUND_RTT2A,
+                pid,
+                PeerRoundMsg::Rtt2a(Rtt2aPayload {
+                    tx_id: tx_h12_ok,
+                    alpha_z_i: alpha_s[pid],
+                    beta_z_i: beta_s[pid],
+                }),
+            );
+            deposit_peer_round_msg(
+                &d0,
+                tx_h12_ok,
+                ROUND_RTT2B,
+                pid,
+                PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                    tx_id: tx_h12_ok,
+                    z_blind_i: z_blind_s[pid],
+                }),
+            );
+        }
+        let (_mb_ok, missing_ok) = wait_for_peer_round_with_3of4_hint(
+            &d0,
+            tx_h12_ok,
+            ROUND_RTT2A,
+            ROUND_RTT2B,
+            |mb, nmb, missing| {
+                let mut a_sh = [0u128; DIST_NUM_VALIDATORS];
+                let mut b_sh = [0u128; DIST_NUM_VALIDATORS];
+                let mut z_sh = [0u128; DIST_NUM_VALIDATORS];
+                a_sh[my_id] = alpha_s[my_id];
+                b_sh[my_id] = beta_s[my_id];
+                for pid in 0..DIST_NUM_VALIDATORS {
+                    if pid == my_id || pid == missing {
+                        continue;
+                    }
+                    match (mb.received[pid].as_ref(), nmb.received[pid].as_ref()) {
+                        (Some(PeerRoundMsg::Rtt2a(pa)), Some(PeerRoundMsg::Rtt2b(pb)))
+                            if pa.alpha_z_i < PRIME_P
+                                && pa.beta_z_i < PRIME_P
+                                && pb.z_blind_i < PRIME_P =>
+                        {
+                            a_sh[pid] = pa.alpha_z_i;
+                            b_sh[pid] = pa.beta_z_i;
+                            z_sh[pid] = pb.z_blind_i;
+                        }
+                        _ => return false,
+                    }
+                }
+                if complete_degree2_share(&mut a_sh, missing).is_ok()
+                    && complete_degree2_share(&mut b_sh, missing).is_ok()
+                    && let (Ok(ca), Ok(cb)) = (
+                        reconstruct_4_verified(&a_sh),
+                        reconstruct_4_verified(&b_sh),
+                    )
+                {
+                    z_sh[my_id] = compute_z0(ca, cb);
+                    complete_degree2_share(&mut z_sh, missing).is_ok()
+                        && matches!(reconstruct_4_verified(&z_sh), Ok(0))
+                } else {
+                    false
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            missing_ok,
+            Some(3),
+            "HIGH-12: genuine 3-of-4 honest withholding shortcut in RTT2A must still succeed immediately!"
         );
 
         cluster.stop_all();
