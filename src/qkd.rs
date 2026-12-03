@@ -1348,25 +1348,36 @@ impl<E: EntropySource> Bb84Channel<E> {
         let est_p_sig = Self::pulse_detection_prob(&self.config, mu, true);
         let est_p_dec = Self::pulse_detection_prob(&self.config, nu, false);
         let est_p_vac = Self::pulse_detection_prob(&self.config, 0.0, false);
-        let est_q_mu_upper = wilson_upper_1e6(
+        // Size the raw sifted block budget conservatively for worst-case honest binomial
+        // fluctuations in (sig_hits, dec_hits, vac_hits) PLUS the one-sided eps <= 1e-6 Wilson
+        // finite-size bounds applied in Step 1 (M-08), without relaxing Step 1 verification.
+        let est_sig_hi = ((wilson_upper_1e6(
             ((est_p_sig * est_n_dec as f64).round() as usize).min(est_n_dec),
             est_n_dec,
-        )
-        .max(1e-9);
-        let est_q_nu_lower = wilson_lower_1e6(
+        ) * est_n_dec as f64)
+            .ceil() as usize)
+            .min(est_n_dec);
+        let est_dec_lo = ((wilson_lower_1e6(
             ((est_p_dec * est_n_dec as f64).round() as usize).min(est_n_dec),
             est_n_dec,
-        );
-        let est_y0_upper = wilson_upper_1e6(
+        ) * est_n_dec as f64)
+            .floor() as usize)
+            .min(est_n_dec);
+        let est_vac_hi = ((wilson_upper_1e6(
             ((est_p_vac * est_n_vac as f64).round() as usize).min(est_n_vac),
             est_n_vac,
-        );
+        ) * est_n_vac as f64)
+            .ceil() as usize)
+            .min(est_n_vac);
+        let est_q_mu_upper = wilson_upper_1e6(est_sig_hi, est_n_dec).max(1e-9);
+        let est_q_nu_lower = wilson_lower_1e6(est_dec_lo, est_n_dec);
+        let est_y0_upper = wilson_upper_1e6(est_vac_hi, est_n_vac);
         let est_y1_lower = ((mu / (mu * nu - nu * nu))
             * (est_q_nu_lower * nu.exp()
                 - est_q_mu_upper * mu.exp() * (nu * nu) / (mu * mu)
                 - ((mu * mu - nu * nu) / (mu * mu)) * est_y0_upper))
             .clamp(0.0, 1.0);
-        let expected_delta_1 = ((mu * (-mu).exp() * est_y1_lower) / est_q_mu_upper).clamp(0.08, 1.0);
+        let expected_delta_1 = ((mu * (-mu).exp() * est_y1_lower) / est_q_mu_upper).clamp(0.05, 1.0);
         // Include conservative finite-size QBER slack (+0.025) when sizing raw sifted blocks so
         // honest noisy channels satisfy the strict GLLP + finite-size min-entropy bound.
         let expected_qber_upper = (self.config.intrinsic_error_rate + 0.025).min(0.45);

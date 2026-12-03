@@ -17,6 +17,7 @@ use vernam_rs::client_shield::{ClientBlindedVault, VaultError};
 use vernam_rs::cold_wallet::{
     UssVerifierExportBundle, airgapped_keygen_hybrid, airgapped_keygen_ots,
     airgapped_sign_hybrid_tx_file, airgapped_sign_tx_file, online_prepare_unsigned_tx,
+    online_prepare_unsigned_tx_with_uss_hwm,
 };
 use vernam_rs::field::{PRIME_P, add_mod, random_nonzero_field_elem};
 use vernam_rs::ots_sig::OtsSecretSeed;
@@ -98,8 +99,19 @@ fn test_v3_airgapped_cold_wallet_to_state_engine_and_bridged_fraud_freeze() {
     let bob = VernamAddress::from_bytes([0xB0u8; 32]);
     let u_path = tmp.join("u0.json");
     let s_path = tmp.join("s0.json");
-    online_prepare_unsigned_tx(&watch, bob, 2_500, 100, 0, 500, 0, Some("e2e".into()), &u_path)
-        .expect("prepare unsigned tx");
+    online_prepare_unsigned_tx_with_uss_hwm(
+        &watch,
+        bob,
+        2_500,
+        100,
+        0,
+        500,
+        0,
+        Some(0),
+        Some("e2e".into()),
+        &u_path,
+    )
+    .expect("prepare unsigned tx");
     let signed_file =
         airgapped_sign_hybrid_tx_file(&cold_dir, Some(b"airgap-pass"), &u_path, &s_path)
             .expect("sign hybrid offline");
@@ -372,7 +384,19 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     let recip = VernamAddress::from_bytes([0x99u8; 32]);
     let u_path = tmp.join("u_gw.json");
     let s_path = tmp.join("s_gw.json");
-    online_prepare_unsigned_tx(&watch, recip, 500, 10_000, 0, 100_000, 1, None, &u_path).unwrap();
+    online_prepare_unsigned_tx_with_uss_hwm(
+        &watch,
+        recip,
+        500,
+        10_000,
+        0,
+        100_000,
+        1,
+        Some(0),
+        None,
+        &u_path,
+    )
+    .unwrap();
     let signed_file = airgapped_sign_hybrid_tx_file(&cold_dir, None, &u_path, &s_path).unwrap();
 
     let tx_resp = gw_rpc

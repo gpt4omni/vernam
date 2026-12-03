@@ -360,7 +360,8 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         ks.address(),
         d_hot.session_key_root(),
     )
-    .unwrap();
+    .unwrap()
+    .with_owner_account_idx(1);
     let d_cert = SessionDelegationCert::sign_offline(&mut ks, d_hdr, None).unwrap();
     let mut d_tracker = SessionCapTracker::from_verified_cert(&d_cert);
     let over_tx = CompactFastTx::new(1, 2, 60_000, 1, 0).unwrap();

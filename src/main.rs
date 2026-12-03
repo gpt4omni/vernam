@@ -1750,7 +1750,8 @@ fn cmd_security_check() -> Result<(), String> {
         ks0.address(),
         hot_sess.session_key_root(),
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(|e| format!("{e}"))?
+    .with_owner_account_idx(1);
     let sess_cert = SessionDelegationCert::sign_offline(&mut ks0, sess_hdr, None)
         .map_err(|e| format!("{e}"))?;
     sess_cert
@@ -2278,7 +2279,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     cfg.cluster_seal_key = cluster_seal_key;
 
     let node = if hardened {
-        P2pNode::bind_hardened_with_validator_keys(cfg, validator_keys.clone())
+        P2pNode::bind_hardened_with_network(cfg, validator_keys.clone(), node_network)
             .map_err(|e| format!("failed to bind P2P node: {e}"))?
     } else {
         #[cfg(feature = "mainnet")]
@@ -2290,6 +2291,8 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         #[cfg(not(feature = "mainnet"))]
         {
             let n = P2pNode::bind(cfg).map_err(|e| format!("failed to bind P2P node: {e}"))?;
+            n.set_network(node_network)
+                .map_err(|e| format!("failed to set P2P node network: {e}"))?;
             if explicit_keys {
                 n.set_validator_pubkeys(validator_keys.clone())
                     .map_err(|e| format!("failed to install validator keys: {e}"))?;
@@ -2297,12 +2300,6 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
             n
         }
     };
-    // C-03: Apply target `chain_id` to P2pNodeState and re-pin FinalityGuard BEFORE persistence!
-    {
-        let state_arc = node.state();
-        let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-        st.chain_id = target_chain_id;
-    }
     if hardened || explicit_keys {
         node.set_validator_pubkeys(validator_keys.clone())
             .map_err(|e| format!("failed to pin validator keys for chain_id={target_chain_id}: {e}"))?;

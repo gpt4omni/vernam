@@ -99,13 +99,15 @@ fn copy_dir_files(src: &Path, dst: &Path) {
     for entry in fs::read_dir(src).expect("read_dir src") {
         let entry = entry.expect("dir entry");
         let p = entry.path();
+        let name = p.file_name().unwrap();
         if p.is_file() {
-            let name = p.file_name().unwrap();
             // Skip lock files if present.
-            if name == ".ots.lock" {
+            if name == ".ots.lock" || name == ".vernam.lock" || name == "ots.lock" {
                 continue;
             }
             fs::copy(&p, dst.join(name)).expect("copy file");
+        } else if p.is_dir() {
+            copy_dir_files(&p, &dst.join(name));
         }
     }
 }
