@@ -1315,24 +1315,26 @@ impl fmt::Debug for SpdzTransferGroup8x {
 }
 
 impl SpdzTransferGroup8x {
-    /// Secret-share 8 confidential transfers `(amounts, sender_balances)` assuming zero initial
-    /// recipient balances (use [`Self::prepare_with_recipient`] for non-zero recipient balances).
-    pub fn prepare(
+    /// Fallible variant of [`Self::prepare`] that fails closed if `committee.is_tainted()` (L-06).
+    pub fn try_prepare(
         committee: &TurboSpdzCommittee,
         amounts: [u64; 8],
         sender_balances: [u64; 8],
-    ) -> Self {
-        Self::prepare_with_recipient(committee, amounts, sender_balances, [0u64; 8])
+    ) -> Result<Self, TurboSpdzError> {
+        Self::try_prepare_with_recipient(committee, amounts, sender_balances, [0u64; 8])
     }
 
-    /// Secret-share 8 confidential transfers `(amounts, sender_balances, recipient_balances)` with
-    /// full 3-way `W`-bit range proofs (`v`, `B_sender - v`, and `B_recipient + v < 2^W`, H-14).
-    pub fn prepare_with_recipient(
+    /// Fallible variant of [`Self::prepare_with_recipient`] that refuses to deal fresh wires
+    /// under a tainted MAC epoch (L-06).
+    pub fn try_prepare_with_recipient(
         committee: &TurboSpdzCommittee,
         amounts: [u64; 8],
         sender_balances: [u64; 8],
         recipient_balances: [u64; 8],
-    ) -> Self {
+    ) -> Result<Self, TurboSpdzError> {
+        if committee.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let mut rng = BufferedOsCsprng::from_os();
         let w = committee.range_bits;
         let mut v_bits = Vec::with_capacity(w);
@@ -1366,10 +1368,76 @@ impl SpdzTransferGroup8x {
         volatile_zero_u64_slice(&mut rem);
         volatile_zero_u64_slice(&mut recip_new);
 
-        Self {
+        Ok(Self {
             v_bits,
             r_bits,
             recip_new_bits,
+        })
+    }
+
+    /// Secret-share 8 confidential transfers `(amounts, sender_balances)` assuming zero initial
+    /// recipient balances (use [`Self::prepare_with_recipient`] for non-zero recipient balances).
+    ///
+    /// Panics if `committee.is_tainted()` (L-06); prefer [`Self::try_prepare`] for fallible callers.
+    pub fn prepare(
+        committee: &TurboSpdzCommittee,
+        amounts: [u64; 8],
+        sender_balances: [u64; 8],
+    ) -> Self {
+        Self::prepare_with_recipient(committee, amounts, sender_balances, [0u64; 8])
+    }
+
+    /// Secret-share 8 confidential transfers `(amounts, sender_balances, recipient_balances)` with
+    /// full 3-way `W`-bit range proofs (`v`, `B_sender - v`, and `B_recipient + v < 2^W`, H-14).
+    ///
+    /// Panics if `committee.is_tainted()` (L-06); prefer [`Self::try_prepare_with_recipient`] for
+    /// fallible callers.
+    pub fn prepare_with_recipient(
+        committee: &TurboSpdzCommittee,
+        amounts: [u64; 8],
+        sender_balances: [u64; 8],
+        recipient_balances: [u64; 8],
+    ) -> Self {
+        Self::try_prepare_with_recipient(committee, amounts, sender_balances, recipient_balances)
+            .expect("SpdzTransferGroup8x::prepare_with_recipient: refusing to deal on tainted MAC epoch")
+    }
+}
+
+/// RAII wrapper over `Vec<Field8x>` that unconditionally volatile-zeroizes every element on Drop,
+/// closing L-06 early-return secret residue on `?` MAC-abort paths.
+struct ZeroizeField8xVec(Vec<Field8x>);
+
+impl ZeroizeField8xVec {
+    #[inline]
+    fn zeroed(len: usize) -> Self {
+        Self(vec![Field8x::ZERO; len])
+    }
+
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+}
+
+impl std::ops::Deref for ZeroizeField8xVec {
+    type Target = Vec<Field8x>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizeField8xVec {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeField8xVec {
+    fn drop(&mut self) {
+        for f in &mut self.0 {
+            f.zeroize();
         }
     }
 }
@@ -1483,21 +1551,21 @@ pub fn verify_and_apply_spdz_group8x(
     let gamma_f = Field8x::splat(effective_gamma);
     let one_f = Field8x::ONE;
 
-    let mut z_val = vec![Field8x::ZERO; n];
-    let mut z_mac = vec![Field8x::ZERO; n];
-    let mut v_val = vec![Field8x::ZERO; n];
-    let mut v_mac = vec![Field8x::ZERO; n];
-    let mut r_val = vec![Field8x::ZERO; n];
-    let mut r_mac = vec![Field8x::ZERO; n];
-    let mut recip_val = vec![Field8x::ZERO; n];
-    let mut recip_mac = vec![Field8x::ZERO; n];
+    let mut z_val = ZeroizeField8xVec::zeroed(n);
+    let mut z_mac = ZeroizeField8xVec::zeroed(n);
+    let mut v_val = ZeroizeField8xVec::zeroed(n);
+    let mut v_mac = ZeroizeField8xVec::zeroed(n);
+    let mut r_val = ZeroizeField8xVec::zeroed(n);
+    let mut r_mac = ZeroizeField8xVec::zeroed(n);
+    let mut recip_val = ZeroizeField8xVec::zeroed(n);
+    let mut recip_mac = ZeroizeField8xVec::zeroed(n);
 
     // C-02: Buffer the `3*W + 2` pre-reveal openings (`d_0..d_{3W-1}`, `alpha_z`, `beta_z`) and
     // run Phase 1 commit-then-reveal SPDZ MAC check STRICTLY BEFORE opening `z_blind_open`!
     let pre_openings = 3 * w + 2;
     let mut opened_vals: Vec<Field8x> = Vec::with_capacity(pre_openings);
-    let mut opened_macs: Vec<Vec<Field8x>> = (0..n)
-        .map(|_| Vec::with_capacity(pre_openings))
+    let mut opened_macs: Vec<ZeroizeField8xVec> = (0..n)
+        .map(|_| ZeroizeField8xVec::with_capacity(pre_openings))
         .collect();
 
     let mut fold_bit_check = |bit_wire: &SpdzWire8x, sq: &SpdzBeaverSquare8x| {
@@ -1598,31 +1666,24 @@ pub fn verify_and_apply_spdz_group8x(
     for ov in &opened_vals {
         rlc_open_val = fma_mod_8x(ov, &rlc_open_val, &mac_chi_pre_f);
     }
-    let mut sigmas_pre: Vec<Field8x> = Vec::with_capacity(n);
+    let mut sigmas_pre = ZeroizeField8xVec::with_capacity(n);
     for p in 0..n {
         let mut rlc_mac_p = Field8x::ZERO;
-        for om in &opened_macs[p] {
+        for om in opened_macs[p].iter() {
             rlc_mac_p = fma_mod_8x(om, &rlc_mac_p, &mac_chi_pre_f);
         }
         let expected_p = mul_mod_8x(&committee.alpha_shares[p], &rlc_open_val);
         sigmas_pre.push(sub_mod_8x(&rlc_mac_p, &expected_p));
     }
-    for pm in &mut opened_macs {
-        for f in pm.iter_mut() {
-            f.zeroize();
-        }
-    }
-    let pre_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre);
-    for s in &mut sigmas_pre {
-        s.zeroize();
-    }
-    pre_res?;
+    drop(opened_macs);
+    committee.verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre)?;
+    drop(sigmas_pre);
 
     // 5. Only AFTER Phase 1 MAC check passes: open `z_blind_open = [committee_rho * Z]` and
     // verify its SPDZ MAC via commit-then-reveal before inspecting `z_blind_open == 0`!
     let ab = mul_mod_8x(&alpha_z, &beta_z);
     let mut z_blind_open = Field8x::ZERO;
-    let mut z_blind_macs: Vec<Field8x> = Vec::with_capacity(n);
+    let mut z_blind_macs = ZeroizeField8xVec::with_capacity(n);
     for p in 0..n {
         let mut zv = fma_mod_8x(&blind_triple.c.val[p], &alpha_z, &blind_triple.b.val[p]);
         zv = fma_mod_8x(&zv, &beta_z, &blind_triple.a.val[p]);
@@ -1636,25 +1697,16 @@ pub fn verify_and_apply_spdz_group8x(
         z_blind_open = add_mod_8x(&z_blind_open, &zv);
         z_blind_macs.push(zm);
     }
-    let mut sigmas_z: Vec<Field8x> = (0..n)
-        .map(|p| {
-            sub_mod_8x(
-                &z_blind_macs[p],
-                &mul_mod_8x(&committee.alpha_shares[p], &z_blind_open),
-            )
-        })
-        .collect();
-    for m in &mut z_blind_macs {
-        m.zeroize();
+    let mut sigmas_z = ZeroizeField8xVec::with_capacity(n);
+    for p in 0..n {
+        sigmas_z.push(sub_mod_8x(
+            &z_blind_macs[p],
+            &mul_mod_8x(&committee.alpha_shares[p], &z_blind_open),
+        ));
     }
-    let z_mac_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z);
-    for s in &mut sigmas_pre {
-        s.zeroize();
-    }
-    for s in &mut sigmas_z {
-        s.zeroize();
-    }
-    z_mac_res?;
+    drop(z_blind_macs);
+    committee.verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z)?;
+    drop(sigmas_z);
 
     // 6. Verify blinded RLC zero-check `Z_blind == 0` across all 8 transfers!
     let zb_arr = z_blind_open.to_u128_array();
@@ -1665,31 +1717,16 @@ pub fn verify_and_apply_spdz_group8x(
         }
     }
     if !zero_ok {
-        for slice in [
-            &mut z_val, &mut z_mac, &mut v_val, &mut v_mac, &mut r_val, &mut r_mac,
-            &mut recip_val, &mut recip_mac,
-        ] {
-            for f in slice.iter_mut() {
-                f.zeroize();
-            }
-        }
         return Err(TurboSpdzError::BlindedRlcZeroCheckFailed);
     }
 
     // 7. Commit authenticated balance updates atomically!
+    // (All 8 `ZeroizeField8xVec` accumulators are unconditionally volatile-zeroized on Drop.)
     for p in 0..n {
         sender_bal.val[p] = sub_mod_8x(&sender_bal.val[p], &v_val[p]);
         sender_bal.mac[p] = sub_mod_8x(&sender_bal.mac[p], &v_mac[p]);
         recipient_bal.val[p] = add_mod_8x(&recipient_bal.val[p], &v_val[p]);
         recipient_bal.mac[p] = add_mod_8x(&recipient_bal.mac[p], &v_mac[p]);
-    }
-    for slice in [
-        &mut z_val, &mut z_mac, &mut v_val, &mut v_mac, &mut r_val, &mut r_mac,
-        &mut recip_val, &mut recip_mac,
-    ] {
-        for f in slice.iter_mut() {
-            f.zeroize();
-        }
     }
     Ok(())
 }
@@ -1762,11 +1799,11 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
     // RLC challenge `mac_chi` is sampled strictly AFTER all openings are committed!
     let total_openings = 3 * w + 3;
     let mut opened_vals: Vec<Field8x> = Vec::with_capacity(total_openings);
-    let mut opened_macs: [Vec<Field8x>; 4] = [
-        Vec::with_capacity(total_openings),
-        Vec::with_capacity(total_openings),
-        Vec::with_capacity(total_openings),
-        Vec::with_capacity(total_openings),
+    let mut opened_macs: [ZeroizeField8xVec; 4] = [
+        ZeroizeField8xVec::with_capacity(total_openings),
+        ZeroizeField8xVec::with_capacity(total_openings),
+        ZeroizeField8xVec::with_capacity(total_openings),
+        ZeroizeField8xVec::with_capacity(total_openings),
     ];
 
     let mut fold_bit = |bit_wire: &SpdzWire8x, sq: &SpdzBeaverSquare8x| unsafe {
@@ -1943,7 +1980,7 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
         let mut sigmas_pre = [Field8x::ZERO; 4];
         for p in 0..4 {
             let mut rlc_mac_p = z3;
-            for om in &opened_macs[p] {
+            for om in opened_macs[p].iter() {
                 let m = ld(om);
                 rlc_mac_p = fma_weak_zmm(
                     m.0, m.1, m.2,
@@ -2353,6 +2390,7 @@ mod tests {
         }
 
         // 1-bit active MAC tamper by party 3 MUST abort with GlobalMacCheckFailed and ZERO balance change!
+        let clean_group = SpdzTransferGroup8x::prepare(&committee, amts, init_s);
         let mut bad_group = SpdzTransferGroup8x::prepare(&committee, amts, init_s);
         bad_group.v_bits[3].val[3].l0[5] ^= 1;
         let mut s2 = committee.deal_wire8x(&Field8x::from_u128_array(init_s.map(|x| x as u128)));
@@ -2371,10 +2409,14 @@ mod tests {
             Err(TurboSpdzError::GlobalMacCheckFailed)
         );
         assert_eq!(r2.open_values_unverified(), [0u128; 8]);
-        // C-01 regression: MAC abort permanently taints `committee` so post-abort reuse fails closed.
+        // C-01 / L-06 regression: MAC abort permanently taints `committee` so both post-abort
+        // `try_prepare` AND post-abort `verify_and_apply_spdz_group8x` fail closed.
         assert!(committee.is_tainted());
+        assert_eq!(
+            SpdzTransferGroup8x::try_prepare(&committee, amts, init_s).unwrap_err(),
+            TurboSpdzError::GlobalMacCheckFailed
+        );
         let (sq_taint, tr_taint) = reservoir.take_one_group(48).unwrap();
-        let clean_group = SpdzTransferGroup8x::prepare(&committee, amts, init_s);
         assert_eq!(
             verify_and_apply_spdz_group8x(
                 &committee,
@@ -2886,5 +2928,34 @@ mod tests {
         assert!(dbg_tr.contains("<redacted>"));
         let dbg_g = format!("{:?}", grp);
         assert!(dbg_g.contains("<redacted>"));
+    }
+
+    #[test]
+    fn test_l06_prepare_rejects_tainted_committee() {
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let mut s_bal = committee.deal_wire8x(&Field8x::splat(1_000));
+        let mut r_bal = committee.deal_wire8x(&Field8x::ZERO);
+        let mut bad_grp = SpdzTransferGroup8x::prepare(&committee, [10; 8], [1_000; 8]);
+        bad_grp.v_bits[0].val[0] = add_mod_8x(&bad_grp.v_bits[0].val[0], &Field8x::ONE);
+        let squares: Vec<_> = (0..48).map(|_| committee.generate_beaver_square8x()).collect();
+        let triple = committee.generate_beaver_triple8x();
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee, &mut s_bal, &mut r_bal, &bad_grp, squares, triple, 77
+            ),
+            Err(TurboSpdzError::GlobalMacCheckFailed)
+        );
+        assert!(committee.is_tainted());
+        assert_eq!(
+            SpdzTransferGroup8x::try_prepare(&committee, [10; 8], [1_000; 8]).unwrap_err(),
+            TurboSpdzError::GlobalMacCheckFailed
+        );
+        assert_eq!(
+            SpdzTransferGroup8x::try_prepare_with_recipient(
+                &committee, [10; 8], [1_000; 8], [0; 8]
+            )
+            .unwrap_err(),
+            TurboSpdzError::GlobalMacCheckFailed
+        );
     }
 }

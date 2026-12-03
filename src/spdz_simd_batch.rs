@@ -30,7 +30,7 @@ use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, random_nonzero_
 use crate::keccak::Sha3_256;
 use crate::spdz_mpc::{
     AuthValue, BlameCertificate, CheaterReason, SpdzCommitmentScheme, SpdzError,
-    SpdzProtocolEngine,
+    SpdzProtocolEngine, derive_sub_session_id,
 };
 
 const MASK52: u64 = (1u64 << 52) - 1;
@@ -54,14 +54,27 @@ pub fn active_simd_backend() -> &'static str {
 /// 8-wide Structure-of-Arrays (SoA) representation of 8 canonical elements in `F_(2^127 - 1)`
 /// using radix-`(52, 52, 23)` limbs: `x = l0 + l1 * 2^52 + l2 * 2^104`.
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpdzField8x {
     pub(crate) l0: [u64; 8],
     pub(crate) l1: [u64; 8],
     pub(crate) l2: [u64; 8],
 }
 
+impl fmt::Debug for SpdzField8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SpdzField8x(<redacted>)")
+    }
+}
+
 impl SpdzField8x {
+    /// Volatile-zeroize all limb arrays in place (L-07).
+    #[inline]
+    pub fn zeroize(&mut self) {
+        crate::ct_hardening::zeroize_u64_slice(&mut self.l0);
+        crate::ct_hardening::zeroize_u64_slice(&mut self.l1);
+        crate::ct_hardening::zeroize_u64_slice(&mut self.l2);
+    }
     /// Pack 8 canonical `u128` field elements (`< PRIME_P`) into `(52, 52, 23)` limbs.
     #[inline(always)]
     pub fn from_u128x8(vals: &[u128; 8]) -> Self {
@@ -481,6 +494,30 @@ pub struct SoaSpdzBatch {
     pub party_mac_chunks: Vec<Vec<SpdzField8x>>,
 }
 
+impl fmt::Debug for SoaSpdzBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoaSpdzBatch")
+            .field("num_parties", &self.num_parties)
+            .field("num_items", &self.num_items)
+            .field("opened_chunks", &self.opened_chunks.len())
+            .field("party_mac_chunks", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SoaSpdzBatch {
+    fn drop(&mut self) {
+        for c in &mut self.opened_chunks {
+            c.zeroize();
+        }
+        for pm in &mut self.party_mac_chunks {
+            for c in pm.iter_mut() {
+                c.zeroize();
+            }
+        }
+    }
+}
+
 impl SoaSpdzBatch {
     /// Pack `opened_vals` and per-party `party_macs[party][k]` into aligned 8-wide SoA chunks
     /// (zero-padding tail lanes `< 8`, which contribute `0` to the RLC).
@@ -640,11 +677,10 @@ impl SpdzSimdBatchVerifier {
             ));
         }
 
-        // H-10: Sample a post-input commit-then-reveal joint coin flip across all N parties so no
-        // 1-of-N adversary knowing caller `gamma` in advance can craft canceling errors!
-        let coin_sid = session_id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(0x73);
+        // H-10 / M-11: Sample a post-input commit-then-reveal joint coin flip across all N parties
+        // using SHA3-256 domain-separated sub-session IDs (never raw or additive session offsets).
+        let coin_sid = derive_sub_session_id(session_id, b"SIMDBCOI", 0, 0);
+        let mac_sid = derive_sub_session_id(session_id, b"SIMDBMAC", 1, 0);
         let mut coin_commits = Vec::with_capacity(n);
         let mut coin_openings = Vec::with_capacity(n);
         for i in 0..n {
@@ -672,7 +708,7 @@ impl SpdzSimdBatchVerifier {
         for i in 0..n {
             let m_rlc_i = rlc_packed_8x(&batch.party_mac_chunks[i], effective_gamma);
             let sigma_i = sub_mod(m_rlc_i, mul_mod(self.party_alphas[i], x_rlc));
-            let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
+            let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
             commits.push(c);
             openings.push(o);
         }
@@ -681,7 +717,7 @@ impl SpdzSimdBatchVerifier {
         for i in 0..n {
             // H-04: Taint shared SPDZ epoch immediately on Phase-2 opening mismatch after reveal begins.
             let sigma_i = match commit_scheme.verify_opening(
-                session_id,
+                mac_sid,
                 i as u16,
                 &commits[i],
                 &openings[i],
@@ -1038,19 +1074,21 @@ impl AntiMevDarkPoolBatch {
         let k = self.price_grid.len();
 
         // Helper: generate and sacrifice-verify a Beaver multiplication triple against a malicious
-        // dealer using a post-input commit-then-reveal joint coin flip before consuming it (H-10).
-        let sacrificed_triple = |ss: &mut u64| -> Result<crate::spdz_mpc::AuthBeaverTriple, SpdzError> {
+        // dealer using a post-input commit-then-reveal joint coin flip before consuming it (H-10, M-11).
+        let sacrificed_triple = |seq: &mut u32| -> Result<crate::spdz_mpc::AuthBeaverTriple, SpdzError> {
+            let idx = *seq;
+            *seq = seq.wrapping_add(1);
             let p = engine.generate_beaver_triple()?;
             let s = engine.generate_beaver_triple()?;
             let rands: Vec<u128> = (0..engine.num_parties())
                 .map(|_| random_field_elem())
                 .collect();
+            let coin_sid = derive_sub_session_id(session_id, b"DPSACCOI", 0, idx);
             let t = crate::ct_hardening::ct_nonzero_or_one(
-                engine.joint_coin_flip(*ss, &rands, commit_scheme)?,
+                engine.joint_coin_flip(coin_sid, &rands, commit_scheme)?,
             );
-            *ss = ss.wrapping_add(1);
-            let verified = engine.sacrifice_verify_triple(*ss, p, s, t, commit_scheme)?;
-            *ss = ss.wrapping_add(4);
+            let sac_sid = derive_sub_session_id(session_id, b"DPSACVER", 1, idx);
+            let verified = engine.sacrifice_verify_triple(sac_sid, p, s, t, commit_scheme)?;
             Ok(verified)
         };
 
@@ -1058,7 +1096,7 @@ impl AntiMevDarkPoolBatch {
         //    proofs over EVERY submitted blind order BEFORE homomorphic aggregation!
         //    Prevents modular negative-demand attacks (`PRIME_P - Q`) and curve spoofing.
         if !self.orders.is_empty() {
-            let mut sub_sess = session_id.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let mut sub_seq: u32 = 0;
             let one_auth = engine.deal_secret(1)?;
             let mut residuals: Vec<AuthValue> = Vec::new();
 
@@ -1088,10 +1126,11 @@ impl AntiMevDarkPoolBatch {
                     .chain(ord.sell_active.iter())
                 {
                     let bit_m1 = bit.sub(&one_auth)?;
-                    let tr_bool = sacrificed_triple(&mut sub_sess)?;
-                    let b_res = engine.mul_auth(sub_sess, bit, &bit_m1, tr_bool, commit_scheme)?;
+                    let tr_bool = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid = derive_sub_session_id(session_id, b"DPMULBOL", 2, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
+                    let b_res = engine.mul_auth(mul_sid, bit, &bit_m1, tr_bool, commit_scheme)?;
                     residuals.push(b_res);
-                    sub_sess = sub_sess.wrapping_add(2);
                 }
 
                 // (b) Recompose [q] and bind buy_demand_curve[lvl] == [q]*[buy_active[lvl]],
@@ -1099,76 +1138,82 @@ impl AntiMevDarkPoolBatch {
                 //     exclusion [buy_active[lvl]] * [sell_active[lvl]] == 0.
                 let q_auth = engine.compose_bits(&ord.qty_bits)?;
                 for lvl in 0..k {
-                    let tr_b = sacrificed_triple(&mut sub_sess)?;
+                    let tr_b = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid_b = derive_sub_session_id(session_id, b"DPMULBUY", 3, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
                     let q_buy = engine.mul_auth(
-                        sub_sess,
+                        mul_sid_b,
                         &q_auth,
                         &ord.buy_active[lvl],
                         tr_b,
                         commit_scheme,
                     )?;
-                    sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(ord.buy_demand_curve[lvl].sub(&q_buy)?);
 
-                    let tr_s = sacrificed_triple(&mut sub_sess)?;
+                    let tr_s = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid_s = derive_sub_session_id(session_id, b"DPMULSEL", 4, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
                     let q_sell = engine.mul_auth(
-                        sub_sess,
+                        mul_sid_s,
                         &q_auth,
                         &ord.sell_active[lvl],
                         tr_s,
                         commit_scheme,
                     )?;
-                    sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(ord.sell_supply_curve[lvl].sub(&q_sell)?);
 
-                    let tr_m = sacrificed_triple(&mut sub_sess)?;
+                    let tr_m = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid_m = derive_sub_session_id(session_id, b"DPMULMXE", 5, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
                     let both = engine.mul_auth(
-                        sub_sess,
+                        mul_sid_m,
                         &ord.buy_active[lvl],
                         &ord.sell_active[lvl],
                         tr_m,
                         commit_scheme,
                     )?;
-                    sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(both);
                 }
 
                 // (c) Whole-order side mutual exclusion: buy_active[0] * sell_active[k-1] == 0.
-                let tr_side = sacrificed_triple(&mut sub_sess)?;
+                let tr_side = sacrificed_triple(&mut sub_seq)?;
+                let mul_sid_side = derive_sub_session_id(session_id, b"DPMULSID", 6, sub_seq);
+                sub_seq = sub_seq.wrapping_add(1);
                 let both_sides = engine.mul_auth(
-                    sub_sess,
+                    mul_sid_side,
                     &ord.buy_active[0],
                     &ord.sell_active[k - 1],
                     tr_side,
                     commit_scheme,
                 )?;
-                sub_sess = sub_sess.wrapping_add(2);
                 residuals.push(both_sides);
 
                 // (d) Monotonicity: buy[lvl] >= buy[lvl+1] and sell[lvl+1] >= sell[lvl].
                 for lvl in 0..k.saturating_sub(1) {
                     let one_minus_b = one_auth.sub(&ord.buy_active[lvl])?;
-                    let tr_mb = sacrificed_triple(&mut sub_sess)?;
+                    let tr_mb = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid_mb = derive_sub_session_id(session_id, b"DPMULMNB", 7, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
                     let mono_b = engine.mul_auth(
-                        sub_sess,
+                        mul_sid_mb,
                         &one_minus_b,
                         &ord.buy_active[lvl + 1],
                         tr_mb,
                         commit_scheme,
                     )?;
-                    sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(mono_b);
 
                     let one_minus_s = one_auth.sub(&ord.sell_active[lvl + 1])?;
-                    let tr_ms = sacrificed_triple(&mut sub_sess)?;
+                    let tr_ms = sacrificed_triple(&mut sub_seq)?;
+                    let mul_sid_ms = derive_sub_session_id(session_id, b"DPMULMNS", 8, sub_seq);
+                    sub_seq = sub_seq.wrapping_add(1);
                     let mono_s = engine.mul_auth(
-                        sub_sess,
+                        mul_sid_ms,
                         &one_minus_s,
                         &ord.sell_active[lvl],
                         tr_ms,
                         commit_scheme,
                     )?;
-                    sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(mono_s);
                 }
             }
@@ -1178,9 +1223,10 @@ impl AntiMevDarkPoolBatch {
             let rands_ord: Vec<u128> = (0..engine.num_parties())
                 .map(|_| random_field_elem())
                 .collect();
+            let ord_coin_sid = derive_sub_session_id(session_id, b"DPORDCOI", 9, sub_seq);
+            sub_seq = sub_seq.wrapping_add(1);
             let order_gamma =
-                engine.joint_coin_flip(sub_sess, &rands_ord, commit_scheme)?;
-            sub_sess = sub_sess.wrapping_add(1);
+                engine.joint_coin_flip(ord_coin_sid, &rands_ord, commit_scheme)?;
 
             let mut z_ord = residuals[0].clone();
             let mut g_pow = order_gamma;
@@ -1192,10 +1238,12 @@ impl AntiMevDarkPoolBatch {
             let mut rho_plain = random_nonzero_field_elem();
             let rho_auth = engine.deal_secret(rho_plain)?;
             crate::field::zeroize_u128(&mut rho_plain);
-            let blind_tr = sacrificed_triple(&mut sub_sess)?;
-            let blinded = engine.mul_auth(sub_sess, &rho_auth, &z_ord, blind_tr, commit_scheme)?;
-            sub_sess = sub_sess.wrapping_add(2);
-            let blinded_open = engine.open_and_mac_check(sub_sess, &blinded, commit_scheme)?;
+            let blind_tr = sacrificed_triple(&mut sub_seq)?;
+            let blind_mul_sid = derive_sub_session_id(session_id, b"DPBLDMUL", 10, sub_seq);
+            sub_seq = sub_seq.wrapping_add(1);
+            let blinded = engine.mul_auth(blind_mul_sid, &rho_auth, &z_ord, blind_tr, commit_scheme)?;
+            let blind_open_sid = derive_sub_session_id(session_id, b"DPBLDOPN", 11, sub_seq);
+            let blinded_open = engine.open_and_mac_check(blind_open_sid, &blinded, commit_scheme)?;
             if !ct_eq_u128(blinded_open, 0) {
                 return Err(BlameCertificate::new(
                     session_id,
@@ -1239,9 +1287,11 @@ impl AntiMevDarkPoolBatch {
         let party_rands: Vec<u128> = (0..engine.num_parties())
             .map(|_| random_field_elem())
             .collect();
-        let gamma = engine.joint_coin_flip(session_id, &party_rands, commit_scheme)?;
+        let agg_coin_sid = derive_sub_session_id(session_id, b"DPAGCOIN", 12, 0);
+        let agg_flush_sid = derive_sub_session_id(session_id, b"DPAGFLSH", 13, 0);
+        let gamma = engine.joint_coin_flip(agg_coin_sid, &party_rands, commit_scheme)?;
         if let Err(cert) =
-            queue.flush_and_verify(session_id.wrapping_add(1), &verifier, gamma, commit_scheme)
+            queue.flush_and_verify(agg_flush_sid, &verifier, gamma, commit_scheme)
         {
             if verifier.is_tainted() {
                 engine.mark_tainted();
@@ -1299,13 +1349,15 @@ impl AntiMevDarkPoolBatch {
         let party_rands_2: Vec<u128> = (0..engine.num_parties())
             .map(|_| random_field_elem())
             .collect();
+        let fill_coin_sid = derive_sub_session_id(session_id, b"DPFLCOIN", 14, 0);
+        let fill_flush_sid = derive_sub_session_id(session_id, b"DPFLFLSH", 15, 0);
         let gamma2 = engine.joint_coin_flip(
-            session_id.wrapping_add(2),
+            fill_coin_sid,
             &party_rands_2,
             commit_scheme,
         )?;
         if let Err(cert) =
-            fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)
+            fill_queue.flush_and_verify(fill_flush_sid, &verifier, gamma2, commit_scheme)
         {
             if verifier.is_tainted() {
                 engine.mark_tainted();
@@ -1876,5 +1928,33 @@ mod tests {
             fresh_verifier.is_tainted(),
             "H-05: newly constructed verifier from tainted engine must fail closed!"
         );
+    }
+
+    #[test]
+    fn test_l07_m11_redacted_debug_and_domain_separated_sub_sids() {
+        let mut f = SpdzField8x::splat(123_456_789);
+        let dbg_f = format!("{:?}", f);
+        assert!(dbg_f.contains("<redacted>"));
+        assert!(!dbg_f.contains("123456789"));
+        f.zeroize();
+        assert_eq!(f.to_u128x8(), [0u128; 8]);
+
+        // M-11: consecutive session_ids produce completely disjoint derived commitment sub-sids.
+        let mut seen = std::collections::BTreeSet::new();
+        for sid in 100u64..110 {
+            for (tag, phase) in [
+                (b"SIMDBCOI", 0u32),
+                (b"SIMDBMAC", 1),
+                (b"DPAGCOIN", 12),
+                (b"DPAGFLSH", 13),
+                (b"DPFLCOIN", 14),
+                (b"DPFLFLSH", 15),
+            ] {
+                assert!(
+                    seen.insert(derive_sub_session_id(sid, tag, phase, 0)),
+                    "M-11: sub-session ID collision across consecutive sessions"
+                );
+            }
+        }
     }
 }
