@@ -568,7 +568,9 @@ impl ValidatorRegistry {
             ));
         }
         let msg = tx.sign_bytes();
-        if !verifier.verify_validator_vote(vid, &msg, &tx.sig) {
+        // R12 H-03: Globally broadcast BondValidatorTx uses non-repudiable public WOTS+
+        // verification so Hybrid-Dual mode never deadlocks permissionless onboarding!
+        if !verifier.verify_validator_vote_non_repudiable(vid, &msg, &tx.sig) {
             return Err(RegistryError::InvalidSignature(format!(
                 "BondValidatorTx failed signature check for validator {vid}"
             )));
@@ -673,7 +675,9 @@ impl ValidatorRegistry {
             )));
         }
         let msg = tx.sign_bytes();
-        if !verifier.verify_validator_vote(tx.validator_id, &msg, &tx.sig) {
+        // R12 H-03: Globally broadcast UnbondValidatorTx uses non-repudiable public WOTS+
+        // verification so Hybrid-Dual mode never deadlocks permissionless unbonding!
+        if !verifier.verify_validator_vote_non_repudiable(tx.validator_id, &msg, &tx.sig) {
             return Err(RegistryError::InvalidSignature(format!(
                 "UnbondValidatorTx failed signature check for validator {}",
                 tx.validator_id
@@ -1413,10 +1417,16 @@ impl ValidatorRegistry {
                 "verified active Core offenders ({active_core_offenders}) do not exceed BFT fault bound f={core_max_faults}"
             )));
         }
+        // R12 H-02: Harmonize with `GlassBreakCoordinator::activate_recovery` and
+        // `FinalityGuard::apply_glass_break_recovery`: require verified `fraud_certs` covering
+        // `offender_set` (`proven_offenders == offender_set` above) and non-zero
+        // `fraud_bundle_root` so partitions proving identical `slashed_offenders` via different
+        // cert subsets converge cleanly without split-brain deadlock!
         let expected_fbr = crate::glass_break::compute_fraud_bundle_root(&verified_cert_keys);
-        if !crate::keccak::ct_eq_32(&expected_fbr, &plan.fraud_bundle_root) {
+        if expected_fbr == [0u8; 32] || plan.fraud_bundle_root == [0u8; 32] {
             return Err(RegistryError::InvalidSignature(
-                "plan.fraud_bundle_root does not match verified UniversalFraudCert bundle".into(),
+                "plan.fraud_bundle_root must be non-zero and backed by verified UniversalFraudCerts"
+                    .into(),
             ));
         }
 
@@ -1664,9 +1674,11 @@ impl ValidatorRegistry {
             )));
         }
 
-        // H-26, CRIT-09 & H-03: Verify RecoveryGenesisHeader matches plan deterministically,
-        // carries a valid >= 2f_new + 1 quorum of signatures from distinct non-offender members
-        // of `target_set`, AND is cryptographically anchored to `retained_surviving_core`!
+        // H-26, CRIT-09, H-03 & R12 C-04/H-02/H-03/M-03: Verify RecoveryGenesisHeader matches
+        // plan deterministically (harmonized on non-zero `fraud_bundle_root`), bound signature
+        // count and reject duplicate signers BEFORE non-repudiable WOTS+ verify, check
+        // `>= 2f_new + 1` quorum over `target_set`, AND enforce honest-minority-compatible
+        // surviving Core endorsement (`>= 1` when `retained_surviving_core` is non-empty)!
         let expected_genesis = plan.build_genesis_header();
         if recovery_header.shard_id != expected_genesis.shard_id
             || recovery_header.recovery_epoch != expected_genesis.recovery_epoch
@@ -1676,21 +1688,37 @@ impl ValidatorRegistry {
             || recovery_header.parent_state_root != expected_genesis.parent_state_root
             || recovery_header.slashed_offenders_root != expected_genesis.slashed_offenders_root
             || recovery_header.new_validator_set_root != expected_genesis.new_validator_set_root
-            || recovery_header.fraud_bundle_root != expected_genesis.fraud_bundle_root
+            || recovery_header.fraud_bundle_root == [0u8; 32]
         {
             return Err(RegistryError::InvalidSignature(
                 "RecoveryGenesisHeader fields do not match RecoveryCommitteePlan".into(),
             ));
         }
+        // R12 M-03: Bound signature count to `target_set.len()` and reject duplicate signers
+        // BEFORE WOTS+ verification to block CPU DoS and bloated headers!
+        if recovery_header.signatures.len() > target_set.len() {
+            return Err(RegistryError::InvalidSignature(format!(
+                "RecoveryGenesisHeader signature count {} exceeds reconstituted committee size {}",
+                recovery_header.signatures.len(),
+                target_set.len()
+            )));
+        }
         let required_quorum = crate::safety_finality::bft_quorum_size(target_set.len());
         let header_msg = recovery_header.sign_bytes();
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         let mut valid_surviving_core_signers = BTreeSet::new();
         for sig in &recovery_header.signatures {
+            if !seen_signers.insert(sig.validator_id) {
+                return Err(RegistryError::InvalidSignature(format!(
+                    "RecoveryGenesisHeader contains duplicate signer {}",
+                    sig.validator_id
+                )));
+            }
             if !target_set.contains(&sig.validator_id) || offender_set.contains(&sig.validator_id) {
                 continue;
             }
-            if verifier.verify_validator_vote(sig.validator_id, &header_msg, sig) {
+            if verifier.verify_validator_vote_non_repudiable(sig.validator_id, &header_msg, sig) {
                 valid_signers.insert(sig.validator_id);
                 if retained_surviving_core.contains(&sig.validator_id) {
                     valid_surviving_core_signers.insert(sig.validator_id);
@@ -1703,10 +1731,12 @@ impl ValidatorRegistry {
                 valid_signers.len()
             )));
         }
-        let min_core_anchors = retained_surviving_core.len().div_ceil(2);
+        // R12 C-04: Honest-minority-compatible surviving Core endorsement threshold (`>= 1` when
+        // `retained_surviving_core` is non-empty), matching `GlassBreakCoordinator::activate_recovery`.
+        let min_core_anchors = usize::from(!retained_surviving_core.is_empty());
         if valid_surviving_core_signers.len() < min_core_anchors {
             return Err(RegistryError::InvalidSignature(format!(
-                "CRIT-09: RecoveryGenesisHeader has {} surviving honest ActiveCore endorsements, need >= {min_core_anchors}",
+                "C-04: RecoveryGenesisHeader has {} surviving honest ActiveCore endorsements, need >= {min_core_anchors}",
                 valid_surviving_core_signers.len()
             )));
         }
@@ -1821,6 +1851,9 @@ impl ValidatorRegistry {
         debug_assert_eq!(self.active_core_set(), target_set);
         self.current_epoch = recovery_epoch;
         self.epoch_core_committee = target_set;
+        // R12 H-05: Anchor the activated recovery checkpoint so consecutive Glass-Break recoveries
+        // (anchored to `recovery_header.to_subjective_checkpoint()`) never deadlock in ValidatorRegistry!
+        self.record_safe_checkpoint(recovery_header.to_subjective_checkpoint());
         Ok(activated)
     }
 }
@@ -3598,5 +3631,348 @@ mod tests {
             reg.record(down_core).unwrap().lifecycle,
             ValidatorLifecycle::OuterPoolProbation { .. }
         ));
+    }
+
+    #[test]
+    fn test_r12_c04_h02_h03_h05_m03_reconstitution_adversarial_regressions() {
+        use crate::glass_break::{
+            RecoveryCommitteePlan, UniversalFraudCert, UniversalFraudVerifyContext,
+            compute_fraud_bundle_root,
+        };
+        use crate::ots_sig::OtsSecretSeed;
+        use crate::ots_wal::OtsKeystoreWal;
+        use crate::protocol_bridge::WotsConsensusAuthVerifier;
+        use crate::safety_finality::{EquivocationProof, SubjectiveCheckpoint, domain_digest_256};
+
+        // Setup N = 7 ActiveCore ({1..=7}) + 6 OuterPool ({8..=13}) + 7 more OuterPool ({14..=20}) for recovery #2.
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 1..=20u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 140) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(2_000_000 * VERN_PER_VRNM).unwrap();
+        let genesis_ids: Vec<ValidatorIdentity> = (1..=7u64)
+            .map(|id| make_identity(id, &keys[(id - 1) as usize]))
+            .collect();
+        let mut policy = CoreBondPolicy::default();
+        policy.outer_pool_probation_epochs = 1;
+        policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-mainnet-1".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: genesis_ids,
+                bond_policy: policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 10,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Bond OuterPool validators 8..=20 and give them verified PoP credit.
+        for id in 8..=20u64 {
+            let ident = make_identity(id, &keys[(id - 1) as usize]);
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-mainnet-1".to_string(),
+                identity: ident,
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: keys[(id - 1) as usize].sign_message(&[0u8]),
+            };
+            btx.sig = keys[(id - 1) as usize].sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(id, 0, PopTransportProvenance::SimulatedDevnet)
+                .unwrap();
+        }
+        let cp0 = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: reg.genesis_hash(),
+            state_root: reg.genesis_state_root(),
+            validator_set_root: reg.genesis_validator_set_root(),
+        };
+        let beacon_gamma = 0xCAFE_BABEu128;
+        reg.set_epoch_beacon_gamma(beacon_gamma);
+
+        // Helper to build equivocation UniversalFraudCert at height/epoch.
+        let make_eq = |vid: u64, height: u64, epoch: u64, salt: u8, keys: &[HashOtsValidatorKey], auth: &ValidatorAuthRegistry| {
+            let h_a = BlockHeader {
+                shard_id: 0,
+                height,
+                epoch,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [salt; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                nullifier_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 100 + height,
+            };
+            let mut h_b = h_a.clone();
+            h_b.tx_root = [salt.wrapping_add(1); 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[(vid - 1) as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a,
+                sig_b: keys[(vid - 1) as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, auth).unwrap()
+        };
+
+        // Cartel {1..=6}: {1,2,3} equivocate (> f = 2), {4,5,6} stay silent, {7} is lone honest Core survivor!
+        let c1a = make_eq(1, 1, 0, 0x10, &keys, &auth);
+        let c1b = make_eq(1, 2, 0, 0x12, &keys, &auth); // Extra cert on Partition B for H-02!
+        let c2 = make_eq(2, 1, 0, 0x20, &keys, &auth);
+        let c3 = make_eq(3, 1, 0, 0x30, &keys, &auth);
+        let certs_a = vec![c1a.clone(), c2.clone(), c3.clone()];
+        let certs_b = vec![c1a, c1b, c2, c3];
+        let mut keys_a = BTreeSet::new();
+        for c in &certs_a {
+            for k in c.canonical_offender_offense_keys() {
+                keys_a.insert(k);
+            }
+        }
+        let mut keys_b = BTreeSet::new();
+        for c in &certs_b {
+            for k in c.canonical_offender_offense_keys() {
+                keys_b.insert(k);
+            }
+        }
+        let fbr_a = compute_fraud_bundle_root(&keys_a);
+        let fbr_b = compute_fraud_bundle_root(&keys_b);
+        assert_ne!(fbr_a, fbr_b);
+
+        let mut off_raw = Vec::new();
+        for vid in [1u64, 2, 3] {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let seed1 = domain_digest_256(
+            b"VRNM_GLASS_BREAK_V3",
+            &[
+                &0u16.to_le_bytes()[..],
+                &0u64.to_le_bytes()[..],
+                &beacon_gamma.to_le_bytes()[..],
+                &cp0.height.to_le_bytes()[..],
+                &cp0.header_hash[..],
+                &cp0.state_root[..],
+                &off_raw[..],
+            ],
+        );
+        // Compute canonical 10-validator committee matching VRNM_GB_RANK_V1 (4 survivors + top 6 OuterPool).
+        let mut outer_ranked: Vec<u64> = (8..=20u64).collect();
+        outer_ranked.sort_by_key(|&vid| {
+            domain_digest_256(b"VRNM_GB_RANK_V1", &[&seed1[..], &vid.to_le_bytes()[..]])
+        });
+        let mut chosen1: Vec<u64> = vec![4, 5, 6, 7];
+        chosen1.extend_from_slice(&outer_ranked[..6]);
+        chosen1.sort_unstable();
+
+        let plan_a = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: cp0.clone(),
+            slashed_offenders: vec![1, 2, 3],
+            reconstituted_committee: chosen1.clone(),
+            recovery_seed: seed1,
+            fraud_bundle_root: fbr_a,
+        };
+        let plan_b = RecoveryCommitteePlan {
+            fraud_bundle_root: fbr_b,
+            ..plan_a.clone()
+        };
+
+        // Partition A signs header_A with ONLY 1 honest Core survivor ({7}) + 6 OuterPool = 7 >= quorum(10)=7!
+        // (Silent cartel {4, 5, 6} refuse to sign; old div_ceil(2) = 2 deadlocked!)
+        let mut header_a = plan_a.build_genesis_header();
+        let msg_a = header_a.sign_bytes();
+        let mut signers_7: Vec<u64> = vec![7];
+        signers_7.extend_from_slice(&outer_ranked[..6]);
+        for &vid in &signers_7 {
+            header_a
+                .signatures
+                .push(keys[(vid - 1) as usize].sign_message(&msg_a));
+        }
+        let fraud_ctx = UniversalFraudVerifyContext::default();
+
+        // R12 M-03: Duplicate signer or oversized signatures MUST be rejected!
+        let mut dup_hdr = header_a.clone();
+        dup_hdr.signatures.push(dup_hdr.signatures[0].clone());
+        assert!(
+            reg.clone()
+                .reconstitute_after_glass_break(&plan_a, &dup_hdr, &certs_a, &fraud_ctx, &auth, &mut tok.clone())
+                .is_err(),
+            "R12 M-03: duplicate signer in RecoveryGenesisHeader MUST be rejected"
+        );
+        let mut bloated_hdr = header_a.clone();
+        while bloated_hdr.signatures.len() <= chosen1.len() {
+            bloated_hdr.signatures.push(keys[0].sign_message(&msg_a));
+        }
+        assert!(
+            reg.clone()
+                .reconstitute_after_glass_break(&plan_a, &bloated_hdr, &certs_a, &fraud_ctx, &auth, &mut tok.clone())
+                .is_err(),
+            "R12 M-03: RecoveryGenesisHeader with signatures.len() > target_set.len() MUST be rejected"
+        );
+
+        // R12 C-04 + H-02: Partition B receives header_A (fbr_A) while holding plan_B + certs_B (fbr_B != fbr_A),
+        // with only 1 surviving honest Core endorsement ({7}) -> MUST SUCCEED cleanly!
+        let mut reg_r1 = reg.clone();
+        let mut tok_r1 = tok.clone();
+        let act1 = reg_r1
+            .reconstitute_after_glass_break(&plan_b, &header_a, &certs_b, &fraud_ctx, &auth, &mut tok_r1)
+            .expect("R12 C-04 + H-02: 1 honest Core survivor + cross-partition fbr MUST succeed");
+        assert_eq!(act1, chosen1);
+
+        // R12 H-05: Consecutive Glass-Break recovery #2 immediately after recovery #1 (anchored to
+        // `header_a.to_subjective_checkpoint()`, with ZERO new blocks finalized) MUST SUCCEED!
+        let rec_cp1 = header_a.to_subjective_checkpoint();
+        // Slash 4 members of chosen1 (> f = 3 for N = 10): {4, 5, 6, 7}.
+        let mut certs2 = Vec::new();
+        let mut keys2 = BTreeSet::new();
+        for &evil in &[4u64, 5, 6, 7] {
+            let c = make_eq(evil, 1, 1, (0x60 + evil) as u8, &keys, &auth);
+            for k in c.canonical_offender_offense_keys() {
+                keys2.insert(k);
+            }
+            certs2.push(c);
+        }
+        let mut off_raw2 = Vec::new();
+        for vid in [4u64, 5, 6, 7] {
+            off_raw2.extend_from_slice(&vid.to_le_bytes());
+        }
+        let seed2 = domain_digest_256(
+            b"VRNM_GLASS_BREAK_V3",
+            &[
+                &0u16.to_le_bytes()[..],
+                &1u64.to_le_bytes()[..],
+                &beacon_gamma.to_le_bytes()[..],
+                &rec_cp1.height.to_le_bytes()[..],
+                &rec_cp1.header_hash[..],
+                &rec_cp1.state_root[..],
+                &off_raw2[..],
+            ],
+        );
+        let mut remaining_outer: Vec<u64> = outer_ranked[6..].to_vec();
+        remaining_outer.sort_by_key(|&vid| {
+            domain_digest_256(b"VRNM_GB_RANK_V1", &[&seed2[..], &vid.to_le_bytes()[..]])
+        });
+        let mut chosen2: Vec<u64> = outer_ranked[..6].to_vec();
+        chosen2.extend_from_slice(&remaining_outer[..4]);
+        chosen2.sort_unstable();
+        let plan2 = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: rec_cp1,
+            slashed_offenders: vec![4, 5, 6, 7],
+            reconstituted_committee: chosen2.clone(),
+            recovery_seed: seed2,
+            fraud_bundle_root: compute_fraud_bundle_root(&keys2),
+        };
+        let mut hdr2 = plan2.build_genesis_header();
+        let msg2 = hdr2.sign_bytes();
+        for &vid in &chosen2[..7] {
+            hdr2.signatures
+                .push(keys[(vid - 1) as usize].sign_message(&msg2));
+        }
+        let act2 = reg_r1
+            .reconstitute_after_glass_break(&plan2, &hdr2, &certs2, &fraud_ctx, &auth, &mut tok_r1)
+            .expect("R12 H-05: consecutive Glass-Break recovery #2 MUST succeed without checkpoint deadlock");
+        assert_eq!(act2, chosen2);
+
+        // R12 H-03: Hybrid-Dual WotsConsensusAuthVerifier (require_hybrid_dual = true, ZERO local
+        // IT shares) MUST allow submit_bond_tx and submit_unbond_tx cleanly!
+        let tmp = std::env::temp_dir().join("vernam_r12_h03_reg");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut wots_auth = WotsConsensusAuthVerifier::new(1);
+        wots_auth.require_hybrid_dual = true;
+        let mut wals = BTreeMap::new();
+        for vid in 1..=5u64 {
+            let d = tmp.join(format!("v{vid}"));
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 50) as u8;
+            let wal = OtsKeystoreWal::create_from_seed_with_kdf(
+                &d,
+                OtsSecretSeed::from_master_seed(&seed),
+                crate::address::Network::Mainnet,
+                4,
+                None,
+                0,
+            )
+            .unwrap();
+            wots_auth.register_validator(vid, wal.public_key().clone());
+            wals.insert(vid, wal);
+        }
+        let mut tok_hd = TokenomicsEngine::with_defaults();
+        tok_hd.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let gen_hd: Vec<ValidatorIdentity> = (1..=4u64)
+            .map(|id| ValidatorIdentity {
+                validator_id: id,
+                node_id: derive_node_id(b"validator", id),
+                ots_merkle_root: wals[&id].public_key().root,
+                uss_commitment: None,
+                diversity: diverse_profile((id - 1) as usize),
+            })
+            .collect();
+        let mut policy_hd = CoreBondPolicy::default();
+        policy_hd.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        let mut reg_hd = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-mainnet-1".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: gen_hd,
+                bond_policy: policy_hd,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 8,
+            },
+            &mut tok_hd,
+        )
+        .unwrap();
+        let id5 = ValidatorIdentity {
+            validator_id: 5,
+            node_id: derive_node_id(b"validator", 5),
+            ots_merkle_root: wals[&5].public_key().root,
+            uss_commitment: None,
+            diversity: diverse_profile(4),
+        };
+        let mut btx5 = BondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
+            identity: id5,
+            bond_amount: DEFAULT_REQUIRED_BOND,
+            epoch: 0,
+            sig: WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&5).unwrap(), 5, 1, &[0u8]).unwrap(),
+        };
+        btx5.sig = WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&5).unwrap(), 5, 1, &btx5.sign_bytes()).unwrap();
+        reg_hd
+            .submit_bond_tx(&btx5, &wots_auth, &mut tok_hd)
+            .expect("R12 H-03: Hybrid-Dual submit_bond_tx MUST succeed without pairwise IT shares");
+
+        let mut utx5 = UnbondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
+            validator_id: 5,
+            epoch: 0,
+            sig: WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&5).unwrap(), 5, 1, &[0u8]).unwrap(),
+        };
+        utx5.sig = WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&5).unwrap(), 5, 1, &utx5.sign_bytes()).unwrap();
+        reg_hd
+            .submit_unbond_tx(&utx5, &wots_auth, &mut tok_hd)
+            .expect("R12 H-03: Hybrid-Dual submit_unbond_tx MUST succeed without pairwise IT shares");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1125,99 +1125,24 @@ impl UniversalFraudCert {
                 Ok(())
             }
             UniversalFraudKind::SpdzBlame => {
-                // H-25, C-03 & M-05: Verify BOTH the pre-opening anchored BDOZ (k, s) commitment
-                // AND the culprit's ORIGINAL pre-opening SPDZ broadcast signature!
-                // `SPB2` (26-byte prefix) binds `(culprit_vid, chain_id, shard_id, epoch)` across
-                // both `SBD2` and `SNOC` transcripts. Legacy `SPBQ` rejects `SNOC` unconditionally
-                // to prevent cross-shard/cross-epoch/cross-chain `SNOC` replay!
-                if self.evidence_bytes.starts_with(b"SPB2") {
-                    let (prefix, inner, sigs) =
-                        decode_authenticated_evidence(&self.evidence_bytes, b"SPB2", 26)?;
-                    let culprit_vid = u64::from_le_bytes(prefix[0..8].try_into().unwrap());
-                    let prefix_chain_id = u64::from_le_bytes(prefix[8..16].try_into().unwrap());
-                    let prefix_shard_id = u16::from_le_bytes(prefix[16..18].try_into().unwrap());
-                    let prefix_epoch = u64::from_le_bytes(prefix[18..26].try_into().unwrap());
-                    if prefix_chain_id != ctx.chain_id
-                        || prefix_shard_id != self.shard_id
-                        || prefix_epoch != self.epoch
-                    {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SPB2 SpdzBlame domain (chain_id, shard_id, epoch) mismatch".into(),
-                        ));
-                    }
-                    if self.offenders.len() != 1 || self.offenders[0] != culprit_vid {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SpdzBlame offenders must contain solely the attributed culprit_vid"
-                                .into(),
-                        ));
-                    }
-                    let blame = crate::spdz_mpc::BlameCertificate::from_compact_fraud_bytes(inner)
-                        .ok_or_else(|| {
-                            GlassBreakError::InvalidProof(
-                                "malformed SPDZ BlameCertificate evidence".into(),
-                            )
-                        })?;
-                    if blame.session_id != self.height_or_round
-                        || self.digest_b
-                            != domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&self.evidence_bytes])
-                    {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SPDZ BlameCertificate metadata mismatch".into(),
-                        ));
-                    }
-                    crate::state_validity::verify_spdz_blame_transcript_scoped(
-                        &blame,
-                        None,
-                        culprit_vid,
-                        ctx.bdoz_key_commitments,
-                        ctx.chain_id,
-                        self.shard_id,
-                        self.epoch,
-                    )
-                    .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
-                    if blame.transcript_bytes.len() < 36 {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SPDZ BlameCertificate transcript truncated".into(),
-                        ));
-                    }
-                    let ctx_hash: [u8; 32] = blame.transcript_bytes[4..36].try_into().unwrap();
-                    if self.digest_a != ctx_hash {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SpdzBlame digest_a must equal transcript ctx_hash".into(),
-                        ));
-                    }
-                    if sigs.len() != 1 || sigs[0].validator_id != culprit_vid {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SpdzBlame must contain exactly one signature from culprit_vid".into(),
-                        ));
-                    }
-                    let pre_open_msg =
-                        crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
-                            ctx.chain_id,
-                            self.shard_id,
-                            self.epoch,
-                            &ctx_hash,
-                            blame.session_id,
-                            culprit_vid,
-                            &blame.transcript_bytes,
-                        )
-                        .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
-                    if !verifier.verify_validator_vote_non_repudiable(
-                        culprit_vid,
-                        &pre_open_msg,
-                        &sigs[0],
-                    ) {
-                        return Err(GlassBreakError::InvalidProof(
-                            "SpdzBlame requires culprit domain-scoped pre-opening SPDZ signature"
-                                .into(),
-                        ));
-                    }
-                    return Ok(());
-                }
-
+                // H-25, C-03, M-05 & R12 H-04: Require domain-scoped `SPB2` envelopes binding
+                // `(culprit_vid, chain_id, shard_id, epoch)` across BOTH `SBD2` and `SNOC`
+                // transcripts (unscoped legacy `SPBQ` is rejected unconditionally to prevent
+                // cross-shard/cross-epoch/cross-chain metadata replay!).
                 let (prefix, inner, sigs) =
-                    decode_authenticated_evidence(&self.evidence_bytes, b"SPBQ", 8)?;
-                let culprit_vid = u64::from_le_bytes(prefix.try_into().unwrap());
+                    decode_authenticated_evidence(&self.evidence_bytes, b"SPB2", 26)?;
+                let culprit_vid = u64::from_le_bytes(prefix[0..8].try_into().unwrap());
+                let prefix_chain_id = u64::from_le_bytes(prefix[8..16].try_into().unwrap());
+                let prefix_shard_id = u16::from_le_bytes(prefix[16..18].try_into().unwrap());
+                let prefix_epoch = u64::from_le_bytes(prefix[18..26].try_into().unwrap());
+                if prefix_chain_id != ctx.chain_id
+                    || prefix_shard_id != self.shard_id
+                    || prefix_epoch != self.epoch
+                {
+                    return Err(GlassBreakError::InvalidProof(
+                        "SPB2 SpdzBlame domain (chain_id, shard_id, epoch) mismatch".into(),
+                    ));
+                }
                 if self.offenders.len() != 1 || self.offenders[0] != culprit_vid {
                     return Err(GlassBreakError::InvalidProof(
                         "SpdzBlame offenders must contain solely the attributed culprit_vid".into(),
@@ -1229,15 +1154,6 @@ impl UniversalFraudCert {
                             "malformed SPDZ BlameCertificate evidence".into(),
                         )
                     })?;
-                // M-05: Forbid unscoped legacy `SPBQ` envelopes from carrying `SNOC` transcripts
-                // (which lack a shard-local BDOZ commitment lookup and would otherwise replay
-                // across shards/epochs/chains). `SNOC` proofs MUST use domain-scoped `SPB2`.
-                if blame.transcript_bytes.starts_with(b"SNOC") {
-                    return Err(GlassBreakError::InvalidProof(
-                        "SNOC SpdzBlame requires domain-scoped SPB2 envelope binding (chain_id, shard_id, epoch)"
-                            .into(),
-                    ));
-                }
                 if blame.session_id != self.height_or_round
                     || self.digest_b
                         != domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&self.evidence_bytes])
@@ -1246,11 +1162,14 @@ impl UniversalFraudCert {
                         "SPDZ BlameCertificate metadata mismatch".into(),
                     ));
                 }
-                crate::state_validity::verify_spdz_blame_transcript(
+                crate::state_validity::verify_spdz_blame_transcript_scoped(
                     &blame,
                     None,
                     culprit_vid,
                     ctx.bdoz_key_commitments,
+                    ctx.chain_id,
+                    self.shard_id,
+                    self.epoch,
                 )
                 .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 if blame.transcript_bytes.len() < 36 {
@@ -1259,7 +1178,6 @@ impl UniversalFraudCert {
                     ));
                 }
                 let ctx_hash: [u8; 32] = blame.transcript_bytes[4..36].try_into().unwrap();
-                // C-07: Deterministically bind digest_a == ctx_hash and forbid extra unverified sigs!
                 if self.digest_a != ctx_hash {
                     return Err(GlassBreakError::InvalidProof(
                         "SpdzBlame digest_a must equal transcript ctx_hash".into(),
@@ -1270,7 +1188,10 @@ impl UniversalFraudCert {
                         "SpdzBlame must contain exactly one signature from culprit_vid".into(),
                     ));
                 }
-                let pre_open_msg = crate::state_validity::spdz_blame_culprit_sign_bytes(
+                let pre_open_msg = crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+                    ctx.chain_id,
+                    self.shard_id,
+                    self.epoch,
                     &ctx_hash,
                     blame.session_id,
                     culprit_vid,
@@ -1283,7 +1204,8 @@ impl UniversalFraudCert {
                     &sigs[0],
                 ) {
                     return Err(GlassBreakError::InvalidProof(
-                        "SpdzBlame requires culprit pre-opening SPDZ broadcast signature".into(),
+                        "SpdzBlame requires culprit domain-scoped pre-opening SPDZ signature"
+                            .into(),
                     ));
                 }
                 Ok(())
@@ -2215,10 +2137,12 @@ impl GlassBreakCoordinator {
                 "fraud_certs storage capacity reached".into(),
             ));
         }
-        // Order-independent cross-gossip convergence (H-13): even if an active offender was already
-        // proven/ejected by an earlier cert, still record distinct `per_offender_keys` while below
-        // half capacity (reserving the upper half exclusively for primary slashing/freeze certs!).
-        let will_store_secondary = !will_store_primary
+        // Order-independent cross-gossip convergence (H-13) and R12 H-01 griefing defense:
+        // During `Reconstituting`, skip storing secondary certs for already-slashed active
+        // offenders so a zero-bond offender can NEVER mutate `fraud_certs` or stall recovery.
+        let in_reconstituting = matches!(self.state, GlassBreakState::Reconstituting { .. });
+        let will_store_secondary = !in_reconstituting
+            && !will_store_primary
             && touches_active_committee
             && self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS / 2;
 
@@ -2248,6 +2172,7 @@ impl GlassBreakCoordinator {
             }
         }
 
+        let active_recovery_offenders_before = self.active_recovery_offenders.len();
         // C-03, C-07, H-16 & H-13: Record offenders, per-`(offender_vid, offense)` keys, and the
         // backing cert atomically ONLY when the cert is actually stored so `active_recovery_offenders`,
         // `proven_offense_keys`, and `fraud_certs` remain 100% consistent!
@@ -2263,6 +2188,8 @@ impl GlassBreakCoordinator {
                 self.fraud_certs.insert(offense_key, cert);
             }
         }
+        let active_recovery_offenders_changed =
+            self.active_recovery_offenders.len() != active_recovery_offenders_before;
 
         let active_offenders = self
             .proven_offenders
@@ -2270,13 +2197,15 @@ impl GlassBreakCoordinator {
             .filter(|vid| self.active_committee.contains(vid))
             .count();
 
-        // H-22: If a pending Reconstituting plan contains ANY proven offender (including one newly
-        // proven during Reconstituting), immediately invalidate the stale plan and revert to Frozen!
+        // H-22 & R12 H-01: If a pending Reconstituting plan contains ANY proven offender OR
+        // `active_recovery_offenders` grew during Reconstituting (invalidating `plan.slashed_offenders`),
+        // immediately revert `Reconstituting -> Frozen` so `propose_reconstitution()` can re-run cleanly!
         if let GlassBreakState::Reconstituting { plan } = &self.state
-            && plan
-                .reconstituted_committee
-                .iter()
-                .any(|vid| self.proven_offenders.contains(vid))
+            && (active_recovery_offenders_changed
+                || plan
+                    .reconstituted_committee
+                    .iter()
+                    .any(|vid| self.proven_offenders.contains(vid)))
         {
             self.state = GlassBreakState::Frozen {
                 compromised_epoch: plan.compromised_epoch,
@@ -2535,6 +2464,13 @@ impl GlassBreakCoordinator {
             }
         })?;
 
+        let retained_surviving_core: BTreeSet<ValidatorId> = self
+            .active_committee
+            .iter()
+            .copied()
+            .filter(|vid| !self.proven_offenders.contains(vid) && new_set.contains(vid))
+            .collect();
+
         if header.signatures.len() > new_set.len() {
             return Err(GlassBreakError::InvalidProof(
                 "RecoveryGenesisHeader signature count exceeds reconstituted committee size".into(),
@@ -2543,6 +2479,7 @@ impl GlassBreakCoordinator {
         let msg = header.sign_bytes();
         let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
+        let mut valid_surviving_core_signers = BTreeSet::new();
         for sig in &header.signatures {
             if !seen_signers.insert(sig.validator_id) {
                 return Err(GlassBreakError::InvalidProof(
@@ -2554,14 +2491,29 @@ impl GlassBreakCoordinator {
             {
                 continue;
             }
-            if verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+            // R12 H-03: Globally broadcast RecoveryGenesisHeader uses non-repudiable public WOTS+
+            // verification so Hybrid-Dual mode never deadlocks recovery!
+            if verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig) {
                 valid_signers.insert(sig.validator_id);
+                if retained_surviving_core.contains(&sig.validator_id) {
+                    valid_surviving_core_signers.insert(sig.validator_id);
+                }
             }
         }
         if valid_signers.len() < bft.threshold {
             return Err(GlassBreakError::InsufficientRecoverySignatures {
                 have: valid_signers.len(),
                 need: bft.threshold,
+            });
+        }
+        // R12 C-04: Honest-minority-compatible surviving Core endorsement threshold (`>= 1` when
+        // `retained_surviving_core` is non-empty), matching `ValidatorRegistry::reconstitute_after_glass_break`
+        // so silent-cartel validators can NEVER deadlock recovery or split-brain across modules!
+        let min_core_anchors = usize::from(!retained_surviving_core.is_empty());
+        if valid_surviving_core_signers.len() < min_core_anchors {
+            return Err(GlassBreakError::InsufficientRecoverySignatures {
+                have: valid_surviving_core_signers.len(),
+                need: min_core_anchors,
             });
         }
 
@@ -3189,7 +3141,8 @@ mod tests {
             0, 1, vec![0, 1, 2, 3], cp, QuorumDiversityPolicy::default(),
         ).unwrap();
 
-        // Build 1 valid SpdzBlame cert for V1 and mutate `epoch` 100 times (C-07 attack!).
+        // Build 1 valid domain-scoped SPB2 SpdzBlame cert for V1 (R12 H-04).
+        let chain_id = 1u64;
         let ctx_hash = [0xAB; 32];
         let k_val = 0x12345u128;
         let s_val = 0x67890u128;
@@ -3202,50 +3155,61 @@ mod tests {
         let blame = crate::spdz_mpc::BlameCertificate::new(
             9, Some(1), Some(0), crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch, tb,
         );
-        let pre_open_sig = keys[1].sign_message(
-            &crate::state_validity::spdz_pre_opening_bdoz_sign_bytes(&ctx_hash, 9, 1, 0, x_i, bad_tag),
-        );
+        let scoped_msg = crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+            chain_id,
+            0,
+            1,
+            &ctx_hash,
+            9,
+            1,
+            &blame.transcript_bytes,
+        )
+        .unwrap();
+        let pre_open_sig = keys[1].sign_message(&scoped_msg);
         let mut bdoz_commits = crate::state_validity::BdozKeyCommitmentMap::new();
         bdoz_commits.insert(
             (9, 0, 1),
-            crate::state_validity::compute_bdoz_key_commitment(9, 0, 1, k_val, s_val, &rho),
+            crate::state_validity::compute_bdoz_key_commitment_scoped(
+                chain_id, 0, 1, 9, 0, 1, k_val, s_val, &rho,
+            ),
         );
         coord_a.register_bdoz_key_commitment(9, 0, 1, bdoz_commits[&(9, 0, 1)]);
         coord_b.register_bdoz_key_commitment(9, 0, 1, bdoz_commits[&(9, 0, 1)]);
         let base_cert = crate::protocol_bridge::bridge_spdz_blame_to_universal_cert(
-            &blame, 0, 1, &[0, 1, 2, 3], &pre_open_sig, &auth, Some(&bdoz_commits),
+            &blame, chain_id, 0, 1, &[0, 1, 2, 3], &pre_open_sig, &auth, Some(&bdoz_commits),
         ).unwrap();
 
-        // Mutating digest_a must fail verify_with_context immediately!
+        // Mutating digest_a, epoch, or shard_id must fail verify_with_context immediately (C-07 & R12 H-04)!
         let mut bad_da = base_cert.clone();
         bad_da.digest_a[0] ^= 0x01;
         let ctx = UniversalFraudVerifyContext {
+            chain_id,
             bdoz_key_commitments: Some(&bdoz_commits),
             ..Default::default()
         };
         assert!(bad_da.verify_with_context(&auth, &ctx).is_err());
 
-        // Mutating epoch 100 times on coord_a must deduplicate to 1 canonical offense key!
         let mut tok_b = tok.clone();
         coord_a.ingest_fraud_cert(base_cert.clone(), &auth, &mut tok).unwrap();
-        for mut_ep in 2..102u64 {
+        for mut_ep in 2..12u64 {
             let mut mutated = base_cert.clone();
             mutated.epoch = mut_ep;
-            coord_a.ingest_fraud_cert(mutated, &auth, &mut tok).unwrap();
+            assert!(
+                coord_a.ingest_fraud_cert(mutated, &auth, &mut tok).is_err(),
+                "R12 H-04: cross-epoch metadata mutation of SBD2 SPB2 cert MUST be rejected"
+            );
         }
         assert_eq!(
             coord_a.fraud_cert_count(),
             1,
-            "C-07: mutated copies of 1 cert MUST NOT consume additional fraud_certs slots"
+            "C-07: rejected mutated copies MUST NOT consume additional fraud_certs slots"
         );
-        // Coord B receives a differently-mutated epoch copy first -> IDENTICAL canonical_offense_key!
-        let mut mutated_b = base_cert;
-        mutated_b.epoch = 999;
-        coord_b.ingest_fraud_cert(mutated_b, &auth, &mut tok_b).unwrap();
+        // Coord B ingests the identical scoped cert -> IDENTICAL canonical_offense_key!
+        coord_b.ingest_fraud_cert(base_cert, &auth, &mut tok_b).unwrap();
         assert_eq!(
             coord_a.fraud_certs.keys().collect::<Vec<_>>(),
             coord_b.fraud_certs.keys().collect::<Vec<_>>(),
-            "C-07: different mutated epoch copies must yield identical fraud_bundle_root keys"
+            "C-07: identical scoped certs must yield identical fraud_bundle_root keys"
         );
     }
 
@@ -4056,5 +4020,335 @@ mod tests {
             mutated_ch.verify_with_context(&auth, &ch_ctx).is_err(),
             "L-03: mutating ChannelDispute digest_a MUST be rejected"
         );
+    }
+
+    #[test]
+    fn test_r12_c04_h01_h02_h03_h04_glass_break_adversarial_regressions() {
+        use crate::ots_sig::OtsSecretSeed;
+        use crate::ots_wal::OtsKeystoreWal;
+        use crate::protocol_bridge::WotsConsensusAuthVerifier;
+        use crate::tokenomics::DEFAULT_REQUIRED_BOND;
+
+        // 1. R12 H-01: Secondary cert from already-slashed offender during Reconstituting MUST NOT
+        //    mutate fraud_certs or stall recovery; newly slashed bonded validator MUST revert
+        //    Reconstituting -> Frozen so propose_reconstitution() can re-run cleanly!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..14u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 130) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 0..14u64 {
+            tok.register_validator(vid, DEFAULT_REQUIRED_BOND).unwrap();
+        }
+        let cp = SubjectiveCheckpoint {
+            height: 10,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut coord = GlassBreakCoordinator::new(
+            0,
+            1,
+            vec![0, 1, 2, 3],
+            cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        let make_eq_cert = |vid: u64, height: u64, salt: u8, keys: &[HashOtsValidatorKey], auth: &ValidatorAuthRegistry| {
+            let h_a = BlockHeader {
+                shard_id: 0,
+                height,
+                epoch: 1,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: [0x11; 32],
+                tx_root: [salt; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                nullifier_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 100 + height,
+            };
+            let mut h_b = h_a.clone();
+            h_b.tx_root = [salt.wrapping_add(1); 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[vid as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a,
+                sig_b: keys[vid as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, auth).unwrap()
+        };
+
+        // Slash {0, 1} (> f = 1) -> Frozen.
+        coord.ingest_fraud_cert(make_eq_cert(0, 11, 0xA0, &keys, &auth), &auth, &mut tok).unwrap();
+        coord.ingest_fraud_cert(make_eq_cert(1, 11, 0xB0, &keys, &auth), &auth, &mut tok).unwrap();
+        assert!(coord.is_frozen());
+        let candidates: Vec<_> = (2..8u64)
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                diversity: QuorumDiversityProfile {
+                    os_family: (vid % 4) as u8,
+                    cpu_isa: (vid % 4) as u8,
+                    compiler_lineage: (vid % 4) as u8,
+                    asn: 64_500 + vid as u32,
+                    geo_cell_id: vid as u16,
+                },
+                verified_pop_epochs: 3,
+                was_honest_core_survivor: vid <= 3,
+            })
+            .collect();
+        let plan = coord.propose_reconstitution(&candidates, 4).unwrap();
+        let certs_before = coord.fraud_cert_count();
+
+        // H-01 (a): Already-slashed offender 0 broadcasts a secondary equivocation cert during
+        // Reconstituting -> MUST be ignored as no-op (fraud_certs unchanged, stays Reconstituting)!
+        let sec_cert = make_eq_cert(0, 12, 0xC0, &keys, &auth);
+        let (slashed_sec, _) = coord.ingest_fraud_cert(sec_cert, &auth, &mut tok).unwrap();
+        assert_eq!(slashed_sec, 0);
+        assert_eq!(
+            coord.fraud_cert_count(),
+            certs_before,
+            "R12 H-01: secondary cert from already-slashed offender MUST NOT mutate fraud_certs during Reconstituting"
+        );
+        assert!(matches!(coord.state(), GlassBreakState::Reconstituting { .. }));
+
+        // H-01 (b): A newly slashed bonded non-reconstituted validator (vid = 12) during
+        // Reconstituting MUST revert state to Frozen so propose_reconstitution() can re-run!
+        assert!(!plan.reconstituted_committee.contains(&12));
+        let mut coord_revert = coord.clone();
+        let mut tok_revert = tok.clone();
+        let outsider_cert = make_eq_cert(12, 13, 0xD0, &keys, &auth);
+        let (slashed_out, _) = coord_revert
+            .ingest_fraud_cert(outsider_cert, &auth, &mut tok_revert)
+            .unwrap();
+        assert!(slashed_out > 0);
+        assert!(
+            matches!(coord_revert.state(), GlassBreakState::Frozen { .. }),
+            "R12 H-01: newly slashed bonded validator during Reconstituting MUST revert Reconstituting -> Frozen"
+        );
+        let _reproposed = coord_revert
+            .propose_reconstitution(&candidates, 4)
+            .expect("R12 H-01: propose_reconstitution must succeed after reverting to Frozen");
+
+        // 2. R12 C-04: Silent-cartel N = 7 ({1..=7}) where {1,2,3} equivocate, {4,5,6} stay silent,
+        //    {7} is lone honest Core survivor, and {8..=13} are honest Outer Pool candidates.
+        let mut tok7 = TokenomicsEngine::with_defaults();
+        tok7.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 1..=13u64 {
+            tok7.register_validator(vid, DEFAULT_REQUIRED_BOND).unwrap();
+        }
+        let mut coord7 = GlassBreakCoordinator::new(
+            0,
+            1,
+            (1..=7u64).collect(),
+            cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        for &evil in &[1u64, 2, 3] {
+            coord7
+                .ingest_fraud_cert(make_eq_cert(evil, 11, (0x10 + evil) as u8, &keys, &auth), &auth, &mut tok7)
+                .unwrap();
+        }
+        assert!(coord7.is_frozen());
+        let cand7: Vec<_> = (4..=13u64)
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                diversity: QuorumDiversityProfile {
+                    os_family: (vid % 4) as u8,
+                    cpu_isa: (vid % 4) as u8,
+                    compiler_lineage: (vid % 4) as u8,
+                    asn: 64_600 + vid as u32,
+                    geo_cell_id: vid as u16,
+                },
+                verified_pop_epochs: 3,
+                was_honest_core_survivor: vid <= 7,
+            })
+            .collect();
+        let plan7 = coord7.propose_reconstitution(&cand7, 10).unwrap();
+        assert_eq!(plan7.reconstituted_committee.len(), 10);
+
+        // Zero surviving Core signatures (even if all 6 Outer Pool signers signed, or test with
+        // smaller subset) -> MUST fail! And with 1 surviving Core sig ({7}) + {8..=13} = 7 >= quorum(10)=7 -> SUCCEEDS!
+        let mut hdr7 = plan7.build_genesis_header();
+        let msg7 = hdr7.sign_bytes();
+        for &vid in &[7u64, 8, 9, 10, 11, 12, 13] {
+            hdr7.signatures.push(keys[vid as usize].sign_message(&msg7));
+        }
+        coord7
+            .activate_recovery(hdr7, &auth)
+            .expect("R12 C-04: 1 honest surviving Core + 6 Outer Pool MUST activate recovery");
+
+        // 3. R12 H-03: Hybrid-Dual WotsConsensusAuthVerifier (require_hybrid_dual = true, ZERO local
+        //    IT shares) MUST still activate RecoveryGenesisHeader via verify_validator_vote_non_repudiable!
+        let tmp = std::env::temp_dir().join("vernam_r12_h03_gb");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut wots_auth = WotsConsensusAuthVerifier::new(1);
+        wots_auth.require_hybrid_dual = true;
+        let mut wals = BTreeMap::new();
+        for vid in 0..8u64 {
+            let d = tmp.join(format!("v{vid}"));
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 20) as u8;
+            let wal = OtsKeystoreWal::create_from_seed_with_kdf(
+                &d,
+                OtsSecretSeed::from_master_seed(&seed),
+                crate::address::Network::Mainnet,
+                4,
+                None,
+                0,
+            )
+            .unwrap();
+            wots_auth.register_validator(vid, wal.public_key().clone());
+            wals.insert(vid, wal);
+        }
+        let mut tok_hd = TokenomicsEngine::with_defaults();
+        tok_hd.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 0..8u64 {
+            tok_hd.register_validator(vid, DEFAULT_REQUIRED_BOND).unwrap();
+        }
+        let mut coord_hd = GlassBreakCoordinator::new(
+            0,
+            1,
+            vec![0, 1, 2, 3],
+            cp,
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        for &evil in &[0u64, 1] {
+            let h_a = BlockHeader {
+                shard_id: 0,
+                height: 11,
+                epoch: 1,
+                view: 0,
+                proposer_id: evil,
+                prev_header_hash: [0x11; 32],
+                tx_root: [0x51; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                nullifier_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 111,
+            };
+            let mut h_b = h_a.clone();
+            h_b.tx_root = [0x52; 32];
+            let wal = wals.get_mut(&evil).unwrap();
+            let sig_a = WotsConsensusAuthVerifier::sign_vote_wots(wal, evil, 1, &h_a.vote_sign_bytes(VotePhase::Commit)).unwrap();
+            let sig_b = WotsConsensusAuthVerifier::sign_vote_wots(wal, evil, 1, &h_b.vote_sign_bytes(VotePhase::Commit)).unwrap();
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 11,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a,
+                header_a: h_a,
+                sig_b,
+                header_b: h_b,
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(0, &eq, &wots_auth).unwrap();
+            coord_hd.ingest_fraud_cert(cert, &wots_auth, &mut tok_hd).unwrap();
+        }
+        let plan_hd = coord_hd.propose_reconstitution(&candidates, 4).unwrap();
+        let mut hdr_hd = plan_hd.build_genesis_header();
+        let msg_hd = hdr_hd.sign_bytes();
+        for &vid in &plan_hd.reconstituted_committee {
+            let wal = wals.get_mut(&vid).unwrap();
+            hdr_hd
+                .signatures
+                .push(WotsConsensusAuthVerifier::sign_vote_wots(wal, vid, 1, &msg_hd).unwrap());
+        }
+        coord_hd
+            .activate_recovery(hdr_hd, &wots_auth)
+            .expect("R12 H-03: Hybrid-Dual WotsConsensusAuthVerifier MUST NOT deadlock activate_recovery");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. R12 H-04: Unscoped legacy SPBQ carrying SBD2 MUST be rejected unconditionally,
+        //    and SNOC blame bridged via bridge_spdz_blame_to_universal_cert MUST emit SPB2 and verify!
+        let ctx_hash = [0x77; 32];
+        let k_val = 0x12345u128;
+        let s_val = 0x67890u128;
+        let rho = [0x5Au8; 16];
+        let x_i = 99u128;
+        let bad_tag = crate::field::add_mod(crate::field::add_mod(crate::field::mul_mod(k_val, x_i), s_val), 1);
+        let sbd2_tb = crate::state_validity::encode_verifiable_spdz_bdoz_blame_transcript(
+            ctx_hash, 0, rho, k_val, s_val, x_i, bad_tag,
+        );
+        let sbd2_blame = crate::spdz_mpc::BlameCertificate::new(
+            77, Some(1), Some(0), crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch, sbd2_tb,
+        );
+        let legacy_sig = keys[1].sign_message(
+            &crate::state_validity::spdz_blame_culprit_sign_bytes(&ctx_hash, 77, 1, &sbd2_blame.transcript_bytes).unwrap(),
+        );
+        let legacy_ev = encode_authenticated_evidence(
+            b"SPBQ",
+            &1u64.to_le_bytes(),
+            &sbd2_blame.to_compact_fraud_bytes(),
+            &[legacy_sig],
+        )
+        .unwrap();
+        let legacy_sbd2 = UniversalFraudCert::new(
+            UniversalFraudKind::SpdzBlame,
+            0,
+            1,
+            77,
+            vec![1],
+            ctx_hash,
+            domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&legacy_ev]),
+            legacy_ev,
+        )
+        .unwrap();
+        let mut legacy_commits = crate::state_validity::BdozKeyCommitmentMap::new();
+        legacy_commits.insert(
+            (77, 0, 1),
+            crate::state_validity::compute_bdoz_key_commitment(77, 0, 1, k_val, s_val, &rho),
+        );
+        let legacy_ctx = UniversalFraudVerifyContext {
+            chain_id: 1,
+            bdoz_key_commitments: Some(&legacy_commits),
+            ..Default::default()
+        };
+        assert!(
+            legacy_sbd2.verify_with_context(&auth, &legacy_ctx).is_err(),
+            "R12 H-04: unscoped legacy SPBQ SBD2 cert MUST be rejected unconditionally"
+        );
+
+        let snoc_tb = crate::state_validity::encode_verifiable_spdz_noncanon_blame_transcript(
+            ctx_hash,
+            crate::field::PRIME_P + 5,
+        );
+        let snoc_blame = crate::spdz_mpc::BlameCertificate::new(
+            88, Some(2), Some(0), crate::spdz_mpc::CheaterReason::NonCanonicalElement, snoc_tb,
+        );
+        let snoc_msg = crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+            42, 3, 7, &ctx_hash, 88, 2, &snoc_blame.transcript_bytes,
+        )
+        .unwrap();
+        let snoc_sig = keys[2].sign_message(&snoc_msg);
+        let bridged_snoc = crate::protocol_bridge::bridge_spdz_blame_to_universal_cert(
+            &snoc_blame, 42, 3, 7, &[0, 1, 2, 3], &snoc_sig, &auth, None,
+        )
+        .expect("R12 H-04: bridge_spdz_blame_to_universal_cert MUST support SNOC transcripts via SPB2");
+        let snoc_ctx = UniversalFraudVerifyContext {
+            chain_id: 42,
+            ..Default::default()
+        };
+        assert!(bridged_snoc.verify_with_context(&auth, &snoc_ctx).is_ok());
     }
 }

@@ -1724,6 +1724,38 @@ impl InvalidStateFraudProof {
         chain_id: u64,
         tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
+        self.verify_with_recovery_anchors_and_boundaries(
+            verifier,
+            locked_headers,
+            checkpoints,
+            checkpoint_supply,
+            recovery_parent_anchors,
+            None,
+            active_committee,
+            committees_by_epoch,
+            chain_id,
+            tx_verifier,
+        )
+    }
+
+    /// Full chain-context verification additionally accepting applied Glass-Break
+    /// `recovery_boundaries` `(cp.height, recovery_epoch)` so rolled-back pre-recovery signatures
+    /// at heights `>= cp.height + 2` can never falsely slash honest survivors as `BrokenChainLink`
+    /// against post-recovery locked headers (C-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_recovery_anchors_and_boundaries(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        locked_headers: &BTreeMap<u64, BlockHeader>,
+        checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
+        checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+        recovery_parent_anchors: Option<&BTreeMap<u64, RecoveryParentAnchor>>,
+        recovery_boundaries: Option<&[(u64, u64)]>,
+        active_committee: Option<&BTreeSet<ValidatorId>>,
+        committees_by_epoch: Option<&BTreeMap<u64, BTreeSet<ValidatorId>>>,
+        chain_id: u64,
+        tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
+    ) -> Result<Vec<ValidatorId>, FinalityError> {
         // H-22: Restrict InvalidStateFraudProof strictly to Commit | HeaderFinality QCs
         // so honest BFT Prepare QCs over placeholder headers can NEVER trigger slashing or freeze.
         if !matches!(
@@ -1895,6 +1927,22 @@ impl InvalidStateFraudProof {
             if !headers_match {
                 return false;
             }
+            // R12 C-01: When verifying `SupplyInflation` on an authorized post-recovery block at
+            // `cp.height + 1` (`offending_header.epoch >= recovery_epoch`), anchor epoch
+            // monotonicity to `recovery_epoch` (with `effective_prior = 0`) instead of
+            // `pre_recovery_parent.epoch + 1`, so an authorized recovery epoch jump NEVER triggers
+            // false slashing or safety freeze of valid post-recovery blocks!
+            let effective_sfp = if expected_violation == StateViolationKind::SupplyInflation
+                && let Some(rec_ep) = recovery_anchor
+                    .and_then(|a| a.authorized_recovery_epoch_for(self.offending_header.epoch))
+            {
+                let Some(adj) = normalize_recovery_supply_inflation_sfp(&sfp, rec_ep) else {
+                    return false;
+                };
+                adj
+            } else {
+                sfp
+            };
             if let Some(custom_tx_v) = tx_verifier {
                 struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
                 impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
@@ -1952,7 +2000,7 @@ impl InvalidStateFraudProof {
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
                     _,
-                >(&sfp, &DynTxAuthRef(custom_tx_v))
+                >(&effective_sfp, &DynTxAuthRef(custom_tx_v))
                 .is_ok()
             } else {
                 // C-03: Verify historical ShieldWithdraw (VSW2) strictly against the historical
@@ -1967,7 +2015,7 @@ impl InvalidStateFraudProof {
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
                     _,
-                >(&sfp, &tx_v)
+                >(&effective_sfp, &tx_v)
                 .is_ok()
             }
         };
@@ -2008,6 +2056,16 @@ impl InvalidStateFraudProof {
                 }
             }
             StateViolationKind::BrokenChainLink => {
+                // R12 C-02: Never allow a pre-recovery signature at any rolled-back height
+                // (`rec_height < offending_header.height && offending_header.epoch < rec_epoch`)
+                // or a backward-epoch header (`offending_header.epoch < parent_header.epoch`) to
+                // falsely slash honest survivors against post-recovery locked headers.
+                let straddles_recovery_boundary = recovery_boundaries.is_some_and(|bounds| {
+                    bounds.iter().any(|&(rec_height, rec_epoch)| {
+                        rec_height < self.offending_header.height
+                            && self.offending_header.epoch < rec_epoch
+                    })
+                });
                 if self.offending_header.height == 0 {
                     true
                 } else if self.offending_header.height == 1 {
@@ -2022,6 +2080,8 @@ impl InvalidStateFraudProof {
                         let expected_link =
                             anchor0.expected_prev_link_for_epoch(self.offending_header.epoch);
                         !ct_eq_32(&self.offending_header.prev_header_hash, &expected_link)
+                    } else if straddles_recovery_boundary {
+                        false
                     } else if let Some(cp0) = checkpoints.get(&0) {
                         !ct_eq_32(&self.offending_header.prev_header_hash, &cp0.header_hash)
                     } else {
@@ -2032,6 +2092,8 @@ impl InvalidStateFraudProof {
                         && self.parent_header.shard_id == self.offending_header.shard_id
                         && self.parent_header.height.checked_add(1)
                             == Some(self.offending_header.height)
+                        && self.offending_header.epoch >= self.parent_header.epoch
+                        && !straddles_recovery_boundary
                         && !ct_eq_32(&self.offending_header.prev_header_hash, &expected_prev_link)
                 }
             }
@@ -2181,6 +2243,45 @@ pub struct RecoveryParentAnchor {
     pub prior_recovery_links: Vec<(u64, Digest32)>,
 }
 
+/// Normalize a compact `SupplyInflation` `StateFraudProof` across an authorized Glass-Break
+/// recovery epoch jump at `cp.height + 1` (R12 C-01).
+///
+/// Validates the real `proof` header hash and chain-link bindings first, then anchors
+/// `prev_header.epoch` to `recovery_epoch` (with `minted_in_current_epoch = 0` whenever
+/// `recovery_epoch > prev_header.epoch`) so `state_validity::verify_state_fraud_proof` evaluates
+/// all supply invariants relative to `recovery_epoch` instead of `prev_header.epoch + 1`.
+fn normalize_recovery_supply_inflation_sfp(
+    proof: &crate::state_validity::StateFraudProof,
+    recovery_epoch: u64,
+) -> Option<crate::state_validity::StateFraudProof> {
+    use crate::protocol_bridge::Sha3StateHash256;
+    use crate::state_validity::FraudProofKind;
+
+    if proof.kind != FraudProofKind::SupplyInflation {
+        return None;
+    }
+    if proof.bad_header.header_hash::<Sha3StateHash256>() != proof.offending_block_hash
+        || proof.bad_header.height != proof.offending_height
+    {
+        return None;
+    }
+    let expected_height = proof.prev_header.height.checked_add(1)?;
+    if proof.bad_header.height != expected_height
+        || proof.bad_header.prev_block_hash != proof.prev_header.header_hash::<Sha3StateHash256>()
+    {
+        return None;
+    }
+    let mut adjusted = proof.clone();
+    if recovery_epoch > adjusted.prev_header.epoch {
+        adjusted.prev_header.epoch = recovery_epoch;
+        adjusted.prev_header.supply.minted_in_current_epoch = 0;
+        adjusted.bad_header.prev_block_hash =
+            adjusted.prev_header.header_hash::<Sha3StateHash256>();
+        adjusted.offending_block_hash = adjusted.bad_header.header_hash::<Sha3StateHash256>();
+    }
+    Some(adjusted)
+}
+
 impl RecoveryParentAnchor {
     /// Resolve the expected `prev_header_hash` for a child block at height `H + 1` in `child_epoch`.
     pub fn expected_prev_link_for_epoch(&self, child_epoch: u64) -> Digest32 {
@@ -2193,6 +2294,21 @@ impl RecoveryParentAnchor {
             }
         }
         self.pre_recovery_parent_hash
+    }
+
+    /// Resolve the authorized Glass-Break recovery base epoch for a child block at height `H + 1`
+    /// in `child_epoch`, returning `Some(rec_epoch)` when `child_epoch` begins at an applied
+    /// recovery boundary (R12 C-01).
+    pub fn authorized_recovery_epoch_for(&self, child_epoch: u64) -> Option<u64> {
+        if self.recovery_epoch > 0 && child_epoch >= self.recovery_epoch {
+            return Some(self.recovery_epoch);
+        }
+        for &(prior_epoch, _) in self.prior_recovery_links.iter().rev() {
+            if prior_epoch > 0 && child_epoch >= prior_epoch {
+                return Some(prior_epoch);
+            }
+        }
+        None
     }
 }
 
@@ -2772,7 +2888,7 @@ impl FinalityGuard {
                 )));
             }
             if new_set.contains(&sig.validator_id)
-                && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
+                && verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig)
             {
                 valid_signers.insert(sig.validator_id);
             }
@@ -2878,9 +2994,14 @@ impl FinalityGuard {
             ));
         }
 
-        // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22, H-20).
+        // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22, H-20, R12 M-01).
         // Apply the genesis `epoch <= height` bound ONLY before any checkpoint or recovery anchor exists.
-        if header.epoch > header.height && self.checkpoint_supply.is_empty() {
+        if header.epoch > header.height
+            && self.checkpoints.is_empty()
+            && self.checkpoint_supply.is_empty()
+            && self.recovery_parent_anchors.is_empty()
+            && self.recovery_boundaries.is_empty()
+        {
             return Err(FinalityError::SupplyInvariantViolation(format!(
                 "header.epoch ({}) exceeds header.height ({})",
                 header.epoch, header.height
@@ -3279,15 +3400,16 @@ impl FinalityGuard {
                 {
                     return Ok(FraudAction::AlreadyProcessed);
                 }
-                // C-01, C-08 & M-20: Pass both `checkpoint_supply` AND epoch-aware
-                // `recovery_parent_anchors` so 1-of-N fraud proofs at `cp.height + 1` post-Glass-Break
-                // verify cleanly without falsely slashing pre-recovery signatures!
-                let signers = sf.verify_with_recovery_anchors(
+                // C-01, C-08, M-20 & R12 C-02: Pass `checkpoint_supply`, epoch-aware
+                // `recovery_parent_anchors`, AND `recovery_boundaries` so 1-of-N fraud proofs
+                // post-Glass-Break verify cleanly without falsely slashing honest survivors!
+                let signers = sf.verify_with_recovery_anchors_and_boundaries(
                     verifier,
                     &self.locked_headers,
                     &self.checkpoints,
                     Some(&self.checkpoint_supply),
                     Some(&self.recovery_parent_anchors),
+                    Some(&self.recovery_boundaries),
                     self.active_committee.as_ref(),
                     Some(&self.committees_by_epoch),
                     self.chain_id,
@@ -5249,5 +5371,304 @@ mod tests {
         }
         assert_eq!(fg.fraud_log().len(), log_before);
         assert_eq!(fg.seen_state_fraud_signers.len(), map_before);
+    }
+
+    #[test]
+    fn test_r12_c01_c02_m01_recovery_epoch_jump_supply_broken_link_and_checkpoint_epoch_gt_height() {
+        use crate::protocol_bridge::Sha3StateHash256;
+        use crate::state_validity::{
+            BlockValidityHeader, FraudProofKind, StateFraudProof, SupplySnapshot,
+            bind_state_and_supply_root, compute_merkle_root,
+        };
+
+        let mut reg = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..7u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 90) as u8; 32], 5);
+            reg.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let c0: Vec<ValidatorId> = vec![0, 1, 2, 3, 4];
+        let c_new: Vec<ValidatorId> = vec![0, 1, 2, 5, 6];
+        let mut fg = FinalityGuard::new(c0.len(), 16).unwrap();
+        fg.set_active_committee(c0.iter().copied().collect());
+
+        let empty_root = compute_merkle_root::<Sha3StateHash256>(&[]);
+        let zero_supply = SupplySnapshot::default();
+        let bound_zero_root = bind_state_and_supply_root(&empty_root, &zero_supply);
+
+        // Finalize H1 at epoch 0 (safe checkpoint H_cp = 1, E_cp = 0).
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1.epoch = 0;
+        h1.tx_root = empty_root;
+        h1.state_root = bound_zero_root;
+        h1.nullifier_root = empty_root;
+        h1.total_minted = 0;
+        h1.total_burned = 0;
+        h1.circulating_supply = 0;
+        let refs_c0: Vec<&HashOtsValidatorKey> = (0..4).map(|i| &keys[i]).collect();
+        let qc_h1 = sign_header(&h1, VotePhase::Commit, &refs_c0);
+        fg.check_and_lock_header(&h1, &qc_h1, &reg).unwrap();
+
+        // Finalize H2_old at height 2 in epoch 1 (`current_epoch` advances to 1!).
+        let mut h2_old = sample_header(2, h1.header_hash(), 0x22);
+        h2_old.epoch = 1;
+        h2_old.tx_root = empty_root;
+        h2_old.state_root = bound_zero_root;
+        h2_old.nullifier_root = empty_root;
+        h2_old.total_minted = 0;
+        h2_old.total_burned = 0;
+        h2_old.circulating_supply = 0;
+        let qc_h2_old = sign_header(&h2_old, VotePhase::Commit, &refs_c0);
+        fg.check_and_lock_header(&h2_old, &qc_h2_old, &reg).unwrap();
+
+        // Pre-recovery (epoch 1): honest survivors {0, 1, 2} also sign Commit on H3_old at height 3
+        // linking to H2_old.header_hash() (used below for C-02 replay test!).
+        let mut h3_old = sample_header(3, h2_old.header_hash(), 0x33);
+        h3_old.epoch = 1;
+        h3_old.tx_root = empty_root;
+        h3_old.state_root = bound_zero_root;
+        h3_old.nullifier_root = empty_root;
+        h3_old.total_minted = 0;
+        h3_old.total_burned = 0;
+        h3_old.circulating_supply = 0;
+        let refs_surv: Vec<&HashOtsValidatorKey> = [0, 1, 2].iter().map(|&i| &keys[i]).collect();
+        let qc_h3_old = sign_header(&h3_old, VotePhase::Commit, &refs_surv);
+
+        // Cartel {3, 4} (> f = 1) equivocates at height 2 -> safety freeze.
+        let mut h2_evil = h2_old.clone();
+        h2_evil.timestamp_secs += 1;
+        for &evil in &[3usize, 4usize] {
+            let eq = EquivocationProof {
+                validator_id: evil as u64,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil].sign_message(&h2_old.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h2_old.clone(),
+                sig_b: keys[evil].sign_message(&h2_evil.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h2_evil.clone(),
+            };
+            fg.submit_fraud_proof(FraudProof::Equivocation(eq), &reg).unwrap();
+        }
+        assert!(fg.is_safety_frozen());
+
+        // Glass-Break recovery rolls back to H_cp = 1 (E_cp = 0) with recovery_epoch = 2 > E_cp + 1!
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: cp1,
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: c_new.clone(),
+            recovery_seed: [0x55; 32],
+            fraud_bundle_root: [0x77; 32],
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &[0usize, 1, 2, 5] {
+            rec_hdr.signatures.push(keys[vid].sign_message(&rmsg));
+        }
+        fg.pin_recovery_plan(&plan);
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &c_new).unwrap();
+        assert!(!fg.is_safety_frozen());
+
+        // Honest reconstituted committee finalizes valid H_post at height 2, epoch = 2 (> E_cp + 1 = 1).
+        let rec_cp = rec_hdr.to_subjective_checkpoint();
+        let mut h_post = sample_header(2, rec_cp.header_hash, 0x44);
+        h_post.epoch = 2;
+        h_post.tx_root = empty_root;
+        h_post.state_root = bound_zero_root;
+        h_post.nullifier_root = empty_root;
+        h_post.total_minted = 0;
+        h_post.total_burned = 0;
+        h_post.circulating_supply = 0;
+        let refs_new: Vec<&HashOtsValidatorKey> = [0, 1, 2, 5].iter().map(|&i| &keys[i]).collect();
+        let qc_h_post = sign_header(&h_post, VotePhase::Commit, &refs_new);
+        fg.check_and_lock_header(&h_post, &qc_h_post, &reg).unwrap();
+
+        // R12 C-01 Attack: Zero-key attacker builds compact StateFraudProof (SupplyInflation)
+        // pitting pre-recovery H_cp (epoch 0) against valid H_post (epoch 2).
+        let prev_sv_hdr = BlockValidityHeader {
+            height: h1.height,
+            epoch: h1.epoch,
+            prev_block_hash: [0u8; 32],
+            tx_root: h1.tx_root,
+            state_root: empty_root,
+            nullifier_root: h1.nullifier_root,
+            supply: zero_supply,
+        };
+        let bad_sv_hdr = BlockValidityHeader {
+            height: h_post.height,
+            epoch: h_post.epoch,
+            prev_block_hash: prev_sv_hdr.header_hash::<Sha3StateHash256>(),
+            tx_root: h_post.tx_root,
+            state_root: empty_root,
+            nullifier_root: h_post.nullifier_root,
+            supply: zero_supply,
+        };
+        let bogus_sfp = StateFraudProof {
+            offending_height: h_post.height,
+            offending_block_hash: bad_sv_hdr.header_hash::<Sha3StateHash256>(),
+            kind: FraudProofKind::SupplyInflation,
+            prev_header: prev_sv_hdr.clone(),
+            bad_header: bad_sv_hdr,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            block_txs: None,
+            compact_block_txs: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            blame_cert: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let attack_c01 = InvalidStateFraudProof {
+            parent_header: h1.clone(),
+            offending_header: h_post.clone(),
+            offending_qc: qc_h_post,
+            violation: StateViolationKind::SupplyInflation,
+            details: "C-01 attack".into(),
+            witness_bytes: bogus_sfp.to_compact_fraud_bytes(),
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::InvalidState(attack_c01), &reg)
+                .is_err(),
+            "R12 C-01: authorized recovery epoch jump MUST NOT falsely slash valid post-recovery block"
+        );
+        assert!(!fg.is_safety_frozen());
+        for &s in &[0u64, 1, 2, 5] {
+            assert!(!fg.slashed_equivocators().contains(&s));
+        }
+
+        // R12 C-01 Soundness: Genuine post-recovery epoch-skip inflation (epoch = 4 > recovery_epoch + 1)
+        // IS STILL caught and slashed!
+        let mut h_post_bad_ep = h_post.clone();
+        h_post_bad_ep.epoch = 4;
+        let bad_ep_sv = BlockValidityHeader {
+            height: h_post_bad_ep.height,
+            epoch: 4,
+            prev_block_hash: prev_sv_hdr.header_hash::<Sha3StateHash256>(),
+            tx_root: h_post_bad_ep.tx_root,
+            state_root: empty_root,
+            nullifier_root: h_post_bad_ep.nullifier_root,
+            supply: zero_supply,
+        };
+        let real_sfp = StateFraudProof {
+            offending_height: h_post_bad_ep.height,
+            offending_block_hash: bad_ep_sv.header_hash::<Sha3StateHash256>(),
+            kind: FraudProofKind::SupplyInflation,
+            prev_header: prev_sv_hdr,
+            bad_header: bad_ep_sv,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            block_txs: None,
+            compact_block_txs: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            blame_cert: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let mut fg_sound_c01 = fg.clone();
+        let real_c01 = InvalidStateFraudProof {
+            parent_header: h1,
+            offending_header: h_post_bad_ep.clone(),
+            offending_qc: sign_header(&h_post_bad_ep, VotePhase::Commit, &[&keys[6]]),
+            violation: StateViolationKind::SupplyInflation,
+            details: "real post-recovery epoch jump".into(),
+            witness_bytes: real_sfp.to_compact_fraud_bytes(),
+        };
+        assert!(matches!(
+            fg_sound_c01
+                .submit_fraud_proof(FraudProof::InvalidState(real_c01), &reg)
+                .unwrap(),
+            FraudAction::SlashValidators { validators, .. } if validators == vec![6]
+        ));
+
+        // R12 C-02 Attack: Defeated cartel replays honest survivors' pre-recovery Commit QC on
+        // H3_old (height 3 = cp.height + 2, epoch 1) against post-recovery locked H_post (height 2, epoch 2).
+        let attack_c02 = InvalidStateFraudProof {
+            parent_header: h_post.clone(),
+            offending_header: h3_old,
+            offending_qc: qc_h3_old,
+            violation: StateViolationKind::BrokenChainLink,
+            details: "C-02 pre-recovery H3_old replay against H2_new".into(),
+            witness_bytes: Vec::new(),
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::InvalidState(attack_c02), &reg)
+                .is_err(),
+            "R12 C-02: pre-recovery signature at height >= cp.height + 2 MUST NOT falsely slash honest survivors"
+        );
+        assert!(!fg.is_safety_frozen());
+        for &s in &[0u64, 1, 2] {
+            assert!(!fg.slashed_equivocators().contains(&s));
+        }
+
+        // R12 C-02 Soundness: Genuine post-recovery broken link at height 3 (epoch 2 linking to H2_old)
+        // IS STILL caught and slashed!
+        let mut h3_post_bad = sample_header(3, h2_old.header_hash(), 0x55);
+        h3_post_bad.epoch = 2;
+        h3_post_bad.tx_root = empty_root;
+        h3_post_bad.state_root = bound_zero_root;
+        h3_post_bad.nullifier_root = empty_root;
+        let real_c02 = InvalidStateFraudProof {
+            parent_header: h_post.clone(),
+            offending_header: h3_post_bad.clone(),
+            offending_qc: sign_header(&h3_post_bad, VotePhase::Commit, &[&keys[6]]),
+            violation: StateViolationKind::BrokenChainLink,
+            details: "real post-recovery broken chain link at height 3".into(),
+            witness_bytes: Vec::new(),
+        };
+        let mut fg_sound_c02 = fg.clone();
+        assert!(matches!(
+            fg_sound_c02
+                .submit_fraud_proof(FraudProof::InvalidState(real_c02), &reg)
+                .unwrap(),
+            FraudAction::SlashValidators { validators, .. } if validators == vec![6]
+        ));
+
+        // R12 M-01: Checkpoint-bootstrapped LightClient (pin_checkpoint without checkpoint_supply)
+        // and restarted FinalityGuard (restore_locked_checkpoint) MUST accept valid post-recovery
+        // headers with `epoch > height` (e.g., height = 2, epoch = 5)!
+        let mut lc = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc.pin_checkpoint(rec_cp.clone()).unwrap();
+        let mut h2_ep5 = sample_header(2, rec_cp.header_hash, 0x66);
+        h2_ep5.epoch = 5;
+        h2_ep5.tx_root = empty_root;
+        h2_ep5.state_root = bound_zero_root;
+        h2_ep5.nullifier_root = empty_root;
+        h2_ep5.total_minted = 0;
+        h2_ep5.total_burned = 0;
+        h2_ep5.circulating_supply = 0;
+        let qc_h2_ep5 = sign_header(&h2_ep5, VotePhase::HeaderFinality, &refs_new);
+        lc.verify_and_accept_header(&h2_ep5, &qc_h2_ep5, &reg)
+            .expect("R12 M-01: LightClient with pinned checkpoint MUST accept epoch > height");
+
+        let mut fg_restored = FinalityGuard::new(c_new.len(), 16).unwrap();
+        fg_restored.set_active_committee(c_new.into_iter().collect());
+        fg_restored.restore_locked_checkpoint(rec_cp);
+        fg_restored
+            .check_and_lock_header(&h2_ep5, &qc_h2_ep5, &reg)
+            .expect("R12 M-01: FinalityGuard with restored checkpoint MUST accept epoch > height");
     }
 }
