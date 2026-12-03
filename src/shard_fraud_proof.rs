@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Compact Shard-Delta Checkpoint Fraud Proofs (`ShardDeltaFraudProof`) for Vernam (VRNM).
 //!
 //! Zero external crates (`std`-only Rust edition 2024).
@@ -538,6 +539,11 @@ impl ShardDeltaFraudProof {
 
     /// Losslessly serialize into wire bytes up to `MAX_COMPACT_SHARD_FRAUD_BYTES` (`15,360 B`).
     pub fn try_to_compact_fraud_bytes(&self) -> Result<Vec<u8>, ShardFraudProofError> {
+        if self.claimed_supply_sum_mod_p >= PRIME_P {
+            return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                "claimed_supply_sum_mod_p must be canonical (< PRIME_P)",
+            ));
+        }
         if let Some(ref mp) = self.merkle_sum_proof {
             let mut out = Vec::with_capacity(512);
             out.extend_from_slice(b"SDFM");
@@ -616,9 +622,21 @@ impl ShardDeltaFraudProof {
         Ok(out)
     }
 
-    /// Serialize into compact wire bytes strictly enforced `<= MAX_COMPACT_SHARD_FRAUD_BYTES` (H-10).
+    /// Serialize into compact wire bytes strictly enforced `<= MAX_COMPACT_SHARD_FRAUD_BYTES` (H-10, L-01).
+    ///
+    /// Automatically upgrades oversized `SDFP` delta lists into an O(log N) `< 2 KB` `SDFM`
+    /// Merkle Sum Tree proof instead of silently returning empty bytes. Prefer
+    /// [`Self::try_to_compact_fraud_bytes`] for explicit fallible handling.
     pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
-        self.try_to_compact_fraud_bytes().unwrap_or_default()
+        match self.try_to_compact_fraud_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) if self.merkle_sum_proof.is_none() && !self.sample_deltas.is_empty() => {
+                Self::build_compact_merkle_fraud_proof(self.bad_header, &self.sample_deltas)
+                    .and_then(|mp| mp.try_to_compact_fraud_bytes())
+                    .unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Decode a compact `ShardDeltaFraudProof` (`SDFM` Merkle Sum Tree or `SDFP` small-batch).
@@ -630,10 +648,21 @@ impl ShardDeltaFraudProof {
             ));
         }
         let claimed_supply_sum_mod_p = u128::from_le_bytes(bytes[8..24].try_into().unwrap());
+        if claimed_supply_sum_mod_p >= PRIME_P {
+            return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                "non-canonical claimed_supply_sum_mod_p (>= PRIME_P)",
+            ));
+        }
         let bad_header =
             ShardCheckpointHeader::from_bytes(&bytes[24..24 + SHARD_CHECKPOINT_HEADER_LEN])?;
 
         if &bytes[0..4] == b"SDFM" {
+            // L-01: Strictly enforce reserved header field bytes[4..8] == 0 to eliminate malleability.
+            if bytes[4..8] != [0u8; 4] {
+                return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                    "non-zero reserved field in SDFM header",
+                ));
+            }
             let mut off = min_len;
             if off >= bytes.len() {
                 return Err(ShardFraudProofError::InvalidCheckpointHeader(
@@ -794,10 +823,22 @@ impl ShardDeltaFraudProof {
                 "rlc_gamma does not match deterministic committed header transcript",
             ));
         }
+        // L-01: Enforce canonical claimed_supply_sum_mod_p (< PRIME_P) before branch verification.
+        if self.claimed_supply_sum_mod_p >= PRIME_P {
+            return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                "non-canonical claimed_supply_sum_mod_p (>= PRIME_P)",
+            ));
+        }
 
         if let Some(ref mp) = self.merkle_sum_proof {
             return match mp {
                 DeltaSumMerkleFraud::RootViolation { root } => {
+                    let expected_claimed = HomomorphicDeltaNetter::signed_to_field(root.sum);
+                    if self.claimed_supply_sum_mod_p != expected_claimed {
+                        return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                            "SDFM RootViolation claimed_supply_sum_mod_p mismatch",
+                        ));
+                    }
                     let digest = hash_delta_sum_root(root);
                     if !ct_eq_bytes(&digest, &self.bad_header.delta_cw_digest) {
                         return Err(ShardFraudProofError::InvalidCheckpointHeader(
@@ -823,6 +864,12 @@ impl ShardDeltaFraudProof {
                     claimed_leaf,
                     path,
                 } => {
+                    let expected_claimed = HomomorphicDeltaNetter::signed_to_field(leaf.net_delta);
+                    if self.claimed_supply_sum_mod_p != expected_claimed {
+                        return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                            "SDFM LeafViolation claimed_supply_sum_mod_p mismatch",
+                        ));
+                    }
                     let expected_leaf_hash =
                         hash_delta_sum_leaf(*leaf_index, leaf.account_id, leaf.net_delta);
                     if !ct_eq_bytes(&expected_leaf_hash, &claimed_leaf.hash) {
@@ -854,6 +901,11 @@ impl ShardDeltaFraudProof {
                     Ok(())
                 }
                 DeltaSumMerkleFraud::OrderViolation { left, right, path } => {
+                    if self.claimed_supply_sum_mod_p != 0 {
+                        return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                            "SDFM OrderViolation requires canonical claimed_supply_sum_mod_p == 0",
+                        ));
+                    }
                     if left.sum.checked_add(right.sum).is_none()
                         || left.count.checked_add(right.count).is_none()
                     {
@@ -883,6 +935,11 @@ impl ShardDeltaFraudProof {
                     right,
                     path,
                 } => {
+                    if self.claimed_supply_sum_mod_p != 0 {
+                        return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                            "SDFM InternalNodeViolation requires canonical claimed_supply_sum_mod_p == 0",
+                        ));
+                    }
                     let expected_hash = hash_delta_sum_internal(left, right);
                     if !ct_eq_bytes(&expected_hash, &claimed_parent.hash) {
                         return Err(ShardFraudProofError::InvalidCheckpointHeader(
@@ -926,6 +983,11 @@ impl ShardDeltaFraudProof {
                     Ok(())
                 }
                 DeltaSumMerkleFraud::EmptyCountMismatch => {
+                    if self.claimed_supply_sum_mod_p != 0 {
+                        return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                            "SDFM EmptyCountMismatch requires canonical claimed_supply_sum_mod_p == 0",
+                        ));
+                    }
                     let empty_digest = sha3_256_domain(b"VRNM_DELTA_SUM_EMPTY_V3", &[]);
                     if !ct_eq_bytes(&empty_digest, &self.bad_header.delta_cw_digest)
                         || self.bad_header.net_delta_count == 0
@@ -975,6 +1037,11 @@ impl ShardDeltaFraudProof {
             }
             let df = HomomorphicDeltaNetter::signed_to_field(d.net_delta);
             supply_sum_f = add_mod(supply_sum_f, df);
+        }
+        if self.claimed_supply_sum_mod_p != supply_sum_f {
+            return Err(ShardFraudProofError::InvalidCheckpointHeader(
+                "SDFP claimed_supply_sum_mod_p does not match proven sample_deltas field sum",
+            ));
         }
         if exact_sum == 0
             && !overflowed
@@ -1148,6 +1215,77 @@ mod tests {
         ShardDeltaFraudProof::from_compact_fraud_bytes(&zero_wire)
             .unwrap()
             .verify_fraud(zero_gamma)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_l01_sdfm_reserved_bytes_canonical_sum_and_oversized_auto_upgrade() {
+        let mut deltas: Vec<AccountNetDelta> = (0..1_024u32)
+            .map(|i| AccountNetDelta {
+                account_id: i + 1,
+                net_delta: if i % 2 == 0 { 10 } else { -10 },
+            })
+            .collect();
+        deltas[1_023].net_delta += 555;
+        let hdr = make_header(&deltas, 1_024);
+        let gamma = derive_shard_rlc_gamma(&hdr);
+        let proof = ShardDeltaFraudProof::build_compact_merkle_fraud_proof(hdr, &deltas).unwrap();
+        let wire = proof.try_to_compact_fraud_bytes().unwrap();
+
+        // 1. Non-zero reserved field bytes[4..8] in SDFM MUST be rejected at decode time.
+        let mut malleable_reserved = wire.clone();
+        malleable_reserved[4] = 1;
+        assert!(ShardDeltaFraudProof::from_compact_fraud_bytes(&malleable_reserved).is_err());
+
+        // 2. Non-canonical claimed_supply_sum_mod_p (>= PRIME_P) MUST be rejected at decode & verify.
+        let mut non_canon_wire = wire.clone();
+        non_canon_wire[8..24].copy_from_slice(&PRIME_P.to_le_bytes());
+        assert!(ShardDeltaFraudProof::from_compact_fraud_bytes(&non_canon_wire).is_err());
+        let mut non_canon_struct = proof.clone();
+        non_canon_struct.claimed_supply_sum_mod_p = PRIME_P;
+        assert!(non_canon_struct.try_to_compact_fraud_bytes().is_err());
+        assert!(non_canon_struct.verify_fraud(gamma).is_err());
+
+        // 3. Malleated canonical claimed_supply_sum_mod_p != actual root sum MUST fail verify_fraud!
+        let mut wrong_sum = proof.clone();
+        wrong_sum.claimed_supply_sum_mod_p = 999;
+        assert!(wrong_sum.verify_fraud(gamma).is_err());
+
+        // 4. SDFP with malleated claimed_supply_sum_mod_p MUST fail verify_fraud!
+        let small_bad = vec![
+            AccountNetDelta {
+                account_id: 1,
+                net_delta: -100,
+            },
+            AccountNetDelta {
+                account_id: 2,
+                net_delta: 200,
+            },
+        ];
+        let small_hdr = make_header(&small_bad, 2);
+        let small_gamma = derive_shard_rlc_gamma(&small_hdr);
+        let malleated_sdfp = ShardDeltaFraudProof {
+            bad_header: small_hdr,
+            claimed_supply_sum_mod_p: 101, // actual sum mod P is 100
+            sample_deltas: small_bad,
+            merkle_sum_proof: None,
+        };
+        assert!(malleated_sdfp.verify_fraud(small_gamma).is_err());
+
+        // 5. Oversized SDFP passed to to_compact_fraud_bytes() auto-upgrades to canonical < 2 KB SDFM.
+        let oversized_sdfp = ShardDeltaFraudProof {
+            bad_header: hdr,
+            claimed_supply_sum_mod_p: 555,
+            sample_deltas: deltas,
+            merkle_sum_proof: None,
+        };
+        assert!(oversized_sdfp.try_to_compact_fraud_bytes().is_err());
+        let upgraded = oversized_sdfp.to_compact_fraud_bytes();
+        assert!(!upgraded.is_empty() && upgraded.len() < 2_048);
+        assert_eq!(&upgraded[0..4], b"SDFM");
+        ShardDeltaFraudProof::from_compact_fraud_bytes(&upgraded)
+            .unwrap()
+            .verify_fraud(gamma)
             .unwrap();
     }
 }

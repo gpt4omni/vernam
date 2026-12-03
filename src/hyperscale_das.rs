@@ -97,6 +97,9 @@ pub const HYPERSCALE_REGIONS: usize = 8;
 /// Buckets per Level-2 region (`64 / 8 = 8`).
 pub const BUCKETS_PER_REGION: usize = HYPERSCALE_BUCKETS / HYPERSCALE_REGIONS;
 
+/// Rotation epoch duration in seconds (`15 min = 900 s`, `16` cohorts = `4 hours` full turnover).
+pub const ROTATION_EPOCH_SECS: u64 = 900;
+
 /// Mandatory maturity delay before cross-shard teleport minting (`T_maturity = 64 s`).
 pub const T_MATURITY_SECS: u64 = 64;
 
@@ -108,6 +111,11 @@ pub const RECLAIM_DEADLINE_SECS: u64 = 768;
 
 /// Nullifier bitmap retention horizon (`1,024 s`, paused on GlassBreak).
 pub const BITMAP_RETENTION_SECS: u64 = 1_024;
+
+/// Hard upper bound on active `(src_shard_id, src_checkpoint_seq)` entries in `spent_nullifiers`
+/// (`2^19 = 524,288 << 2^21`, covering all `4,096` shards across the `1,024 s` retention window
+/// while preventing OOM and Merkle depth exhaustion, H-05).
+pub const MAX_ACTIVE_SPENT_BITMAP_ENTRIES: usize = 1 << 19;
 
 /// Minimum gross turnstile floor (`100 VRNM`, capped by `L_s / 10`).
 pub const TURNSTILE_FLOOR_VERN: u128 = 100u128 * (VERN_PER_VRNM as u128);
@@ -138,6 +146,11 @@ const FRACTAL_REGION_DOMAIN: &[u8] = b"VRNM_FRACTAL_REGION_V3";
 const FRACTAL_GLOBAL_DOMAIN: &[u8] = b"VRNM_FRACTAL_GLOBAL_V3";
 const GLASS_BREAK_RECONST_DOMAIN: &[u8] = b"VRNM_LIVENESS_GLASSBREAK_V3";
 const SHARD_STATE_ROOT_DOMAIN: &[u8] = b"VRNM_SHARD_STATE_ROOT_V3";
+const SHARD_TELEPORT_STATE_DOMAIN: &[u8] = b"VRNM_SHARD_TELEPORT_STATE_V4";
+const INBOUND_SUM_LEAF_DOMAIN: &[u8] = b"VRNM_INBOUND_SUM_LEAF_V4";
+const INBOUND_SUM_NODE_DOMAIN: &[u8] = b"VRNM_INBOUND_SUM_NODE_V4";
+const INBOUND_SUM_ROOT_DOMAIN: &[u8] = b"VRNM_INBOUND_SUM_ROOT_V4";
+const INBOUND_SUM_EMPTY_DOMAIN: &[u8] = b"VRNM_INBOUND_SUM_EMPTY_V4";
 const TELEPORT_OUTBOX_LEAF_DOMAIN: &[u8] = b"VRNM_TELEPORT_OUTBOX_LEAF_V3";
 const TELEPORT_OUTBOX_ROOT_DOMAIN: &[u8] = b"VRNM_TELEPORT_OUTBOX_ROOT_V3";
 const TELEPORT_NULLIFIER_DOMAIN: &[u8] = b"VRNM_TELEPORT_NULLIFIER_V3";
@@ -287,6 +300,20 @@ pub struct CheckpointSeq(pub u64);
 /// 16-cohort staggered rolling rotation epoch (`900 s = 15 min` per cohort).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RotationEpoch(pub u64);
+
+impl RotationEpoch {
+    /// Deterministically derive the canonical `RotationEpoch` from an L1 consensus timestamp.
+    #[inline]
+    pub const fn from_timestamp_secs(timestamp_secs: u64) -> Self {
+        Self(timestamp_secs / ROTATION_EPOCH_SECS)
+    }
+}
+
+/// Convenience helper deriving the canonical `RotationEpoch` from an L1 consensus timestamp.
+#[inline]
+pub const fn rotation_epoch_for_timestamp(timestamp_secs: u64) -> RotationEpoch {
+    RotationEpoch::from_timestamp_secs(timestamp_secs)
+}
 
 /// Monetary emission schedule epoch (`600 s = 10 min`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2319,6 +2346,8 @@ pub struct GlobalCheckpointRoot {
     pub checkpoint_seq: CheckpointSeq,
     pub timestamp_secs: u64,
     pub emission_epoch: EmissionEpoch,
+    /// Cumulative GlassBreak freeze-pause duration in seconds committed into `global_root` (M-01).
+    pub cumulative_freeze_paused_secs: u64,
     pub global_root: [u8; 32],
     pub global_supply: FractalSupplyVectorV3,
     pub frozen_shard_bitmap: [u64; HYPERSCALE_BUCKETS],
@@ -2388,12 +2417,13 @@ pub fn hash_fractal_region_node(
 }
 
 /// Hash the Level-3 global commitment committing ALL header metadata (`checkpoint_seq`,
-/// `timestamp_secs`, `emission_epoch`), `regions_merkle_root`, `global_supply`, AND
-/// `frozen_shard_bitmap` into `GlobalCheckpointRoot::global_root`.
+/// `timestamp_secs`, `emission_epoch`, `cumulative_freeze_paused_secs`), `regions_merkle_root`,
+/// `global_supply`, AND `frozen_shard_bitmap` into `GlobalCheckpointRoot::global_root`.
 pub fn hash_fractal_global_node(
     checkpoint_seq: CheckpointSeq,
     timestamp_secs: u64,
     emission_epoch: EmissionEpoch,
+    cumulative_freeze_paused_secs: u64,
     regions_merkle_root: &[u8; 32],
     global_supply: &FractalSupplyVectorV3,
     frozen_shard_bitmap: &[u64; HYPERSCALE_BUCKETS],
@@ -2403,6 +2433,7 @@ pub fn hash_fractal_global_node(
     h.update(&checkpoint_seq.0.to_le_bytes());
     h.update(&timestamp_secs.to_le_bytes());
     h.update(&emission_epoch.0.to_le_bytes());
+    h.update(&cumulative_freeze_paused_secs.to_le_bytes());
     h.update(regions_merkle_root);
     h.update(&global_supply.to_canonical_bytes());
     for word in frozen_shard_bitmap {
@@ -2429,6 +2460,8 @@ pub struct FractalSumTree {
     checkpoint_seq: CheckpointSeq,
     timestamp_secs: u64,
     emission_epoch: EmissionEpoch,
+    cumulative_freeze_paused_secs: u64,
+    frozen_during_interval: bool,
     has_finalized: bool,
 }
 
@@ -2457,6 +2490,8 @@ impl FractalSumTree {
             checkpoint_seq: CheckpointSeq(0),
             timestamp_secs: 0,
             emission_epoch: EmissionEpoch(0),
+            cumulative_freeze_paused_secs: 0,
+            frozen_during_interval: false,
             has_finalized: false,
         };
         tree.recompute_all().expect("zero tree never overflows");
@@ -2508,6 +2543,7 @@ impl FractalSumTree {
             self.checkpoint_seq,
             self.timestamp_secs,
             self.emission_epoch,
+            self.cumulative_freeze_paused_secs,
             &mroot,
             &sum,
             &self.frozen_shard_bitmap,
@@ -2536,7 +2572,8 @@ impl FractalSumTree {
 
     /// Update shard `shard_id`'s state root and locally conserved supply vector, incrementally
     /// rolling up only its parent bucket, parent region, and global root.
-    /// Rejects any update to a frozen shard (`HIGH-01`).
+    /// Rejects any update to a frozen shard (`HIGH-01`) and enforces counter monotonicity
+    /// (`minted`, `burned`, `cum_out`, `cum_in`, `cum_refunded`) and `cum_refunded <= cum_out` (`H-03`).
     pub fn update_shard(
         &mut self,
         shard_id: u16,
@@ -2551,7 +2588,39 @@ impl FractalSumTree {
             return Err(HyperscaleDasError::ShardFrozen(shard_id));
         }
         supply.check_local_conservation(shard_id)?;
+        // H-03: Enforce refund <= outbound and strict counter monotonicity across shard updates.
+        if supply.cum_refunded > supply.cum_out {
+            return Err(HyperscaleDasError::RefundExceedsOutboundSupply {
+                projected_refunded: supply.cum_refunded,
+                cum_out: supply.cum_out,
+            });
+        }
         let prev_supply = self.shards[sid];
+        if supply.minted < prev_supply.minted {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "minted decreased in FractalSumTree::update_shard",
+            ));
+        }
+        if supply.burned < prev_supply.burned {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "burned decreased in FractalSumTree::update_shard",
+            ));
+        }
+        if supply.cum_out < prev_supply.cum_out {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "cum_out decreased in FractalSumTree::update_shard",
+            ));
+        }
+        if supply.cum_in < prev_supply.cum_in {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "cum_in decreased in FractalSumTree::update_shard",
+            ));
+        }
+        if supply.cum_refunded < prev_supply.cum_refunded {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "cum_refunded decreased in FractalSumTree::update_shard",
+            ));
+        }
         let prev_root = self.shard_state_roots[sid];
         self.shards[sid] = supply;
         self.shard_state_roots[sid] = state_root;
@@ -2581,18 +2650,36 @@ impl FractalSumTree {
             return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
         }
         self.frozen_shard_bitmap[idx / 64] |= 1u64 << (idx % 64);
+        self.frozen_during_interval = true;
         self.recompute_global()
     }
 
+    /// Unfreeze a reconstituted shard after verified Liveness-GlassBreak recovery and
+    /// re-commit `frozen_shard_bitmap` into `self.global_root` (M-01).
+    pub fn unfreeze_shard(&mut self, shard_id: u16) -> Result<(), HyperscaleDasError> {
+        let idx = shard_id as usize;
+        if idx >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
+        self.frozen_shard_bitmap[idx / 64] &= !(1u64 << (idx % 64));
+        self.recompute_global()
+    }
+
+    /// Return the cumulative GlassBreak freeze-pause duration committed in this tree.
+    pub const fn cumulative_freeze_paused_secs(&self) -> u64 {
+        self.cumulative_freeze_paused_secs
+    }
+
     /// Verify exact global conservation at `emission_epoch`, bind `(checkpoint_seq,
-    /// timestamp_secs, emission_epoch, frozen_shard_bitmap)` into `global_root`, and emit a
-    /// [`GlobalCheckpointRoot`].
+    /// timestamp_secs, emission_epoch, cumulative_freeze_paused_secs, frozen_shard_bitmap)` into
+    /// `global_root`, and emit a [`GlobalCheckpointRoot`].
     pub fn finalize_checkpoint(
         &mut self,
         checkpoint_seq: CheckpointSeq,
         timestamp_secs: u64,
         emission_epoch: EmissionEpoch,
     ) -> Result<GlobalCheckpointRoot, HyperscaleDasError> {
+        let mut next_paused_secs = self.cumulative_freeze_paused_secs;
         if self.has_finalized {
             if checkpoint_seq.0 <= self.checkpoint_seq.0 {
                 return Err(HyperscaleDasError::NonMonotonicCounter(
@@ -2609,12 +2696,22 @@ impl FractalSumTree {
                     "emission_epoch must not regress",
                 ));
             }
+            let any_frozen_now = self.frozen_shard_bitmap.iter().any(|&w| w != 0);
+            if self.frozen_during_interval || any_frozen_now {
+                let dt = timestamp_secs - self.timestamp_secs;
+                next_paused_secs = next_paused_secs
+                    .checked_add(dt)
+                    .ok_or(HyperscaleDasError::ArithmeticOverflow(
+                        "cumulative_freeze_paused_secs",
+                    ))?;
+            }
         }
         let _in_flight = self.global_sum.check_global_conservation(emission_epoch)?;
         let global_root = hash_fractal_global_node(
             checkpoint_seq,
             timestamp_secs,
             emission_epoch,
+            next_paused_secs,
             &self.global_regions_root,
             &self.global_sum,
             &self.frozen_shard_bitmap,
@@ -2622,12 +2719,15 @@ impl FractalSumTree {
         self.checkpoint_seq = checkpoint_seq;
         self.timestamp_secs = timestamp_secs;
         self.emission_epoch = emission_epoch;
+        self.cumulative_freeze_paused_secs = next_paused_secs;
+        self.frozen_during_interval = self.frozen_shard_bitmap.iter().any(|&w| w != 0);
         self.global_root = global_root;
         self.has_finalized = true;
         Ok(GlobalCheckpointRoot {
             checkpoint_seq,
             timestamp_secs,
             emission_epoch,
+            cumulative_freeze_paused_secs: next_paused_secs,
             global_root,
             global_supply: self.global_sum,
             frozen_shard_bitmap: self.frozen_shard_bitmap,
@@ -2690,6 +2790,7 @@ impl FractalSumTree {
             checkpoint_seq: self.checkpoint_seq,
             timestamp_secs: self.timestamp_secs,
             emission_epoch: self.emission_epoch,
+            cumulative_freeze_paused_secs: self.cumulative_freeze_paused_secs,
             frozen_shard_bitmap: self.frozen_shard_bitmap,
             shard_state_root: self.shard_state_roots[sid],
             shard_supply: self.shards[sid],
@@ -2704,18 +2805,20 @@ impl FractalSumTree {
 }
 
 /// Exact canonical wire size of [`FractalShardInclusionProof`]:
-/// `shard(2) + ckpt_seq(8) + ts(8) + epoch(8) + frozen_bitmap(512) + state_root(32)
-/// + 4*supply(512) + 12*hash(384) = 1,466 B`.
-pub const FRACTAL_SHARD_INCLUSION_WIRE_BYTES: usize = 2 + 8 + 8 + 8 + (HYPERSCALE_BUCKETS * 8) + 32 + (4 * 128) + (12 * 32);
+/// `shard(2) + ckpt_seq(8) + ts(8) + epoch(8) + paused_secs(8) + frozen_bitmap(512)
+/// + state_root(32) + 4*supply(512) + 12*hash(384) = 1,474 B`.
+pub const FRACTAL_SHARD_INCLUSION_WIRE_BYTES: usize =
+    2 + 8 + 8 + 8 + 8 + (HYPERSCALE_BUCKETS * 8) + 32 + (4 * 128) + (12 * 32);
 
 /// 3-level inclusion proof authenticating a shard leaf AND full checkpoint metadata +
-/// `frozen_shard_bitmap` up to [`GlobalCheckpointRoot::global_root`].
+/// `cumulative_freeze_paused_secs` + `frozen_shard_bitmap` up to [`GlobalCheckpointRoot::global_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FractalShardInclusionProof {
     pub shard_id: u16,
     pub checkpoint_seq: CheckpointSeq,
     pub timestamp_secs: u64,
     pub emission_epoch: EmissionEpoch,
+    pub cumulative_freeze_paused_secs: u64,
     pub frozen_shard_bitmap: [u64; HYPERSCALE_BUCKETS],
     pub shard_state_root: [u8; 32],
     pub shard_supply: FractalSupplyVectorV3,
@@ -2729,8 +2832,8 @@ pub struct FractalShardInclusionProof {
 
 impl FractalShardInclusionProof {
     /// Verify inclusion against `expected_global_root` in constant time, binding
-    /// `checkpoint_seq`, `timestamp_secs`, `emission_epoch`, `frozen_shard_bitmap`,
-    /// `global_supply`, and the shard leaf into `expected_global_root`.
+    /// `checkpoint_seq`, `timestamp_secs`, `emission_epoch`, `cumulative_freeze_paused_secs`,
+    /// `frozen_shard_bitmap`, `global_supply`, and the shard leaf into `expected_global_root`.
     pub fn verify(&self, expected_global_root: &[u8; 32]) -> Result<(), HyperscaleDasError> {
         let sid = self.shard_id as usize;
         if sid >= HYPERSCALE_SHARDS {
@@ -2753,6 +2856,7 @@ impl FractalShardInclusionProof {
             self.checkpoint_seq,
             self.timestamp_secs,
             self.emission_epoch,
+            self.cumulative_freeze_paused_secs,
             &global_regions_root,
             &self.global_supply,
             &self.frozen_shard_bitmap,
@@ -2781,6 +2885,7 @@ impl FractalShardInclusionProof {
         if self.checkpoint_seq != ckpt.checkpoint_seq
             || self.timestamp_secs != ckpt.timestamp_secs
             || self.emission_epoch != ckpt.emission_epoch
+            || self.cumulative_freeze_paused_secs != ckpt.cumulative_freeze_paused_secs
             || self.global_supply != ckpt.global_supply
             || self.frozen_shard_bitmap != ckpt.frozen_shard_bitmap
         {
@@ -2802,6 +2907,8 @@ impl FractalShardInclusionProof {
         out[off..off + 8].copy_from_slice(&self.timestamp_secs.to_le_bytes());
         off += 8;
         out[off..off + 8].copy_from_slice(&self.emission_epoch.0.to_le_bytes());
+        off += 8;
+        out[off..off + 8].copy_from_slice(&self.cumulative_freeze_paused_secs.to_le_bytes());
         off += 8;
         for w in &self.frozen_shard_bitmap {
             out[off..off + 8].copy_from_slice(&w.to_le_bytes());
@@ -2855,6 +2962,9 @@ impl FractalShardInclusionProof {
         let emission_epoch =
             EmissionEpoch(u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes")));
         off += 8;
+        let cumulative_freeze_paused_secs =
+            u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"));
+        off += 8;
         let mut frozen_shard_bitmap = [0u64; HYPERSCALE_BUCKETS];
         for w in &mut frozen_shard_bitmap {
             *w = u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"));
@@ -2888,6 +2998,7 @@ impl FractalShardInclusionProof {
             checkpoint_seq,
             timestamp_secs,
             emission_epoch,
+            cumulative_freeze_paused_secs,
             frozen_shard_bitmap,
             shard_state_root,
             shard_supply,
@@ -3098,7 +3209,10 @@ impl TeleportNullifierBitmap {
 }
 
 /// Compose a shard's canonical `shard_state_root` from its accounts Merkle root,
-/// outbound teleport outbox Merkle root, and destination spent-nullifier map root.
+/// outbound teleport outbox Merkle root, and third teleport/nullifier state root slot.
+///
+/// For unified 4-component production shard commitments binding BOTH `spent_nullifiers_root`
+/// AND `inbound_claims_sum_root` (`C-03`), use [`compute_shard_state_root_v4`].
 pub fn compute_shard_state_root(
     accounts_root: &[u8; 32],
     outbox_root: &[u8; 32],
@@ -3110,6 +3224,220 @@ pub fn compute_shard_state_root(
     h.update(outbox_root);
     h.update(spent_nullifiers_root);
     h.finalize()
+}
+
+/// Combine a shard's destination `spent_nullifiers_root` (`VRNM_SPENT_MAP_ROOT_V3`) and
+/// `inbound_claims_root` (`VRNM_INBOUND_SUM_ROOT_V4` / `VRNM_INBOUND_SUM_EMPTY_V4`) into a
+/// single domain-separated sub-root (`C-03`), eliminating the 3rd-slot schema collision.
+pub fn compute_nullifier_and_claims_root(
+    spent_nullifiers_root: &[u8; 32],
+    inbound_claims_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(SHARD_TELEPORT_STATE_DOMAIN);
+    h.update(spent_nullifiers_root);
+    h.update(inbound_claims_root);
+    h.finalize()
+}
+
+/// Compose a shard's unified 4-component canonical `shard_state_root` binding:
+/// 1. `accounts_root`,
+/// 2. `outbox_root`,
+/// 3. `spent_nullifiers_root` (required by `DestinationNonClaimProof`), AND
+/// 4. `inbound_claims_root` (required by O(log N) `ForgedCumInMerkle`, `C-03`).
+pub fn compute_shard_state_root_v4(
+    accounts_root: &[u8; 32],
+    outbox_root: &[u8; 32],
+    spent_nullifiers_root: &[u8; 32],
+    inbound_claims_root: &[u8; 32],
+) -> [u8; 32] {
+    let teleport_state_root =
+        compute_nullifier_and_claims_root(spent_nullifiers_root, inbound_claims_root);
+    compute_shard_state_root(accounts_root, outbox_root, &teleport_state_root)
+}
+
+/// Canonical root digest of an empty inbound-claims Merkle Sum Tree (`0` claims, `C-03`).
+pub fn empty_inbound_claims_root() -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(INBOUND_SUM_EMPTY_DOMAIN);
+    h.finalize()
+}
+
+/// Canonical left-complete Merkle Sum Tree height for `count` inbound claims (`0` if `count <= 1`).
+#[inline]
+pub const fn canonical_inbound_tree_height(count: u32) -> u8 {
+    if count <= 1 {
+        0
+    } else {
+        (64 - ((count as u64) - 1).leading_zeros()) as u8
+    }
+}
+
+/// Leaf or internal node of a shard's canonical O(log N) inbound-claims Merkle Sum Tree (`C-03`).
+///
+/// Mirrors `DeltaSumNode` in `shard_fraud_proof.rs`, enabling `< 2.5 KB` fraud proofs for ANY
+/// number of inbound teleport claims (`160,000+` per checkpoint at V3-B/V3-D throughput).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundClaimSumNode {
+    pub hash: [u8; 32],
+    pub sum: u128,
+    pub count: u32,
+    pub height: u8,
+}
+
+impl InboundClaimSumNode {
+    /// Exact canonical wire length (`32 + 16 + 4 + 1 = 53 B`).
+    pub const WIRE_LEN: usize = 53;
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..32].copy_from_slice(&self.hash);
+        out[32..48].copy_from_slice(&self.sum.to_le_bytes());
+        out[48..52].copy_from_slice(&self.count.to_le_bytes());
+        out[52] = self.height;
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, HyperscaleDasError> {
+        if b.len() != Self::WIRE_LEN {
+            return Err(HyperscaleDasError::WireLengthMismatch {
+                expected: Self::WIRE_LEN,
+                actual: b.len(),
+            });
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&b[0..32]);
+        Ok(Self {
+            hash,
+            sum: u128::from_le_bytes(b[32..48].try_into().expect("16 bytes")),
+            count: u32::from_le_bytes(b[48..52].try_into().expect("4 bytes")),
+            height: b[52],
+        })
+    }
+}
+
+/// Domain-separated hash of inbound-claim leaf `(leaf_index, amount)`.
+pub fn hash_inbound_sum_leaf(leaf_index: u32, amount: u128) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(INBOUND_SUM_LEAF_DOMAIN);
+    h.update(&leaf_index.to_le_bytes());
+    h.update(&amount.to_le_bytes());
+    h.finalize()
+}
+
+/// Domain-separated hash of an internal inbound-claims Merkle Sum Tree node.
+pub fn hash_inbound_sum_internal(
+    left: &InboundClaimSumNode,
+    right: &InboundClaimSumNode,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(INBOUND_SUM_NODE_DOMAIN);
+    h.update(&left.to_bytes());
+    h.update(&right.to_bytes());
+    h.finalize()
+}
+
+/// Domain-separated root hash of a non-empty inbound-claims Merkle Sum Tree.
+pub fn hash_inbound_sum_root(root: &InboundClaimSumNode) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(INBOUND_SUM_ROOT_DOMAIN);
+    h.update(&root.to_bytes());
+    h.finalize()
+}
+
+/// Combine two child [`InboundClaimSumNode`]s into their canonical parent node.
+pub fn combine_inbound_sum_nodes(
+    left: &InboundClaimSumNode,
+    right: &InboundClaimSumNode,
+) -> InboundClaimSumNode {
+    InboundClaimSumNode {
+        hash: hash_inbound_sum_internal(left, right),
+        sum: left.sum.wrapping_add(right.sum),
+        count: left.count.saturating_add(right.count),
+        height: left.height.max(right.height).saturating_add(1),
+    }
+}
+
+/// Build all levels of the canonical left-complete inbound-claims Merkle Sum Tree.
+pub fn build_inbound_sum_tree_levels(claim_amounts: &[u128]) -> Vec<Vec<InboundClaimSumNode>> {
+    if claim_amounts.is_empty() {
+        return Vec::new();
+    }
+    let mut levels: Vec<Vec<InboundClaimSumNode>> = Vec::new();
+    let leaves: Vec<InboundClaimSumNode> = claim_amounts
+        .iter()
+        .enumerate()
+        .map(|(i, &amt)| InboundClaimSumNode {
+            hash: hash_inbound_sum_leaf(i as u32, amt),
+            sum: amt,
+            count: 1,
+            height: 0,
+        })
+        .collect();
+    levels.push(leaves);
+    while levels.last().expect("non-empty").len() > 1 {
+        let prev = levels.last().expect("non-empty");
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        let mut idx = 0usize;
+        while idx < prev.len() {
+            if idx + 1 < prev.len() {
+                next.push(combine_inbound_sum_nodes(&prev[idx], &prev[idx + 1]));
+            } else {
+                next.push(prev[idx]);
+            }
+            idx += 2;
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+/// Extract a Merkle authentication path `(is_right_sibling, sibling_node)` from `levels`.
+pub fn extract_inbound_sum_merkle_path(
+    levels: &[Vec<InboundClaimSumNode>],
+    start_level: usize,
+    mut pos: usize,
+) -> Vec<(bool, InboundClaimSumNode)> {
+    let mut path = Vec::new();
+    for level in &levels[start_level..levels.len().saturating_sub(1)] {
+        if pos % 2 == 0 {
+            if pos + 1 < level.len() {
+                path.push((true, level[pos + 1]));
+            }
+        } else {
+            path.push((false, level[pos - 1]));
+        }
+        pos /= 2;
+    }
+    path
+}
+
+/// Walk an inbound-claims Merkle Sum Tree path from `cur` up to the root node, reporting overflow.
+pub fn walk_inbound_sum_path(
+    mut cur: InboundClaimSumNode,
+    path: &[(bool, InboundClaimSumNode)],
+) -> (InboundClaimSumNode, bool) {
+    let mut overflowed = false;
+    for &(is_right_sib, sib) in path {
+        let (left, right) = if is_right_sib { (cur, sib) } else { (sib, cur) };
+        if left.sum.checked_add(right.sum).is_none()
+            || left.count.checked_add(right.count).is_none()
+        {
+            overflowed = true;
+        }
+        cur = combine_inbound_sum_nodes(&left, &right);
+    }
+    (cur, overflowed)
+}
+
+/// Compute the canonical O(log N) Merkle Sum Tree root over `claim_amounts` (`C-03`).
+pub fn compute_inbound_claims_sum_root(claim_amounts: &[u128]) -> [u8; 32] {
+    if claim_amounts.is_empty() {
+        return empty_inbound_claims_root();
+    }
+    let levels = build_inbound_sum_tree_levels(claim_amounts);
+    let root = levels.last().expect("non-empty")[0];
+    hash_inbound_sum_root(&root)
 }
 
 /// Fold a variable-depth Merkle proof slice (`len <= MAX_TELEPORT_MERKLE_DEPTH`) using `hash_das_node`.
@@ -3370,7 +3698,7 @@ impl TeleportOutboxRecord {
 }
 
 /// Merkle inclusion proof authenticating a [`TeleportOutboxRecord`] inside a source shard's
-/// `outbox_root` -> `shard_state_root` -> [`GlobalCheckpointRoot::global_root`].
+/// `outbox_root` -> unified 4-component `shard_state_root` (`C-03`) -> [`GlobalCheckpointRoot::global_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeleportOutboxInclusionProof {
     pub record: TeleportOutboxRecord,
@@ -3378,16 +3706,19 @@ pub struct TeleportOutboxInclusionProof {
     pub outbox_merkle_path: Vec<[u8; 32]>,
     pub src_accounts_root: [u8; 32],
     pub src_spent_nullifiers_root: [u8; 32],
+    pub src_inbound_claims_root: [u8; 32],
     pub src_shard_inclusion_proof: FractalShardInclusionProof,
 }
 
 impl TeleportOutboxInclusionProof {
-    /// Construct an outbox inclusion proof for `records[record_pos]`.
+    /// Construct an outbox inclusion proof for `records[record_pos]` anchored in a unified
+    /// 4-component `compute_shard_state_root_v4` commitment (`C-03`).
     pub fn build(
         records: &[TeleportOutboxRecord],
         record_pos: usize,
         src_accounts_root: [u8; 32],
         src_spent_nullifiers_root: [u8; 32],
+        src_inbound_claims_root: [u8; 32],
         src_shard_inclusion_proof: FractalShardInclusionProof,
     ) -> Result<Self, HyperscaleDasError> {
         let record = *records.get(record_pos).ok_or(
@@ -3406,6 +3737,7 @@ impl TeleportOutboxInclusionProof {
             outbox_merkle_path,
             src_accounts_root,
             src_spent_nullifiers_root,
+            src_inbound_claims_root,
             src_shard_inclusion_proof,
         })
     }
@@ -3473,10 +3805,11 @@ impl TeleportOutboxInclusionProof {
         h.update(&tree_root);
         let outbox_root = h.finalize();
 
-        let expected_state_root = compute_shard_state_root(
+        let expected_state_root = compute_shard_state_root_v4(
             &self.src_accounts_root,
             &outbox_root,
             &self.src_spent_nullifiers_root,
+            &self.src_inbound_claims_root,
         );
         if !ct_eq_32(
             &expected_state_root,
@@ -3565,6 +3898,7 @@ pub struct DestinationNonClaimProof {
     pub witness: DestinationNonClaimWitness,
     pub dst_accounts_root: [u8; 32],
     pub dst_outbox_root: [u8; 32],
+    pub dst_inbound_claims_root: [u8; 32],
     pub dst_shard_inclusion_proof: FractalShardInclusionProof,
 }
 
@@ -3714,10 +4048,11 @@ impl DestinationNonClaimProof {
             }
         };
 
-        let expected_dst_state_root = compute_shard_state_root(
+        let expected_dst_state_root = compute_shard_state_root_v4(
             &self.dst_accounts_root,
             &self.dst_outbox_root,
             &spent_nullifiers_root,
+            &self.dst_inbound_claims_root,
         );
         if !ct_eq_32(
             &expected_dst_state_root,
@@ -3733,13 +4068,22 @@ impl DestinationNonClaimProof {
     }
 }
 
+/// Retention and incremental Merkle root cache metadata for one active spent-nullifier bitmap (H-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpentBitmapMeta {
+    src_timestamp_secs: u64,
+    src_pause_secs: u64,
+    cached_word_root: Option<[u8; 32]>,
+}
+
 /// Per-shard strictly GROSS `Delta_out` Supply Turnstile state (Blueprint v3 section 3.2).
 ///
 /// Never subtracts self-reported `Delta_in`: `cum_out(C) - cum_out(C-1) <= TurnstileCap(s, C-1)`.
 /// Enforces monotonic `minted`, `burned`, `cum_out`, `cum_in`, `cum_refunded`, exact staged
 /// accounting reconciliation across checkpoint transitions, EIP-1559 exponential fee ramp above
 /// 50% utilization, 20% per-account sub-cap, `T_maturity = 64 s` matured teleport windows,
-/// domain/shard-scoped anti-replay bitmaps, and post-TTL non-claim refund proofs.
+/// domain/shard-scoped dynamically sized & pruned anti-replay bitmaps (H-05), pause-adjusted
+/// GlassBreak refund retention (M-01), and unified 4-component inbound-claims sum-tree roots (C-03).
 #[derive(Debug, Clone)]
 pub struct ShardTurnstileState {
     pub shard_id: u16,
@@ -3751,11 +4095,17 @@ pub struct ShardTurnstileState {
     pub staged_refunded_this_ckpt: u128,
     pub per_account_out_this_ckpt: BTreeMap<[u8; 32], u128>,
     pub frozen: bool,
+    /// Cumulative GlassBreak freeze-pause duration observed by this shard (M-01).
+    pub cumulative_freeze_paused_secs: u64,
     bitmap_capacity_bits: usize,
     /// Domain/shard-scoped spent inbound teleport bitmaps keyed by `(src_shard_id, src_checkpoint_seq)`.
     pub spent_nullifiers: BTreeMap<(u16, u64), TeleportNullifierBitmap>,
+    spent_nullifiers_meta: BTreeMap<(u16, u64), SpentBitmapMeta>,
     /// Checkpoint-scoped refunded outbound outbox bitmaps keyed by `src_checkpoint_seq`.
     pub refunded_outbox_bitmaps: BTreeMap<u64, TeleportNullifierBitmap>,
+    refunded_outbox_meta: BTreeMap<u64, (u64, u64)>,
+    /// Verified inbound teleport claim amounts accumulated in the current checkpoint (C-03).
+    pub inbound_claim_amounts_this_ckpt: Vec<u128>,
 }
 
 impl ShardTurnstileState {
@@ -3792,24 +4142,137 @@ impl ShardTurnstileState {
             staged_refunded_this_ckpt: 0,
             per_account_out_this_ckpt: BTreeMap::new(),
             frozen: false,
+            cumulative_freeze_paused_secs: 0,
             bitmap_capacity_bits,
             spent_nullifiers: BTreeMap::new(),
+            spent_nullifiers_meta: BTreeMap::new(),
             refunded_outbox_bitmaps: BTreeMap::new(),
+            refunded_outbox_meta: BTreeMap::new(),
+            inbound_claim_amounts_this_ckpt: Vec::new(),
         })
     }
 
-    /// Compute the sorted Merkle commitment root over this shard's `spent_nullifiers` map.
+    /// Compute this shard's O(log N) Merkle Sum Tree root over `inbound_claim_amounts_this_ckpt` (`C-03`).
+    pub fn inbound_claims_root(&self) -> [u8; 32] {
+        compute_inbound_claims_sum_root(&self.inbound_claim_amounts_this_ckpt)
+    }
+
+    /// Compute this shard's unified 4-component canonical `shard_state_root` (`C-03`).
+    pub fn compute_state_root(
+        &self,
+        accounts_root: &[u8; 32],
+        outbox_root: &[u8; 32],
+    ) -> Result<[u8; 32], HyperscaleDasError> {
+        let spent_root = self.spent_nullifiers_root()?;
+        let claims_root = self.inbound_claims_root();
+        Ok(compute_shard_state_root_v4(
+            accounts_root,
+            outbox_root,
+            &spent_root,
+            &claims_root,
+        ))
+    }
+
+    /// Prune spent-nullifier and refunded-outbox bitmaps whose pause-adjusted retention horizon
+    /// (`src_timestamp_secs + BITMAP_RETENTION_SECS + pause_elapsed`) is strictly `< now_secs` (H-05, M-01).
+    pub fn prune_expired_nullifiers(
+        &mut self,
+        now_secs: u64,
+        current_freeze_paused_secs: u64,
+    ) -> usize {
+        if current_freeze_paused_secs > self.cumulative_freeze_paused_secs {
+            self.cumulative_freeze_paused_secs = current_freeze_paused_secs;
+        }
+        let effective_pause = self.cumulative_freeze_paused_secs;
+        let expired_spent: Vec<(u16, u64)> = self
+            .spent_nullifiers_meta
+            .iter()
+            .filter_map(|(&k, meta)| {
+                let pause_ext = effective_pause.saturating_sub(meta.src_pause_secs);
+                let retention_end = meta
+                    .src_timestamp_secs
+                    .saturating_add(BITMAP_RETENTION_SECS)
+                    .saturating_add(pause_ext);
+                if now_secs > retention_end {
+                    Some(k)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut pruned = 0usize;
+        for k in expired_spent {
+            self.spent_nullifiers_meta.remove(&k);
+            if self.spent_nullifiers.remove(&k).is_some() {
+                pruned += 1;
+            }
+        }
+        let expired_refunds: Vec<u64> = self
+            .refunded_outbox_meta
+            .iter()
+            .filter_map(|(&k, &(src_ts, src_pause))| {
+                let pause_ext = effective_pause.saturating_sub(src_pause);
+                let retention_end = src_ts
+                    .saturating_add(BITMAP_RETENTION_SECS)
+                    .saturating_add(pause_ext);
+                if now_secs > retention_end {
+                    Some(k)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in expired_refunds {
+            self.refunded_outbox_meta.remove(&k);
+            self.refunded_outbox_bitmaps.remove(&k);
+        }
+        pruned
+    }
+
+    /// Incrementally refresh cached per-bitmap `word_merkle_root`s ONLY for dirty entries (H-05)
+    /// and return the current `spent_nullifiers_root`.
+    pub fn refresh_spent_nullifiers_cache(&mut self) -> Result<[u8; 32], HyperscaleDasError> {
+        for (&key, bm) in &self.spent_nullifiers {
+            let needs_recompute = self
+                .spent_nullifiers_meta
+                .get(&key)
+                .map_or(true, |m| m.cached_word_root.is_none());
+            if needs_recompute {
+                let root = bm.word_merkle_root()?;
+                if let Some(meta) = self.spent_nullifiers_meta.get_mut(&key) {
+                    meta.cached_word_root = Some(root);
+                }
+            }
+        }
+        self.spent_nullifiers_root()
+    }
+
+    /// Compute the sorted Merkle commitment root over this shard's `spent_nullifiers` map,
+    /// reusing cached per-bitmap `word_merkle_root`s for all unmodified bitmaps (H-05).
     pub fn spent_nullifiers_root(&self) -> Result<[u8; 32], HyperscaleDasError> {
         if self.spent_nullifiers.is_empty() {
             return Ok(hash_spent_map_root(0, None));
         }
+        if self.spent_nullifiers.len() > MAX_ACTIVE_SPENT_BITMAP_ENTRIES {
+            return Err(HyperscaleDasError::InvalidDimension(
+                "spent_nullifiers exceeds MAX_ACTIVE_SPENT_BITMAP_ENTRIES (prune expired bitmaps)",
+            ));
+        }
         let mut leaves = Vec::with_capacity(self.spent_nullifiers.len());
         for (&(src_shard_id, src_checkpoint_seq), bm) in &self.spent_nullifiers {
+            let word_merkle_root = match self
+                .spent_nullifiers_meta
+                .get(&(src_shard_id, src_checkpoint_seq))
+                .and_then(|m| m.cached_word_root)
+            {
+                Some(cached) => cached,
+                None => bm.word_merkle_root()?,
+            };
             let entry = SpentBitmapMapEntry {
                 src_shard_id,
                 src_checkpoint_seq,
                 capacity_bits: bm.capacity_bits() as u64,
-                word_merkle_root: bm.word_merkle_root()?,
+                word_merkle_root,
             };
             leaves.push(entry.hash_leaf());
         }
@@ -3831,15 +4294,24 @@ impl ShardTurnstileState {
         dst_outbox_root: [u8; 32],
         dst_shard_inclusion_proof: FractalShardInclusionProof,
     ) -> Result<DestinationNonClaimProof, HyperscaleDasError> {
+        let dst_inbound_claims_root = self.inbound_claims_root();
         let entries: Vec<SpentBitmapMapEntry> = self
             .spent_nullifiers
             .iter()
             .map(|(&(s, seq), bm)| {
+                let word_merkle_root = match self
+                    .spent_nullifiers_meta
+                    .get(&(s, seq))
+                    .and_then(|m| m.cached_word_root)
+                {
+                    Some(cached) => cached,
+                    None => bm.word_merkle_root()?,
+                };
                 Ok(SpentBitmapMapEntry {
                     src_shard_id: s,
                     src_checkpoint_seq: seq,
                     capacity_bits: bm.capacity_bits() as u64,
-                    word_merkle_root: bm.word_merkle_root()?,
+                    word_merkle_root,
                 })
             })
             .collect::<Result<_, HyperscaleDasError>>()?;
@@ -3851,6 +4323,7 @@ impl ShardTurnstileState {
                 witness: DestinationNonClaimWitness::EmptySpentMap,
                 dst_accounts_root,
                 dst_outbox_root,
+                dst_inbound_claims_root,
                 dst_shard_inclusion_proof,
             });
         }
@@ -3895,6 +4368,7 @@ impl ShardTurnstileState {
             witness,
             dst_accounts_root,
             dst_outbox_root,
+            dst_inbound_claims_root,
             dst_shard_inclusion_proof,
         })
     }
@@ -4085,6 +4559,8 @@ impl ShardTurnstileState {
         self.staged_in_this_ckpt = 0;
         self.staged_refunded_this_ckpt = 0;
         self.per_account_out_this_ckpt.clear();
+        self.inbound_claim_amounts_this_ckpt.clear();
+        let _ = self.refresh_spent_nullifiers_cache();
         Ok(())
     }
 
@@ -4184,6 +4660,21 @@ impl ShardTurnstileState {
         // Verify real Merkle outbox inclusion proof against expected_src_global_root.
         outbox_proof.verify(src_global_ckpt, expected_src_global_root)?;
 
+        // H-05: Size new bitmaps dynamically to outbox_proof.outbox_len (never over-allocating
+        // 200 KiB for 1-teleport checkpoints) while capping to self.bitmap_capacity_bits.
+        let dynamic_cap = usize::try_from(outbox_proof.outbox_len).map_err(|_| {
+            HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            }
+        })?;
+        if dynamic_cap == 0 || dynamic_cap > self.bitmap_capacity_bits {
+            return Err(HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            });
+        }
+
         // Complete all checked arithmetic BEFORE mutating any bitmap.
         let next_staged_in = self
             .staged_in_this_ckpt
@@ -4204,18 +4695,31 @@ impl ShardTurnstileState {
                     outbox_index: rec.outbox_index,
                 });
             }
-        } else if rec.outbox_index >= self.bitmap_capacity_bits as u64 {
+        } else if rec.outbox_index >= dynamic_cap as u64 {
             return Err(HyperscaleDasError::BitmapIndexOutOfRange {
                 index: rec.outbox_index,
-                capacity: self.bitmap_capacity_bits,
+                capacity: dynamic_cap,
             });
+        }
+
+        // H-05: Prune pause-adjusted expired bitmaps before inserting any new entry, and enforce
+        // the active entry cap (< 2^21) so spent_nullifiers_root() can never OOM or brick.
+        let _ = self.prune_expired_nullifiers(
+            matured_global_ckpt.timestamp_secs,
+            matured_global_ckpt.cumulative_freeze_paused_secs,
+        );
+        let inserting_new = !self.spent_nullifiers.contains_key(&scope_key);
+        if inserting_new && self.spent_nullifiers.len() >= MAX_ACTIVE_SPENT_BITMAP_ENTRIES {
+            return Err(HyperscaleDasError::InvalidDimension(
+                "spent_nullifiers active retention cap reached",
+            ));
         }
 
         // Atomic state mutation only after every check and arithmetic guard succeeds.
         let bm = match self.spent_nullifiers.get_mut(&scope_key) {
             Some(existing) => existing,
             None => {
-                let fresh = TeleportNullifierBitmap::new(self.bitmap_capacity_bits)?;
+                let fresh = TeleportNullifierBitmap::new(dynamic_cap)?;
                 self.spent_nullifiers.entry(scope_key).or_insert(fresh)
             }
         };
@@ -4229,7 +4733,22 @@ impl ShardTurnstileState {
             }
             other => other,
         })?;
+        // Cache word_merkle_root incrementally for small bitmaps or invalidate for lazy batch refresh.
+        let cached_word_root = if bm.capacity_bits() <= 4_096 {
+            bm.word_merkle_root().ok()
+        } else {
+            None
+        };
+        self.spent_nullifiers_meta.insert(
+            scope_key,
+            SpentBitmapMeta {
+                src_timestamp_secs: rec.src_timestamp_secs,
+                src_pause_secs: src_global_ckpt.cumulative_freeze_paused_secs,
+                cached_word_root,
+            },
+        );
         self.staged_in_this_ckpt = next_staged_in;
+        self.inbound_claim_amounts_this_ckpt.push(rec.amount);
         Ok(projected_cum_in)
     }
 
@@ -4284,16 +4803,6 @@ impl ShardTurnstileState {
                 opens_at,
             });
         }
-        let retention_end = rec
-            .src_timestamp_secs
-            .checked_add(BITMAP_RETENTION_SECS)
-            .ok_or(HyperscaleDasError::ArithmeticOverflow("bitmap retention_end"))?;
-        if now_secs > retention_end {
-            return Err(HyperscaleDasError::BitmapRetentionExpired {
-                now: now_secs,
-                retention_end,
-            });
-        }
         let ttl_end = rec
             .src_timestamp_secs
             .checked_add(MAX_TELEPORT_TTL_SECS)
@@ -4303,7 +4812,8 @@ impl ShardTurnstileState {
             .ok_or(HyperscaleDasError::ArithmeticOverflow("min_post_ttl_ts"))?;
 
         // CRIT-01: Verify post-TTL destination non-claim proof against trusted root, which also
-        // cryptographically authenticates post_ttl_global_ckpt.timestamp_secs and frozen_shard_bitmap.
+        // cryptographically authenticates post_ttl_global_ckpt.timestamp_secs,
+        // cumulative_freeze_paused_secs (M-01), and frozen_shard_bitmap.
         if post_ttl_global_ckpt.checkpoint_seq.0 < self.prev_checkpoint_seq.0
             || post_ttl_global_ckpt.timestamp_secs < min_post_ttl_ts
         {
@@ -4338,8 +4848,45 @@ impl ShardTurnstileState {
             return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
         }
 
-        // Verify source outbox Merkle inclusion proof.
+        // Verify source outbox Merkle inclusion proof (authenticates src_global_ckpt.cumulative_freeze_paused_secs).
         outbox_proof.verify(src_global_ckpt, expected_src_global_root)?;
+
+        // M-01: Extend BITMAP_RETENTION_SECS by the consensus-anchored GlassBreak freeze pause
+        // duration elapsed between src_global_ckpt and post_ttl_global_ckpt so GlassBreak pauses
+        // never permanently lock unclaimed outbound teleports.
+        let pause_extension = post_ttl_global_ckpt
+            .cumulative_freeze_paused_secs
+            .checked_sub(src_global_ckpt.cumulative_freeze_paused_secs)
+            .ok_or(HyperscaleDasError::NonMonotonicCounter(
+                "cumulative_freeze_paused_secs regressed between src and post_ttl checkpoints",
+            ))?;
+        let effective_retention = BITMAP_RETENTION_SECS
+            .checked_add(pause_extension)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("effective_retention"))?;
+        let retention_end = rec
+            .src_timestamp_secs
+            .checked_add(effective_retention)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("bitmap retention_end"))?;
+        if now_secs > retention_end {
+            return Err(HyperscaleDasError::BitmapRetentionExpired {
+                now: now_secs,
+                retention_end,
+            });
+        }
+
+        // H-05: Dynamically size refunded outbox bitmap to outbox_proof.outbox_len.
+        let dynamic_cap = usize::try_from(outbox_proof.outbox_len).map_err(|_| {
+            HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            }
+        })?;
+        if dynamic_cap == 0 || dynamic_cap > self.bitmap_capacity_bits {
+            return Err(HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            });
+        }
 
         // Complete ALL checked arithmetic and gross_out bounds BEFORE touching any bitmap.
         let next_staged_refunded = self
@@ -4374,18 +4921,23 @@ impl ShardTurnstileState {
                     outbox_index: rec.outbox_index,
                 });
             }
-        } else if rec.outbox_index >= self.bitmap_capacity_bits as u64 {
+        } else if rec.outbox_index >= dynamic_cap as u64 {
             return Err(HyperscaleDasError::BitmapIndexOutOfRange {
                 index: rec.outbox_index,
-                capacity: self.bitmap_capacity_bits,
+                capacity: dynamic_cap,
             });
         }
+
+        let _ = self.prune_expired_nullifiers(
+            post_ttl_global_ckpt.timestamp_secs,
+            post_ttl_global_ckpt.cumulative_freeze_paused_secs,
+        );
 
         // Atomic burn & stage (prev_supply untouched so gross_turnstile_cap stays anchored to C - 1!).
         let bm = match self.refunded_outbox_bitmaps.get_mut(&ckpt_key) {
             Some(existing) => existing,
             None => {
-                let fresh = TeleportNullifierBitmap::new(self.bitmap_capacity_bits)?;
+                let fresh = TeleportNullifierBitmap::new(dynamic_cap)?;
                 self.refunded_outbox_bitmaps.entry(ckpt_key).or_insert(fresh)
             }
         };
@@ -4399,6 +4951,13 @@ impl ShardTurnstileState {
             }
             other => other,
         })?;
+        self.refunded_outbox_meta.insert(
+            ckpt_key,
+            (
+                rec.src_timestamp_secs,
+                src_global_ckpt.cumulative_freeze_paused_secs,
+            ),
+        );
         self.staged_refunded_this_ckpt = next_staged_refunded;
         Ok(projected_cum_refunded)
     }
@@ -4451,22 +5010,26 @@ pub struct LivenessGlassBreakProof {
 
 impl LivenessGlassBreakProof {
     /// Verify that this Liveness-GlassBreak reconstitution proof satisfies all Blueprint v3
-    /// section 6.2 safety invariants (`CRIT-03` hardened):
-    /// 1. Strictly next `RotationEpoch` (`reconstitution_epoch > stalled_epoch`, zero mid-epoch
-    ///    asynchronous view-change split),
+    /// section 6.2 safety invariants (`CRIT-03` + `H-04` hardened):
+    /// 1. Strictly next `RotationEpoch` (`expected_reconstitution_epoch > expected_stalled_epoch`),
+    ///    with BOTH `stalled_rotation_epoch` authenticated against `anchored_global_ckpt.timestamp_secs`
+    ///    AND `reconstitution_rotation_epoch` authenticated against `expected_reconstitution_epoch`
+    ///    (zero mid-epoch bypass and zero `new_committee_binding` grinding, `H-04`),
     /// 2. Fixed committee size (`committee_size == expected_fixed_m`, no `m -> 2m` expansion)
     ///    and non-downgradable `alpha = 0.70` quorum (`q == floor(0.70 * m) + 1`),
     /// 3. `beacon_randomness` matches trusted `expected_beacon_randomness`,
-    /// 4. `anchored_global_ckpt` metadata (`checkpoint_seq`, `timestamp_secs`, `emission_epoch`),
-    ///    `global_supply`, `frozen_shard_bitmap`, and shard leaf ALL authenticate directly into
-    ///    trusted `expected_global_root`,
+    /// 4. `anchored_global_ckpt` metadata (`checkpoint_seq`, `timestamp_secs`, `emission_epoch`,
+    ///    `cumulative_freeze_paused_secs`), `global_supply`, `frozen_shard_bitmap`, and shard leaf
+    ///    ALL authenticate directly into trusted `expected_global_root`,
     /// 5. Stalled shard is genuinely frozen in the committed `frozen_shard_bitmap`,
     /// 6. Global and local supply conservation hold,
-    /// 7. New committee binding matches `(expected_beacon_randomness, reconstitution_epoch, shard, expected_global_root)`.
+    /// 7. New committee binding matches `(expected_beacon_randomness, expected_reconstitution_epoch, shard, expected_global_root)`.
     pub fn verify(
         &self,
         expected_fixed_m: u16,
         expected_global_root: &[u8; 32],
+        expected_stalled_epoch: RotationEpoch,
+        expected_reconstitution_epoch: RotationEpoch,
         expected_beacon_randomness: &[u8; 32],
     ) -> Result<(), HyperscaleDasError> {
         if expected_fixed_m != 384 && expected_fixed_m != 768 {
@@ -4485,9 +5048,28 @@ impl LivenessGlassBreakProof {
                 "quorum downgrade below alpha = 0.70 is forbidden",
             ));
         }
-        if self.reconstitution_rotation_epoch.0 <= self.stalled_rotation_epoch.0 {
+        // H-04: Authenticate both stalled_rotation_epoch and reconstitution_rotation_epoch against
+        // trusted L1/beacon inputs AND the Merkle-committed anchored_global_ckpt timestamp!
+        if expected_reconstitution_epoch.0 <= expected_stalled_epoch.0 {
             return Err(HyperscaleDasError::InvalidGlassBreakProof(
                 "reconstitution must occur strictly on a subsequent RotationEpoch",
+            ));
+        }
+        if self.stalled_rotation_epoch != expected_stalled_epoch {
+            return Err(HyperscaleDasError::InvalidGlassBreakProof(
+                "stalled_rotation_epoch does not match expected L1 stalled RotationEpoch",
+            ));
+        }
+        if self.reconstitution_rotation_epoch != expected_reconstitution_epoch {
+            return Err(HyperscaleDasError::InvalidGlassBreakProof(
+                "reconstitution_rotation_epoch does not match expected beacon RotationEpoch",
+            ));
+        }
+        let ckpt_stalled_epoch =
+            rotation_epoch_for_timestamp(self.anchored_global_ckpt.timestamp_secs);
+        if self.stalled_rotation_epoch != ckpt_stalled_epoch {
+            return Err(HyperscaleDasError::InvalidGlassBreakProof(
+                "stalled_rotation_epoch disagrees with anchored_global_ckpt.timestamp_secs",
             ));
         }
         if !ct_eq_32(&self.beacon_randomness, expected_beacon_randomness) {
@@ -4521,7 +5103,7 @@ impl LivenessGlassBreakProof {
 
         let expected_binding = derive_reconstitution_binding(
             expected_beacon_randomness,
-            self.reconstitution_rotation_epoch,
+            expected_reconstitution_epoch,
             self.stalled_shard_id,
             expected_global_root,
             &self.shard_inclusion_proof.shard_state_root,
@@ -5438,21 +6020,25 @@ mod tests {
             .unwrap()
             .spent_nullifiers_root()
             .unwrap();
-        let s7_state_root = compute_shard_state_root(
+        let empty_claims = empty_inbound_claims_root();
+        let s7_state_root = compute_shard_state_root_v4(
             &[0xA7u8; 32],
             &TeleportOutboxRecord::compute_outbox_root(&s7_records).unwrap(),
             &empty_spent,
+            &empty_claims,
         );
-        let s9_state_root = compute_shard_state_root(
+        let s9_state_root = compute_shard_state_root_v4(
             &[0xA9u8; 32],
             &TeleportOutboxRecord::compute_outbox_root(&s9_records).unwrap(),
             &empty_spent,
+            &empty_claims,
         );
-        let s42_state_root = compute_shard_state_root(
-            &[0x42u8; 32],
-            &TeleportOutboxRecord::compute_outbox_root(&s42_records).unwrap(),
-            &st.spent_nullifiers_root().unwrap(),
-        );
+        let s42_state_root = st
+            .compute_state_root(
+                &[0x42u8; 32],
+                &TeleportOutboxRecord::compute_outbox_root(&s42_records).unwrap(),
+            )
+            .unwrap();
         tree.update_shard(7, s7_state_root, s7_supply).unwrap();
         tree.update_shard(9, s9_state_root, s9_supply).unwrap();
         tree.update_shard(42, s42_state_root, valid_next).unwrap();
@@ -5463,20 +6049,39 @@ mod tests {
         let s9_incl = tree.build_shard_inclusion_proof(9).unwrap();
         let s42_incl = tree.build_shard_inclusion_proof(42).unwrap();
 
-        let outbox_s7_0 =
-            TeleportOutboxInclusionProof::build(&s7_records, 0, [0xA7u8; 32], empty_spent, s7_incl.clone())
-                .unwrap();
-        let outbox_s7_1 =
-            TeleportOutboxInclusionProof::build(&s7_records, 1, [0xA7u8; 32], empty_spent, s7_incl)
-                .unwrap();
-        let outbox_s9_0 =
-            TeleportOutboxInclusionProof::build(&s9_records, 0, [0xA9u8; 32], empty_spent, s9_incl)
-                .unwrap();
+        let outbox_s7_0 = TeleportOutboxInclusionProof::build(
+            &s7_records,
+            0,
+            [0xA7u8; 32],
+            empty_spent,
+            empty_claims,
+            s7_incl.clone(),
+        )
+        .unwrap();
+        let outbox_s7_1 = TeleportOutboxInclusionProof::build(
+            &s7_records,
+            1,
+            [0xA7u8; 32],
+            empty_spent,
+            empty_claims,
+            s7_incl,
+        )
+        .unwrap();
+        let outbox_s9_0 = TeleportOutboxInclusionProof::build(
+            &s9_records,
+            0,
+            [0xA9u8; 32],
+            empty_spent,
+            empty_claims,
+            s9_incl,
+        )
+        .unwrap();
         let outbox_s42_0 = TeleportOutboxInclusionProof::build(
             &s42_records,
             0,
             [0x42u8; 32],
             st.spent_nullifiers_root().unwrap(),
+            st.inbound_claims_root(),
             s42_incl,
         )
         .unwrap();
@@ -5701,7 +6306,7 @@ mod tests {
         tree.update_shard(42, [0x42u8; 32], vec_s42).unwrap();
         tree.freeze_shard(42).unwrap();
         let ckpt = tree
-            .finalize_checkpoint(CheckpointSeq(50), 1_600, EmissionEpoch(2))
+            .finalize_checkpoint(CheckpointSeq(50), 7 * ROTATION_EPOCH_SECS + 100, EmissionEpoch(2))
             .unwrap();
         let inclusion = tree.build_shard_inclusion_proof(42).unwrap();
         let beacon_rand = [0x99u8; 32];
@@ -5724,22 +6329,60 @@ mod tests {
             beacon_randomness: beacon_rand,
             new_committee_binding: binding,
         };
-        proof.verify(768, &ckpt.global_root, &beacon_rand).unwrap();
+        proof
+            .verify(
+                768,
+                &ckpt.global_root,
+                RotationEpoch(7),
+                RotationEpoch(8),
+                &beacon_rand,
+            )
+            .unwrap();
 
         // Mid-epoch reconstitution (same RotationEpoch) MUST fail!
         let mut mid_epoch = proof.clone();
         mid_epoch.reconstitution_rotation_epoch = RotationEpoch(7);
-        assert!(mid_epoch.verify(768, &ckpt.global_root, &beacon_rand).is_err());
+        assert!(
+            mid_epoch
+                .verify(
+                    768,
+                    &ckpt.global_root,
+                    RotationEpoch(7),
+                    RotationEpoch(7),
+                    &beacon_rand,
+                )
+                .is_err()
+        );
 
         // Legacy m -> 2m expansion MUST fail!
         let mut expanded = proof.clone();
         expanded.committee_size = 768;
-        assert!(expanded.verify(384, &ckpt.global_root, &beacon_rand).is_err());
+        assert!(
+            expanded
+                .verify(
+                    384,
+                    &ckpt.global_root,
+                    RotationEpoch(7),
+                    RotationEpoch(8),
+                    &beacon_rand,
+                )
+                .is_err()
+        );
 
         // Quorum downgrade below alpha = 0.70 MUST fail!
         let mut downgraded = proof.clone();
         downgraded.quorum_size = 513;
-        assert!(downgraded.verify(768, &ckpt.global_root, &beacon_rand).is_err());
+        assert!(
+            downgraded
+                .verify(
+                    768,
+                    &ckpt.global_root,
+                    RotationEpoch(7),
+                    RotationEpoch(8),
+                    &beacon_rand,
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -5982,21 +6625,17 @@ mod tests {
         let mut tree = FractalSumTree::new();
         tree.update_shard(
             10,
-            compute_shard_state_root(
-                &[0x10u8; 32],
-                &src_outbox_root,
-                &src_ts.spent_nullifiers_root().unwrap(),
-            ),
+            src_ts
+                .compute_state_root(&[0x10u8; 32], &src_outbox_root)
+                .unwrap(),
             src_supply,
         )
         .unwrap();
         tree.update_shard(
             20,
-            compute_shard_state_root(
-                &[0x20u8; 32],
-                &dst_empty_outbox,
-                &dst_ts.spent_nullifiers_root().unwrap(),
-            ),
+            dst_ts
+                .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                .unwrap(),
             dst_supply,
         )
         .unwrap();
@@ -6010,6 +6649,7 @@ mod tests {
             0,
             [0x10u8; 32],
             src_ts.spent_nullifiers_root().unwrap(),
+            src_ts.inbound_claims_root(),
             src_incl.clone(),
         )
         .unwrap();
@@ -6018,6 +6658,7 @@ mod tests {
             1,
             [0x10u8; 32],
             src_ts.spent_nullifiers_root().unwrap(),
+            src_ts.inbound_claims_root(),
             src_incl.clone(),
         )
         .unwrap();
@@ -6026,6 +6667,7 @@ mod tests {
             2,
             [0x10u8; 32],
             src_ts.spent_nullifiers_root().unwrap(),
+            src_ts.inbound_claims_root(),
             src_incl,
         )
         .unwrap();
@@ -6047,7 +6689,7 @@ mod tests {
             )
             .unwrap();
 
-        // Commit dst Shard 20's updated spent_nullifiers_root into post-TTL checkpoint (t = 2,520 > 2,000 + 512).
+        // Commit dst Shard 20's updated spent_nullifiers_root + inbound_claims_root into post-TTL checkpoint (t = 2,520 > 2,000 + 512).
         let dst_supply_after = FractalSupplyVectorV3 {
             express: 10_040 * vrnm,
             shielded: 0,
@@ -6060,11 +6702,9 @@ mod tests {
         };
         tree.update_shard(
             20,
-            compute_shard_state_root(
-                &[0x20u8; 32],
-                &dst_empty_outbox,
-                &dst_ts.spent_nullifiers_root().unwrap(),
-            ),
+            dst_ts
+                .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                .unwrap(),
             dst_supply_after,
         )
         .unwrap();
@@ -6219,11 +6859,13 @@ mod tests {
         };
 
         let mut tree = FractalSumTree::new();
+        let empty_claims = empty_inbound_claims_root();
         for (sid, recs) in [(1u16, vec![rec_s1]), (2u16, vec![rec_s2]), (30u16, vec![rec_self])] {
-            let root = compute_shard_state_root(
+            let root = compute_shard_state_root_v4(
                 &[sid as u8; 32],
                 &TeleportOutboxRecord::compute_outbox_root(&recs).unwrap(),
                 &empty_spent,
+                &empty_claims,
             );
             tree.update_shard(sid, root, base_supply).unwrap();
         }
@@ -6234,15 +6876,33 @@ mod tests {
         let incl1_s2 = tree.build_shard_inclusion_proof(2).unwrap();
         let incl1_s30 = tree.build_shard_inclusion_proof(30).unwrap();
 
-        let p_s1 =
-            TeleportOutboxInclusionProof::build(&[rec_s1], 0, [1u8; 32], empty_spent, incl1_s1)
-                .unwrap();
-        let p_s2 =
-            TeleportOutboxInclusionProof::build(&[rec_s2], 0, [2u8; 32], empty_spent, incl1_s2)
-                .unwrap();
-        let p_self =
-            TeleportOutboxInclusionProof::build(&[rec_self], 0, [30u8; 32], empty_spent, incl1_s30.clone())
-                .unwrap();
+        let p_s1 = TeleportOutboxInclusionProof::build(
+            &[rec_s1],
+            0,
+            [1u8; 32],
+            empty_spent,
+            empty_claims,
+            incl1_s1,
+        )
+        .unwrap();
+        let p_s2 = TeleportOutboxInclusionProof::build(
+            &[rec_s2],
+            0,
+            [2u8; 32],
+            empty_spent,
+            empty_claims,
+            incl1_s2,
+        )
+        .unwrap();
+        let p_self = TeleportOutboxInclusionProof::build(
+            &[rec_self],
+            0,
+            [30u8; 32],
+            empty_spent,
+            empty_claims,
+            incl1_s30.clone(),
+        )
+        .unwrap();
 
         // Watchtower freezes Shard 1 at t = 5,012 before T_maturity (5,064)!
         tree.freeze_shard(1).unwrap();
@@ -6341,7 +7001,7 @@ mod tests {
         tree.update_shard(77, [0x77u8; 32], vec_s77).unwrap();
         // Shard 77 is LIVE (NOT frozen!).
         let live_ckpt = tree
-            .finalize_checkpoint(CheckpointSeq(5), 500, EmissionEpoch(1))
+            .finalize_checkpoint(CheckpointSeq(5), ROTATION_EPOCH_SECS + 500, EmissionEpoch(1))
             .unwrap();
         let live_incl = tree.build_shard_inclusion_proof(77).unwrap();
         let trusted_root = live_ckpt.global_root;
@@ -6372,7 +7032,13 @@ mod tests {
             new_committee_binding: binding,
         };
         assert!(matches!(
-            hijack_proof.verify(384, &trusted_root, &trusted_beacon),
+            hijack_proof.verify(
+                384,
+                &trusted_root,
+                RotationEpoch(1),
+                RotationEpoch(2),
+                &trusted_beacon,
+            ),
             Err(HyperscaleDasError::MerkleProofMismatch(_))
         ));
 
@@ -6380,7 +7046,7 @@ mod tests {
         // while spoofing beacon_randomness or emission_epoch MUST fail!
         tree.freeze_shard(77).unwrap();
         let frozen_ckpt = tree
-            .finalize_checkpoint(CheckpointSeq(6), 532, EmissionEpoch(1))
+            .finalize_checkpoint(CheckpointSeq(6), ROTATION_EPOCH_SECS + 532, EmissionEpoch(1))
             .unwrap();
         let frozen_incl = tree.build_shard_inclusion_proof(77).unwrap();
         let valid_binding = derive_reconstitution_binding(
@@ -6402,13 +7068,25 @@ mod tests {
             new_committee_binding: valid_binding,
         };
         valid_proof
-            .verify(384, &frozen_ckpt.global_root, &trusted_beacon)
+            .verify(
+                384,
+                &frozen_ckpt.global_root,
+                RotationEpoch(1),
+                RotationEpoch(2),
+                &trusted_beacon,
+            )
             .unwrap();
 
         // Wrong expected beacon randomness MUST fail!
         assert!(
             valid_proof
-                .verify(384, &frozen_ckpt.global_root, &[0x11u8; 32])
+                .verify(
+                    384,
+                    &frozen_ckpt.global_root,
+                    RotationEpoch(1),
+                    RotationEpoch(2),
+                    &[0x11u8; 32],
+                )
                 .is_err()
         );
         // Spoofed emission_epoch MUST fail!
@@ -6416,7 +7094,13 @@ mod tests {
         spoofed_epoch.anchored_global_ckpt.emission_epoch = EmissionEpoch(999);
         assert!(
             spoofed_epoch
-                .verify(384, &frozen_ckpt.global_root, &trusted_beacon)
+                .verify(
+                    384,
+                    &frozen_ckpt.global_root,
+                    RotationEpoch(1),
+                    RotationEpoch(2),
+                    &trusted_beacon,
+                )
                 .is_err()
         );
     }
@@ -6594,5 +7278,444 @@ mod tests {
             NonCanonicalSymbolFraudProof::from_wire_bytes(&nc_wire),
             Err(HyperscaleDasError::InvalidCoordinate { .. })
         ));
+    }
+
+    #[test]
+    fn test_h03_fractal_sum_tree_monotonicity_and_refund_bound() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let mut tree = FractalSumTree::new();
+        let baseline = FractalSupplyVectorV3 {
+            express: 8_000 * vrnm,
+            shielded: 500 * vrnm,
+            bonded: 500 * vrnm,
+            burned: 500 * vrnm,
+            minted: 10_000 * vrnm,
+            cum_out: 600 * vrnm,
+            cum_in: 50 * vrnm,
+            cum_refunded: 50 * vrnm,
+        };
+        tree.update_shard(12, [0x12u8; 32], baseline).unwrap();
+
+        // 1. Un-burning (burned regression compensated into express) MUST fail!
+        let unburned = FractalSupplyVectorV3 {
+            express: 8_500 * vrnm,
+            burned: 0,
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x13u8; 32], unburned),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 2. cum_out regression (teleport double-spend / cap bypass) MUST fail!
+        let regressed_out = FractalSupplyVectorV3 {
+            express: 8_500 * vrnm,
+            cum_out: 100 * vrnm,
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x14u8; 32], regressed_out),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 3. cum_in regression MUST fail!
+        let regressed_in = FractalSupplyVectorV3 {
+            express: 7_950 * vrnm,
+            cum_in: 0,
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x15u8; 32], regressed_in),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 4. minted regression MUST fail!
+        let regressed_minted = FractalSupplyVectorV3 {
+            express: 7_900 * vrnm,
+            minted: 9_900 * vrnm,
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x16u8; 32], regressed_minted),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 5. cum_refunded regression MUST fail!
+        let regressed_refund = FractalSupplyVectorV3 {
+            express: 7_950 * vrnm,
+            cum_refunded: 0,
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x17u8; 32], regressed_refund),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 6. cum_refunded > cum_out MUST fail even when locally conserved!
+        let refund_gt_out = FractalSupplyVectorV3 {
+            express: 8_650 * vrnm,
+            cum_refunded: 700 * vrnm, // > cum_out = 600 VRNM!
+            ..baseline
+        };
+        assert!(matches!(
+            tree.update_shard(12, [0x18u8; 32], refund_gt_out),
+            Err(HyperscaleDasError::RefundExceedsOutboundSupply { .. })
+        ));
+    }
+
+    #[test]
+    fn test_h04_liveness_glass_break_epoch_authentication_and_no_grinding() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let mut tree = FractalSumTree::new();
+        let sup = FractalSupplyVectorV3 {
+            express: 100 * vrnm,
+            shielded: 0,
+            bonded: 0,
+            burned: 0,
+            minted: 100 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        tree.update_shard(55, [0x55u8; 32], sup).unwrap();
+        tree.freeze_shard(55).unwrap();
+        // Checkpoint timestamp lies in RotationEpoch(5) = [4500, 5400).
+        let ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(10), 5 * ROTATION_EPOCH_SECS + 200, EmissionEpoch(1))
+            .unwrap();
+        let incl = tree.build_shard_inclusion_proof(55).unwrap();
+        let beacon_rand = [0xAAu8; 32];
+
+        // 1. Mid-epoch spoof: attacker sets stalled = 4, reconstitution = 5 on an epoch-5 checkpoint!
+        let spoof_mid_binding = derive_reconstitution_binding(
+            &beacon_rand,
+            RotationEpoch(5),
+            55,
+            &ckpt.global_root,
+            &incl.shard_state_root,
+        );
+        let spoof_mid = LivenessGlassBreakProof {
+            stalled_shard_id: 55,
+            anchored_global_ckpt: ckpt,
+            shard_inclusion_proof: incl.clone(),
+            stalled_rotation_epoch: RotationEpoch(4),
+            reconstitution_rotation_epoch: RotationEpoch(5),
+            committee_size: 384,
+            quorum_size: non_downgradable_quorum(384),
+            beacon_randomness: beacon_rand,
+            new_committee_binding: spoof_mid_binding,
+        };
+        assert!(
+            spoof_mid
+                .verify(
+                    384,
+                    &ckpt.global_root,
+                    RotationEpoch(4),
+                    RotationEpoch(5),
+                    &beacon_rand,
+                )
+                .is_err()
+        );
+
+        // 2. Grinding attack: attacker varies reconstitution_rotation_epoch = 99 while expected beacon is epoch 6!
+        let grind_binding = derive_reconstitution_binding(
+            &beacon_rand,
+            RotationEpoch(99),
+            55,
+            &ckpt.global_root,
+            &incl.shard_state_root,
+        );
+        let grind_proof = LivenessGlassBreakProof {
+            stalled_shard_id: 55,
+            anchored_global_ckpt: ckpt,
+            shard_inclusion_proof: incl.clone(),
+            stalled_rotation_epoch: RotationEpoch(5),
+            reconstitution_rotation_epoch: RotationEpoch(99),
+            committee_size: 384,
+            quorum_size: non_downgradable_quorum(384),
+            beacon_randomness: beacon_rand,
+            new_committee_binding: grind_binding,
+        };
+        assert!(
+            grind_proof
+                .verify(
+                    384,
+                    &ckpt.global_root,
+                    RotationEpoch(5),
+                    RotationEpoch(6),
+                    &beacon_rand,
+                )
+                .is_err()
+        );
+
+        // 3. Exact authenticated epochs (5 -> 6) succeed cleanly.
+        let valid_binding = derive_reconstitution_binding(
+            &beacon_rand,
+            RotationEpoch(6),
+            55,
+            &ckpt.global_root,
+            &incl.shard_state_root,
+        );
+        let valid_proof = LivenessGlassBreakProof {
+            stalled_shard_id: 55,
+            anchored_global_ckpt: ckpt,
+            shard_inclusion_proof: incl,
+            stalled_rotation_epoch: RotationEpoch(5),
+            reconstitution_rotation_epoch: RotationEpoch(6),
+            committee_size: 384,
+            quorum_size: non_downgradable_quorum(384),
+            beacon_randomness: beacon_rand,
+            new_committee_binding: valid_binding,
+        };
+        valid_proof
+            .verify(
+                384,
+                &ckpt.global_root,
+                RotationEpoch(5),
+                RotationEpoch(6),
+                &beacon_rand,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_h05_dynamic_bitmap_sizing_pruning_and_cached_word_root() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let base_supply = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_000 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        // Max bitmap capacity configured at 200 KiB (1,638,400 bits), yet dust 1-teleport outbox
+        // MUST allocate only 1 bit (1 u64 word = 8 bytes), never 200 KiB!
+        let mut dst_ts = ShardTurnstileState::new(
+            20,
+            CheckpointSeq(1),
+            base_supply,
+            500 * vrnm,
+            MAX_TELEPORT_BITMAP_BITS,
+        )
+        .unwrap();
+        let empty_spent = dst_ts.spent_nullifiers_root().unwrap();
+        let empty_claims = empty_inbound_claims_root();
+
+        let dust_rec = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 1_000,
+            outbox_index: 0,
+            sender: [0x10u8; 32],
+            recipient: [0x20u8; 32],
+            amount: 1,
+        };
+        let mut tree = FractalSumTree::new();
+        let s10_root = compute_shard_state_root_v4(
+            &[0x10u8; 32],
+            &TeleportOutboxRecord::compute_outbox_root(&[dust_rec]).unwrap(),
+            &empty_spent,
+            &empty_claims,
+        );
+        tree.update_shard(10, s10_root, base_supply).unwrap();
+        tree.update_shard(20, [0x20u8; 32], base_supply).unwrap();
+        let ckpt1 = tree
+            .finalize_checkpoint(CheckpointSeq(1), 1_000, EmissionEpoch(0))
+            .unwrap();
+        let incl10 = tree.build_shard_inclusion_proof(10).unwrap();
+        let outbox_proof = TeleportOutboxInclusionProof::build(
+            &[dust_rec],
+            0,
+            [0x10u8; 32],
+            empty_spent,
+            empty_claims,
+            incl10,
+        )
+        .unwrap();
+        let ckpt2 = tree
+            .finalize_checkpoint(CheckpointSeq(2), 1_064, EmissionEpoch(0))
+            .unwrap();
+        let incl20 = tree.build_shard_inclusion_proof(20).unwrap();
+
+        dst_ts
+            .claim_matured_teleport(
+                &outbox_proof,
+                &ckpt1,
+                &ckpt1.global_root,
+                &ckpt2,
+                &incl20,
+                &ckpt2.global_root,
+                1_064,
+            )
+            .unwrap();
+        let bm = dst_ts.spent_nullifiers.get(&(10, 1)).unwrap();
+        assert_eq!(bm.capacity_bits(), 1, "H-05: 1-teleport outbox must allocate 1 bit, not 200 KiB");
+
+        // Cached word_merkle_root matches freshly recomputed root bit-for-bit.
+        let root_before = dst_ts.spent_nullifiers_root().unwrap();
+        let root_refreshed = dst_ts.refresh_spent_nullifiers_cache().unwrap();
+        assert_eq!(root_before, root_refreshed);
+
+        // Inside retention horizon (1_000 + 1_024 = 2_024): NOT pruned!
+        assert_eq!(dst_ts.prune_expired_nullifiers(2_024, 0), 0);
+        assert_eq!(dst_ts.spent_nullifiers.len(), 1);
+
+        // With 500s freeze pause extension (horizon = 2_524): NOT pruned at 2_524!
+        assert_eq!(dst_ts.prune_expired_nullifiers(2_524, 500), 0);
+        assert_eq!(dst_ts.spent_nullifiers.len(), 1);
+
+        // Strictly past pause-adjusted retention horizon (2_525 > 2_524): cleanly pruned!
+        assert_eq!(dst_ts.prune_expired_nullifiers(2_525, 500), 1);
+        assert!(dst_ts.spent_nullifiers.is_empty());
+    }
+
+    #[test]
+    fn test_m01_glassbreak_freeze_pause_extends_refund_retention_window() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let src_supply = FractalSupplyVectorV3 {
+            express: 9_900 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 100 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let dst_supply = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let mut src_ts =
+            ShardTurnstileState::new(10, CheckpointSeq(1), src_supply, 500 * vrnm, 1_024).unwrap();
+        let dst_ts =
+            ShardTurnstileState::new(20, CheckpointSeq(1), dst_supply, 500 * vrnm, 1_024).unwrap();
+
+        let rec = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 200,
+            outbox_index: 0,
+            sender: [0x10u8; 32],
+            recipient: [0x20u8; 32],
+            amount: 50 * vrnm,
+        };
+        let src_outbox_root = TeleportOutboxRecord::compute_outbox_root(&[rec]).unwrap();
+        let dst_empty_outbox = TeleportOutboxRecord::compute_outbox_root(&[]).unwrap();
+
+        let mut tree = FractalSumTree::new();
+        tree.update_shard(
+            10,
+            src_ts
+                .compute_state_root(&[0x10u8; 32], &src_outbox_root)
+                .unwrap(),
+            src_supply,
+        )
+        .unwrap();
+        tree.update_shard(
+            20,
+            dst_ts
+                .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                .unwrap(),
+            dst_supply,
+        )
+        .unwrap();
+        let src_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(1), 200, EmissionEpoch(0))
+            .unwrap();
+        assert_eq!(src_ckpt.cumulative_freeze_paused_secs, 0);
+        let src_incl = tree.build_shard_inclusion_proof(10).unwrap();
+        let outbox_proof = TeleportOutboxInclusionProof::build(
+            &[rec],
+            0,
+            [0x10u8; 32],
+            src_ts.spent_nullifiers_root().unwrap(),
+            src_ts.inbound_claims_root(),
+            src_incl,
+        )
+        .unwrap();
+
+        // Shard 10 freezes at t = 200 and waits an entire 900s RotationEpoch until reconstituting at t = 1,100!
+        tree.freeze_shard(10).unwrap();
+        let frozen_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(2), 1_100, EmissionEpoch(1))
+            .unwrap();
+        assert_eq!(frozen_ckpt.cumulative_freeze_paused_secs, 900);
+
+        // Reconstitute (unfreeze) Shard 10 at t = 1,132 (total consensus freeze pause = 932 s).
+        tree.unfreeze_shard(10).unwrap();
+        let post_reconst_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(3), 1_132, EmissionEpoch(1))
+            .unwrap();
+        assert_eq!(post_reconst_ckpt.cumulative_freeze_paused_secs, 932);
+        let dst_post_incl = tree.build_shard_inclusion_proof(20).unwrap();
+        let nc_proof = dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                0,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_post_incl,
+            )
+            .unwrap();
+
+        // Tampering with cumulative_freeze_paused_secs on post_reconst_ckpt MUST fail Merkle check!
+        let mut tampered_ckpt = post_reconst_ckpt;
+        tampered_ckpt.cumulative_freeze_paused_secs = 9_999;
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &nc_proof,
+                &tampered_ckpt,
+                &post_reconst_ckpt.global_root,
+                1_300,
+            ),
+            Err(HyperscaleDasError::MerkleProofMismatch(_))
+        ));
+
+        // Past pause-adjusted retention (200 + 1_024 + 932 = 2_156) MUST still reject at t = 2_157!
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &nc_proof,
+                &post_reconst_ckpt,
+                &post_reconst_ckpt.global_root,
+                2_157,
+            ),
+            Err(HyperscaleDasError::BitmapRetentionExpired {
+                now: 2_157,
+                retention_end: 2_156
+            })
+        ));
+
+        // M-01: At t = 1,300 (> unpaused 200 + 1,024 = 1,224, but <= paused 2,156), refund SUCCEEDS!
+        let refunded = src_ts
+            .refund_expired_outbound_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &nc_proof,
+                &post_reconst_ckpt,
+                &post_reconst_ckpt.global_root,
+                1_300,
+            )
+            .unwrap();
+        assert_eq!(refunded, 50 * vrnm);
     }
 }
