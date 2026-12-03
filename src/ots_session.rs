@@ -1219,6 +1219,13 @@ impl HotSessionOtsTree {
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(SessionError::InvalidEncoding(
+                "H-06: mainnet builds require a non-empty passphrase for HotSessionOtsTree; plaintext hot WALs are forbidden on mainnet"
+                    .into(),
+            ));
+        }
         if let Some(pw) = passphrase
             && pw.is_empty()
         {
@@ -1350,6 +1357,13 @@ impl HotSessionOtsTree {
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(SessionError::InvalidEncoding(
+                "H-06: mainnet builds require a non-empty passphrase for HotSessionOtsTree; plaintext hot WALs are forbidden on mainnet"
+                    .into(),
+            ));
+        }
         if let Some(pw) = passphrase
             && pw.is_empty()
         {
@@ -1469,6 +1483,12 @@ impl HotSessionOtsTree {
                 let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
                 (HOT_SESS_WAL_V2_HEADER_LEN, mk)
             } else {
+                if cfg!(feature = "mainnet") {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(
+                        "H-06: mainnet builds forbid unencrypted v2 hot session WAL files".into(),
+                    ));
+                }
                 if passphrase.is_some() {
                     zeroize_slice(&mut raw);
                     return Err(SessionError::InvalidEncoding(
@@ -1487,6 +1507,12 @@ impl HotSessionOtsTree {
                 (HOT_SESS_WAL_V2_HEADER_LEN, mk)
             }
         } else if &raw[0..8] == HOT_SESS_WAL_MAGIC {
+            if cfg!(feature = "mainnet") {
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "H-06: mainnet builds forbid unencrypted v1 hot session WAL files".into(),
+                ));
+            }
             if passphrase.is_some() {
                 zeroize_slice(&mut raw);
                 return Err(SessionError::InvalidEncoding(
@@ -2214,6 +2240,11 @@ impl DelegationCapBreachProof {
         }
         let violated = match self.breach_kind {
             DelegationBreachKind::SpendCapExceeded => {
+                // H-04: A stateless single-tx cap breach (prior_cumulative_spent == 0) is
+                // independently provable regardless of commitment.cumulative_spent >= 0.
+                if self.prior_cumulative_spent == 0 {
+                    return self.verify();
+                }
                 if commitment.cumulative_spent != self.prior_cumulative_spent {
                     return Err(SessionError::UnauthenticatedStateWitness);
                 }
@@ -2673,19 +2704,11 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        if amount > self.header.max_spend_cap {
-            return Err(build_proof(
-                DelegationBreachKind::SpendCapExceeded,
-                amount,
-                self.header.max_spend_cap,
-                self.cumulative_spent,
-                self.last_seq,
-            ));
-        }
         if self.revoked {
             // H-11: Only emit a slashable SessionRevoked breach proof when the signed spend epoch
             // is strictly greater than `revocation_epoch`! Pre-revocation withheld spends fail
-            // closed non-slashably.
+            // closed non-slashably unless `amount > max_spend_cap` (which falls through to
+            // `parse_and_validate_session_tx` to emit a verifiable stateless breach, L-22 / H-04).
             if let Some(rev_ep) = self.revocation_epoch
                 && current_epoch > rev_ep
             {
@@ -2697,15 +2720,17 @@ impl SessionCapTracker {
                     self.last_seq,
                 ));
             }
-            return Err(SessionSpendError::PreRevocationSpend {
-                spend_epoch: current_epoch,
-                revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
-            });
+            if amount <= self.header.max_spend_cap {
+                return Err(SessionSpendError::PreRevocationSpend {
+                    spend_epoch: current_epoch,
+                    revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+                });
+            }
         }
-        // C-10 / C-11: Strictly restrict `tx_bytes` to canonical 20B CompactFastTx or 138B UnsignedTx,
-        // validating `chain_id`, `sender`, `domain <-> allowed_lane`, `effective_spend = amount + fee`,
-        // and `seq` so fee drain, KeyRotate escalation, cross-chain replay, or non-canonical lengths
-        // can NEVER bypass `max_spend_cap` or delegation scope!
+        // C-10 / C-11 / H-04: Parse and validate `tx_bytes` and cross-check `effective_spend` / `seq`
+        // BEFORE checking `effective_spend > max_spend_cap` so malformed payloads or
+        // amount-mismatching spends emit verifiable `TxAmountMismatch` proofs instead of unverifiable
+        // `SpendCapExceeded`, and stateless single-tx cap breaches emit `prior_cumulative_spent = 0`!
         let (decoded_effective_spend, decoded_seq) =
             match parse_and_validate_session_tx(&self.header, tx_bytes) {
                 ParsedSessionTx::Valid {
@@ -2752,18 +2777,31 @@ impl SessionCapTracker {
                     ));
                 }
                 ParsedSessionTx::FeeOverflow => {
+                    // H-04: Fee overflow is statelessly provable with prior_cumulative_spent = 0.
                     return Err(build_proof(
                         DelegationBreachKind::SpendCapExceeded,
                         u64::MAX,
                         self.header.max_spend_cap,
-                        self.cumulative_spent,
+                        0,
                         self.last_seq,
                     ));
                 }
                 ParsedSessionTx::UnprovedShieldedSpend => {
+                    if self.revoked {
+                        return Err(SessionSpendError::PreRevocationSpend {
+                            spend_epoch: current_epoch,
+                            revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+                        });
+                    }
                     return Err(SessionSpendError::UnprovedShieldedSpend);
                 }
                 ParsedSessionTx::UnsupportedLanePayload { lane } => {
+                    if self.revoked {
+                        return Err(SessionSpendError::PreRevocationSpend {
+                            spend_epoch: current_epoch,
+                            revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+                        });
+                    }
                     return Err(SessionSpendError::UnsupportedLanePayload { lane });
                 }
             };
@@ -2785,12 +2823,14 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        if seq == 0 || seq > self.header.max_seq {
+        if decoded_effective_spend > self.header.max_spend_cap {
+            // H-04: Single-tx cap breach is statelessly provable with prior_cumulative_spent = 0
+            // (verifiable via BOTH `verify()` and `verify_with_state_commitment()`).
             return Err(build_proof(
-                DelegationBreachKind::SeqLimitExceeded,
-                seq,
-                self.header.max_seq,
-                self.cumulative_spent,
+                DelegationBreachKind::SpendCapExceeded,
+                decoded_effective_spend,
+                self.header.max_spend_cap,
+                0,
                 self.last_seq,
             ));
         }
@@ -2982,15 +3022,51 @@ impl ImplicitSeqBatchSoA {
         self.len() * IMPLICIT_SEQ_TX_WIRE_BYTES
     }
 
+    /// Validate that all three SoA vectors have identical non-empty lengths (L-05).
+    pub fn validate_lengths(&self) -> Result<(), SessionError> {
+        if self.senders.is_empty()
+            || self.senders.len() != self.recipients.len()
+            || self.senders.len() != self.amounts.len()
+        {
+            return Err(SessionError::InvalidParameters(
+                "SoA arrays must be non-empty and identical length",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked deterministic ordered payload digest rejecting mismatched or empty SoA vectors (L-05).
+    pub fn try_ordered_payload_digest(&self) -> Result<[u8; 32], SessionError> {
+        self.validate_lengths()?;
+        Ok(self.ordered_payload_digest())
+    }
+
     /// Deterministic ordered payload digest committing the exact SoA arrays BEFORE deriving `gamma`.
+    /// Never panics even if public `Vec` fields were mutated to mismatched lengths (L-05).
     pub fn ordered_payload_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_SOA_PAYLOAD_V1");
-        h.update(&(self.len() as u64).to_be_bytes());
-        for i in 0..self.len() {
-            h.update(&self.senders[i].to_le_bytes());
-            h.update(&self.recipients[i].to_le_bytes());
-            h.update(&self.amounts[i].to_le_bytes());
+        if self.senders.len() == self.recipients.len() && self.senders.len() == self.amounts.len() {
+            h.update(b"VRNM_SOA_PAYLOAD_V1");
+            h.update(&(self.senders.len() as u64).to_be_bytes());
+            for i in 0..self.senders.len() {
+                h.update(&self.senders[i].to_le_bytes());
+                h.update(&self.recipients[i].to_le_bytes());
+                h.update(&self.amounts[i].to_le_bytes());
+            }
+        } else {
+            h.update(b"VRNM_SOA_PAYLOAD_MISMATCH_V1");
+            h.update(&(self.senders.len() as u64).to_be_bytes());
+            for &s in &self.senders {
+                h.update(&s.to_le_bytes());
+            }
+            h.update(&(self.recipients.len() as u64).to_be_bytes());
+            for &r in &self.recipients {
+                h.update(&r.to_le_bytes());
+            }
+            h.update(&(self.amounts.len() as u64).to_be_bytes());
+            for &a in &self.amounts {
+                h.update(&a.to_le_bytes());
+            }
         }
         h.finalize()
     }
@@ -3009,14 +3085,19 @@ impl ImplicitSeqBatchSoA {
 
     /// Derive canonical `(w0, w1)` limbs for every tx in deterministic order using each sender's
     /// implicit monotonic `page_id = last_page[sender] + 1` (without mutating the caller's map).
-    /// Returns `Err` if any `amounts[i] > MAX_COMPACT_AMOUNT` instead of silently masking (L-07).
+    /// Returns `Err` if SoA array lengths mismatch (L-05) or any `amounts[i] > MAX_COMPACT_AMOUNT` (L-07).
     pub fn derive_implicit_limbs(
         &self,
         initial_last_pages: &BTreeMap<u32, u64>,
     ) -> Result<Vec<(u128, u128)>, SessionError> {
+        if self.senders.len() != self.recipients.len() || self.senders.len() != self.amounts.len() {
+            return Err(SessionError::InvalidParameters(
+                "SoA arrays must have identical length",
+            ));
+        }
         let mut cursor = initial_last_pages.clone();
-        let mut out = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
+        let mut out = Vec::with_capacity(self.senders.len());
+        for i in 0..self.senders.len() {
             if self.amounts[i] > MAX_COMPACT_AMOUNT {
                 return Err(SessionError::InvalidParameters(
                     "amount exceeds 56-bit compact limit",
@@ -5515,6 +5596,202 @@ mod tests {
                 "L-20: world-readable hot WAL must fail closed"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r12_h04_h06_l05_session_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r12_h04_h06_l05_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ks_dir = dir.join("cold_ks");
+        let wal_path = dir.join("hot_sess.wal");
+        let mut ks = OtsKeystoreWal::create_offline(
+            &ks_dir,
+            Network::Mainnet,
+            4,
+            Some(b"r12-cold-pw"),
+        )
+        .unwrap();
+        let mut hot = HotSessionOtsTree::create_persistent_encrypted(&wal_path, Some(b"r12-hot-pw"))
+            .unwrap();
+
+        // H-06: On mainnet builds, plaintext create_persistent / open_persistent / None passphrase
+        // MUST fail closed.
+        #[cfg(feature = "mainnet")]
+        {
+            let plain_wal = dir.join("plain_hot.wal");
+            assert!(
+                HotSessionOtsTree::create_persistent(&plain_wal).is_err(),
+                "H-06: mainnet must reject plaintext create_persistent"
+            );
+            assert!(
+                HotSessionOtsTree::create_persistent_encrypted(&plain_wal, None).is_err(),
+                "H-06: mainnet must reject None passphrase in create_persistent_encrypted"
+            );
+            assert!(
+                HotSessionOtsTree::open_persistent(&wal_path).is_err(),
+                "H-06: mainnet must reject plaintext open_persistent"
+            );
+        }
+
+        let chain_id = Network::Mainnet.chain_id();
+        let header = SessionDelegationHeader::new(
+            chain_id,
+            3,
+            10,
+            20,
+            100_000,
+            16,
+            SessionLane::Express,
+            ks.address(),
+            hot.session_key_root(),
+        )
+        .unwrap()
+        .with_owner_account_idx(7);
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None).unwrap();
+        let mut tracker = SessionCapTracker::from_verified_cert(&cert);
+        let state_auth_key = [0xA5u8; 32];
+
+        // Establish prior cumulative spend > 0 (seq=1, amount=25_000).
+        let tx1 = CompactFastTx::new(7, 8, 25_000, 1, 0).unwrap().to_bytes();
+        let sig1 = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 3, 12, 25_000, 1, &tx1)
+            .unwrap();
+        tracker
+            .check_and_record_spend_with_lane(SessionLane::Express, 3, 12, 25_000, 1, &tx1, &sig1)
+            .expect("first valid spend must succeed");
+        assert_eq!(tracker.cumulative_spent, 25_000);
+
+        // H-04 Path 1: After prior spend > 0, a single tx exceeding max_spend_cap (150_000 > 100_000)
+        // MUST emit a SpendCapExceeded proof that verifies BOTH statelessly (`verify()`) AND
+        // statefully (`verify_with_state_commitment()`).
+        let tx_big = CompactFastTx::new(7, 8, 150_000, 2, 0).unwrap().to_bytes();
+        let sig_big = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 3, 12, 150_000, 2, &tx_big)
+            .unwrap();
+        let big_breach = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                3,
+                12,
+                150_000,
+                2,
+                &tx_big,
+                &sig_big,
+            )
+            .expect_err("single-tx cap breach must fail")
+            .into_breach()
+            .expect("must emit slashable breach");
+        assert_eq!(big_breach.breach_kind, DelegationBreachKind::SpendCapExceeded);
+        assert_eq!(big_breach.prior_cumulative_spent, 0);
+        big_breach
+            .verify()
+            .expect("H-04: single-tx SpendCapExceeded after prior spend must verify statelessly");
+        let comm_big = tracker
+            .sign_state_commitment_for_breach(&big_breach, &state_auth_key)
+            .expect("state commitment for single-tx breach");
+        big_breach
+            .verify_with_state_commitment(&comm_big, &state_auth_key)
+            .expect("H-04: single-tx SpendCapExceeded must also verify with state commitment");
+
+        // H-04 Path 2: Malformed tx_bytes with claimed_amount > max_spend_cap MUST emit verifiable
+        // TxAmountMismatch (never an unverifiable SpendCapExceeded).
+        let bad_payload = [0xFFu8; 7];
+        let sig_malformed = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 3, 12, 500_000, 2, &bad_payload)
+            .unwrap();
+        let mal_breach = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                3,
+                12,
+                500_000,
+                2,
+                &bad_payload,
+                &sig_malformed,
+            )
+            .expect_err("malformed payload with huge claimed_amount must fail")
+            .into_breach()
+            .expect("must emit slashable breach");
+        assert_eq!(mal_breach.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        mal_breach
+            .verify()
+            .expect("H-04: malformed tx_bytes with claimed_amount > cap must verify as TxAmountMismatch");
+
+        // H-04 Path 3: Valid CompactFastTx with inner amount (1_000) != claimed_amount (500_000 > cap)
+        // MUST emit verifiable TxAmountMismatch.
+        let tx_small = CompactFastTx::new(7, 8, 1_000, 2, 0).unwrap().to_bytes();
+        let sig_mismatch = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 3, 12, 500_000, 2, &tx_small)
+            .unwrap();
+        let mis_breach = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                3,
+                12,
+                500_000,
+                2,
+                &tx_small,
+                &sig_mismatch,
+            )
+            .expect_err("mismatched claimed_amount > cap must fail")
+            .into_breach()
+            .expect("must emit slashable breach");
+        assert_eq!(mis_breach.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        mis_breach
+            .verify()
+            .expect("H-04: inner amount mismatch with claimed_amount > cap must verify as TxAmountMismatch");
+
+        // H-04 Path 4: Cumulative cap breach (single tx <= cap, but 25_000 + 80_000 > 100_000)
+        // MUST emit stateful SpendCapExceeded rejected by verify() and accepted by verify_with_state_commitment().
+        let tx_cum = CompactFastTx::new(7, 8, 80_000, 2, 0).unwrap().to_bytes();
+        let sig_cum = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 3, 12, 80_000, 2, &tx_cum)
+            .unwrap();
+        let cum_breach = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                3,
+                12,
+                80_000,
+                2,
+                &tx_cum,
+                &sig_cum,
+            )
+            .expect_err("cumulative cap breach must fail")
+            .into_breach()
+            .expect("must emit slashable breach");
+        assert_eq!(cum_breach.breach_kind, DelegationBreachKind::SpendCapExceeded);
+        assert_eq!(cum_breach.prior_cumulative_spent, 25_000);
+        assert_eq!(cum_breach.observed_value, 105_000);
+        assert!(cum_breach.verify().is_err());
+        let comm_cum = tracker
+            .sign_state_commitment_for_breach(&cum_breach, &state_auth_key)
+            .expect("state commitment for cumulative breach");
+        cum_breach
+            .verify_with_state_commitment(&comm_cum, &state_auth_key)
+            .expect("H-04: cumulative SpendCapExceeded must verify with state commitment");
+
+        // L-05: Mutating public Vec fields on ImplicitSeqBatchSoA to mismatched lengths MUST NOT
+        // panic in ordered_payload_digest / derive_post_commit_gamma and MUST return Err in
+        // derive_implicit_limbs / try_ordered_payload_digest.
+        let mut soa = ImplicitSeqBatchSoA::new(1, 0, 1, 0, vec![1, 2], vec![3, 4], vec![10, 20])
+            .unwrap();
+        let valid_digest = soa.ordered_payload_digest();
+        soa.recipients.pop();
+        let bad_digest = soa.ordered_payload_digest();
+        assert_ne!(valid_digest, bad_digest);
+        let _ = soa.derive_post_commit_gamma();
+        assert!(soa.try_ordered_payload_digest().is_err());
+        assert!(soa.derive_implicit_limbs(&BTreeMap::new()).is_err());
+
+        drop(hot);
+        drop(ks);
         let _ = fs::remove_dir_all(&dir);
     }
 }

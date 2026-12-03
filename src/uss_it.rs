@@ -125,7 +125,6 @@ const USS_WAL_OP_BURN: u8 = 0xC1;
 const USS_WAL_RECORD_BODY_LEN: usize = 1 + 8 + 8 + 8;
 const USS_WAL_RECORD_LEN: usize = USS_WAL_RECORD_BODY_LEN + 32;
 
-const USS_STORE_MAGIC: &[u8; 8] = b"VRNMUV01";
 const USS_STORE_MAGIC_V2: &[u8; 8] = b"VRNMUV02";
 
 /// Errors returned by Pure-IT Unconditionally Secure One-Time Signatures (`ItUss`).
@@ -896,19 +895,26 @@ impl UssVerifierKeyStore {
         self.burned_slots.contains(&(account_id, slot_id))
     }
 
-    /// Number of active unused shares stored for `account_id`.
+    /// Number of active unused shares stored for `account_id` (`M-12`: O(log N + k) BTree range).
     pub fn remaining_slots(&self, account_id: [u8; 32]) -> usize {
         self.active_shares
-            .keys()
-            .filter(|(acct, _)| *acct == account_id)
+            .range((account_id, 0u64)..=(account_id, u64::MAX))
             .count()
     }
 
     /// Returns `true` if `account_id` has ANY enrolled (active or previously burned) USS share
     /// in this verifier store (used to forbid `HybridDual -> OtsHash` AuthTier downgrades, C-17).
+    /// M-12: Uses O(log N) BTree range lookup instead of O(N) full-table scan.
     pub fn has_enrolled_account(&self, account_id: [u8; 32]) -> bool {
-        self.active_shares.keys().any(|(acct, _)| *acct == account_id)
-            || self.burned_slots.iter().any(|(acct, _)| *acct == account_id)
+        self.active_shares
+            .range((account_id, 0u64)..=(account_id, u64::MAX))
+            .next()
+            .is_some()
+            || self
+                .burned_slots
+                .range((account_id, 0u64)..=(account_id, u64::MAX))
+                .next()
+                .is_some()
     }
 
     /// Serialize entire verifier store (active shares, burned set, and required AuthTiers) for
@@ -935,20 +941,16 @@ impl UssVerifierKeyStore {
         out
     }
 
-    /// Restore verifier store from bytes produced by [`Self::to_bytes`] (supports v2 with
-    /// `required_tiers` and legacy v1), strictly rejecting duplicates and active/burned overlap
-    /// (H-03, L-05).
+    /// Restore verifier store from v2 bytes produced by [`Self::to_bytes`] (`VRNMUV02`), strictly
+    /// rejecting legacy tier-strippable `VRNMUV01` blobs (L-06), duplicates, and active/burned
+    /// overlap (H-03, L-05).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, UssError> {
-        if bytes.len() < 24 {
-            return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
+        if bytes.len() < 24 || &bytes[0..8] != USS_STORE_MAGIC_V2 {
+            return Err(UssError::InvalidEncoding(
+                "L-06: invalid or unsupported legacy UssVerifierKeyStore header (VRNMUV02 required)"
+                    .into(),
+            ));
         }
-        let is_v2 = if &bytes[0..8] == USS_STORE_MAGIC_V2 {
-            true
-        } else if &bytes[0..8] == USS_STORE_MAGIC {
-            false
-        } else {
-            return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
-        };
         let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
         let active_count = usize::try_from(u32::from_be_bytes(bytes[16..20].try_into().unwrap()))
             .map_err(|_| UssError::InvalidEncoding("active_count exceeds usize".into()))?;
@@ -972,20 +974,13 @@ impl UssVerifierKeyStore {
                 )
             })
             .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
-        if is_v2 {
-            let v2_min_len = base_len
-                .checked_add(4)
-                .ok_or_else(|| UssError::InvalidEncoding("v2 header size overflow".into()))?;
-            if bytes.len() < v2_min_len {
-                return Err(UssError::InvalidEncoding(
-                    "truncated UssVerifierKeyStore v2 required_tiers header".into(),
-                ));
-            }
-        } else if bytes.len() != base_len {
-            return Err(UssError::InvalidEncoding(format!(
-                "UssVerifierKeyStore len {} != expected {base_len}",
-                bytes.len()
-            )));
+        let v2_min_len = base_len
+            .checked_add(4)
+            .ok_or_else(|| UssError::InvalidEncoding("v2 header size overflow".into()))?;
+        if bytes.len() < v2_min_len {
+            return Err(UssError::InvalidEncoding(
+                "truncated UssVerifierKeyStore v2 required_tiers header".into(),
+            ));
         }
 
         let mut store = Self::new(verifier_x)?;
@@ -1016,35 +1011,33 @@ impl UssVerifierKeyStore {
                 )));
             }
         }
-        if is_v2 {
-            let tier_count = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
-            cursor += 4;
-            let expected_len = cursor
-                .checked_add(
-                    tier_count
-                        .checked_mul(33)
-                        .ok_or_else(|| UssError::InvalidEncoding("tier_count overflow".into()))?,
-                )
-                .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
-            if bytes.len() != expected_len {
-                return Err(UssError::InvalidEncoding(format!(
-                    "UssVerifierKeyStore v2 len {} != expected {expected_len}",
-                    bytes.len()
-                )));
+        let tier_count = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let expected_len = cursor
+            .checked_add(
+                tier_count
+                    .checked_mul(33)
+                    .ok_or_else(|| UssError::InvalidEncoding("tier_count overflow".into()))?,
+            )
+            .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
+        if bytes.len() != expected_len {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssVerifierKeyStore v2 len {} != expected {expected_len}",
+                bytes.len()
+            )));
+        }
+        let mut seen_tier_accts = BTreeSet::new();
+        for _ in 0..tier_count {
+            let mut acct = [0u8; 32];
+            acct.copy_from_slice(&bytes[cursor..cursor + 32]);
+            let tier_u8 = bytes[cursor + 32];
+            cursor += 33;
+            if !seen_tier_accts.insert(acct) {
+                return Err(UssError::InvalidEncoding(
+                    "duplicate account in UssVerifierKeyStore required_tiers".into(),
+                ));
             }
-            let mut seen_tier_accts = BTreeSet::new();
-            for _ in 0..tier_count {
-                let mut acct = [0u8; 32];
-                acct.copy_from_slice(&bytes[cursor..cursor + 32]);
-                let tier_u8 = bytes[cursor + 32];
-                cursor += 33;
-                if !seen_tier_accts.insert(acct) {
-                    return Err(UssError::InvalidEncoding(
-                        "duplicate account in UssVerifierKeyStore required_tiers".into(),
-                    ));
-                }
-                store.set_required_auth_tier_u8(acct, tier_u8)?;
-            }
+            store.set_required_auth_tier_u8(acct, tier_u8)?;
         }
         Ok(store)
     }
@@ -1625,12 +1618,13 @@ impl UssWalBook {
             Err(e) => return Err(e.into()),
         };
 
-        // M-16 / M-17: Authenticate companion MAC-anchored `.hwm` before accepting WAL length.
+        // M-16 / M-17 / L-06: Authenticate companion MAC-anchored `.hwm` unconditionally (even when
+        // `total_records == 0`) so deleting `.hwm` on an empty fast-forwarded book cannot reset
+        // `min_next_slot_id` to `0`!
         let hwm_state = read_and_verify_uss_hwm(&hwm_path, wal_mac_key_guard.as_bytes())?;
-        if hwm_state.is_none() && total_records > 0 {
+        if hwm_state.is_none() {
             return Err(UssError::CorruptStorage(
-                "M-16: companion USS HWM anchor missing for non-empty keystore (refusing rollback risk)"
-                    .into(),
+                "L-06 / M-16: companion USS HWM anchor missing (refusing rollback risk)".into(),
             ));
         }
 
@@ -1964,7 +1958,10 @@ impl UssWalBook {
             if s.params != self.params {
                 return Err(UssError::InvalidParams("slot params mismatch".into()));
             }
-            if self.burned.contains(&s.slot_id)
+            // L-06: Enforce monotonic `next_slot_id` floor so callers cannot re-insert slot IDs
+            // below an authenticated `fast_forward_to` mark!
+            if s.slot_id < self.next_slot_id
+                || self.burned.contains(&s.slot_id)
                 || self.slots.contains_key(&s.slot_id)
                 || !seen.insert(s.slot_id)
             {
@@ -2685,5 +2682,112 @@ mod tests {
             let _ = fs::remove_file(&victim);
             cleanup_book(&path_h09);
         }
+    }
+
+    #[test]
+    fn test_r12_m12_l06_uss_it_regressions() {
+        let params = UssParams::new(4, 1).unwrap();
+
+        // M-12: O(log N) range queries in `has_enrolled_account` and `remaining_slots` return
+        // exact results across multiple accounts and burned/active states.
+        let mut store = UssVerifierKeyStore::new(1).unwrap();
+        let acct_a = [0x10u8; 32];
+        let acct_b = [0x20u8; 32];
+        let acct_missing = [0x15u8; 32];
+        let slot_a0 = UssSigningSlot::generate(0, params).unwrap();
+        let slot_a1 = UssSigningSlot::generate(1, params).unwrap();
+        let slot_b0 = UssSigningSlot::generate(0, params).unwrap();
+        store.install_share(acct_a, slot_a0.derive_verifier_share(0).unwrap()).unwrap();
+        store.install_share(acct_a, slot_a1.derive_verifier_share(0).unwrap()).unwrap();
+        store.install_share(acct_b, slot_b0.derive_verifier_share(0).unwrap()).unwrap();
+        store.set_required_auth_tier_u8(acct_a, 3).unwrap();
+
+        assert_eq!(store.remaining_slots(acct_a), 2);
+        assert_eq!(store.remaining_slots(acct_b), 1);
+        assert_eq!(store.remaining_slots(acct_missing), 0);
+        assert!(store.has_enrolled_account(acct_a));
+        assert!(store.has_enrolled_account(acct_b));
+        assert!(!store.has_enrolled_account(acct_missing));
+
+        // Burn acct_b's sole slot -> remaining_slots == 0, has_enrolled_account STILL true!
+        let msg = UssMessageLimbs::pack_bytes_injective(b"m12-test").unwrap();
+        let sig_b0 = slot_b0.sign_and_consume(&msg);
+        store.verify_and_burn(acct_b, &msg, &sig_b0).unwrap();
+        assert_eq!(store.remaining_slots(acct_b), 0);
+        assert!(store.has_enrolled_account(acct_b));
+
+        // L-06 Part 1: Stripping `required_tiers` by downgrading magic from VRNMUV02 -> VRNMUV01
+        // and truncating the trailing tier section MUST fail closed!
+        let v2_bytes = store.to_bytes();
+        assert_eq!(&v2_bytes[0..8], USS_STORE_MAGIC_V2);
+        // Trailing required_tiers section has 4B count + 1 * 33B entry = 37 bytes.
+        let mut forged_v1 = v2_bytes[..v2_bytes.len() - 37].to_vec();
+        forged_v1[7] = b'1'; // flip VRNMUV02 -> VRNMUV01
+        assert!(
+            UssVerifierKeyStore::from_bytes(&forged_v1).is_err(),
+            "L-06: legacy VRNMUV01 tier-stripped blob must fail closed"
+        );
+        let reloaded = UssVerifierKeyStore::from_bytes(&v2_bytes).unwrap();
+        assert_eq!(reloaded.required_auth_tier_u8(acct_a), Some(3));
+
+        // L-06 Part 2 & Part 3: Empty fast-forwarded book MUST require `.hwm` unconditionally
+        // AND `append_slots` MUST reject `slot_id < next_slot_id`!
+        let path = temp_path("r12_l06_empty_ff");
+        cleanup_book(&path);
+        let pw = Some(b"r12-uss-pw".as_slice());
+        {
+            let (mut book, _) = UssWalBook::create_offline_encrypted(
+                &path,
+                params,
+                0,
+                pw,
+                crate::ots_wal::MIN_KDF_ROUNDS,
+            )
+            .unwrap();
+            book.fast_forward_to(25).unwrap();
+            assert_eq!(book.next_slot_id(), 25);
+
+            // L-06 Part 3: Appending slot_id < 25 MUST be rejected!
+            let low_slot = UssSigningSlot::generate(10, params).unwrap();
+            assert!(
+                matches!(book.append_slots(vec![low_slot]), Err(UssError::DuplicateSlotId(10))),
+                "L-06: append_slots must reject slot_id < fast-forwarded next_slot_id"
+            );
+            // Appending slot_id >= 25 succeeds.
+            let ok_slot = UssSigningSlot::generate(25, params).unwrap();
+            book.append_slots(vec![ok_slot]).unwrap();
+            assert_eq!(book.next_slot_id(), 26);
+        }
+
+        // Now test empty fast-forwarded book (0 records on disk) with `.hwm` deleted!
+        let path_empty = temp_path("r12_l06_empty_hwm_del");
+        cleanup_book(&path_empty);
+        {
+            let (mut book, _) = UssWalBook::create_offline_encrypted(
+                &path_empty,
+                params,
+                0,
+                pw,
+                crate::ots_wal::MIN_KDF_ROUNDS,
+            )
+            .unwrap();
+            book.fast_forward_to(50).unwrap();
+        }
+        let hwm_p = UssWalBook::hwm_path_for(&path_empty);
+        let saved_hwm = fs::read(&hwm_p).unwrap();
+        fs::remove_file(&hwm_p).unwrap();
+        assert!(
+            UssWalBook::open_encrypted(&path_empty, pw).is_err(),
+            "L-06: deleting .hwm on an empty fast-forwarded book must fail closed"
+        );
+        fs::write(&hwm_p, &saved_hwm).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&hwm_p, fs::Permissions::from_mode(0o600)).unwrap();
+        let reopened = UssWalBook::open_encrypted(&path_empty, pw).unwrap();
+        assert_eq!(reopened.next_slot_id(), 50);
+        drop(reopened);
+
+        cleanup_book(&path);
+        cleanup_book(&path_empty);
     }
 }

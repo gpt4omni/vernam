@@ -26,7 +26,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(all(
     target_os = "linux",
@@ -466,11 +466,108 @@ fn sync_dir_strict(dir: &Path) -> Result<(), OtsError> {
     Ok(())
 }
 
+/// L-08: RAII guard volatile-zeroizing all string values in a parsed JSON map on drop
+/// (ensuring sensitive fields like `view_key_hex` are scrubbed on both normal and error paths).
+struct ZeroizeJsonMap(std::collections::BTreeMap<String, JsonVal>);
+
+impl Drop for ZeroizeJsonMap {
+    fn drop(&mut self) {
+        for val in self.0.values_mut() {
+            if let JsonVal::Str(s) = val {
+                let mut bytes = std::mem::take(s).into_bytes();
+                crate::field::zeroize_slice(&mut bytes);
+            }
+        }
+    }
+}
+
+/// L-08: RAII guard volatile-zeroizing accumulated per-verifier transport keys on early error.
+struct ZeroizeVerifierKeys(Vec<(usize, [u8; 32])>);
+
+impl ZeroizeVerifierKeys {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    fn push(&mut self, item: (usize, [u8; 32])) {
+        self.0.push(item);
+    }
+
+    fn into_inner(mut self) -> Vec<(usize, [u8; 32])> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizeVerifierKeys {
+    fn drop(&mut self) {
+        for (_, key) in &mut self.0 {
+            crate::field::zeroize_slice(key);
+        }
+        self.0.clear();
+    }
+}
+
+/// L-07: Create a directory atomically with `0700` when `owner_only` (no `0755 -> 0700` race)
+/// and fail closed if the target path is an existing symlink or non-directory.
+fn ensure_dir_no_symlink(dir: &Path, owner_only: bool, tighten_existing: bool) -> Result<(), OtsError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(OtsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("L-07: refusing symlink directory {}", dir.display()),
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(OtsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("L-07: path is not a directory {}", dir.display()),
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut db = fs::DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            if owner_only {
+                db.mode(0o700);
+            }
+            db.create(dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    if owner_only && tighten_existing {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let d = opts.open(dir)?;
+        let meta = d.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(OtsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("L-07: refusing non-directory {}", dir.display()),
+            )));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            d.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (owner_only, tighten_existing);
+    Ok(())
+}
+
 fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<(), OtsError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        ensure_dir_no_symlink(parent, owner_only, false)?;
     }
     let mut nonce = [0u8; 8];
     crate::field::fill_os_random(&mut nonce);
@@ -479,7 +576,12 @@ fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<()
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(if owner_only { 0o600 } else { 0o644 });
+    {
+        opts.mode(if owner_only { 0o600 } else { 0o644 });
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let mut f = opts.open(&tmp)?;
     let write_res = (|| -> std::io::Result<()> {
         // L-08: Enforce owner-only permissions on the open FD pre-rename (zero path TOCTOU).
@@ -592,14 +694,17 @@ impl WatchOnlyWallet {
     /// M-10: Uses strict type-checked JSON extractors so malformed/wrong-type `auth_tier` or
     /// other fields fail closed instead of silently downgrading to `AuthTier::OtsHash`.
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
-        let map = parse_json_object(json)?;
-        let name = json_opt_str_strict(&map, "name")?
+        // L-08: Wrap parsed JSON map in RAII ZeroizeJsonMap so `view_key_hex` is volatile-zeroized
+        // even on early validation error, and remove it directly without cloning!
+        let mut map_guard = ZeroizeJsonMap(parse_json_object(json)?);
+        let map = &map_guard.0;
+        let name = json_opt_str_strict(map, "name")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'name'".into()))?;
         validate_watch_wallet_name(&name)?;
-        let addr_str = json_opt_str_strict(&map, "address")?
+        let addr_str = json_opt_str_strict(map, "address")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'address'".into()))?;
         let (network, address) = VernamAddress::from_bech32m(&addr_str)?;
-        let pk_hex = json_opt_str_strict(&map, "pubkey_hex")?
+        let pk_hex = json_opt_str_strict(map, "pubkey_hex")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'pubkey_hex'".into()))?;
         let pk_bytes = hex_to_bytes(&pk_hex)?;
         let pubkey = OtsPublicKey::from_bytes(&pk_bytes)?;
@@ -608,7 +713,7 @@ impl WatchOnlyWallet {
         }
         // M-10: Cross-validate optional metadata fields (`network`, `tree_height`, `total_leaves`)
         // against the cryptographically decoded address & pubkey whenever present!
-        if let Some(net_str) = json_opt_str_strict(&map, "network")? {
+        if let Some(net_str) = json_opt_str_strict(map, "network")? {
             let expected_net = match network {
                 Network::Mainnet => "mainnet",
                 Network::Testnet => "testnet",
@@ -619,7 +724,7 @@ impl WatchOnlyWallet {
                 )));
             }
         }
-        if let Some(th) = json_opt_u64_strict(&map, "tree_height")?
+        if let Some(th) = json_opt_u64_strict(map, "tree_height")?
             && th != pubkey.tree_height as u64
         {
             return Err(OtsError::InvalidEncoding(format!(
@@ -627,7 +732,7 @@ impl WatchOnlyWallet {
                 pubkey.tree_height
             )));
         }
-        if let Some(tl) = json_opt_u64_strict(&map, "total_leaves")?
+        if let Some(tl) = json_opt_u64_strict(map, "total_leaves")?
             && tl != (1u64 << pubkey.tree_height)
         {
             return Err(OtsError::InvalidEncoding(format!(
@@ -635,31 +740,43 @@ impl WatchOnlyWallet {
                 1u64 << pubkey.tree_height
             )));
         }
-        let tier_raw = json_opt_u64_strict(&map, "auth_tier")?.unwrap_or(AuthTier::OtsHash as u64);
+        let tier_raw = json_opt_u64_strict(map, "auth_tier")?.unwrap_or(AuthTier::OtsHash as u64);
         let tier_u8 = u8::try_from(tier_raw)
             .map_err(|_| OtsError::InvalidEncoding("out-of-range 'auth_tier'".into()))?;
         let auth_tier = AuthTier::from_u8(tier_u8)
             .ok_or_else(|| OtsError::InvalidEncoding("invalid 'auth_tier'".into()))?;
-        let view_key = match json_opt_nullable_str_strict(&map, "view_key_hex")? {
-            Some(hex) if !hex.is_empty() => {
-                let raw_res = hex_to_bytes(&hex);
-                // L-09: Zeroize transient hex string containing view_key secret material.
-                let mut hex_bytes = hex.into_bytes();
-                crate::field::zeroize_slice(&mut hex_bytes);
-                let mut raw = raw_res?;
-                if raw.len() != 32 {
-                    crate::field::zeroize_slice(&mut raw);
-                    return Err(OtsError::InvalidEncoding("view_key_hex must be 32 bytes".into()));
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&raw);
-                crate::field::zeroize_slice(&mut raw);
-                Some(arr)
-            }
-            _ => None,
-        };
-        let node_url = json_opt_str_strict(&map, "node_url")?
+        let node_url = json_opt_str_strict(map, "node_url")?
             .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        // L-08: Remove `view_key_hex` directly from `map_guard.0` (zero cloning) and volatile-zeroize
+        // its owned buffer immediately after decoding!
+        let view_key = match map_guard.0.remove("view_key_hex") {
+            None | Some(JsonVal::Null) => None,
+            Some(JsonVal::Str(hex)) => {
+                if hex.is_empty() {
+                    None
+                } else {
+                    let raw_res = hex_to_bytes(&hex);
+                    let mut hex_bytes = hex.into_bytes();
+                    crate::field::zeroize_slice(&mut hex_bytes);
+                    let mut raw = raw_res?;
+                    if raw.len() != 32 {
+                        crate::field::zeroize_slice(&mut raw);
+                        return Err(OtsError::InvalidEncoding(
+                            "view_key_hex must be 32 bytes".into(),
+                        ));
+                    }
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    crate::field::zeroize_slice(&mut raw);
+                    Some(arr)
+                }
+            }
+            Some(_) => {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON field 'view_key_hex' must be a string or null".into(),
+                ));
+            }
+        };
         Ok(Self {
             name,
             network,
@@ -1128,12 +1245,12 @@ impl UssVerifierExportBundle {
         passphrase: Option<&[u8]>,
     ) -> Result<Self, OtsError> {
         let out_dir = out_dir.as_ref();
-        fs::create_dir_all(out_dir)?;
-        // M-05: Enforce owner-only 0o700 permissions on exported secret verifier share directory.
-        #[cfg(unix)]
-        fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))?;
+        // L-07: Atomically create out_dir with mode 0o700 and reject symlinks (no 0755 -> 0700 race
+        // or symlink-following path-based chmod).
+        ensure_dir_no_symlink(out_dir, true, true)?;
         let mut verifier_files = Vec::with_capacity(per_verifier_shares.len());
-        let mut per_verifier_keys = Vec::with_capacity(per_verifier_shares.len());
+        // L-08: Guard accumulated per-verifier keys with RAII zeroization on any early error!
+        let mut per_verifier_keys = ZeroizeVerifierKeys::with_capacity(per_verifier_shares.len());
         let kdf_rounds = if passphrase.is_some() {
             crate::ots_wal::DEFAULT_KDF_ROUNDS
         } else {
@@ -1158,16 +1275,23 @@ impl UssVerifierExportBundle {
                 crate::field::zeroize_slice(&mut share_bytes);
             }
 
-            let mut verifier_key = [0u8; 32];
+            let mut verifier_key = crate::ct_hardening::ZeroizeBuf::new([0u8; 32]);
             let mut salt = [0u8; 16];
-            crate::field::fill_os_random(&mut verifier_key);
+            crate::field::fill_os_random(verifier_key.as_mut_bytes());
             crate::field::fill_os_random(&mut salt);
 
-            let (mut enc_key, mut mac_key) =
-                derive_verifier_export_keys(&verifier_key, passphrase, &salt, vid_u32, kdf_rounds);
+            let (raw_enc, raw_mac) = derive_verifier_export_keys(
+                verifier_key.as_bytes(),
+                passphrase,
+                &salt,
+                vid_u32,
+                kdf_rounds,
+            );
+            let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+            let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
             let mut ct = plain.as_slice().to_vec();
-            xor_sha3_ctr_verifier(&mut ct, &enc_key, &salt, vid_u32);
-            crate::field::zeroize_slice(&mut enc_key);
+            xor_sha3_ctr_verifier(&mut ct, enc_key.as_bytes(), &salt, vid_u32);
+            drop(enc_key);
 
             let mut env = Vec::with_capacity(9 + 4 + 16 + 4 + ct.len() + 32);
             env.extend_from_slice(USS_EXPORT_ENC_MAGIC_V3);
@@ -1175,20 +1299,20 @@ impl UssVerifierExportBundle {
             env.extend_from_slice(&salt);
             env.extend_from_slice(&kdf_rounds.to_be_bytes());
             env.extend_from_slice(&ct);
-            let mac = compute_verifier_export_mac(&mac_key, &env);
-            crate::field::zeroize_slice(&mut mac_key);
+            let mac = compute_verifier_export_mac(mac_key.as_bytes(), &env);
+            drop(mac_key);
             env.extend_from_slice(&mac);
 
             let file_path = out_dir.join(format!("uss_vk_v{vid}.bin"));
             write_file_atomic(&file_path, &env, true)?;
             verifier_files.push((vid, file_path));
-            per_verifier_keys.push((vid, verifier_key));
+            per_verifier_keys.push((vid, *verifier_key.as_bytes()));
         }
         Ok(Self {
             account,
             auth_tier,
             verifier_files,
-            per_verifier_keys,
+            per_verifier_keys: per_verifier_keys.into_inner(),
         })
     }
 
@@ -1391,6 +1515,26 @@ impl UssVerifierExportBundle {
 // High-Level Air-Gapped Workflow Entry Points
 // ============================================================================
 
+/// H-05 / H-14: Enforce mandatory non-empty passphrase on mainnet builds and reject empty
+/// passphrases on all builds across every air-gapped keygen, signing, and delegation entrypoint.
+fn validate_cold_wallet_passphrase(passphrase: Option<&[u8]>, op: &str) -> Result<(), OtsError> {
+    #[cfg(feature = "mainnet")]
+    if passphrase.is_none() {
+        return Err(OtsError::InvalidEncoding(format!(
+            "H-05: mainnet builds require a non-empty passphrase for {op}; plaintext cold wallets are forbidden on mainnet"
+        )));
+    }
+    if let Some(pw) = passphrase
+        && pw.is_empty()
+    {
+        return Err(OtsError::InvalidEncoding(
+            "cold-wallet passphrase must not be empty".into(),
+        ));
+    }
+    let _ = op;
+    Ok(())
+}
+
 /// Step 1A (Air-Gapped): Generate a zero-setup offline `AuthTier::OtsHash` cold wallet + watch-only file.
 ///
 /// H-14: Mainnet builds fail closed if `passphrase` is `None`, and all builds reject empty passphrases.
@@ -1402,20 +1546,7 @@ pub fn airgapped_keygen_ots(
     passphrase: Option<&[u8]>,
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf), OtsError> {
-    #[cfg(feature = "mainnet")]
-    if passphrase.is_none() {
-        return Err(OtsError::InvalidEncoding(
-            "H-14: mainnet builds require a non-empty passphrase for airgapped_keygen_ots; plaintext cold wallets are forbidden on mainnet"
-                .into(),
-        ));
-    }
-    if let Some(pw) = passphrase
-        && pw.is_empty()
-    {
-        return Err(OtsError::InvalidEncoding(
-            "cold-wallet passphrase must not be empty".into(),
-        ));
-    }
+    validate_cold_wallet_passphrase(passphrase, "airgapped_keygen_ots")?;
     validate_watch_wallet_name(name)?;
     let cold_dir = cold_dir.as_ref();
     let ks = OtsKeystoreWal::create_offline_with_tier(
@@ -1455,20 +1586,7 @@ pub fn airgapped_keygen_hybrid(
     passphrase: Option<&[u8]>,
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf, UssVerifierExportBundle), OtsError> {
-    #[cfg(feature = "mainnet")]
-    if passphrase.is_none() {
-        return Err(OtsError::InvalidEncoding(
-            "H-14: mainnet builds require a non-empty passphrase for airgapped_keygen_hybrid; plaintext cold wallets are forbidden on mainnet"
-                .into(),
-        ));
-    }
-    if let Some(pw) = passphrase
-        && pw.is_empty()
-    {
-        return Err(OtsError::InvalidEncoding(
-            "cold-wallet passphrase must not be empty".into(),
-        ));
-    }
+    validate_cold_wallet_passphrase(passphrase, "airgapped_keygen_hybrid")?;
     validate_watch_wallet_name(name)?;
     let cold_dir = cold_dir.as_ref();
     // H-02: Persist `AuthTier::HybridDual` inside the MAC-authenticated header of `ots_keystore.bin`
@@ -1608,6 +1726,7 @@ pub fn airgapped_sign_tx_in_memory(
     signed_out_path: impl AsRef<Path>,
     allow_large_leaf_jump: bool,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_tx_in_memory")?;
     let cold_dir = cold_dir.as_ref();
     if cold_dir.join("uss_slots.bin").exists() {
         return Err(OtsError::AuthTierDowngrade {
@@ -1660,6 +1779,7 @@ pub fn airgapped_sign_tx_file(
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_tx_file")?;
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     airgapped_sign_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, false)
 }
@@ -1672,6 +1792,7 @@ pub fn airgapped_sign_tx_file_with_leaf_override(
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_tx_file_with_leaf_override")?;
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     airgapped_sign_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, true)
 }
@@ -1687,6 +1808,7 @@ pub fn airgapped_sign_hybrid_tx_in_memory(
     signed_out_path: impl AsRef<Path>,
     allow_large_leaf_jump: bool,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_hybrid_tx_in_memory")?;
     let cold_dir = cold_dir.as_ref();
     if unsigned.auth_tier == AuthTier::ItUss {
         return Err(OtsError::AuthTierDowngrade {
@@ -1743,6 +1865,7 @@ pub fn airgapped_sign_hybrid_tx_file(
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_hybrid_tx_file")?;
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     airgapped_sign_hybrid_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, false)
 }
@@ -1754,6 +1877,10 @@ pub fn airgapped_sign_hybrid_tx_file_with_leaf_override(
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    validate_cold_wallet_passphrase(
+        passphrase,
+        "airgapped_sign_hybrid_tx_file_with_leaf_override",
+    )?;
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     airgapped_sign_hybrid_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, true)
 }
@@ -1905,6 +2032,7 @@ pub fn airgapped_sign_session_delegation_offline(
     min_onchain_leaf: Option<u32>,
     out_path: impl AsRef<Path>,
 ) -> Result<SessionDelegationFile, OtsError> {
+    validate_cold_wallet_passphrase(passphrase, "airgapped_sign_session_delegation_offline")?;
     // MED-12: Express lane CompactFastTx spends strictly require a bound owner_account_idx;
     // fail closed BEFORE opening/burning any cold OTS leaf if omitted!
     if allowed_lane == SessionLane::Express && owner_account_idx.is_none() {
@@ -2572,5 +2700,181 @@ mod tests {
             leftover_tmps.is_empty(),
             "L-08: failed atomic rename must clean up temp file, found {leftover_tmps:?}"
         );
+    }
+
+    #[test]
+    fn test_r12_h05_l07_l08_cold_wallet_regressions() {
+        let cold = TempDir::new("r12_cold");
+        let xfer = TempDir::new("r12_xfer");
+        fs::create_dir_all(xfer.path()).unwrap();
+
+        let pw = b"r12-cold-secret";
+        let (watch, _wpath) =
+            airgapped_keygen_ots(cold.path(), "r12-ots", Network::Mainnet, 4, Some(pw), true)
+                .unwrap();
+
+        let recipient = VernamAddress([0x55u8; 32]);
+        let unsigned_path = xfer.path().join("unsigned.json");
+        let signed_path = xfer.path().join("signed.json");
+        let unsigned = online_prepare_unsigned_tx(
+            &watch,
+            recipient,
+            1_000,
+            10,
+            0,
+            0,
+            0,
+            None,
+            &unsigned_path,
+        )
+        .unwrap();
+
+        // H-05: Empty passphrase MUST be rejected across ALL airgapped signing/delegation paths.
+        assert!(
+            airgapped_sign_tx_in_memory(cold.path(), Some(b""), &unsigned, &signed_path, false)
+                .is_err(),
+            "H-05: airgapped_sign_tx_in_memory must reject empty passphrase"
+        );
+        assert!(
+            airgapped_sign_tx_file(cold.path(), Some(b""), &unsigned_path, &signed_path).is_err(),
+            "H-05: airgapped_sign_tx_file must reject empty passphrase"
+        );
+        assert!(
+            airgapped_sign_tx_file_with_leaf_override(
+                cold.path(),
+                Some(b""),
+                &unsigned_path,
+                &signed_path
+            )
+            .is_err(),
+            "H-05: airgapped_sign_tx_file_with_leaf_override must reject empty passphrase"
+        );
+        assert!(
+            airgapped_sign_hybrid_tx_in_memory(
+                cold.path(),
+                Some(b""),
+                &unsigned,
+                &signed_path,
+                false
+            )
+            .is_err(),
+            "H-05: airgapped_sign_hybrid_tx_in_memory must reject empty passphrase"
+        );
+        assert!(
+            airgapped_sign_session_delegation_offline(
+                cold.path(),
+                Some(b""),
+                0,
+                1,
+                10,
+                5_000,
+                16,
+                SessionLane::Express,
+                Some(1),
+                [0xAAu8; 32],
+                Some(0),
+                xfer.path().join("deleg.json"),
+            )
+            .is_err(),
+            "H-05: airgapped_sign_session_delegation_offline must reject empty passphrase"
+        );
+
+        #[cfg(feature = "mainnet")]
+        {
+            assert!(
+                airgapped_sign_tx_in_memory(cold.path(), None, &unsigned, &signed_path, false)
+                    .is_err(),
+                "H-05: mainnet airgapped_sign_tx_in_memory must reject None passphrase"
+            );
+            assert!(
+                airgapped_sign_tx_file(cold.path(), None, &unsigned_path, &signed_path).is_err(),
+                "H-05: mainnet airgapped_sign_tx_file must reject None passphrase"
+            );
+            assert!(
+                airgapped_sign_hybrid_tx_in_memory(
+                    cold.path(),
+                    None,
+                    &unsigned,
+                    &signed_path,
+                    false
+                )
+                .is_err(),
+                "H-05: mainnet airgapped_sign_hybrid_tx_in_memory must reject None passphrase"
+            );
+            assert!(
+                airgapped_sign_session_delegation_offline(
+                    cold.path(),
+                    None,
+                    0,
+                    1,
+                    10,
+                    5_000,
+                    16,
+                    SessionLane::Express,
+                    Some(1),
+                    [0xAAu8; 32],
+                    Some(0),
+                    xfer.path().join("deleg.json"),
+                )
+                .is_err(),
+                "H-05: mainnet airgapped_sign_session_delegation_offline must reject None passphrase"
+            );
+        }
+
+        // L-07: export_split_files_encrypted_with_tier MUST reject symlink out_dir and create
+        // new nested directories atomically with mode 0o700 (never following symlink chmod!).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim_dir = xfer.path().join("victim_dir");
+            fs::create_dir_all(&victim_dir).unwrap();
+            fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let link_dir = xfer.path().join("symlink_out");
+            symlink(&victim_dir, &link_dir).unwrap();
+
+            assert!(
+                UssVerifierExportBundle::export_split_files_encrypted_with_tier(
+                    watch.address,
+                    AuthTier::HybridDual,
+                    &[vec![]],
+                    &link_dir,
+                    Some(pw),
+                )
+                .is_err(),
+                "L-07: export_split_files_encrypted_with_tier must reject symlink out_dir"
+            );
+            let victim_mode = fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                victim_mode, 0o755,
+                "L-07: symlink target directory permissions must not be modified"
+            );
+
+            // Newly created nested owner-only export directory gets 0o700.
+            let nested_out = xfer.path().join("nested_secret_parent").join("uss_exports");
+            let _bundle = UssVerifierExportBundle::export_split_files_encrypted_with_tier(
+                watch.address,
+                AuthTier::HybridDual,
+                &[vec![]],
+                &nested_out,
+                Some(pw),
+            )
+            .unwrap();
+            let out_mode = fs::metadata(&nested_out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(out_mode, 0o700, "L-07: created export dir must be 0o700");
+
+            // Symlink parent in write_file_atomic must also be rejected!
+            assert!(
+                write_file_atomic(&link_dir.join("secret.bin"), b"data", true).is_err(),
+                "L-07: write_file_atomic must reject symlink parent directory"
+            );
+        }
+
+        // L-08: WatchOnlyWallet::from_json_str round-trips view_key cleanly and rejects bad types
+        // while zeroizing via RAII ZeroizeJsonMap.
+        let json = watch.to_json_string();
+        let parsed = WatchOnlyWallet::from_json_str(&json).unwrap();
+        assert_eq!(parsed.view_key, watch.view_key);
+        let bad_vk_json = json.replace("\"view_key_hex\": \"", "\"view_key_hex\": 12345, \"x\": \"");
+        assert!(WatchOnlyWallet::from_json_str(&bad_vk_json).is_err());
     }
 }

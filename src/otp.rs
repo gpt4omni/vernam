@@ -1067,7 +1067,14 @@ impl WalPadBook {
         if let Some(parent) = data_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            let mut db = fs::DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
+            }
+            db.create(parent)?;
         }
 
         if hwm_path.exists() {
@@ -1231,7 +1238,7 @@ impl WalPadBook {
             ));
         }
         #[cfg(not(feature = "mainnet"))]
-        Self::open_inner(path, None, false)
+        Self::open_inner(path, None, true)
     }
 
     fn open_inner(
@@ -1357,6 +1364,10 @@ impl WalPadBook {
         let mut wal_burned = BTreeSet::new();
         let mut wal_seq: u64 = 0;
         let mut wal_chain_tip = pad_wal_genesis_tip(auth_mac_key_guard.as_bytes(), &book_salt);
+        let mut observed_tip_at_hwm: Option<[u8; 32]> = match hwm_state {
+            Some((0, _)) => Some(wal_chain_tip),
+            _ => None,
+        };
 
         if wal_len == 0 {
             if total_slots > 0 || hwm_state.is_some() {
@@ -1408,6 +1419,11 @@ impl WalPadBook {
                     wal_burned.insert(pid);
                     wal_chain_tip = expected_mac;
                     wal_seq = wal_seq.saturating_add(1);
+                    if let Some((hwm_burns, _)) = hwm_state
+                        && wal_seq == hwm_burns
+                    {
+                        observed_tip_at_hwm = Some(wal_chain_tip);
+                    }
                     valid_wal_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
                 } else {
                     // Fail closed on ANY corrupted full-length WAL record; silently truncating
@@ -1425,12 +1441,26 @@ impl WalPadBook {
             }
         }
 
-        // Cross-check replayed WAL chain against companion authenticated HWM anchor (MED-10).
+        // Cross-check replayed WAL chain against companion authenticated HWM anchor (MED-10 / M-11).
         if let Some((hwm_burns, hwm_tip)) = hwm_state {
-            if wal_seq < hwm_burns || (wal_seq == hwm_burns && !ct_eq_32(&wal_chain_tip, &hwm_tip)) {
+            if wal_seq < hwm_burns {
                 return Err(OtpError::CorruptStorage(format!(
                     "pad WAL truncation/rollback detected: WAL seq={wal_seq} lags authenticated HWM anchor burns={hwm_burns}"
                 )));
+            }
+            if wal_seq > hwm_burns.saturating_add(1) {
+                return Err(OtpError::CorruptStorage(format!(
+                    "M-11: pad WAL seq={wal_seq} exceeds authenticated HWM anchor burns={hwm_burns} by > 1 (possible WAL/HWM fork)"
+                )));
+            }
+            match observed_tip_at_hwm {
+                Some(tip_at_hwm) if ct_eq_32(&tip_at_hwm, &hwm_tip) => {}
+                _ => {
+                    return Err(OtpError::CorruptStorage(
+                        "M-11: pad WAL MAC chain diverges from authenticated HWM anchor tip (WAL fork detected)"
+                            .into(),
+                    ));
+                }
             }
             if wal_seq > hwm_burns {
                 persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, auth_mac_key_guard.as_bytes())?;
@@ -2790,5 +2820,105 @@ mod tests {
         drop(book);
         let _ = fs::remove_dir_all(&hwm_p);
         cleanup_wal_files(&path_l11);
+    }
+
+    #[test]
+    fn test_r12_m11_otp_wal_fork_and_jump_regressions() {
+        let kek = [0x61u8; 32];
+        let base_path = unique_temp_path("r12_m11_base");
+        let fork_path = unique_temp_path("r12_m11_fork");
+        cleanup_wal_files(&base_path);
+        cleanup_wal_files(&fork_path);
+
+        // Create book with 4 pages and clone its initial state to simulate a VM/backup fork.
+        {
+            let _b = WalPadBook::create_encrypted(
+                &base_path,
+                FRAME_BYTES,
+                vec![
+                    PadPage::generate(0, FRAME_BYTES),
+                    PadPage::generate(1, FRAME_BYTES),
+                    PadPage::generate(2, FRAME_BYTES),
+                    PadPage::generate(3, FRAME_BYTES),
+                ],
+                &kek,
+            )
+            .unwrap();
+        }
+        fs::copy(&base_path, &fork_path).unwrap();
+        fs::copy(
+            WalPadBook::wal_path_for(&base_path),
+            WalPadBook::wal_path_for(&fork_path),
+        )
+        .unwrap();
+        fs::copy(
+            WalPadBook::hwm_path_for(&base_path),
+            WalPadBook::hwm_path_for(&fork_path),
+        )
+        .unwrap();
+
+        // History A (original): burn page 0 (hwm_burns = 1, hwm_tip = tip_A1).
+        {
+            let mut b_a = WalPadBook::open_encrypted(&base_path, &kek).unwrap();
+            let _ = b_a.pop_page(0).unwrap();
+        }
+        let hwm_a1 = fs::read(WalPadBook::hwm_path_for(&base_path)).unwrap();
+
+        // History B (forked backup): burn page 1, then page 2 (wal_seq = 2 > hwm_burns = 1,
+        // AND record #0 burned page 1 instead of page 0 -> chain tip diverges at seq=1!).
+        {
+            let mut b_b = WalPadBook::open_encrypted(&fork_path, &kek).unwrap();
+            let _ = b_b.pop_page(1).unwrap();
+            let _ = b_b.pop_page(2).unwrap();
+        }
+
+        // Pair forked History B's data+.wal (wal_seq=2) with History A's .hwm (hwm_burns=1)!
+        // Before M-11 fix, `wal_seq > hwm_burns` skipped tip verification and silently overwrote `.hwm`!
+        let fork_hwm_path = WalPadBook::hwm_path_for(&fork_path);
+        let saved_fork_hwm = fs::read(&fork_hwm_path).unwrap();
+        fs::write(&fork_hwm_path, &hwm_a1).unwrap();
+        assert!(
+            WalPadBook::open_encrypted(&fork_path, &kek).is_err(),
+            "M-11: forked WAL with wal_seq == hwm_burns + 1 diverging from hwm_tip must fail closed"
+        );
+
+        // Also test wal_seq > hwm_burns + 1 (2 burns ahead of HWM even on the SAME chain -> fail closed).
+        let hwm_0_path = unique_temp_path("r12_m11_jump");
+        cleanup_wal_files(&hwm_0_path);
+        {
+            let _b = WalPadBook::create_encrypted(
+                &hwm_0_path,
+                FRAME_BYTES,
+                vec![
+                    PadPage::generate(0, FRAME_BYTES),
+                    PadPage::generate(1, FRAME_BYTES),
+                    PadPage::generate(2, FRAME_BYTES),
+                ],
+                &kek,
+            )
+            .unwrap();
+        }
+        let hwm_zero = fs::read(WalPadBook::hwm_path_for(&hwm_0_path)).unwrap();
+        {
+            let mut b = WalPadBook::open_encrypted(&hwm_0_path, &kek).unwrap();
+            let _ = b.pop_page(0).unwrap();
+            let _ = b.pop_page(1).unwrap();
+        }
+        // Roll back `.hwm` by 2 burns (hwm_burns = 0 while wal_seq = 2).
+        fs::write(WalPadBook::hwm_path_for(&hwm_0_path), &hwm_zero).unwrap();
+        assert!(
+            WalPadBook::open_encrypted(&hwm_0_path, &kek).is_err(),
+            "M-11: wal_seq > hwm_burns + 1 must fail closed"
+        );
+
+        // Restore valid HWM on fork_path to verify normal reopen still succeeds.
+        fs::write(&fork_hwm_path, &saved_fork_hwm).unwrap();
+        let ok = WalPadBook::open_encrypted(&fork_path, &kek).unwrap();
+        assert!(ok.is_burned(1) && ok.is_burned(2) && !ok.is_burned(0));
+        drop(ok);
+
+        cleanup_wal_files(&base_path);
+        cleanup_wal_files(&fork_path);
+        cleanup_wal_files(&hwm_0_path);
     }
 }

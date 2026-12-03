@@ -305,6 +305,13 @@ impl OtsKeystoreWal {
         passphrase: Option<&[u8]>,
         kdf_rounds: u32,
     ) -> Result<Self, OtsError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(OtsError::InvalidEncoding(
+                "H-05: mainnet builds require a non-empty passphrase for OtsKeystoreWal; plaintext keystores are forbidden on mainnet"
+                    .into(),
+            ));
+        }
         if let Some(pw) = passphrase
             && pw.is_empty()
         {
@@ -402,36 +409,56 @@ impl OtsKeystoreWal {
     /// replaying & verifying every WAL record, truncating only torn EOF bytes, and failing closed
     /// on missing WAL or mid-WAL tampering.
     pub fn open(dir: impl AsRef<Path>, passphrase: Option<&[u8]>) -> Result<Self, OtsError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(OtsError::InvalidEncoding(
+                "H-05: mainnet builds require a non-empty passphrase for OtsKeystoreWal; plaintext keystores are forbidden on mainnet"
+                    .into(),
+            ));
+        }
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(OtsError::InvalidEncoding(
+                "keystore passphrase must not be empty".into(),
+            ));
+        }
         let dir = dir.as_ref().to_path_buf();
         let lock = OtsLockGuard::acquire(&dir)?;
 
+        // M-10: Bounded regular-file O_NOFOLLOW reads (never raw fs::read or TOCTOU exists()).
         let ks_path = dir.join(KEYSTORE_FILENAME);
-        let mut ks_raw = fs::read(&ks_path)?;
+        let mut ks_raw = read_owner_file_bounded(&ks_path, KEYSTORE_LEN as u64, true)?;
         let decoded = decode_keystore_file(&ks_raw, passphrase);
         zeroize_slice(&mut ks_raw);
         let (seed, pk, network, auth_tier) = decoded?;
 
-        // Companion WAL and HWM anchor MUST exist for an existing keystore (missing WAL or anchor
-        // risks silent leaf reuse via truncation rollback!).
-        let wal_path = dir.join(WAL_FILENAME);
-        if !wal_path.exists() {
-            return Err(OtsError::CorruptKeystore(
-                "ots_state.wal missing for existing keystore (refusing to risk leaf reuse)".into(),
-            ));
-        }
-        let hwm_path = dir.join(HWM_FILENAME);
-        if !hwm_path.exists() {
-            return Err(OtsError::CorruptKeystore(
-                "ots_hwm.bin missing for existing keystore (refusing to risk WAL truncation rollback)"
-                    .into(),
-            ));
-        }
-
         let wal_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(derive_wal_mac_key(&seed));
-        let hwm_raw = fs::read(&hwm_path)?;
+        let hwm_path = dir.join(HWM_FILENAME);
+        let hwm_raw = match read_owner_file_bounded(&hwm_path, HWM_RECORD_LEN as u64, true) {
+            Ok(bytes) => bytes,
+            Err(OtsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(OtsError::CorruptKeystore(
+                    "ots_hwm.bin missing for existing keystore (refusing to risk WAL truncation rollback)"
+                        .into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         let (anchor_next_leaf, anchor_next_seq) =
             parse_and_verify_hwm_anchor(&hwm_raw, wal_mac_key_guard.as_bytes())?;
-        let mut wal_file = open_owner_rw(&wal_path, false)?;
+
+        let wal_path = dir.join(WAL_FILENAME);
+        let mut wal_file = match open_owner_rw(&wal_path, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(OtsError::CorruptKeystore(
+                    "ots_state.wal missing for existing keystore (refusing to risk leaf reuse)"
+                        .into(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let wal_len = wal_file.metadata()?.len();
         if wal_len < WAL_HEADER_LEN {
             return Err(OtsError::CorruptKeystore("ots_state.wal shorter than magic header".into()));
@@ -515,9 +542,12 @@ impl OtsKeystoreWal {
             )?;
         }
 
-        // Load public Merkle tree cache if valid, else deterministically rebuild from `seed`.
+        // Load public Merkle tree cache if valid (M-10: bounded regular-file O_NOFOLLOW read),
+        // else deterministically rebuild from `seed`.
         let cache_path = dir.join(CACHE_FILENAME);
-        let tree = match fs::read(&cache_path)
+        let expected_cache_len = crate::ots_sig::OTS_PUBKEY_BYTES
+            + (((1usize << (pk.tree_height as usize + 1)) - 1) * 32);
+        let tree = match read_owner_file_bounded(&cache_path, expected_cache_len as u64, false)
             .ok()
             .and_then(|b| OtsMerkleTree::from_cache_bytes(&b).ok())
         {
@@ -1331,15 +1361,17 @@ fn encode_keystore_file(
     } else {
         0
     };
-    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, salt, rounds);
-    let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
-    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
 
     let mut payload = [0u8; 64];
     payload[..32].copy_from_slice(seed.sk_seed());
     payload[32..].copy_from_slice(seed.sk_prf());
 
-    if passphrase.is_some() {
+    // H-05: When passphrase is None (non-mainnet dev/test only), key the VRNM_KS_TAG_V1 header MAC
+    // with `derive_wal_mac_key(seed)` instead of an unkeyed public-salt-only hash so header fields
+    // (including `auth_tier` at byte 22) cannot be trivially forged without the secret seed.
+    let mac_key = if passphrase.is_some() {
+        let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, salt, rounds);
+        let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
         let mut ks_input = [0u8; 17 + 32 + 32];
         ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
         ks_input[17..49].copy_from_slice(enc_key.as_bytes());
@@ -1351,7 +1383,11 @@ fn encode_keystore_file(
         }
         zeroize_slice(&mut ks_input);
         zeroize_slice(&mut mask);
-    }
+        drop(enc_key);
+        crate::ct_hardening::ZeroizeBuf::new(raw_mac)
+    } else {
+        crate::ct_hardening::ZeroizeBuf::new(derive_wal_mac_key(seed))
+    };
 
     let mut out = [0u8; KEYSTORE_LEN];
     out[0..8].copy_from_slice(KEYSTORE_MAGIC);
@@ -1410,6 +1446,11 @@ fn decode_keystore_file(
     };
 
     let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    if cfg!(feature = "mainnet") && (!encrypted || passphrase.is_none()) {
+        return Err(OtsError::CorruptKeystore(
+            "H-05: mainnet builds forbid unencrypted ots_keystore.bin files".into(),
+        ));
+    }
     if encrypted && passphrase.is_none() {
         return Err(OtsError::CorruptKeystore("keystore is passphrase-encrypted".into()));
     }
@@ -1434,25 +1475,25 @@ fn decode_keystore_file(
     root.copy_from_slice(&raw[88..120]);
     stored_mac.copy_from_slice(&raw[184..216]);
 
-    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, &salt, rounds);
-    let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
-    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
-    let mut mac_h = Sha3_256::new();
-    mac_h.update(b"VRNM_KS_TAG_V1");
-    mac_h.update(mac_key.as_bytes());
-    mac_h.update(&raw[..184]);
-    let expected_mac = mac_h.finalize();
-    drop(mac_key);
+    let seed = if encrypted {
+        let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, &salt, rounds);
+        let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+        let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
+        let mut mac_h = Sha3_256::new();
+        mac_h.update(b"VRNM_KS_TAG_V1");
+        mac_h.update(mac_key.as_bytes());
+        mac_h.update(&raw[..184]);
+        let expected_mac = mac_h.finalize();
+        drop(mac_key);
 
-    if !ct_eq_32(&expected_mac, &stored_mac) {
-        return Err(OtsError::CorruptKeystore(
-            "keystore MAC verification failed (wrong passphrase or corrupted file)".into(),
-        ));
-    }
+        if !ct_eq_32(&expected_mac, &stored_mac) {
+            return Err(OtsError::CorruptKeystore(
+                "keystore MAC verification failed (wrong passphrase or corrupted file)".into(),
+            ));
+        }
 
-    let mut payload = [0u8; 64];
-    payload.copy_from_slice(&raw[120..184]);
-    if encrypted {
+        let mut payload = [0u8; 64];
+        payload.copy_from_slice(&raw[120..184]);
         let mut ks_input = [0u8; 17 + 32 + 32];
         ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
         ks_input[17..49].copy_from_slice(enc_key.as_bytes());
@@ -1464,14 +1505,42 @@ fn decode_keystore_file(
         }
         zeroize_slice(&mut ks_input);
         zeroize_slice(&mut mask);
-    }
-    drop(enc_key);
+        drop(enc_key);
 
-    let mut sk_seed = [0u8; 32];
-    let mut sk_prf = [0u8; 32];
-    sk_seed.copy_from_slice(&payload[..32]);
-    sk_prf.copy_from_slice(&payload[32..]);
-    zeroize_slice(&mut payload);
+        let mut sk_seed = [0u8; 32];
+        let mut sk_prf = [0u8; 32];
+        sk_seed.copy_from_slice(&payload[..32]);
+        sk_prf.copy_from_slice(&payload[32..]);
+        zeroize_slice(&mut payload);
+        let s = OtsSecretSeed::from_parts(sk_seed, sk_prf);
+        zeroize_slice(&mut sk_seed);
+        zeroize_slice(&mut sk_prf);
+        s
+    } else {
+        // H-05: Non-mainnet unencrypted keystore MAC is keyed with `derive_wal_mac_key(&seed)`.
+        let mut sk_seed = [0u8; 32];
+        let mut sk_prf = [0u8; 32];
+        sk_seed.copy_from_slice(&raw[120..152]);
+        sk_prf.copy_from_slice(&raw[152..184]);
+        let candidate_seed = OtsSecretSeed::from_parts(sk_seed, sk_prf);
+        zeroize_slice(&mut sk_seed);
+        zeroize_slice(&mut sk_prf);
+
+        let mac_key = crate::ct_hardening::ZeroizeBuf::new(derive_wal_mac_key(&candidate_seed));
+        let mut mac_h = Sha3_256::new();
+        mac_h.update(b"VRNM_KS_TAG_V1");
+        mac_h.update(mac_key.as_bytes());
+        mac_h.update(&raw[..184]);
+        let expected_mac = mac_h.finalize();
+        drop(mac_key);
+
+        if !ct_eq_32(&expected_mac, &stored_mac) {
+            return Err(OtsError::CorruptKeystore(
+                "keystore MAC verification failed (corrupted or tampered file)".into(),
+            ));
+        }
+        candidate_seed
+    };
 
     let pk = OtsPublicKey::from_bytes(&{
         let mut b = [0u8; 66];
@@ -1482,9 +1551,6 @@ fn decode_keystore_file(
         b
     })?;
 
-    let seed = OtsSecretSeed::from_parts(sk_seed, sk_prf);
-    zeroize_slice(&mut sk_seed);
-    zeroize_slice(&mut sk_prf);
     Ok((seed, pk, network, auth_tier))
 }
 
@@ -1665,6 +1731,56 @@ fn open_owner_create_new(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// M-10: Bounded regular-file (`O_NOFOLLOW`) reader rejecting symlinks, FIFOs/device nodes,
+/// oversized files, and (when `require_owner_only`) non-`0600` Unix modes.
+fn read_owner_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    require_owner_only: bool,
+) -> Result<Vec<u8>, OtsError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(OtsError::CorruptKeystore(format!(
+            "M-10: refusing non-regular file {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if require_owner_only && (meta.permissions().mode() & 0o077) != 0 {
+        return Err(OtsError::CorruptKeystore(format!(
+            "M-10: file {} has overly permissive mode {:04o} (expected 0600)",
+            path.display(),
+            meta.permissions().mode() & 0o777
+        )));
+    }
+    #[cfg(not(unix))]
+    let _ = require_owner_only;
+    if meta.len() > max_bytes {
+        return Err(OtsError::CorruptKeystore(format!(
+            "M-10: file {} size {} exceeds max bound {max_bytes}",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        zeroize_slice(&mut buf);
+        return Err(OtsError::CorruptKeystore(format!(
+            "M-10: file {} exceeded max bound {max_bytes} while reading",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 fn write_atomic_owner_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut nonce = [0u8; 8];
     crate::field::fill_os_random(&mut nonce);
@@ -1681,9 +1797,12 @@ fn write_atomic_owner_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    // M-10: `open_owner_create_new` already enforced FD-level 0600 pre-rename; never call
+    // path-based `fs::set_permissions(path, ...)` post-rename (avoids symlink race).
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }
@@ -1698,7 +1817,12 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         } else {
             dir
         };
-        let d = File::open(target)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let d = opts.open(target)?;
         d.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -2401,6 +2525,135 @@ mod tests {
                 .is_err(),
                 "L-19: symlink .ots.lock must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn test_r12_h05_m10_ots_wal_regressions() {
+        // H-05: Empty passphrase MUST be rejected on open in all builds.
+        let dir_pw = TempDir::new("r12_h05_pw");
+        {
+            let _ks = OtsKeystoreWal::create_offline_with_tier(
+                dir_pw.path(),
+                Network::Mainnet,
+                4,
+                AuthTier::HybridDual,
+                Some(b"strong-pw"),
+            )
+            .unwrap();
+        }
+        assert!(
+            OtsKeystoreWal::open(dir_pw.path(), Some(b"")).is_err(),
+            "H-05: open must reject empty passphrase"
+        );
+
+        #[cfg(feature = "mainnet")]
+        {
+            let dir_plain = TempDir::new("r12_h05_mainnet_plain");
+            assert!(
+                OtsKeystoreWal::create_offline(dir_plain.path(), Network::Mainnet, 4, None).is_err(),
+                "H-05: mainnet must forbid plaintext OtsKeystoreWal creation"
+            );
+            assert!(
+                OtsKeystoreWal::open(dir_pw.path(), None).is_err(),
+                "H-05: mainnet must forbid None passphrase on OtsKeystoreWal::open"
+            );
+        }
+
+        // H-05 (non-mainnet): Forging auth_tier byte 22 in an unencrypted keystore using only the
+        // public salt via derive_keystore_keys(None, &salt, 0) MUST fail closed!
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let dir_forge = TempDir::new("r12_h05_forge");
+            {
+                let _ks = OtsKeystoreWal::create_offline_with_tier(
+                    dir_forge.path(),
+                    Network::Testnet,
+                    4,
+                    AuthTier::HybridDual,
+                    None,
+                )
+                .unwrap();
+            }
+            let ks_path = dir_forge.path().join(KEYSTORE_FILENAME);
+            let mut ks_raw = fs::read(&ks_path).unwrap();
+            assert_eq!(ks_raw[22], AuthTier::HybridDual.to_u8());
+            // Attacker downgrades byte 22 to OtsHash and recomputes MAC using public salt only.
+            ks_raw[22] = AuthTier::OtsHash.to_u8();
+            let mut salt = [0u8; 32];
+            salt.copy_from_slice(&ks_raw[24..56]);
+            let (_enc_pub, mac_pub) = derive_keystore_keys(None, &salt, 0);
+            let mut mac_h = Sha3_256::new();
+            mac_h.update(b"VRNM_KS_TAG_V1");
+            mac_h.update(&mac_pub);
+            mac_h.update(&ks_raw[..184]);
+            let forged_mac = mac_h.finalize();
+            ks_raw[184..216].copy_from_slice(&forged_mac);
+            fs::write(&ks_path, &ks_raw).unwrap();
+            assert!(
+                OtsKeystoreWal::open(dir_forge.path(), None).is_err(),
+                "H-05: unkeyed salt-only forged header MAC downgrading auth_tier must fail closed"
+            );
+        }
+
+        // M-10: Symlinks at ots_keystore.bin, ots_hwm.bin, and ots_tree.cache MUST NOT be followed!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir_m10 = TempDir::new("r12_m10_symlinks");
+            {
+                let _ks = OtsKeystoreWal::create_offline(
+                    dir_m10.path(),
+                    Network::Mainnet,
+                    4,
+                    Some(b"m10-pw"),
+                )
+                .unwrap();
+            }
+
+            // 1. Symlink at ots_keystore.bin -> reject!
+            let ks_path = dir_m10.path().join(KEYSTORE_FILENAME);
+            let ks_real = dir_m10.path().join("ks_real.bin");
+            fs::rename(&ks_path, &ks_real).unwrap();
+            symlink(&ks_real, &ks_path).unwrap();
+            assert!(
+                OtsKeystoreWal::open(dir_m10.path(), Some(b"m10-pw")).is_err(),
+                "M-10: symlink ots_keystore.bin must fail closed via O_NOFOLLOW"
+            );
+            fs::remove_file(&ks_path).unwrap();
+            fs::rename(&ks_real, &ks_path).unwrap();
+
+            // 2. World-readable ots_keystore.bin -> reject!
+            fs::set_permissions(&ks_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                OtsKeystoreWal::open(dir_m10.path(), Some(b"m10-pw")).is_err(),
+                "M-10: loose-mode ots_keystore.bin must fail closed"
+            );
+            fs::set_permissions(&ks_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // 3. Symlink at ots_hwm.bin -> reject!
+            let hwm_path = dir_m10.path().join(HWM_FILENAME);
+            let hwm_real = dir_m10.path().join("hwm_real.bin");
+            fs::rename(&hwm_path, &hwm_real).unwrap();
+            symlink(&hwm_real, &hwm_path).unwrap();
+            assert!(
+                OtsKeystoreWal::open(dir_m10.path(), Some(b"m10-pw")).is_err(),
+                "M-10: symlink ots_hwm.bin must fail closed via O_NOFOLLOW"
+            );
+            fs::remove_file(&hwm_path).unwrap();
+            fs::rename(&hwm_real, &hwm_path).unwrap();
+
+            // 4. Symlink at ots_tree.cache pointing to /dev/zero or an arbitrary file -> must not
+            // OOM or follow symlink; rebuilds cache cleanly and replaces symlink atomically.
+            let cache_path = dir_m10.path().join(CACHE_FILENAME);
+            let decoy = dir_m10.path().join("decoy_target.txt");
+            fs::write(&decoy, b"DO_NOT_READ").unwrap();
+            let _ = fs::remove_file(&cache_path);
+            symlink(&decoy, &cache_path).unwrap();
+            let ks_ok = OtsKeystoreWal::open(dir_m10.path(), Some(b"m10-pw"))
+                .expect("M-10: symlink cache must be ignored and rebuilt cleanly");
+            assert_eq!(ks_ok.next_leaf_index(), 0);
+            assert_eq!(fs::read(&decoy).unwrap(), b"DO_NOT_READ");
         }
     }
 }

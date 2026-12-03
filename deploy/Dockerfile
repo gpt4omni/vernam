@@ -10,8 +10,10 @@
 #     --build-arg RUNTIME_IMAGE=debian:bookworm-20250407-slim@sha256:<VERIFIED_DIGEST> \
 #     -t vernam-node:latest .
 #
-# Optional testnet build:
-#   docker build -f deploy/Dockerfile --build-arg CARGO_FEATURES="simd,testnet-http" -t vernam-testnet:latest .
+# Optional testnet / local private-bridge multi-node Compose build (L-12):
+# Hardened `mainnet,simd` builds block RFC1918 private-IP P2P seeds for SSRF defense;
+# local Docker bridge clusters (deploy/docker-compose.multi-node.yml) use `simd,testnet-http`:
+#   docker build -f deploy/Dockerfile --build-arg CARGO_FEATURES="simd,testnet-http" -t vernam-node:local-mesh .
 
 ARG RUST_IMAGE=rust:1.86.0-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-20250407-slim
