@@ -1517,7 +1517,11 @@ impl CapabilityLedgerTracker {
             return Err(CapabilityBreachKind::DisallowedDomain);
         }
         let mut leg_outflow: u64 = 0;
+        let mut has_zero_transfer = false;
         for (recip, amt) in transfers {
+            if *amt == 0 {
+                has_zero_transfer = true;
+            }
             if !entry.cert.allowed_recipients.is_empty()
                 && entry.cert.allowed_recipients.binary_search(recip).is_err()
             {
@@ -1529,6 +1533,10 @@ impl CapabilityLedgerTracker {
             leg_outflow = leg_outflow
                 .checked_add(*amt)
                 .ok_or(CapabilityBreachKind::PerTxCapExceeded)?;
+        }
+        // H-16: Reject zero-amount padding transfers whenever total outflow is non-zero.
+        if leg_outflow > 0 && has_zero_transfer {
+            return Err(CapabilityBreachKind::DisallowedRecipient);
         }
         // M-08: Enforce `prior_bundle_outflow + leg_outflow <= cert.max_per_tx` across the ENTIRE
         // atomic bundle so splitting outflows across multiple InvokeProgram legs cannot bypass max_per_tx!
@@ -1570,7 +1578,11 @@ impl CapabilityLedgerTracker {
         let Some(entry) = self.certs.get_mut(cert_id) else {
             return Err(CapabilityBreachKind::UnknownCert);
         };
-        if entry.revoked {
+        if entry.revoked
+            && entry
+                .revoked_at_epoch
+                .is_none_or(|rev_ep| current_epoch >= rev_ep)
+        {
             return Err(CapabilityBreachKind::RevokedCert);
         }
         let hdr = &entry.cert.header;
@@ -1602,9 +1614,24 @@ impl CapabilityLedgerTracker {
         Ok(())
     }
 
+    /// Compute the canonical domain-separated digest of a runtime `transfers` slice that must be
+    /// bound into `DelegatedSpendRequest::memo_hash` for [`Self::authorize_and_record_runtime_action`]
+    /// (closing H-16 multi-transfer recipient redirection).
+    pub fn runtime_transfers_memo_hash(transfers: &[([u8; 32], u64)]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_CAP_RUNTIME_TRANSFERS_V1");
+        h.update(&(transfers.len() as u64).to_le_bytes());
+        for (recip, amt) in transfers {
+            h.update(recip);
+            h.update(&amt.to_le_bytes());
+        }
+        h.finalize()
+    }
+
     /// Enforce capability policy AND cryptographic WOTS+ agent signature verification for an
-    /// `ObjectOwner::Capability(cert_id)` runtime invocation (M-09 / M-26): verifies the agent's
-    /// signed [`DelegatedSpendRequest`] (burning its one-time WOTS+ leaf), checks cert existence,
+    /// `ObjectOwner::Capability(cert_id)` runtime invocation (M-09 / M-26 / H-16): verifies the
+    /// agent's signed [`DelegatedSpendRequest`] (burning its one-time WOTS+ leaf), cryptographically
+    /// binds the exact canonical `transfers` slice to `spend_req.memo_hash`, checks cert existence,
     /// non-revocation, epoch window, single-bit domain bitmask, recipient allowlist, per-tx cap,
     /// per-epoch cap, and cumulative total budget, and atomically records the outflow.
     pub fn authorize_and_record_runtime_action(
@@ -1621,9 +1648,11 @@ impl CapabilityLedgerTracker {
             transfers,
             0,
         )?;
+        let expected_memo = Self::runtime_transfers_memo_hash(transfers);
         if spend_req.domain_bit != domain_bit
             || spend_req.epoch != current_epoch
             || spend_req.amount != total_outflow
+            || !crate::keccak::ct_eq_32(&spend_req.memo_hash, &expected_memo)
         {
             return Err(CapabilityBreachKind::InvalidAgentSignature);
         }
@@ -2361,8 +2390,9 @@ mod tests {
             Err(CapabilityBreachKind::EpochOutOfWindow),
             "M-26: commit_runtime_outflow must enforce epoch_end"
         );
+        let memo_100 = CapabilityLedgerTracker::runtime_transfers_memo_hash(&[(vendor, 100)]);
         let mut forged_req = wallet
-            .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor, 100, [4u8; 32])
+            .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor, 100, memo_100)
             .unwrap();
         forged_req.agent_sig.wots_sig[0][0] ^= 0xFF;
         assert_eq!(
@@ -2375,6 +2405,105 @@ mod tests {
             Err(CapabilityBreachKind::InvalidAgentSignature),
             "M-26: authorize_and_record_runtime_action must verify agent WOTS+ signature"
         );
+        // H-16: Multi-transfer recipient redirection and zero-amount padding MUST be rejected!
+        let attacker = [0xEEu8; 32];
+        let agent_seed2 = OtsSecretSeed::from_parts([0x55u8; 32], [0x66u8; 32]);
+        let agent_tree2 =
+            OtsMerkleTree::from_seed(&agent_seed2, agent_seed2.derive_pub_seed(), 4).unwrap();
+        let open_cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            3,
+            agent_tree2.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            50_000,
+            10_000,
+            10_000,
+            CAP_DOMAIN_EXPRESS,
+            vec![],
+            777,
+        )
+        .unwrap();
+        tracker.register_cert(open_cert.clone()).unwrap();
+        let mut open_wallet =
+            DelegatedAgentWallet::new(open_cert.clone(), agent_seed2, agent_tree2).unwrap();
+        let honest_transfers = [(vendor, 1_000)];
+        let honest_memo = CapabilityLedgerTracker::runtime_transfers_memo_hash(&honest_transfers);
+        let honest_req = open_wallet
+            .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor, 1_000, honest_memo)
+            .unwrap();
+        // Attack 1: Pad with (vendor, 0) and redirect 1_000 to attacker.
+        assert_eq!(
+            tracker.authorize_and_record_runtime_action(
+                &honest_req,
+                12,
+                CAP_DOMAIN_EXPRESS,
+                &[(attacker, 1_000), (vendor, 0)]
+            ),
+            Err(CapabilityBreachKind::DisallowedRecipient),
+            "H-16: zero-amount transfer padding must be rejected"
+        );
+        // Attack 2: Split non-zero transfers without matching memo_hash.
+        assert_eq!(
+            tracker.authorize_and_record_runtime_action(
+                &honest_req,
+                12,
+                CAP_DOMAIN_EXPRESS,
+                &[(attacker, 999), (vendor, 1)]
+            ),
+            Err(CapabilityBreachKind::InvalidAgentSignature),
+            "H-16: redirected multi-transfer must fail memo_hash binding"
+        );
+        // Legitimate matching single-transfer succeeds.
+        tracker
+            .authorize_and_record_runtime_action(
+                &honest_req,
+                12,
+                CAP_DOMAIN_EXPRESS,
+                &honest_transfers,
+            )
+            .unwrap();
+        // Legitimate matching multi-transfer succeeds.
+        let multi_transfers = [(vendor, 600), (attacker, 400)];
+        let multi_memo = CapabilityLedgerTracker::runtime_transfers_memo_hash(&multi_transfers);
+        let multi_req = open_wallet
+            .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor, 1_000, multi_memo)
+            .unwrap();
+        tracker
+            .authorize_and_record_runtime_action(
+                &multi_req,
+                12,
+                CAP_DOMAIN_EXPRESS,
+                &multi_transfers,
+            )
+            .unwrap();
+
+        // M-09: Scheduled future revocation must allow commit_runtime_outflow before effective_epoch
+        // and reject at/after effective_epoch.
+        let future_rev = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            4,
+            chain_id,
+            open_cert.cert_id,
+            open_cert.revocation_nonce,
+            15,
+        )
+        .unwrap();
+        tracker.apply_revocation(&future_rev, 12).unwrap();
+        assert!(
+            tracker.commit_runtime_outflow(&open_cert.cert_id, 13, 100).is_ok(),
+            "M-09: commit_runtime_outflow must honor future revoked_at_epoch (13 < 15)"
+        );
+        assert_eq!(
+            tracker.commit_runtime_outflow(&open_cert.cert_id, 15, 100),
+            Err(CapabilityBreachKind::RevokedCert),
+            "M-09: commit_runtime_outflow must reject at/after revoked_at_epoch (15 >= 15)"
+        );
+
         let rev = CapabilityRevocation::sign(
             &owner_tree,
             &owner_seed,
@@ -2382,12 +2511,12 @@ mod tests {
             chain_id,
             cert.cert_id,
             cert.revocation_nonce,
-            12,
+            15,
         )
         .unwrap();
-        tracker.apply_revocation(&rev, 12).unwrap();
+        tracker.apply_revocation(&rev, 15).unwrap();
         assert_eq!(
-            tracker.commit_runtime_outflow(&cert.cert_id, 12, 100),
+            tracker.commit_runtime_outflow(&cert.cert_id, 15, 100),
             Err(CapabilityBreachKind::RevokedCert),
             "M-26: commit_runtime_outflow must reject revoked certs"
         );

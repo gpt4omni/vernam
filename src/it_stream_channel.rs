@@ -497,13 +497,13 @@ impl fmt::Debug for UnilateralCloseClaim {
 
 impl UnilateralCloseClaim {
     /// Verify the payer's domain-separated WOTS+ signature over this unilateral close intent,
-    /// enforcing `1 <= stale_seq <= MAX_HASHCHAIN_STEPS`, `leaf_index == STREAM_CLOSE_RESERVED_LEAF`,
-    /// and `payer_addr` binding inside `expected_payer_anchor` (closing C-11 & M-02).
+    /// enforcing `(stale_seq == 0 && stale_cumulative == 0)` (zero-tick unused-channel close,
+    /// H-18) OR `1 <= stale_seq <= MAX_HASHCHAIN_STEPS`, `leaf_index == STREAM_CLOSE_RESERVED_LEAF`,
+    /// and `payer_addr` binding inside `expected_payer_anchor` (closing C-11, M-02, H-18).
     pub fn verify_anchor(&self, payer_addr: &[u8; 32], expected_payer_anchor: &[u8; 32]) -> bool {
-        if self.stale_seq == 0
-            || self.stale_seq > MAX_HASHCHAIN_STEPS as u64
-            || self.leaf_index != STREAM_CLOSE_RESERVED_LEAF
-        {
+        let valid_seq = (self.stale_seq == 0 && self.stale_cumulative == 0)
+            || (self.stale_seq >= 1 && self.stale_seq <= MAX_HASHCHAIN_STEPS as u64);
+        if !valid_seq || self.leaf_index != STREAM_CLOSE_RESERVED_LEAF {
             return false;
         }
         let msg16 = stream_unilateral_close_msg(
@@ -1216,8 +1216,9 @@ impl ChannelDisputeProof {
         // `stale_cumulative < newer_cumulative` is disputable regardless of `stale_seq`!
         let is_disputable = self.newer_cumulative > self.stale_cumulative
             || (self.newer_seq > self.stale_seq && self.newer_cumulative >= self.stale_cumulative);
-        if self.stale_seq == 0
-            || self.stale_seq > MAX_HASHCHAIN_STEPS as u64
+        let valid_stale_seq = (self.stale_seq == 0 && self.stale_cumulative == 0)
+            || (self.stale_seq >= 1 && self.stale_seq <= MAX_HASHCHAIN_STEPS as u64);
+        if !valid_stale_seq
             || self.newer_seq == 0
             || self.newer_seq > MAX_HASHCHAIN_STEPS as u64
             || !is_disputable
@@ -2008,6 +2009,33 @@ impl ItStreamChannel {
         Ok(claim)
     }
 
+    /// Payer-only zero-tick L1 unilateral close initiation for an unused channel where no tick
+    /// was ever emitted and the payee is offline or uncooperative (closing H-18 permanent deposit
+    /// and cheater-bond lockup).
+    ///
+    /// Signs `(stale_seq = 0, stale_cumulative = 0)` using `STREAM_CLOSE_RESERVED_LEAF` and opens
+    /// the standard `challenge_window_epochs` dispute window. If a dishonest payer ever emits
+    /// ticks >= 1 and attempts to submit a `(0, 0)` claim, the payee can contest and slash 100%
+    /// of deposit + cheater_bond via [`Self::contest_stale_close`].
+    pub fn initiate_zero_tick_unilateral_close(
+        &mut self,
+        current_epoch: u64,
+        close_nonce: u64,
+    ) -> Result<UnilateralCloseClaim, ChannelError> {
+        if self.closed {
+            return Err(ChannelError::ChannelClosed);
+        }
+        if let Some((_, deadline)) = self.pending_close {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        let claim = self.payer_ots.sign_unilateral_close(0, 0, close_nonce)?;
+        let deadline = current_epoch.saturating_add(self.challenge_window_epochs);
+        self.pending_close = Some((claim, deadline));
+        Ok(claim)
+    }
+
     /// Finalize an uncontested unilateral close once `current_epoch >= challenge_deadline_epoch`
     /// so an honest payer facing an offline payee can cleanly reclaim unspent deposit (H-18).
     pub fn finalize_unilateral_close(
@@ -2064,9 +2092,10 @@ impl ItStreamChannel {
         let is_disputable = newer.cumulative_paid > stale_claim.stale_cumulative
             || (newer.seq > stale_claim.stale_seq
                 && newer.cumulative_paid >= stale_claim.stale_cumulative);
+        let valid_stale_seq = (stale_claim.stale_seq == 0 && stale_claim.stale_cumulative == 0)
+            || (stale_claim.stale_seq >= 1 && stale_claim.stale_seq <= MAX_HASHCHAIN_STEPS as u64);
         if stale_claim.channel_id != self.channel_id
-            || stale_claim.stale_seq == 0
-            || stale_claim.stale_seq > MAX_HASHCHAIN_STEPS as u64
+            || !valid_stale_seq
             || !is_disputable
         {
             return Err(ChannelError::NotAStaleDispute);
@@ -2930,6 +2959,70 @@ mod tests {
             10_000,
             &tail.checkpoint,
             &bad_pre,
+        ));
+    }
+
+    #[test]
+    fn test_h18_zero_tick_unilateral_close_and_cheater_slashing() {
+        let payer_seed = OtsSecretSeed::from_master_seed(&[0x51u8; 32]);
+        let payer_tree =
+            OtsMerkleTree::from_seed(&payer_seed, payer_seed.derive_pub_seed(), 4).unwrap();
+        let payee_addr = [0x99u8; 32];
+        let mut hdr = sample_header();
+        hdr.session_key_root = payer_tree.public_key().root;
+        hdr.epoch_start = 10;
+        hdr.epoch_end = 20;
+
+        // Case 1: Payee goes offline before tick 1; epoch passes delegation.epoch_end.
+        // Payer MUST be able to close unilaterally at (0, 0) and reclaim 100% deposit + bond.
+        let mut ch = ItStreamChannel::open(
+            910,
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_addr,
+            50_000,
+            25_000,
+            16,
+        )
+        .unwrap();
+        let zero_claim = ch.initiate_zero_tick_unilateral_close(25, 1).unwrap();
+        assert_eq!(zero_claim.stale_seq, 0);
+        assert_eq!(zero_claim.stale_cumulative, 0);
+        assert!(zero_claim.verify_anchor(&ch.payer_addr, &ch.payer_hash_anchor));
+        let settled = ch
+            .finalize_unilateral_close(25 + ch.challenge_window_epochs)
+            .unwrap();
+        assert_eq!(settled.final_seq, 0);
+        assert_eq!(settled.payee_payout, 0);
+        assert_eq!(settled.payer_refund, 50_000);
+        assert!(!settled.slashed_cheater);
+
+        // Case 2: Dishonest payer emits tick 1 (1_000 paid), then submits a zero-tick (0, 0)
+        // unilateral close claim -> payee contests and slashes 100% of deposit + cheater_bond!
+        let mut ch2 = ItStreamChannel::open(
+            911,
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_addr,
+            50_000,
+            25_000,
+            16,
+        )
+        .unwrap();
+        let pad1 = ch2.payee_verify_pads[0];
+        let tk1 = ch2.emit_tick(12, 1, 1_000).unwrap();
+        ch2.accept_tick(12, tk1).unwrap();
+        let cheat_zero_claim = ch2.initiate_zero_tick_unilateral_close(13, 9).unwrap();
+        let (proof, slash_settled) = ch2.contest_stale_close(cheat_zero_claim).unwrap();
+        assert!(slash_settled.slashed_cheater);
+        assert_eq!(slash_settled.payee_payout, 50_000 + 25_000);
+        assert_eq!(slash_settled.payer_refund, 0);
+        assert!(proof.verify_dispute(
+            ch2.cw_r,
+            pad1,
+            &ch2.payer_hash_anchor,
         ));
     }
 }

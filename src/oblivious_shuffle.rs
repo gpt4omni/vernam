@@ -938,10 +938,10 @@ fn validate_and_invert_permutation(perm: &[usize]) -> Result<Vec<usize>, Oblivio
 }
 
 // ============================================================================
-// 1. Waksman–Beneš Switching Network (`BenesNetwork`)
+// 1. Waksman-Beneš Switching Network (`BenesNetwork`)
 // ============================================================================
 
-/// Waksman–Beneš switching network decomposing any permutation `pi in S_N` (`N = 2^m >= 4`)
+/// Waksman-Beneš switching network decomposing any permutation `pi in S_N` (`N = 2^m >= 4`)
 /// into `2 * log2(N) - 1` layers of `N / 2` binary 2-to-2 swap switches.
 ///
 /// Convention: applying the network to `input[0..N]` produces `output[0..N]` satisfying
@@ -976,7 +976,7 @@ impl fmt::Debug for BenesNetwork {
 
 impl BenesNetwork {
     /// Decompose any permutation `perm` of `0..N` (power-of-2 `N >= 4`) into a
-    /// `(2 * log2(N) - 1)`-layer Waksman–Beneš network of `N / 2` switches per layer,
+    /// `(2 * log2(N) - 1)`-layer Waksman-Beneš network of `N / 2` switches per layer,
     /// and verify exact permutation equivalence before returning.
     pub fn from_permutation(perm: &[usize]) -> Result<Self, ObliviousShuffleError> {
         let _inv = UsizeVecGuard(validate_and_invert_permutation(perm)?);
@@ -1510,7 +1510,7 @@ impl fmt::Debug for DealerShuffleSecret {
 
 impl DealerShuffleSecret {
     /// Sample a uniformly random permutation `pi_k in S_N` (`N = 2^m >= 4`) via unbiased
-    /// Fisher–Yates over OS `/dev/urandom`.
+    /// Fisher-Yates over OS `/dev/urandom`.
     pub fn random(dealer_id: usize, size: usize) -> Result<Self, ObliviousShuffleError> {
         if size < 4 || !size.is_power_of_two() {
             return Err(ObliviousShuffleError::InvalidParameters(
@@ -1841,7 +1841,7 @@ impl Drop for InverseMaskCorrelation {
 /// Complete offline correlated-randomness bundle for one dealer `V_k`'s epoch shuffle hop:
 /// contains BOTH the forward balance/tag mask correlation (`pi_k`) AND the inverse client slot
 /// discovery mask correlation (`pi_k^(-1)`), derived from the EXACT SAME verified Boolean
-/// Waksman–Beneš switch shares.
+/// Waksman-Beneš switch shares.
 ///
 /// Move-only (no `Copy`/`Clone`), redacted `Debug`, and volatile-zeroized on `Drop`.
 pub struct ShuffleMaskCorrelation {
@@ -1865,7 +1865,7 @@ impl ShuffleMaskCorrelation {
     ///
     /// 1. Decompose `pi_k` into a `(2*log2(N) - 1)`-layer [`BenesNetwork`].
     /// 2. Secret-share every switch bit `[c_{l,s}]` and prove all switch bits are strictly in
-    ///    `{0, 1}` via a single blinded Schwartz–Zippel RLC over Beaver squares.
+    ///    `{0, 1}` via a single blinded Schwartz-Zippel RLC over Beaver squares.
     /// 3. Sample fresh uniform independent masks `([a_bal], [a_tag])` (unknown to `V_k`) and run
     ///    the Beneš network obliviously forward to obtain `([b_bal], [b_tag])`.
     /// 4. Sample fresh uniform independent masks `([a_pos], [a_pos_tag])` (unknown to `V_k`) and
@@ -1909,7 +1909,7 @@ impl ShuffleMaskCorrelation {
         log_n: usize,
         switch_shares: &[Vec<Share4>],
     ) -> Result<Self, ObliviousShuffleError> {
-        if size < 4 || !size.is_power_of_two() || (1usize << log_n) != size {
+        if size < 4 || !size.is_power_of_two() || log_n != size.trailing_zeros() as usize {
             return Err(ObliviousShuffleError::InvalidParameters(
                 "invalid Benes size/log_n",
             ));
@@ -2181,7 +2181,7 @@ impl Drop for AuthenticatedLedgerState {
 
 /// Unconditional Malicious-Dealer Verification using **ONLY 2 Beaver Triples**:
 ///
-/// Computes the blinded Schwartz–Zippel RLC over `F_(2^127 - 1)`:
+/// Computes the blinded Schwartz-Zippel RLC over `F_(2^127 - 1)`:
 /// `[Z_blind] = [rho * (sum_{i=0}^{N-1} gamma^i * T'_i - kappa * sum_{i=0}^{N-1} gamma^i * bal'_i)]`
 /// and verifies that opening `[Z_blind]` equals `0`.
 ///
@@ -2738,6 +2738,25 @@ impl ObliviousEpochMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_m01_generate_from_switch_shares_rejects_oversized_log_n_without_panic() {
+        // M-01: log_n = 66 wrapped modulo 64 to (1usize << 66) == 4 in release builds and
+        // panicked on shift overflow in debug builds. Must return InvalidParameters cleanly.
+        let dummy = vec![vec![[0u128; 4]; 2]; 131];
+        assert!(matches!(
+            ShuffleMaskCorrelation::generate_from_switch_shares(0, 4, 66, &dummy),
+            Err(ObliviousShuffleError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            ShuffleMaskCorrelation::generate_from_switch_shares(0, 4, usize::BITS as usize, &[]),
+            Err(ObliviousShuffleError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            ShuffleMaskCorrelation::generate_from_switch_shares(0, 4, 3, &[]),
+            Err(ObliviousShuffleError::InvalidParameters(_))
+        ));
+    }
 
     /// Deterministic PRNG strictly for reproducible test permutation generation.
     struct TestRng(u64);
