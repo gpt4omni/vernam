@@ -4648,6 +4648,13 @@ impl ShardTurnstileState {
                 actual_ts: matured_global_ckpt.timestamp_secs,
             });
         }
+        // R15-HIGH-01: Reject future-dated checkpoints relative to `now_secs` so a future
+        // checkpoint timestamp cannot prematurely prune active nullifier/refund bitmaps.
+        if matured_global_ckpt.timestamp_secs > now_secs {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "matured_global_ckpt timestamp exceeds now_secs",
+            ));
+        }
         if matured_global_ckpt.is_shard_frozen(self.shard_id)? {
             return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
         }
@@ -4702,10 +4709,11 @@ impl ShardTurnstileState {
             });
         }
 
-        // H-05: Prune pause-adjusted expired bitmaps before inserting any new entry, and enforce
-        // the active entry cap (< 2^21) so spent_nullifiers_root() can never OOM or brick.
+        // H-05 & R15-HIGH-01: Prune pause-adjusted expired bitmaps strictly up to
+        // `now_secs.min(matured_global_ckpt.timestamp_secs)` before inserting any new entry,
+        // and enforce the active entry cap (< 2^21) so spent_nullifiers_root() can never OOM or brick.
         let _ = self.prune_expired_nullifiers(
-            matured_global_ckpt.timestamp_secs,
+            now_secs.min(matured_global_ckpt.timestamp_secs),
             matured_global_ckpt.cumulative_freeze_paused_secs,
         );
         let inserting_new = !self.spent_nullifiers.contains_key(&scope_key);
@@ -4873,6 +4881,21 @@ impl ShardTurnstileState {
                 retention_end,
             });
         }
+        // R15-HIGH-01: Enforce `post_ttl_global_ckpt.timestamp_secs <= retention_end` AND
+        // `<= now_secs` so a destination checkpoint taken AFTER bitmap pruning (even under
+        // shard-vs-beacon clock skew) can never forge a non-claim proof for an already-claimed
+        // teleport, and a future checkpoint cannot prematurely prune active refund bitmaps.
+        if post_ttl_global_ckpt.timestamp_secs > retention_end {
+            return Err(HyperscaleDasError::BitmapRetentionExpired {
+                now: post_ttl_global_ckpt.timestamp_secs,
+                retention_end,
+            });
+        }
+        if post_ttl_global_ckpt.timestamp_secs > now_secs {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "post_ttl_global_ckpt timestamp exceeds now_secs",
+            ));
+        }
 
         // H-05: Dynamically size refunded outbox bitmap to outbox_proof.outbox_len.
         let dynamic_cap = usize::try_from(outbox_proof.outbox_len).map_err(|_| {
@@ -4929,7 +4952,7 @@ impl ShardTurnstileState {
         }
 
         let _ = self.prune_expired_nullifiers(
-            post_ttl_global_ckpt.timestamp_secs,
+            now_secs.min(post_ttl_global_ckpt.timestamp_secs),
             post_ttl_global_ckpt.cumulative_freeze_paused_secs,
         );
 
@@ -7717,5 +7740,210 @@ mod tests {
             )
             .unwrap();
         assert_eq!(refunded, 50 * vrnm);
+    }
+
+    #[test]
+    fn test_r15_high01_post_pruning_teleport_double_spend_and_future_ckpt_blocked() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let src_supply = FractalSupplyVectorV3 {
+            express: 9_950 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 50 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let dst_supply = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let mut src_ts =
+            ShardTurnstileState::new(10, CheckpointSeq(1), src_supply, 500 * vrnm, 1_024).unwrap();
+        let mut dst_ts =
+            ShardTurnstileState::new(20, CheckpointSeq(1), dst_supply, 500 * vrnm, 1_024).unwrap();
+
+        let rec = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 1_000,
+            outbox_index: 0,
+            sender: [0x11u8; 32],
+            recipient: [0x22u8; 32],
+            amount: 50 * vrnm,
+        };
+        let outbox_root = TeleportOutboxRecord::compute_outbox_root(&[rec]).unwrap();
+        let dst_empty_outbox = TeleportOutboxRecord::compute_outbox_root(&[]).unwrap();
+        let mut tree = FractalSumTree::new();
+        tree.update_shard(
+            10,
+            src_ts
+                .compute_state_root(&[0x10u8; 32], &outbox_root)
+                .unwrap(),
+            src_supply,
+        )
+        .unwrap();
+        tree.update_shard(
+            20,
+            dst_ts
+                .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                .unwrap(),
+            dst_supply,
+        )
+        .unwrap();
+        let src_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(1), 1_000, EmissionEpoch(0))
+            .unwrap();
+        let src_incl = tree.build_shard_inclusion_proof(10).unwrap();
+        let outbox_proof = TeleportOutboxInclusionProof::build(
+            &[rec],
+            0,
+            [0x10u8; 32],
+            src_ts.spent_nullifiers_root().unwrap(),
+            src_ts.inbound_claims_root(),
+            src_incl,
+        )
+        .unwrap();
+
+        // Future matured_global_ckpt (t = 1_100 > now_secs = 1_064) MUST be rejected!
+        let future_mat_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(2), 1_100, EmissionEpoch(0))
+            .unwrap();
+        let future_mat_incl = tree.build_shard_inclusion_proof(20).unwrap();
+        assert!(matches!(
+            dst_ts.claim_matured_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &future_mat_ckpt,
+                &future_mat_incl,
+                &future_mat_ckpt.global_root,
+                1_064,
+            ),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // Claim legitimately at now_secs = 1_100.
+        let claimed = dst_ts
+            .claim_matured_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &future_mat_ckpt,
+                &future_mat_incl,
+                &future_mat_ckpt.global_root,
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(claimed, 50 * vrnm);
+
+        // Destination prunes expired bitmap at t = retention_end + 1 = 2_025 and commits checkpoint.
+        assert_eq!(dst_ts.prune_expired_nullifiers(2_025, 0), 1);
+        let dst_supply_after = FractalSupplyVectorV3 {
+            express: 10_050 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 50 * vrnm,
+            cum_refunded: 0,
+        };
+        tree.update_shard(
+            20,
+            dst_ts
+                .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                .unwrap(),
+            dst_supply_after,
+        )
+        .unwrap();
+        let post_prune_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(3), 2_025, EmissionEpoch(0))
+            .unwrap();
+        let dst_post_prune_incl = tree.build_shard_inclusion_proof(20).unwrap();
+        // Because dst pruned the bitmap, dst can build a KeyAbsent non-claim proof against post_prune_ckpt!
+        let forged_nc = dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                0,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_post_prune_incl,
+            )
+            .unwrap();
+
+        // R15-HIGH-01: Even with 1 s clock skew (src now_secs = 2_024 <= retention_end = 2_024),
+        // src MUST reject post_prune_ckpt (timestamp 2_025 > retention_end 2_024)!
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &forged_nc,
+                &post_prune_ckpt,
+                &post_prune_ckpt.global_root,
+                2_024,
+            ),
+            Err(HyperscaleDasError::BitmapRetentionExpired {
+                now: 2_025,
+                retention_end: 2_024,
+            })
+        ));
+
+        // Also reject future post_ttl_global_ckpt (timestamp 1_900 > now_secs 1_800, even though <= retention_end).
+        let mut tree_future = FractalSumTree::new();
+        tree_future
+            .update_shard(
+                10,
+                src_ts
+                    .compute_state_root(&[0x10u8; 32], &outbox_root)
+                    .unwrap(),
+                src_supply,
+            )
+            .unwrap();
+        tree_future
+            .update_shard(
+                20,
+                dst_ts
+                    .compute_state_root(&[0x20u8; 32], &dst_empty_outbox)
+                    .unwrap(),
+                dst_supply_after,
+            )
+            .unwrap();
+        let future_post_ttl_ckpt = tree_future
+            .finalize_checkpoint(CheckpointSeq(4), 1_900, EmissionEpoch(0))
+            .unwrap();
+        let dst_future_incl = tree_future.build_shard_inclusion_proof(20).unwrap();
+        let future_nc = dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                0,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_future_incl,
+            )
+            .unwrap();
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_proof,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &future_nc,
+                &future_post_ttl_ckpt,
+                &future_post_ttl_ckpt.global_root,
+                1_800,
+            ),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
     }
 }

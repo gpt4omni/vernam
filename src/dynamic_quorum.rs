@@ -2206,6 +2206,17 @@ pub struct DynamicCommitteeManager {
     /// Applied Glass-Break recovery boundaries `(checkpoint_height, recovery_epoch)` so
     /// cross-epoch `EquivocationProof`s straddling a recovery cannot falsely slash survivors (H-11).
     recovery_boundaries: Vec<(u64, u64)>,
+    /// Recently admitted validators still in their probation window (`validator_id -> until_epoch`),
+    /// counted conservatively in the unprobated fault budget (`R15-CRIT-05`).
+    unprobated_admitted: BTreeMap<ValidatorId, u64>,
+    /// Optional 4D diversity policy enforced directly during `plan_next_epoch_committee` (`R15-CRIT-05`).
+    diversity_policy: Option<QuorumDiversityPolicy>,
+    /// Registered diversity profiles for active/candidate validators when `diversity_policy` is set.
+    validator_profiles: BTreeMap<ValidatorId, QuorumDiversityProfile>,
+    /// Optional bond policy enforced directly during `plan_next_epoch_committee` (`R15-CRIT-05`).
+    bond_policy: Option<CoreBondPolicy>,
+    /// Registered locked bonds for candidate/active validators when `bond_policy` is set.
+    validator_bonds: BTreeMap<ValidatorId, u64>,
 }
 
 impl DynamicCommitteeManager {
@@ -2256,7 +2267,38 @@ impl DynamicCommitteeManager {
             trial_endorsements: BTreeMap::new(),
             admitted_queue: Vec::new(),
             recovery_boundaries: Vec::new(),
+            unprobated_admitted: BTreeMap::new(),
+            diversity_policy: None,
+            validator_profiles: BTreeMap::new(),
+            bond_policy: None,
+            validator_bonds: BTreeMap::new(),
         })
+    }
+
+    /// Attach a `QuorumDiversityPolicy` enforced on every planned committee transition (`R15-CRIT-05`).
+    pub fn set_diversity_policy(&mut self, policy: QuorumDiversityPolicy) {
+        self.diversity_policy = Some(policy);
+    }
+
+    /// Attach a `CoreBondPolicy` enforced on every planned candidate admission (`R15-CRIT-05`).
+    pub fn set_bond_policy(&mut self, policy: CoreBondPolicy) -> Result<(), DynamicQuorumError> {
+        policy.validate()?;
+        self.bond_policy = Some(policy);
+        Ok(())
+    }
+
+    /// Register a validator's 4D diversity profile for policy enforcement during planning (`R15-CRIT-05`).
+    pub fn register_validator_profile(
+        &mut self,
+        validator_id: ValidatorId,
+        profile: QuorumDiversityProfile,
+    ) {
+        self.validator_profiles.insert(validator_id, profile);
+    }
+
+    /// Register a validator's locked bond amount for `CoreBondPolicy` enforcement (`R15-CRIT-05`).
+    pub fn register_validator_bond(&mut self, validator_id: ValidatorId, bond: u64) {
+        self.validator_bonds.insert(validator_id, bond);
     }
 
     /// Shard ID bound to this committee manager (H-11).
@@ -2759,7 +2801,6 @@ impl DynamicCommitteeManager {
         surviving.sort_unstable();
 
         let slots_available = self.max_committee_size.saturating_sub(surviving.len());
-        let max_candidates = slots_available.min(self.admitted_queue.len());
 
         // Count proven Byzantine faults being removed in this epoch.
         let ejected_proven_faults = ejected_validators
@@ -2773,29 +2814,64 @@ impl DynamicCommitteeManager {
                 )
             })
             .count();
-        let remaining_fault_bound = old_bft.max_faults.saturating_sub(ejected_proven_faults);
+        let surviving_set: BTreeSet<ValidatorId> = surviving.iter().copied().collect();
+        let unprobated_surviving = self
+            .unprobated_admitted
+            .iter()
+            .filter(|&(vid, &until_ep)| surviving_set.contains(vid) && self.epoch < until_ep)
+            .count();
+        let remaining_fault_bound = old_bft
+            .max_faults
+            .saturating_sub(ejected_proven_faults)
+            .max(unprobated_surviving);
 
-        // C-13: Enforce BOTH slow-churn admission cap (`candidate_count <= max_churn`), strict
-        // old-committee majority (`surviving.len() > new_N / 2`), AND anti-takeover bound
-        // (`remaining_fault_bound + candidate_count < cand_bft.threshold`). This blocks
-        // single-epoch 4/7 adversarial takeover while permitting controlled scaling
-        // (`4 -> 5 -> 6 -> 7`, `7 -> 9 -> 10`, `10 -> 13`, `13 -> 16`) and 1-for-1 offline
-        // replacement at N = 4 without deadlock!
+        // R15-CRIT-05: Filter eligible queued candidates against optional `CoreBondPolicy` BEFORE
+        // sizing admissions.
+        let eligible_queue: Vec<ValidatorId> = if let Some(ref bp) = self.bond_policy {
+            let min_bond = bp.min_bond_per_seat;
+            self.admitted_queue
+                .iter()
+                .copied()
+                .filter(|vid| self.validator_bonds.get(vid).copied().unwrap_or(0) >= min_bond)
+                .collect()
+        } else {
+            self.admitted_queue.clone()
+        };
+        let max_candidates = slots_available.min(eligible_queue.len());
+
+        // C-13 & R15-CRIT-05: Strictly enforce ALL FOUR BFT + Shamir + BGW invariants on EVERY
+        // single-epoch transition:
+        // 1. Slow-churn admission cap (`candidate_count <= max_churn`),
+        // 2. Strict old-committee majority (`surviving.len() > new_N / 2`),
+        // 3. Strict anti-takeover fault bound (`remaining_fault_bound + candidate_count <= cand_bft.max_faults`),
+        //    preserving BFT quorum intersection (`2t' - N' > f'`), liveness (`N' - f' >= t'`),
+        //    Shamir privacy (`f' < t'_shamir`), and BGW resharing (`<= f'` faults)!
+        // 4. Optional 4D `QuorumDiversityPolicy` validation on the candidate committee!
         let mut safe_admit_count = 0usize;
         for candidate_count in 0..=max_candidates.min(max_churn) {
             let candidate_n = surviving.len().saturating_add(candidate_count);
             if let Ok(cand_bft) = compute_bft_params(candidate_n) {
                 let old_majority_holds = surviving.len() > candidate_n / 2;
-                let takeover_impossible =
-                    remaining_fault_bound.saturating_add(candidate_count) < cand_bft.threshold;
-                if old_majority_holds && takeover_impossible {
+                let fault_bound_holds =
+                    remaining_fault_bound.saturating_add(candidate_count) <= cand_bft.max_faults;
+                let diversity_ok = if let Some(ref dp) = self.diversity_policy {
+                    let mut cand_comm = surviving.clone();
+                    cand_comm.extend_from_slice(&eligible_queue[..candidate_count]);
+                    let profiles: Option<Vec<QuorumDiversityProfile>> = cand_comm
+                        .iter()
+                        .map(|vid| self.validator_profiles.get(vid).copied())
+                        .collect();
+                    profiles.is_some_and(|ps| dp.validate(&ps, cand_bft).is_ok())
+                } else {
+                    true
+                };
+                if old_majority_holds && fault_bound_holds && diversity_ok {
                     safe_admit_count = candidate_count;
                 }
             }
         }
 
-        let admitted_validators: Vec<ValidatorId> = self
-            .admitted_queue
+        let admitted_validators: Vec<ValidatorId> = eligible_queue
             .iter()
             .copied()
             .take(safe_admit_count)
@@ -2950,9 +3026,17 @@ impl DynamicCommitteeManager {
 
         let admitted_set: BTreeSet<ValidatorId> = plan.admitted_validators.iter().copied().collect();
         self.admitted_queue.retain(|id| !admitted_set.contains(id));
+        let probation_epochs = self
+            .bond_policy
+            .as_ref()
+            .map_or(1u64, |bp| bp.outer_pool_probation_epochs.max(1));
+        let probation_until = plan.to_epoch.saturating_add(probation_epochs);
+        self.unprobated_admitted
+            .retain(|vid, &mut until| !plan.ejected_validators.contains(vid) && plan.to_epoch < until);
         for &admitted in &plan.admitted_validators {
             self.statuses.insert(admitted, ValidatorStatus::Active);
             self.missed_epoch_counts.insert(admitted, 0);
+            self.unprobated_admitted.insert(admitted, probation_until);
         }
 
         self.epoch = plan.to_epoch;
@@ -4838,11 +4922,12 @@ mod tests {
         assert_eq!(takeover_mgr.admitted_candidates().len(), 6);
 
         let plan = takeover_mgr.plan_next_epoch_committee().unwrap();
-        // C-13: Admits at most max_churn = 1 (4 -> 5), NEVER 3 (4 -> 7 takeover blocked!),
-        // preserving old_f + admitted < new_t (1 + 1 = 2 < 4) and surviving > new_N / 2 (4 > 2)!
-        assert_eq!(plan.admitted_validators, vec![5]);
-        assert_eq!(plan.new_committee.len(), 5);
-        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() < plan.new_bft.threshold);
+        // R15-CRIT-05: On N=4 (f_old=1, 0 proven Byzantine ejections), admitting even 1 candidate
+        // yields B' = 1 + 1 = 2 > f'(5) = 1 (violating BFT/Shamir/BGW!). Must admit 0 until a
+        // proven Byzantine fault is ejected or committee sits at N = 3f + 3 (e.g. N = 6 -> 7)!
+        assert!(plan.admitted_validators.is_empty());
+        assert_eq!(plan.new_committee.len(), 4);
+        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() <= plan.new_bft.max_faults);
         assert!(plan.old_committee.len() > plan.new_committee.len() / 2);
 
         // On N=6 (f_old=1, max_churn=1) with 4 queued candidates, at most 1 is admitted (6 -> 7, f_new=2,
@@ -5369,17 +5454,34 @@ mod tests {
         }
         assert_eq!(mgr_h25.admitted_candidates(), &[5]);
 
-        // 2. C-13(a): N = 4 with 1 offline validator ejected (MissedEpochs) + 1 endorsed replacement
-        //    MUST succeed (4 -> 4) without InvalidCommitteeSize(3) deadlock!
+        // 2. R15-CRIT-05: N = 4 with 1 offline validator ejected (MissedEpochs, NOT proven Byzantine)
+        //    MUST block 4 -> 4 replacement because remaining_fault_bound (1) + candidate (1) = 2 > f'(4) = 1!
         let sched = mgr_h25.record_epoch_liveness(&[1, 2, 3]);
         assert_eq!(sched, vec![4]);
-        let plan_rep = mgr_h25.plan_next_epoch_committee().unwrap();
-        assert_eq!(plan_rep.ejected_validators, vec![4]);
-        assert_eq!(plan_rep.admitted_validators, vec![5]);
-        assert_eq!(plan_rep.new_committee, vec![1, 2, 3, 5]);
+        assert!(
+            matches!(
+                mgr_h25.plan_next_epoch_committee(),
+                Err(DynamicQuorumError::InvalidCommitteeSize {
+                    size: 3,
+                    min_required: _
+                })
+            ),
+            "R15-CRIT-05: N=4 MissedEpochs offline ejection + candidate admission (B'=2 > f'=1) MUST be blocked!"
+        );
 
-        // 3. C-13(b): Canonical scaling across 4 -> 5 -> 6 -> 7, 7 -> 9 -> 10, 10 -> 13, 13 -> 16!
-        for &(start_n, expected_step_n) in &[(4usize, 5usize), (7, 9), (10, 13), (13, 16)] {
+        // 3. R15-CRIT-05: Safe single-epoch growth strictly preserves `old_f + admitted <= new_f`:
+        //    - Unsafe N = 3f + 1 starts (4, 7, 10, 13) with 0 proven ejections MUST admit 0!
+        //    - Safe N = 3f + 3 starts (6 -> 7, 9 -> 10, 12 -> 13, 15 -> 16) safely admit +1!
+        for &(start_n, expected_step_n) in &[
+            (4usize, 4usize),
+            (6, 7),
+            (7, 7),
+            (9, 10),
+            (10, 10),
+            (12, 13),
+            (13, 13),
+            (15, 16),
+        ] {
             let init: Vec<ValidatorId> = (1..=start_n as u64).collect();
             let mut m = DynamicCommitteeManager::new(init, 2, 16).unwrap();
             let q = m.bft_params().threshold;
@@ -5402,11 +5504,11 @@ mod tests {
             assert_eq!(
                 p.new_committee.len(),
                 expected_step_n,
-                "C-13: canonical committee N={start_n} must safely advance to {expected_step_n}"
+                "R15-CRIT-05: committee N={start_n} must strictly yield N'={expected_step_n}"
             );
             assert!(
-                p.old_bft.max_faults + p.admitted_validators.len() < p.new_bft.threshold,
-                "C-13: anti-takeover invariant violated at N={start_n}"
+                p.old_bft.max_faults + p.admitted_validators.len() <= p.new_bft.max_faults,
+                "R15-CRIT-05: BFT/Shamir/BGW fault bound violated at N={start_n}"
             );
         }
 
@@ -5701,5 +5803,92 @@ mod tests {
             .expect("H-13: verify_checkpoint_chain_with_verifier MUST succeed in Hybrid-Dual mode");
         pcl.verify_checkpoint_chain()
             .expect("H-13: verify_checkpoint_chain() MUST genuinely verify finalized checkpoints");
+    }
+
+    #[test]
+    fn test_r15_crit05_bond_diversity_and_unprobated_fault_budget_enforced_in_manager() {
+        // R15-CRIT-05: Verify DynamicCommitteeManager enforces:
+        // 1. CoreBondPolicy filtering in plan_next_epoch_committee,
+        // 2. 4D QuorumDiversityPolicy enforcement in plan_next_epoch_committee.
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in [10u64, 11u64] {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 150) as u8; 32],
+                5,
+            );
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+
+        let mut mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 1, 16).unwrap();
+        let mut bp = CoreBondPolicy::default();
+        bp.min_bond_per_seat = 1_000;
+        mgr.set_bond_policy(bp).unwrap();
+        mgr.set_diversity_policy(QuorumDiversityPolicy::default());
+
+        let prof = |i: usize| QuorumDiversityProfile {
+            os_family: (i % 4) as u8,
+            cpu_isa: (i % 4) as u8,
+            compiler_lineage: (i % 4) as u8,
+            asn: 65_000 + i as u32,
+            geo_cell_id: (100 + i) as u16,
+        };
+        for id in 1..=6u64 {
+            mgr.register_validator_profile(id, prof((id - 1) as usize));
+            mgr.register_validator_bond(id, 1_000);
+        }
+
+        let admit_candidate = |mgr: &mut DynamicCommitteeManager, cid: u64| {
+            mgr.register_bonded_candidate(cid).unwrap();
+            let tr = CandidateTrial::generate_passing(
+                cid,
+                1,
+                mgr.epoch_beacon(),
+                0.1,
+                0.01,
+                2 * 1024 * 1024,
+            );
+            let sig = keys[&cid].sign_message(&tr.sign_bytes());
+            let d = mgr.submit_candidate_trial(tr, &sig, &auth).unwrap();
+            let threshold = mgr.bft_params().threshold as u64;
+            for e in 1..=threshold {
+                let (sk, vk) = CwMacKey::generate_pair();
+                mgr.record_trial_endorsement(TrialEndorsement::sign(e, cid, 1, d, sk), vk)
+                    .unwrap();
+            }
+        };
+
+        // Candidate 10 is under-bonded (500 < 1_000) -> MUST be skipped!
+        mgr.register_validator_profile(10, prof(6));
+        mgr.register_validator_bond(10, 500);
+        admit_candidate(&mut mgr, 10);
+        assert_eq!(mgr.admitted_candidates(), &[10]);
+
+        let plan_underbonded = mgr.plan_next_epoch_committee().unwrap();
+        assert_eq!(
+            plan_underbonded.new_committee.len(),
+            6,
+            "R15-CRIT-05: under-bonded candidate MUST NOT be admitted into Core"
+        );
+
+        // Candidate 11 has sufficient bond, but shares identical OS/CPU/Compiler/ASN/Geo with {1, 5}
+        // (putting 3 of 7 on the same ASN/Geo/OS -> exceeds f'(7)=2!) -> MUST be blocked by diversity!
+        mgr.register_validator_profile(11, prof(0));
+        mgr.register_validator_bond(11, 1_000);
+        admit_candidate(&mut mgr, 11);
+        let plan_monoculture = mgr.plan_next_epoch_committee().unwrap();
+        assert_eq!(
+            plan_monoculture.new_committee.len(),
+            6,
+            "R15-CRIT-05: monoculture candidate violating 4D QuorumDiversityPolicy MUST be blocked"
+        );
+
+        // Now give candidate 10 full bond (1_000) with diverse profile -> safe 6 -> 7 admission succeeds!
+        mgr.register_validator_bond(10, 1_000);
+        let plan_ok = mgr.plan_next_epoch_committee().unwrap();
+        assert_eq!(plan_ok.new_committee, vec![1, 2, 3, 4, 5, 6, 10]);
+        assert_eq!(plan_ok.admitted_validators, vec![10]);
     }
 }

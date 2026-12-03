@@ -1618,19 +1618,29 @@ fn compute_prior_minted_in_epoch(
             _ => break,
         }
     }
-    // M-02: If `earliest_same_epoch_h` itself is a pinned same-epoch checkpoint (e.g.
-    // `parent_height == cp.height` with no earlier locked header), anchor directly to
-    // `checkpoint_supply[earliest_same_epoch_h]` + `checkpoint_epoch_minted[earliest_same_epoch_h]`.
+    // M-02 & R15-HIGH-04: If `earliest_same_epoch_h` itself is a pinned same-epoch checkpoint:
+    // - Use `checkpoint_epoch_minted[earliest_same_epoch_h]` when explicitly stored, OR
+    // - Prefer `locked_headers[earliest_same_epoch_h - 1]` / `checkpoint_supply[earliest_same_epoch_h - 1]`
+    //   (or `earliest_same_epoch_h == 1`) when `checkpoint_epoch_minted` is absent so pinning a
+    //   same-epoch locked header never drops its minted issuance!
     if let Some(&(cp_ep, cp_minted)) =
         checkpoint_supply.and_then(|m| m.get(&earliest_same_epoch_h))
         && cp_ep == target_epoch
     {
-        let extra_cp = checkpoint_epoch_minted
+        if let Some(extra_cp) = checkpoint_epoch_minted
             .and_then(|m| m.get(&earliest_same_epoch_h).copied())
-            .unwrap_or(0);
-        return parent_total_minted
-            .saturating_sub(cp_minted)
-            .saturating_add(extra_cp);
+        {
+            return parent_total_minted
+                .saturating_sub(cp_minted)
+                .saturating_add(extra_cp);
+        }
+        let has_earlier_anchor = earliest_same_epoch_h == 1
+            || locked_headers.contains_key(&(earliest_same_epoch_h - 1))
+            || checkpoint_supply
+                .is_some_and(|m| m.contains_key(&(earliest_same_epoch_h - 1)));
+        if !has_earlier_anchor {
+            return parent_total_minted.saturating_sub(cp_minted);
+        }
     }
     let base_h = earliest_same_epoch_h - 1;
     let mut extra_cp_epoch_minted = 0u64;
@@ -1909,8 +1919,9 @@ impl InvalidStateFraudProof {
                     .is_some_and(|cp| ct_eq_32(&cp.header_hash, &anchor.recovery_hash))
             });
 
-        // C-02, C-07, C-08, C-09 & C-01: Authenticate parent_header strictly against recovery anchor,
-        // pinned checkpoint, locked_headers, or canonical empty genesis.
+        // C-02, C-07, C-08, C-09, C-01 & R15-HIGH-05: Authenticate parent_header strictly against
+        // recovery anchor, pinned checkpoint (including canonical `GenesisConfig::genesis_hash()`
+        // height-0 checkpoints!), locked_headers, or canonical empty genesis.
         let (parent_authenticated, expected_prev_link) =
             if let Some(anchor) = recovery_anchor {
                 let cp = &checkpoints[&self.parent_header.height];
@@ -1919,9 +1930,12 @@ impl InvalidStateFraudProof {
                         && ct_eq_32(&hdr.state_root, &self.parent_header.state_root)
                         && hdr.total_minted == self.parent_header.total_minted
                 } else if self.parent_header.height == 0
-                    && ct_eq_32(&anchor.pre_recovery_parent_hash, &GENESIS_HEADER_HASH)
+                    && is_canonical_empty_genesis(&self.parent_header)
+                    && (ct_eq_32(&cp.state_root, &self.parent_header.state_root)
+                        || ct_eq_32(&cp.state_root, &[0u8; 32])
+                        || ct_eq_32(&anchor.pre_recovery_parent_hash, &GENESIS_HEADER_HASH))
                 {
-                    is_canonical_empty_genesis(&self.parent_header)
+                    true
                 } else {
                     ct_eq_32(&anchor.pre_recovery_parent_hash, &parent_hash)
                         && ct_eq_32(&cp.state_root, &self.parent_header.state_root)
@@ -1931,10 +1945,14 @@ impl InvalidStateFraudProof {
                 (auth_ok, exp_link)
             } else if self.offending_header.height == 1 {
                 if let Some(cp0) = checkpoints.get(&0) {
-                    let ok = self.parent_header.height == 0
+                    let is_direct_hdr = self.parent_header.height == 0
                         && ct_eq_32(&cp0.header_hash, &parent_hash)
                         && ct_eq_32(&cp0.state_root, &self.parent_header.state_root);
-                    (ok, parent_hash)
+                    let is_genesis_cfg_anchor = self.parent_header.height == 0
+                        && is_canonical_empty_genesis(&self.parent_header)
+                        && (ct_eq_32(&cp0.state_root, &self.parent_header.state_root)
+                            || ct_eq_32(&cp0.state_root, &[0u8; 32]));
+                    (is_direct_hdr || is_genesis_cfg_anchor, cp0.header_hash)
                 } else if let Some(locked0) = locked_headers.get(&0) {
                     let ok = self.parent_header.height == 0
                         && ct_eq_32(&locked0.header_hash(), &parent_hash)
@@ -2086,6 +2104,36 @@ impl InvalidStateFraudProof {
                     ) -> Result<(), crate::state_validity::TxAuthError> {
                         self.0.verify_shield_withdraw_auth(tx, block_height)
                     }
+
+                    fn verify_shield_withdraw_auth_at_epoch(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                        epoch: u64,
+                    ) -> Result<(), crate::state_validity::TxAuthError> {
+                        self.0
+                            .verify_shield_withdraw_auth_at_epoch(tx, block_height, epoch)
+                    }
+
+                    fn verify_shield_withdraw_auth_for_fraud_proof(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                        epoch: u64,
+                    ) -> Result<(), crate::state_validity::TxAuthError> {
+                        self.0
+                            .verify_shield_withdraw_auth_for_fraud_proof(tx, block_height, epoch)
+                    }
+
+                    fn shrink_invalid_tx_for_fraud_proof(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                        epoch: u64,
+                    ) -> crate::state_validity::ValidatedTx {
+                        self.0
+                            .shrink_invalid_tx_for_fraud_proof(tx, block_height, epoch)
+                    }
                 }
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
@@ -2147,15 +2195,25 @@ impl InvalidStateFraudProof {
                 }
             }
             StateViolationKind::BrokenChainLink => {
-                // R12 C-02: Never allow a pre-recovery signature at any rolled-back height
-                // (`rec_height < offending_header.height && offending_header.epoch < rec_epoch`)
-                // or a backward-epoch header (`offending_header.epoch < parent_header.epoch`) to
-                // falsely slash honest survivors against post-recovery locked headers.
+                // R12 C-02 & R15-CRIT-04: Never allow a pre-recovery signature at any rolled-back
+                // height (`rec_height < offending_header.height && offending_header.epoch < rec_epoch`),
+                // a same-epoch recovery-boundary parent-link collision at `cp.height + 1` (linking
+                // to `pre_recovery_parent_hash` or a prior recovery hash at `epoch <= recovery_epoch`),
+                // or a backward-epoch header to falsely slash honest survivors!
                 let straddles_recovery_boundary = recovery_boundaries.is_some_and(|bounds| {
                     bounds.iter().any(|&(rec_height, rec_epoch)| {
                         rec_height < self.offending_header.height
                             && self.offending_header.epoch < rec_epoch
                     })
+                });
+                let links_valid_pre_recovery_parent = recovery_anchor.is_some_and(|anchor| {
+                    self.offending_header.epoch < anchor.recovery_epoch
+                        && (ct_eq_32(
+                            &self.offending_header.prev_header_hash,
+                            &anchor.pre_recovery_parent_hash,
+                        ) || anchor.prior_recovery_links.iter().any(|&(_, prior_h)| {
+                            ct_eq_32(&self.offending_header.prev_header_hash, &prior_h)
+                        }))
                 });
                 if self.offending_header.height == 0 {
                     true
@@ -2168,9 +2226,20 @@ impl InvalidStateFraudProof {
                                 .is_some_and(|cp| ct_eq_32(&cp.header_hash, &anchor.recovery_hash))
                         });
                     if let Some(anchor0) = recovery_anchor_0 {
-                        let expected_link =
-                            anchor0.expected_prev_link_for_epoch(self.offending_header.epoch);
-                        !ct_eq_32(&self.offending_header.prev_header_hash, &expected_link)
+                        if self.offending_header.epoch <= anchor0.recovery_epoch
+                            && (ct_eq_32(
+                                &self.offending_header.prev_header_hash,
+                                &anchor0.pre_recovery_parent_hash,
+                            ) || anchor0.prior_recovery_links.iter().any(|&(_, prior_h)| {
+                                ct_eq_32(&self.offending_header.prev_header_hash, &prior_h)
+                            }))
+                        {
+                            false
+                        } else {
+                            let expected_link =
+                                anchor0.expected_prev_link_for_epoch(self.offending_header.epoch);
+                            !ct_eq_32(&self.offending_header.prev_header_hash, &expected_link)
+                        }
                     } else if straddles_recovery_boundary {
                         false
                     } else if let Some(cp0) = checkpoints.get(&0) {
@@ -2185,6 +2254,7 @@ impl InvalidStateFraudProof {
                             == Some(self.offending_header.height)
                         && self.offending_header.epoch >= self.parent_header.epoch
                         && !straddles_recovery_boundary
+                        && !links_valid_pre_recovery_parent
                         && !ct_eq_32(&self.offending_header.prev_header_hash, &expected_prev_link)
                 }
             }
@@ -2652,8 +2722,22 @@ impl FinalityGuard {
                     got_hash: h,
                 });
             }
+            // R15-HIGH-04: Compute and store exact cumulative epoch issuance in
+            // `checkpoint_epoch_minted[cp.height]` so pinning an already-locked block never
+            // resets same-epoch prior issuance to 0!
+            let exact_epoch_minted = compute_prior_minted_in_epoch(
+                existing.epoch,
+                existing.height,
+                existing.epoch,
+                existing.total_minted,
+                &self.locked_headers,
+                Some(&self.checkpoint_supply),
+                Some(&self.checkpoint_epoch_minted),
+            );
             self.checkpoint_supply
                 .insert(cp.height, (existing.epoch, existing.total_minted));
+            self.checkpoint_epoch_minted
+                .insert(cp.height, exact_epoch_minted);
         } else if cp.height == 0 && ct_eq_32(&cp.header_hash, &GENESIS_HEADER_HASH) {
             self.checkpoint_supply.entry(0).or_insert((0, 0));
             self.checkpoint_epoch_minted.entry(0).or_insert(0);
@@ -2735,8 +2819,20 @@ impl FinalityGuard {
             if !ct_eq_32(&existing.header_hash(), &cp.header_hash) {
                 return;
             }
+            // R15-HIGH-04: Populate exact cumulative epoch minted alongside checkpoint_supply.
+            let exact_epoch_minted = compute_prior_minted_in_epoch(
+                existing.epoch,
+                existing.height,
+                existing.epoch,
+                existing.total_minted,
+                &self.locked_headers,
+                Some(&self.checkpoint_supply),
+                Some(&self.checkpoint_epoch_minted),
+            );
             self.checkpoint_supply
                 .insert(cp.height, (existing.epoch, existing.total_minted));
+            self.checkpoint_epoch_minted
+                .insert(cp.height, exact_epoch_minted);
         } else if cp.height == 0 && ct_eq_32(&cp.header_hash, &GENESIS_HEADER_HASH) {
             self.checkpoint_supply.entry(0).or_insert((0, 0));
             self.checkpoint_epoch_minted.entry(0).or_insert(0);
@@ -2763,9 +2859,24 @@ impl FinalityGuard {
             return;
         }
         let h = cp.height;
+        let existing_epoch_minted = self.locked_headers.get(&h).map(|existing| {
+            compute_prior_minted_in_epoch(
+                existing.epoch,
+                existing.height,
+                existing.epoch,
+                existing.total_minted,
+                &self.locked_headers,
+                Some(&self.checkpoint_supply),
+                Some(&self.checkpoint_epoch_minted),
+            )
+        });
         self.checkpoints.insert(h, cp);
         self.checkpoint_supply.insert(h, (epoch, total_minted));
-        self.checkpoint_epoch_minted.entry(h).or_insert(0);
+        if let Some(exact) = existing_epoch_minted {
+            self.checkpoint_epoch_minted.insert(h, exact);
+        } else {
+            self.checkpoint_epoch_minted.entry(h).or_insert(0);
+        }
         if epoch > self.current_epoch {
             self.current_epoch = epoch;
         }
@@ -3524,21 +3635,46 @@ impl FinalityGuard {
                         eq.header_a.shard_id, eq.header_b.shard_id
                     )));
                 }
-                // C-02: Reject cross-epoch equivocation proofs whose headers straddle an applied
-                // Glass-Break recovery boundary `(rec_height, rec_epoch)` with `rec_height < eq.height`
-                // and `min_epoch < rec_epoch <= max_epoch`. Honest survivors legitimately re-sign
-                // height `cp.height + 1` (and rolled-back heights > cp.height) under `recovery_epoch`!
-                if eq.header_a.epoch != eq.header_b.epoch {
+                // C-02 & R15-CRIT-04: Reject equivocation proofs whose headers straddle an applied
+                // Glass-Break recovery boundary:
+                // 1. Cross-epoch headers `(min_ep < rec_epoch <= max_ep)` at `height > rec_height`, OR
+                // 2. Same-epoch or cross-epoch headers at `rec_height + 1` where one links to a
+                //    pre-recovery parent (`pre_recovery_parent_hash` or prior recovery hash) and
+                //    the other links to a different recovery genesis (`recovery_hash` / prior link)!
+                let straddles_epoch_boundary = if eq.header_a.epoch != eq.header_b.epoch {
                     let min_ep = eq.header_a.epoch.min(eq.header_b.epoch);
                     let max_ep = eq.header_a.epoch.max(eq.header_b.epoch);
-                    if self.recovery_boundaries.iter().any(|&(rec_height, rec_epoch)| {
+                    self.recovery_boundaries.iter().any(|&(rec_height, rec_epoch)| {
                         rec_height < eq.height && min_ep < rec_epoch && rec_epoch <= max_ep
-                    }) {
-                        return Err(FinalityError::InvalidFraudProof(format!(
-                            "cross-epoch signatures at height {} (epochs {} and {}) straddle a Glass-Break recovery boundary",
-                            eq.height, eq.header_a.epoch, eq.header_b.epoch
-                        )));
-                    }
+                    })
+                } else {
+                    false
+                };
+                let straddles_parent_link = eq.height > 0
+                    && self
+                        .recovery_parent_anchors
+                        .get(&(eq.height - 1))
+                        .is_some_and(|anchor| {
+                            let mut distinct_anchors: Vec<Digest32> =
+                                Vec::with_capacity(2 + anchor.prior_recovery_links.len());
+                            distinct_anchors.push(anchor.pre_recovery_parent_hash);
+                            for &(_, h) in &anchor.prior_recovery_links {
+                                distinct_anchors.push(h);
+                            }
+                            distinct_anchors.push(anchor.recovery_hash);
+                            let a_idx = distinct_anchors
+                                .iter()
+                                .position(|h| ct_eq_32(&eq.header_a.prev_header_hash, h));
+                            let b_idx = distinct_anchors
+                                .iter()
+                                .position(|h| ct_eq_32(&eq.header_b.prev_header_hash, h));
+                            matches!((a_idx, b_idx), (Some(ia), Some(ib)) if ia != ib)
+                        });
+                if straddles_epoch_boundary || straddles_parent_link {
+                    return Err(FinalityError::InvalidFraudProof(format!(
+                        "signatures at height {} (epochs {} and {}) straddle a Glass-Break recovery boundary",
+                        eq.height, eq.header_a.epoch, eq.header_b.epoch
+                    )));
                 }
                 eq.verify(verifier)?;
                 let offender = eq.validator_id;
@@ -4539,6 +4675,8 @@ mod tests {
         let recipient_addr = *recip_addr.as_bytes();
         let w_msg = shield_withdraw_auth_sign_bytes(
             chain_id,
+            0,
+            0,
             1,
             &sender_addr,
             &recipient_addr,
@@ -6449,5 +6587,257 @@ mod tests {
                 "L-02: recent ValidatorId 0 entry MUST NOT be evicted by biased BTreeMap order"
             );
         }
+    }
+
+    #[test]
+    fn test_r15_crit04_high04_high05_epoch_collision_pin_minted_and_genesis_height1() {
+        use crate::protocol_bridge::Sha3StateHash256;
+        use crate::state_validity::{
+            BlockValidityHeader, FraudProofKind, StateFraudProof, SupplySnapshot,
+            compute_merkle_root,
+        };
+
+        let (keys, reg) = make_committee(8);
+        let c0: BTreeSet<ValidatorId> = (0..4).collect();
+        let all4: Vec<&HashOtsValidatorKey> = keys[0..4].iter().collect();
+
+        // 1. R15-HIGH-04: pin_checkpoint AND restore_locked_checkpoint on a mid-epoch block that
+        //    already minted full `R_1` MUST preserve `checkpoint_epoch_minted`, blocking 2x epoch
+        //    emission on height 2 AND allowing header-only SupplyInflation fraud proofs!
+        let ep1_cap = crate::tokenomics::smooth_epoch_reward(1);
+        let mut fg_h4 = FinalityGuard::new(4, 0).unwrap();
+        fg_h4.set_active_committee(c0.clone());
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1.epoch = 1;
+        h1.total_minted = ep1_cap;
+        h1.total_burned = 0;
+        h1.circulating_supply = ep1_cap;
+        let qc1 = sign_header(&h1, VotePhase::Commit, &all4);
+        fg_h4.check_and_lock_header(&h1, &qc1, &reg).unwrap();
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+        let mut fg_pin = fg_h4.clone();
+        fg_pin.pin_checkpoint(cp1.clone()).unwrap();
+        let mut fg_restore = fg_h4.clone();
+        fg_restore.restore_locked_checkpoint(cp1.clone());
+
+        let mut h2_overmint = sample_header(2, h1.header_hash(), 0x22);
+        h2_overmint.epoch = 1;
+        h2_overmint.total_minted = ep1_cap + 1;
+        h2_overmint.total_burned = 0;
+        h2_overmint.circulating_supply = ep1_cap + 1;
+        let qc2_overmint = sign_header(&h2_overmint, VotePhase::Commit, &all4);
+
+        assert!(
+            matches!(
+                fg_pin.check_and_lock_header(&h2_overmint, &qc2_overmint, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "R15-HIGH-04: pin_checkpoint MUST preserve checkpoint_epoch_minted and reject same-epoch over-minting"
+        );
+        assert!(
+            matches!(
+                fg_restore.check_and_lock_header(&h2_overmint, &qc2_overmint, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "R15-HIGH-04: restore_locked_checkpoint MUST preserve checkpoint_epoch_minted and reject same-epoch over-minting"
+        );
+        let fp_overmint = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: h1.clone(),
+            offending_header: h2_overmint,
+            offending_qc: qc2_overmint,
+            violation: StateViolationKind::SupplyInflation,
+            details: "R15-HIGH-04 same-epoch over-minting after restore_locked_checkpoint".into(),
+            witness_bytes: Vec::new(),
+        });
+        assert!(
+            matches!(
+                fg_restore.submit_fraud_proof(fp_overmint, &reg).unwrap(),
+                FraudAction::SlashAndSafetyFreeze { .. }
+            ),
+            "R15-HIGH-04: header-only SupplyInflation fraud proof MUST verify after restore_locked_checkpoint"
+        );
+
+        // 2. R15-HIGH-05: Height-1 InvalidStateFraudProof anchored to a non-zero
+        //    GenesisConfig::genesis_hash() cp0 MUST verify cleanly!
+        let custom_genesis_hash = domain_digest_256(b"VRNM_GENESIS_V2", &[b"test-mainnet-1"]);
+        assert_ne!(custom_genesis_hash, GENESIS_HEADER_HASH);
+        let empty_root = compute_merkle_root::<Sha3StateHash256>(&[]);
+        let zero_sup = SupplySnapshot::default();
+        let bound_zero = crate::state_validity::bind_state_and_supply_root(&empty_root, &zero_sup);
+        let cp0 = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: custom_genesis_hash,
+            state_root: bound_zero,
+            validator_set_root: [0x33; 32],
+        };
+        let mut fg_h5 = FinalityGuard::new(4, 0).unwrap();
+        fg_h5.set_active_committee(c0.clone());
+        fg_h5
+            .pin_checkpoint_with_supply(cp0.clone(), 0, 0)
+            .unwrap();
+
+        let prev_sv = BlockValidityHeader {
+            height: 0,
+            epoch: 0,
+            prev_block_hash: [0u8; 32],
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: zero_sup,
+        };
+        let mut bad_sup = zero_sup;
+        bad_sup.total_minted = crate::tokenomics::MAX_SUPPLY + 1;
+        bad_sup.circulating_supply = bad_sup.total_minted;
+        bad_sup.liquid_supply = bad_sup.total_minted;
+        bad_sup.express_balances_sum = bad_sup.total_minted;
+        let bad_sv = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: prev_sv.header_hash::<Sha3StateHash256>(),
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: bad_sup,
+        };
+        let sfp_h1 = StateFraudProof {
+            offending_height: 1,
+            offending_block_hash: bad_sv.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_sv,
+            bad_header: bad_sv,
+            kind: FraudProofKind::SupplyInflation,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let gen_parent_hdr = BlockHeader {
+            shard_id: 0,
+            height: 0,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: empty_root,
+            state_root: bound_zero,
+            validator_set_root: [0u8; 32],
+            nullifier_root: empty_root,
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 0,
+        };
+        let mut evil_h1 = sample_header(1, custom_genesis_hash, 0x99);
+        evil_h1.epoch = 0;
+        evil_h1.tx_root = empty_root;
+        evil_h1.state_root = crate::state_validity::bind_state_and_supply_root(&empty_root, &bad_sup);
+        evil_h1.nullifier_root = empty_root;
+        evil_h1.total_minted = bad_sup.total_minted;
+        evil_h1.total_burned = 0;
+        evil_h1.circulating_supply = bad_sup.circulating_supply;
+        let qc_evil_h1 = sign_header(&evil_h1, VotePhase::Commit, &[&keys[0], &keys[1]]);
+        let fp_h1 = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: gen_parent_hdr,
+            offending_header: evil_h1,
+            offending_qc: qc_evil_h1,
+            violation: StateViolationKind::SupplyInflation,
+            details: "R15-HIGH-05 genesis_hash height-1 state fraud".into(),
+            witness_bytes: sfp_h1.to_compact_fraud_bytes(),
+        });
+        assert!(
+            matches!(
+                fg_h5.submit_fraud_proof(fp_h1, &reg).unwrap(),
+                FraudAction::SlashAndSafetyFreeze { ref validators, .. } if validators == &vec![0, 1]
+            ),
+            "R15-HIGH-05: height-1 InvalidStateFraudProof anchored to GenesisConfig::genesis_hash MUST verify"
+        );
+
+        // 3. R15-CRIT-04: Even if a same-epoch equivocation proof pairs a pre-recovery parent-linked
+        //    header and a post-recovery parent-linked header at `cp.height + 1`, FinalityGuard MUST
+        //    reject it via parent-link straddling protection!
+        let mut fg_c4 = FinalityGuard::new(4, 0).unwrap();
+        fg_c4.set_active_committee(c0.clone());
+        fg_c4.check_and_lock_header(&h1, &qc1, &reg).unwrap();
+        for evil in [2u64, 3u64] {
+            let ha = sample_header(2, h1.header_hash(), 0x40 + evil as u8);
+            let hb = sample_header(2, h1.header_hash(), 0x80 + evil as u8);
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil as usize].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[evil as usize].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            fg_c4
+                .submit_fraud_proof(FraudProof::Equivocation(eq), &reg)
+                .unwrap();
+        }
+        assert!(fg_c4.is_safety_frozen());
+        let c_new = vec![0, 1, 4, 5];
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: cp1.clone(),
+            slashed_offenders: vec![2, 3],
+            reconstituted_committee: c_new.clone(),
+            recovery_seed: [0x55; 32],
+            fraud_bundle_root: [0x77; 32],
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &c_new {
+            rec_hdr
+                .signatures
+                .push(keys[vid as usize].sign_message(&rmsg));
+        }
+        fg_c4.pin_recovery_plan(&plan);
+        fg_c4
+            .apply_glass_break_recovery(&rec_hdr, &reg, &c_new)
+            .unwrap();
+
+        let rec_cp = rec_hdr.to_subjective_checkpoint();
+        let mut pre_ep2 = sample_header(2, h1.header_hash(), 0xA0);
+        pre_ep2.epoch = 2;
+        let mut post_ep2 = sample_header(2, rec_cp.header_hash, 0xB0);
+        post_ep2.epoch = 2;
+        let straddle_eq = EquivocationProof {
+            validator_id: 0,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[0].sign_message(&pre_ep2.vote_sign_bytes(VotePhase::Commit)),
+            header_a: pre_ep2,
+            sig_b: keys[0].sign_message(&post_ep2.vote_sign_bytes(VotePhase::Commit)),
+            header_b: post_ep2,
+        };
+        assert!(
+            fg_c4
+                .submit_fraud_proof(FraudProof::Equivocation(straddle_eq), &reg)
+                .is_err(),
+            "R15-CRIT-04: same-epoch EquivocationProof straddling pre/post-recovery parent link MUST NOT slash survivor"
+        );
+        assert!(!fg_c4.slashed_equivocators().contains(&0));
     }
 }

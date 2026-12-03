@@ -138,37 +138,146 @@ pub fn signed_tx_to_validated_tx(signed: &SignedTx) -> Result<ValidatedTx, OtsEr
     })
 }
 
-/// Wire magic for authenticated `TxKind::ShieldWithdraw` payloads carrying both the user's
-/// `SignedTx` AND a quorum-certified SPDZ/MPC committee withdrawal authorization (C-10).
+/// Wire magic for legacy `TxKind::ShieldWithdraw` payloads (`<= 10 KiB`, C-10).
 pub const SHIELD_WITHDRAW_AUTH_MAGIC: &[u8; 4] = b"VSW2";
 
-/// Encode a `TxKind::ShieldWithdraw` authorization payload wrapping `signed_tx` and committee
-/// quorum `ValidatorVoteSig`s bound to `(chain_id, block_height, sender, recipient, amount, fee, leaf)`.
+/// Decoded Merkle-committed `VSW3` `ShieldWithdraw` payload (`R15-HIGH-02`).
+pub enum DecodedVsw3Payload {
+    /// Full Mode `0x00` block payload containing all `sig_count` committee signatures.
+    Full {
+        signed: SignedTx,
+        sigs: Vec<crate::safety_finality::ValidatorVoteSig>,
+    },
+    /// Compact `O(log N)` Mode `0x01` single-signature fraud witness proving leaf `bad_idx` in
+    /// `sigs_merkle_root` fails committee signature verification.
+    SingleSigFraudWitness {
+        signed: SignedTx,
+        signer_ids: Vec<ValidatorId>,
+        bad_idx: usize,
+        bad_sig: crate::safety_finality::ValidatorVoteSig,
+    },
+    /// Compact Mode `0x02` header-only fraud witness proving user `SignedTx`, quorum count,
+    /// duplicate signer, or non-committee signer violation without embedding committee sigs.
+    HeaderOnlyFraudWitness {
+        signed: SignedTx,
+        signer_ids: Vec<ValidatorId>,
+    },
+}
+
+/// Encode a `TxKind::ShieldWithdraw` authorization payload as a Merkle-committed `VSW3` Mode `0x00`
+/// quorum certificate wrapping `signed` and `committee_sigs` bound to
+/// `(chain_id, shard_id, epoch, block_height, sender, recipient, amount, fee, leaf)`
+/// (`C-10`, `R15-HIGH-02`, `R15-MED-02`).
+///
+/// Supports arbitrary production committee sizes (`N = 4..=256`, up to
+/// `MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES = 512 KiB`) while allowing 1-of-N fraud proofs to
+/// shrink to `O(log N)` Mode `0x01`/`0x02` witnesses strictly under `COMPACT_FRAUD_MAX_BYTES`.
 pub fn encode_shield_withdraw_auth_payload(
     signed: &SignedTx,
     committee_sigs: &[crate::safety_finality::ValidatorVoteSig],
 ) -> Vec<u8> {
     let signed_bytes = signed.to_bytes();
-    let mut out = Vec::with_capacity(12 + signed_bytes.len() + committee_sigs.len() * 64);
-    out.extend_from_slice(SHIELD_WITHDRAW_AUTH_MAGIC);
+    let leaves: Vec<[u8; 32]> = committee_sigs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            crate::state_validity::vsw3_sig_leaf(i as u32, s.validator_id, &s.ots_sig_bytes)
+        })
+        .collect();
+    let sigs_merkle_root = crate::state_validity::vsw3_merkle_root(&leaves);
+    let header_len = 4 + 4 + 4 + signed_bytes.len() + 4 + 32 + committee_sigs.len() * 8;
+    let sigs_body_len: usize = committee_sigs
+        .iter()
+        .map(|s| 4 + s.ots_sig_bytes.len())
+        .sum();
+    let full_len = header_len + 1 + sigs_body_len;
+    let mut out = Vec::with_capacity(full_len);
+    out.extend_from_slice(crate::state_validity::SHIELD_WITHDRAW_MERKLE_MAGIC);
+    out.extend_from_slice(&(full_len as u32).to_le_bytes());
     out.extend_from_slice(&(signed_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&signed_bytes);
     out.extend_from_slice(&(committee_sigs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sigs_merkle_root);
     for s in committee_sigs {
         out.extend_from_slice(&s.validator_id.to_le_bytes());
+    }
+    out.push(0u8); // Mode 0x00: Full block payload
+    for s in committee_sigs {
         out.extend_from_slice(&(s.ots_sig_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&s.ots_sig_bytes);
     }
     out
 }
 
-/// Decode a `VSW2` authenticated `ShieldWithdraw` payload into `(SignedTx, Vec<ValidatorVoteSig>)`.
-///
-/// Strictly enforces `payload.len() <= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES` (C-04) so no valid
-/// `VSW2` payload can ever overflow `COMPACT_FRAUD_MAX_BYTES` or `MAX_UNIVERSAL_FRAUD_CERT_BYTES`.
+/// Decode a `VSW3` payload in ANY mode (`0x00` Full, `0x01` Single-Sig Fraud Witness, `0x02`
+/// Header-Only Fraud Witness) after authenticating its canonical header and Merkle root/path.
+pub fn decode_vsw3_shield_withdraw_payload(payload: &[u8]) -> Option<DecodedVsw3Payload> {
+    let (header_bytes, _full_len, mode) =
+        crate::state_validity::parse_vsw3_canonical_header(payload)?;
+    let stx_len = u32::from_le_bytes(header_bytes[8..12].try_into().ok()?) as usize;
+    let stx_end = 12 + stx_len;
+    let signed = SignedTx::from_bytes(&header_bytes[12..stx_end]).ok()?;
+    let sig_count = u32::from_le_bytes(header_bytes[stx_end..stx_end + 4].try_into().ok()?) as usize;
+    let ids_start = stx_end + 4 + 32;
+    let mut signer_ids = Vec::with_capacity(sig_count);
+    for i in 0..sig_count {
+        let vid_off = ids_start + i * 8;
+        signer_ids.push(u64::from_le_bytes(
+            header_bytes[vid_off..vid_off + 8].try_into().ok()?,
+        ));
+    }
+    let mut off = header_bytes.len() + 1;
+    match mode {
+        0 => {
+            let mut sigs = Vec::with_capacity(sig_count);
+            for &vid in &signer_ids {
+                let sig_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+                off += 4;
+                let ots_sig_bytes = payload[off..off + sig_len].to_vec();
+                off += sig_len;
+                sigs.push(crate::safety_finality::ValidatorVoteSig {
+                    validator_id: vid,
+                    ots_sig_bytes,
+                    uss_tag: None,
+                });
+            }
+            Some(DecodedVsw3Payload::Full { signed, sigs })
+        }
+        1 => {
+            let bad_idx = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            let bad_sig_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            let ots_sig_bytes = payload[off..off + bad_sig_len].to_vec();
+            let validator_id = *signer_ids.get(bad_idx)?;
+            Some(DecodedVsw3Payload::SingleSigFraudWitness {
+                signed,
+                signer_ids,
+                bad_idx,
+                bad_sig: crate::safety_finality::ValidatorVoteSig {
+                    validator_id,
+                    ots_sig_bytes,
+                    uss_tag: None,
+                },
+            })
+        }
+        2 => Some(DecodedVsw3Payload::HeaderOnlyFraudWitness { signed, signer_ids }),
+        _ => None,
+    }
+}
+
+/// Decode a full `VSW3` Mode `0x00` (`<= MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES`) or legacy `VSW2`
+/// (`<= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`) authenticated `ShieldWithdraw` payload into
+/// `(SignedTx, Vec<ValidatorVoteSig>)` (`C-04`, `R15-HIGH-02`).
 pub fn decode_shield_withdraw_auth_payload(
     payload: &[u8],
 ) -> Option<(SignedTx, Vec<crate::safety_finality::ValidatorVoteSig>)> {
+    if payload.starts_with(crate::state_validity::SHIELD_WITHDRAW_MERKLE_MAGIC) {
+        return match decode_vsw3_shield_withdraw_payload(payload)? {
+            DecodedVsw3Payload::Full { signed, sigs } => Some((signed, sigs)),
+            _ => None,
+        };
+    }
     if payload.len() < 12
         || payload.len() > crate::state_validity::MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
         || &payload[0..4] != SHIELD_WITHDRAW_AUTH_MAGIC
@@ -214,10 +323,245 @@ pub fn decode_shield_withdraw_auth_payload(
     Some((signed, sigs))
 }
 
+fn verify_committee_withdraw_payload(
+    chain_id: u64,
+    shard_id: u16,
+    tx: &ValidatedTx,
+    block_height: u64,
+    epoch: u64,
+    committee_opt: Option<(&BTreeSet<ValidatorId>, &dyn ConsensusAuthVerifier)>,
+    allow_compact_fraud_witness: bool,
+) -> Result<(), TxAuthError> {
+    if tx
+        .auth_payload
+        .starts_with(crate::state_validity::SHIELD_WITHDRAW_MERKLE_MAGIC)
+    {
+        let Some(decoded) = decode_vsw3_shield_withdraw_payload(&tx.auth_payload) else {
+            return Err(TxAuthError::InvalidSignature);
+        };
+        let Some((committee, verifier)) = committee_opt else {
+            return Err(TxAuthError::UnverifiableStatelessly);
+        };
+        if committee.len() < 4 {
+            return Err(TxAuthError::UnverifiableStatelessly);
+        }
+        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
+        let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+            chain_id,
+            shard_id,
+            epoch,
+            block_height,
+            &tx.sender_addr,
+            &tx.recipient_addr,
+            tx.amount,
+            tx.fee_burn,
+            tx.ots_leaf_index,
+        );
+        match decoded {
+            DecodedVsw3Payload::Full { sigs, .. } => {
+                if sigs.len() < quorum || sigs.len() > committee.len() {
+                    return Err(TxAuthError::InvalidSignature);
+                }
+                let mut seen = BTreeSet::new();
+                for s in &sigs {
+                    if !seen.insert(s.validator_id)
+                        || !committee.contains(&s.validator_id)
+                        || !verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
+                    {
+                        return Err(TxAuthError::InvalidSignature);
+                    }
+                }
+                Ok(())
+            }
+            DecodedVsw3Payload::SingleSigFraudWitness {
+                signer_ids,
+                bad_idx,
+                bad_sig,
+                ..
+            } => {
+                if !allow_compact_fraud_witness {
+                    return Err(TxAuthError::InvalidSignature);
+                }
+                if signer_ids.len() < quorum || signer_ids.len() > committee.len() {
+                    return Err(TxAuthError::InvalidSignature);
+                }
+                let mut seen = BTreeSet::new();
+                for &vid in &signer_ids {
+                    if !seen.insert(vid) || !committee.contains(&vid) {
+                        return Err(TxAuthError::InvalidSignature);
+                    }
+                }
+                if bad_idx >= signer_ids.len()
+                    || bad_sig.validator_id != signer_ids[bad_idx]
+                    || !verifier.verify_validator_vote_non_repudiable(
+                        bad_sig.validator_id,
+                        &msg,
+                        &bad_sig,
+                    )
+                {
+                    Err(TxAuthError::InvalidSignature)
+                } else {
+                    Ok(())
+                }
+            }
+            DecodedVsw3Payload::HeaderOnlyFraudWitness { signer_ids, .. } => {
+                if !allow_compact_fraud_witness {
+                    return Err(TxAuthError::InvalidSignature);
+                }
+                if signer_ids.len() < quorum || signer_ids.len() > committee.len() {
+                    return Err(TxAuthError::InvalidSignature);
+                }
+                let mut seen = BTreeSet::new();
+                for &vid in &signer_ids {
+                    if !seen.insert(vid) || !committee.contains(&vid) {
+                        return Err(TxAuthError::InvalidSignature);
+                    }
+                }
+                Ok(())
+            }
+        }
+    } else {
+        // Legacy VSW2 path (`<= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`).
+        let Some((_signed, sigs)) = decode_shield_withdraw_auth_payload(&tx.auth_payload) else {
+            return Err(TxAuthError::InvalidSignature);
+        };
+        let Some((committee, verifier)) = committee_opt else {
+            return Err(TxAuthError::UnverifiableStatelessly);
+        };
+        if committee.len() < 4 {
+            return Err(TxAuthError::UnverifiableStatelessly);
+        }
+        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
+        if sigs.len() < quorum || sigs.len() > committee.len() {
+            return Err(TxAuthError::InvalidSignature);
+        }
+        let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+            chain_id,
+            shard_id,
+            epoch,
+            block_height,
+            &tx.sender_addr,
+            &tx.recipient_addr,
+            tx.amount,
+            tx.fee_burn,
+            tx.ots_leaf_index,
+        );
+        let mut seen_signers = BTreeSet::new();
+        for s in &sigs {
+            if !seen_signers.insert(s.validator_id)
+                || !committee.contains(&s.validator_id)
+                || !verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
+            {
+                return Err(TxAuthError::InvalidSignature);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shrink_vsw3_tx_for_fraud_proof(
+    chain_id: u64,
+    shard_id: u16,
+    tx: &ValidatedTx,
+    block_height: u64,
+    epoch: u64,
+    committee_opt: Option<(&BTreeSet<ValidatorId>, &dyn ConsensusAuthVerifier)>,
+) -> ValidatedTx {
+    if tx.kind != TxKind::ShieldWithdraw
+        || !tx
+            .auth_payload
+            .starts_with(crate::state_validity::SHIELD_WITHDRAW_MERKLE_MAGIC)
+    {
+        return tx.clone();
+    }
+    let Some((header_bytes, _full_len, 0)) =
+        crate::state_validity::parse_vsw3_canonical_header(&tx.auth_payload)
+    else {
+        return tx.clone();
+    };
+    let Some(DecodedVsw3Payload::Full { sigs, .. }) =
+        decode_vsw3_shield_withdraw_payload(&tx.auth_payload)
+    else {
+        return tx.clone();
+    };
+
+    // Helper producing compact Mode 0x02 (header-only) payload sharing the exact same VSW3 leaf hash!
+    let build_header_only = || -> ValidatedTx {
+        let mut shrunk = Vec::with_capacity(header_bytes.len() + 1);
+        shrunk.extend_from_slice(header_bytes);
+        shrunk.push(2u8);
+        let mut out = tx.clone();
+        out.auth_payload = shrunk;
+        out
+    };
+
+    let Some((committee, verifier)) = committee_opt else {
+        return build_header_only();
+    };
+    if committee.len() < 4 {
+        return build_header_only();
+    }
+    let quorum = crate::safety_finality::bft_quorum_size(committee.len());
+    if sigs.len() < quorum || sigs.len() > committee.len() {
+        return build_header_only();
+    }
+    let mut seen = BTreeSet::new();
+    for s in &sigs {
+        if !seen.insert(s.validator_id) || !committee.contains(&s.validator_id) {
+            return build_header_only();
+        }
+    }
+    let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+        chain_id,
+        shard_id,
+        epoch,
+        block_height,
+        &tx.sender_addr,
+        &tx.recipient_addr,
+        tx.amount,
+        tx.fee_burn,
+        tx.ots_leaf_index,
+    );
+    if let Some((bad_idx, bad_sig)) = sigs
+        .iter()
+        .enumerate()
+        .find(|(_, s)| !verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s))
+    {
+        let leaves: Vec<[u8; 32]> = sigs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                crate::state_validity::vsw3_sig_leaf(i as u32, s.validator_id, &s.ots_sig_bytes)
+            })
+            .collect();
+        if let Some(path) = crate::state_validity::vsw3_merkle_path(&leaves, bad_idx) {
+            let mut shrunk = Vec::with_capacity(
+                header_bytes.len() + 1 + 8 + bad_sig.ots_sig_bytes.len() + 1 + path.len() * 32,
+            );
+            shrunk.extend_from_slice(header_bytes);
+            shrunk.push(1u8); // Mode 0x01: O(log N) single-signature fraud witness
+            shrunk.extend_from_slice(&(bad_idx as u32).to_le_bytes());
+            shrunk.extend_from_slice(&(bad_sig.ots_sig_bytes.len() as u32).to_le_bytes());
+            shrunk.extend_from_slice(&bad_sig.ots_sig_bytes);
+            shrunk.push(path.len() as u8);
+            for sib in &path {
+                shrunk.extend_from_slice(sib);
+            }
+            if shrunk.len() <= crate::state_validity::MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES {
+                let mut out = tx.clone();
+                out.auth_payload = shrunk;
+                return out;
+            }
+        }
+    }
+    build_header_only()
+}
+
 /// Thread-safe unified transaction authorization verifier bridging `ots_sig` + `uss_it` into BOTH
 /// `state_validity::TxAuthVerifier` and `safety_finality::TxAuthVerifier`.
 pub struct UnifiedTxAuthVerifier {
     pub chain_id: u64,
+    pub shard_id: u16,
     pub current_height: u64,
     uss_store: Option<Mutex<UssVerifierKeyStore>>,
     shield_withdraw_committee: Option<(
@@ -231,6 +575,7 @@ impl UnifiedTxAuthVerifier {
     pub const fn public_ots(chain_id: u64, current_height: u64) -> Self {
         Self {
             chain_id,
+            shard_id: 0,
             current_height,
             uss_store: None,
             shield_withdraw_committee: None,
@@ -246,10 +591,17 @@ impl UnifiedTxAuthVerifier {
     ) -> Self {
         Self {
             chain_id,
+            shard_id: 0,
             current_height,
             uss_store: Some(Mutex::new(uss_store)),
             shield_withdraw_committee: None,
         }
+    }
+
+    /// Bind this verifier to an explicit `shard_id` for `VSW3`/`VSW2` withdrawal domain separation (`R15-MED-02`).
+    pub const fn with_shard_id(mut self, shard_id: u16) -> Self {
+        self.shard_id = shard_id;
+        self
     }
 
     /// Attach the active SPDZ/MPC withdrawal committee verifier so `TxKind::ShieldWithdraw`
@@ -315,6 +667,23 @@ impl UnifiedTxAuthVerifier {
             return Err(TxAuthError::MissingPayload);
         }
         let signed = if tx.kind == TxKind::ShieldWithdraw
+            && tx
+                .auth_payload
+                .starts_with(crate::state_validity::SHIELD_WITHDRAW_MERKLE_MAGIC)
+        {
+            match decode_vsw3_shield_withdraw_payload(&tx.auth_payload)
+                .ok_or(TxAuthError::MalformedAuth)?
+            {
+                DecodedVsw3Payload::Full { signed, .. } => signed,
+                DecodedVsw3Payload::SingleSigFraudWitness { signed, .. }
+                | DecodedVsw3Payload::HeaderOnlyFraudWitness { signed, .. } => {
+                    if !public_only {
+                        return Err(TxAuthError::MalformedAuth);
+                    }
+                    signed
+                }
+            }
+        } else if tx.kind == TxKind::ShieldWithdraw
             && tx.auth_payload.starts_with(SHIELD_WITHDRAW_AUTH_MAGIC)
         {
             decode_shield_withdraw_auth_payload(&tx.auth_payload)
@@ -405,62 +774,74 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
         tx: &ValidatedTx,
         block_height: u64,
     ) -> Result<(), TxAuthError> {
-        // C-10: Plain user-signed ShieldWithdraw without a VSW2 committee quorum cert ALWAYS fails!
-        let Some((_signed, sigs)) = decode_shield_withdraw_auth_payload(&tx.auth_payload) else {
-            return Err(TxAuthError::InvalidSignature);
-        };
-        let Some((committee, verifier)) = &self.shield_withdraw_committee else {
-            // C-17: Once a valid VSW2 payload decoded cleanly, lack of a locally configured
-            // committee verifier makes withdrawal auth unverifiable statelessly (NOT proven
-            // invalid!), preventing zero-stake false slashing of honest ShieldWithdraw blocks
-            // while keeping `simulate_block` strictly fail-closed!
-            return Err(TxAuthError::UnverifiableStatelessly);
-        };
-        if committee.len() < 4 {
-            return Err(TxAuthError::UnverifiableStatelessly);
-        }
-        // M-03: Bound signature count to committee size and reject duplicate signers BEFORE
-        // invoking WOTS+ verification to eliminate 1,024x asymmetric CPU DoS.
-        if sigs.len() > committee.len() {
-            return Err(TxAuthError::InvalidSignature);
-        }
-        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
-        let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+        self.verify_shield_withdraw_auth_at_epoch(tx, block_height, 0)
+    }
+
+    fn verify_shield_withdraw_auth_at_epoch(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        verify_committee_withdraw_payload(
             self.chain_id,
+            self.shard_id,
+            tx,
             block_height,
-            &tx.sender_addr,
-            &tx.recipient_addr,
-            tx.amount,
-            tx.fee_burn,
-            tx.ots_leaf_index,
-        );
-        let mut seen_signers = BTreeSet::new();
-        let mut valid_signers = BTreeSet::new();
-        for s in &sigs {
-            if !seen_signers.insert(s.validator_id) {
-                return Err(TxAuthError::InvalidSignature);
-            }
-            if committee.contains(&s.validator_id)
-                && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
-            {
-                valid_signers.insert(s.validator_id);
-            }
-        }
-        if valid_signers.len() >= quorum {
-            Ok(())
-        } else {
-            Err(TxAuthError::InvalidSignature)
-        }
+            epoch,
+            self.shield_withdraw_committee
+                .as_ref()
+                .map(|(c, v)| (c, v.as_ref())),
+            false,
+        )
+    }
+
+    fn verify_shield_withdraw_auth_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        verify_committee_withdraw_payload(
+            self.chain_id,
+            self.shard_id,
+            tx,
+            block_height,
+            epoch,
+            self.shield_withdraw_committee
+                .as_ref()
+                .map(|(c, v)| (c, v.as_ref())),
+            true,
+        )
+    }
+
+    fn shrink_invalid_tx_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> ValidatedTx {
+        shrink_vsw3_tx_for_fraud_proof(
+            self.chain_id,
+            self.shard_id,
+            tx,
+            block_height,
+            epoch,
+            self.shield_withdraw_committee
+                .as_ref()
+                .map(|(c, v)| (c, v.as_ref())),
+        )
     }
 }
 
 /// Borrowed stateless public OTS verifier optionally coupled with a borrowed consensus committee
 /// verifier so `FinalityGuard`, `LightClient`, `GlassBreakCoordinator`, and
-/// `bridge_state_fraud_to_universal_cert` can prove unauthorized `VSW2` `ShieldWithdraw`
+/// `bridge_state_fraud_to_universal_cert` can prove unauthorized `VSW3`/`VSW2` `ShieldWithdraw`
 /// pool-drain fraud whenever `active_committee` is configured, while remaining fail-safe
 /// (`UnverifiableStatelessly`) when unconfigured (H-08).
 pub struct BorrowedPublicTxAuthVerifier<'a> {
     pub chain_id: u64,
+    pub shard_id: u16,
     pub current_height: u64,
     pub shield_withdraw_committee:
         Option<(&'a BTreeSet<ValidatorId>, &'a dyn ConsensusAuthVerifier)>,
@@ -477,16 +858,23 @@ impl<'a> BorrowedPublicTxAuthVerifier<'a> {
     ) -> Self {
         Self {
             chain_id,
+            shard_id: 0,
             current_height,
             shield_withdraw_committee,
         }
+    }
+
+    pub const fn with_shard_id(mut self, shard_id: u16) -> Self {
+        self.shard_id = shard_id;
+        self
     }
 }
 
 impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
     fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
         <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth(
-            &UnifiedTxAuthVerifier::public_ots(self.chain_id, self.current_height),
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, self.current_height)
+                .with_shard_id(self.shard_id),
             tx,
         )
     }
@@ -497,7 +885,8 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         block_height: u64,
     ) -> Result<NullifierKey, TxAuthError> {
         <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_at_height(
-            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height)
+                .with_shard_id(self.shard_id),
             tx,
             block_height,
         )
@@ -509,7 +898,8 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         block_height: u64,
     ) -> Result<NullifierKey, TxAuthError> {
         <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_readonly(
-            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height)
+                .with_shard_id(self.shard_id),
             tx,
             block_height,
         )
@@ -521,7 +911,8 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         block_height: u64,
     ) -> Result<NullifierKey, TxAuthError> {
         <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_for_fraud_proof(
-            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height)
+                .with_shard_id(self.shard_id),
             tx,
             block_height,
         )
@@ -532,47 +923,57 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         tx: &ValidatedTx,
         block_height: u64,
     ) -> Result<(), TxAuthError> {
-        let Some((_signed, sigs)) = decode_shield_withdraw_auth_payload(&tx.auth_payload) else {
-            return Err(TxAuthError::InvalidSignature);
-        };
-        let Some((committee, verifier)) = self.shield_withdraw_committee else {
-            return Err(TxAuthError::UnverifiableStatelessly);
-        };
-        if committee.len() < 4 {
-            return Err(TxAuthError::UnverifiableStatelessly);
-        }
-        // M-03: Bound signature count to committee size and reject duplicate signers BEFORE
-        // invoking WOTS+ verification to eliminate 1,024x asymmetric CPU DoS.
-        if sigs.len() > committee.len() {
-            return Err(TxAuthError::InvalidSignature);
-        }
-        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
-        let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+        self.verify_shield_withdraw_auth_at_epoch(tx, block_height, 0)
+    }
+
+    fn verify_shield_withdraw_auth_at_epoch(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        verify_committee_withdraw_payload(
             self.chain_id,
+            self.shard_id,
+            tx,
             block_height,
-            &tx.sender_addr,
-            &tx.recipient_addr,
-            tx.amount,
-            tx.fee_burn,
-            tx.ots_leaf_index,
-        );
-        let mut seen_signers = BTreeSet::new();
-        let mut valid_signers = BTreeSet::new();
-        for s in &sigs {
-            if !seen_signers.insert(s.validator_id) {
-                return Err(TxAuthError::InvalidSignature);
-            }
-            if committee.contains(&s.validator_id)
-                && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
-            {
-                valid_signers.insert(s.validator_id);
-            }
-        }
-        if valid_signers.len() >= quorum {
-            Ok(())
-        } else {
-            Err(TxAuthError::InvalidSignature)
-        }
+            epoch,
+            self.shield_withdraw_committee,
+            false,
+        )
+    }
+
+    fn verify_shield_withdraw_auth_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        verify_committee_withdraw_payload(
+            self.chain_id,
+            self.shard_id,
+            tx,
+            block_height,
+            epoch,
+            self.shield_withdraw_committee,
+            true,
+        )
+    }
+
+    fn shrink_invalid_tx_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> ValidatedTx {
+        shrink_vsw3_tx_for_fraud_proof(
+            self.chain_id,
+            self.shard_id,
+            tx,
+            block_height,
+            epoch,
+            self.shield_withdraw_committee,
+        )
     }
 }
 
@@ -1005,6 +1406,61 @@ pub fn bridge_state_fraud_to_universal_cert_with_recovery(
     consensus_verifier: &dyn ConsensusAuthVerifier,
     historical_epoch_committee: Option<&BTreeSet<ValidatorId>>,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    bridge_state_fraud_to_universal_cert_inner(
+        proof,
+        parent_header,
+        recovery_parent,
+        None,
+        offending_header,
+        vote_phase,
+        chain_id,
+        offender_vote_sigs,
+        consensus_verifier,
+        historical_epoch_committee,
+    )
+}
+
+/// Bridge a height-1 [`StateFraudProof`] anchored to a chain's canonical
+/// `GenesisConfig::genesis_hash()` (`R15-HIGH-05`) into a compact [`UniversalFraudCert`] (`SFAQ`).
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_state_fraud_to_universal_cert_with_genesis(
+    proof: &StateFraudProof,
+    parent_header: Option<&BlockHeader>,
+    genesis_hash: Option<&Digest32>,
+    offending_header: &BlockHeader,
+    vote_phase: VotePhase,
+    chain_id: u64,
+    offender_vote_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
+    historical_epoch_committee: Option<&BTreeSet<ValidatorId>>,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    bridge_state_fraud_to_universal_cert_inner(
+        proof,
+        parent_header,
+        None,
+        genesis_hash,
+        offending_header,
+        vote_phase,
+        chain_id,
+        offender_vote_sigs,
+        consensus_verifier,
+        historical_epoch_committee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bridge_state_fraud_to_universal_cert_inner(
+    proof: &StateFraudProof,
+    parent_header: Option<&BlockHeader>,
+    recovery_parent: Option<(&Digest32, u64)>,
+    genesis_hash: Option<&Digest32>,
+    offending_header: &BlockHeader,
+    vote_phase: VotePhase,
+    chain_id: u64,
+    offender_vote_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
+    historical_epoch_committee: Option<&BTreeSet<ValidatorId>>,
+) -> Result<UniversalFraudCert, GlassBreakError> {
     if proof.kind == FraudProofKind::SpdzMacCheaterBlame {
         return Err(GlassBreakError::InvalidProof(
             "SpdzMacCheaterBlame must use bridge_spdz_blame_to_universal_cert".into(),
@@ -1140,10 +1596,11 @@ pub fn bridge_state_fraud_to_universal_cert_with_recovery(
         }
         check_parent_fields(parent_hdr)?;
     } else if offending_header.height == 1
-        && ct_eq_32(
+        && (ct_eq_32(
             &offending_header.prev_header_hash,
             &crate::safety_finality::GENESIS_HEADER_HASH,
-        )
+        ) || genesis_hash
+            .is_some_and(|gh| ct_eq_32(&offending_header.prev_header_hash, gh)))
     {
         check_empty_genesis_fields()?;
     } else {
@@ -1912,6 +2369,8 @@ mod tests {
         }
         let w_msg = shield_withdraw_auth_sign_bytes(
             chain_id,
+            0,
+            0,
             1,
             user_addr.as_bytes(),
             recip_addr.as_bytes(),
@@ -3271,6 +3730,8 @@ mod tests {
         }
         let msg = shield_withdraw_auth_sign_bytes(
             chain_id,
+            0,
+            0,
             height,
             sender.as_bytes(),
             recipient.as_bytes(),
@@ -3334,18 +3795,30 @@ mod tests {
         unified.verify_shield_withdraw_auth(&vtx_ok, height).unwrap();
         borrowed.verify_shield_withdraw_auth(&vtx_ok, height).unwrap();
 
-        // C-04: Oversized VSW2 payload (> MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES) MUST fail decode!
+        // R15-HIGH-02: VSW3 supports large committees (> MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES up to
+        // MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES = 512 KiB), while rejecting > 512 KiB and > 256 sigs!
         let mut many_sigs = Vec::new();
         for i in 0..20u64 {
             let mut s = sig0.clone();
             s.validator_id = i;
             many_sigs.push(s);
         }
-        let giant_vsw2 = encode_shield_withdraw_auth_payload(&signed, &many_sigs);
-        assert!(giant_vsw2.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
+        let medium_vsw3 = encode_shield_withdraw_auth_payload(&signed, &many_sigs);
+        assert!(medium_vsw3.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
         assert!(
-            decode_shield_withdraw_auth_payload(&giant_vsw2).is_none(),
-            "C-04: decode_shield_withdraw_auth_payload MUST reject payloads > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES"
+            decode_shield_withdraw_auth_payload(&medium_vsw3).is_some(),
+            "R15-HIGH-02: VSW3 MUST decode N>=16 committee payloads > 10 KiB without locking shielded_pool"
+        );
+        let mut oversized_sigs = Vec::new();
+        for i in 0..257u64 {
+            let mut s = sig0.clone();
+            s.validator_id = i;
+            oversized_sigs.push(s);
+        }
+        let giant_vsw3 = encode_shield_withdraw_auth_payload(&signed, &oversized_sigs);
+        assert!(
+            decode_shield_withdraw_auth_payload(&giant_vsw3).is_none(),
+            "C-04/R15-HIGH-02: decode_shield_withdraw_auth_payload MUST reject > 256 sigs / > 512 KiB"
         );
 
         // M-04: WotsConsensusAuthVerifier::validator_key_root returns exact registered OTS root!
@@ -3353,5 +3826,224 @@ mod tests {
         wots_v.register_validator(7, user_pk.clone());
         assert_eq!(wots_v.validator_key_root(7), Some(user_pk.root));
         assert_eq!(wots_v.validator_key_root(8), None);
+    }
+
+    #[test]
+    fn test_r15_high02_med02_crit03_vsw3_large_committee_compact_fraud_epoch_shard_binding_and_audit() {
+        use crate::ots_sig::{OtsSecretSeed, UnsignedTx};
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry, bft_quorum_size};
+        use crate::state_validity::{
+            BlockValidityHeader, COMPACT_FRAUD_MAX_BYTES, DeterministicStateEngine, FraudProofKind,
+            MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, TxAuthVerifier as StateTxVerifier, TxKind,
+            ValidatedTx, compute_merkle_root, epoch_reward, shield_withdraw_auth_sign_bytes,
+            verify_state_fraud_proof,
+        };
+        use crate::uss_it::{UssParams, UssWalBook};
+
+        let chain_id = Network::Mainnet.chain_id();
+        let shard_id = 7u16;
+        let epoch = 3u64;
+        let height = 3u64;
+        let tmp = temp_dir("r15_high02_med02");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &tmp,
+            OtsSecretSeed::from_master_seed(&[0x61; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let sender = ks.address();
+        let recipient = VernamAddress::from_bytes([0x88; 32]);
+
+        // Seed state engine cleanly via genesis -> MintSubsidy (h=1) -> ShieldDeposit (h=2).
+        let setup_verifier = UnifiedTxAuthVerifier::public_ots(chain_id, 2).with_shard_id(shard_id);
+        let mut engine = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let mint_tx = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: *sender.as_bytes(),
+            amount: epoch_reward(1),
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        engine
+            .apply_block_verified_at_epoch(1, &[mint_tx], &setup_verifier)
+            .unwrap();
+        let mut dep_utx = UnsignedTx::shielded(Network::Mainnet, sender, [0u8; 32], 0, 0, 10);
+        dep_utx.recipient = VernamAddress::from_bytes([0u8; 32]);
+        dep_utx.amount = 1_000;
+        let dep_signed = ks.sign_tx_crash_safe(&dep_utx, None).unwrap();
+        let dep_vtx = signed_tx_to_validated_tx(&dep_signed).unwrap();
+        assert_eq!(dep_vtx.kind, TxKind::ShieldDeposit);
+        engine
+            .apply_block_verified_at_epoch(2, &[dep_vtx], &setup_verifier)
+            .unwrap();
+        assert_eq!(engine.supply().shielded_pool_locked, 1_000);
+        let pre_withdraw_engine = engine.clone();
+
+        // User OTS tx for ShieldWithdraw at leaf 1 (amount=500, fee_burn=10, height=3, epoch=3).
+        let mut wd_utx = UnsignedTx::shielded(Network::Mainnet, sender, [0x77; 32], 10, 1, 10);
+        wd_utx.recipient = recipient;
+        wd_utx.amount = 500;
+        let signed = ks.sign_tx_crash_safe(&wd_utx, None).unwrap();
+
+        // 1. R15-HIGH-02 (N = 16 ValidatorAuthRegistry -> quorum = 11, payload > 10,240 B!).
+        let mut reg16 = ValidatorAuthRegistry::new();
+        let mut keys16 = Vec::new();
+        let mut comm16 = BTreeSet::new();
+        for vid in 0..16u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 10) as u8; 32], 10);
+            reg16.register_public_key(k.public_key());
+            keys16.push(k);
+            comm16.insert(vid);
+        }
+        let q16 = bft_quorum_size(16);
+        assert_eq!(q16, 11);
+        let msg = shield_withdraw_auth_sign_bytes(
+            chain_id,
+            shard_id,
+            epoch,
+            height,
+            sender.as_bytes(),
+            recipient.as_bytes(),
+            500,
+            10,
+            1,
+        );
+        let sigs16: Vec<_> = (0..q16).map(|i| keys16[i].sign_message(&msg)).collect();
+        let vsw3_16 = encode_shield_withdraw_auth_payload(&signed, &sigs16);
+        assert!(
+            vsw3_16.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES,
+            "N=16 VSW3 payload ({}) intentionally exceeds legacy 10,240 B cap",
+            vsw3_16.len()
+        );
+        let mut vtx16 = signed_tx_to_validated_tx(&signed).unwrap();
+        vtx16.kind = TxKind::ShieldWithdraw;
+        vtx16.auth_payload = vsw3_16.clone();
+
+        let reg16_arc: std::sync::Arc<dyn ConsensusAuthVerifier> = std::sync::Arc::new(reg16);
+        let verifier16 = UnifiedTxAuthVerifier::public_ots(chain_id, height)
+            .with_shard_id(shard_id)
+            .with_shield_withdraw_committee(comm16.clone(), reg16_arc.clone());
+
+        let ok_hdr = engine
+            .apply_block_verified_at_epoch(epoch, &[vtx16.clone()], &verifier16)
+            .expect("R15-HIGH-02: N=16 ShieldWithdraw MUST succeed without hitting 10,240 B cap!");
+        assert_eq!(ok_hdr.supply.shielded_pool_locked, 490);
+
+        // 2. R15-MED-02: Cross-shard (shard_id = 8 != 7) and cross-epoch (epoch = 4 != 3) replay MUST FAIL!
+        let wrong_shard_v = UnifiedTxAuthVerifier::public_ots(chain_id, height)
+            .with_shard_id(shard_id + 1)
+            .with_shield_withdraw_committee(comm16.clone(), reg16_arc.clone());
+        assert!(
+            wrong_shard_v
+                .verify_shield_withdraw_auth_at_epoch(&vtx16, height, epoch)
+                .is_err(),
+            "R15-MED-02: cross-shard VSW3 replay MUST be rejected!"
+        );
+        assert!(
+            verifier16
+                .verify_shield_withdraw_auth_at_epoch(&vtx16, height, epoch + 1)
+                .is_err(),
+            "R15-MED-02: cross-epoch VSW3 replay MUST be rejected!"
+        );
+
+        // 3. R15-HIGH-02: Corrupt 1 committee signature inside N=16 VSW3 (> 10 KB) -> audit_proposed_block
+        //    shrinks it to O(log N) Mode 0x01 witness strictly <= COMPACT_FRAUD_MAX_BYTES (15,360 B)
+        //    AND stateless verify_state_fraud_proof ACCEPTS it!
+        let mut bad_sigs16 = sigs16.clone();
+        bad_sigs16[7].ots_sig_bytes[100] ^= 0xFF;
+        let bad_vsw3_16 = encode_shield_withdraw_auth_payload(&signed, &bad_sigs16);
+        let mut bad_vtx16 = vtx16.clone();
+        bad_vtx16.auth_payload = bad_vsw3_16;
+        let bad_tx_root =
+            compute_merkle_root::<Sha3StateHash256>(&[bad_vtx16.leaf_hash::<Sha3StateHash256>()]);
+        let forged_hdr = BlockValidityHeader {
+            height,
+            epoch,
+            prev_block_hash: pre_withdraw_engine.tip_header().header_hash::<Sha3StateHash256>(),
+            state_root: [0xAB; 32],
+            tx_root: bad_tx_root,
+            nullifier_root: [0xCD; 32],
+            supply: ok_hdr.supply,
+        };
+        let fp = pre_withdraw_engine
+            .audit_proposed_block(&forged_hdr, &[bad_vtx16], &verifier16)
+            .expect_err("corrupted N=16 VSW3 signature MUST produce InvalidSignature fraud proof");
+        assert_eq!(fp.kind, FraudProofKind::InvalidSignature);
+        let fp_bytes = fp
+            .try_to_compact_fraud_bytes()
+            .expect("R15-HIGH-02: shrunk VSW3 Mode 0x01 fraud proof MUST fit under COMPACT_FRAUD_MAX_BYTES");
+        assert!(
+            fp_bytes.len() <= COMPACT_FRAUD_MAX_BYTES,
+            "shrunk N=16 VSW3 fraud proof {} B > {}",
+            fp_bytes.len(),
+            COMPACT_FRAUD_MAX_BYTES
+        );
+        verify_state_fraud_proof::<Sha3StateHash256, _>(&fp, &verifier16)
+            .expect("R15-HIGH-02: shrunk VSW3 Mode 0x01 fraud proof MUST verify statelessly!");
+
+        // 4. R15-CRIT-03: Prepending an AuthTier::ItUss tx at tx[0] MUST NOT blind audit_proposed_block
+        //    from catching an InsufficientBalance overdraft at tx[1]!
+        let it_tmp = temp_dir("r15_crit03_uss");
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, _shares) =
+            UssWalBook::create_offline(it_tmp.join("uss.bin"), params, 4).unwrap();
+        let it_recip = VernamAddress::from_bytes([0x55; 32]);
+        // Burn USS slot 0 so `it_sig.slot_id == 1` does not collide with `dep_vtx` leaf 0!
+        let _burn0 = ks
+            .sign_hybrid_tx_crash_safe(
+                &UnsignedTx::express(Network::Mainnet, sender, it_recip, 1, 0, 2, 10),
+                &mut uss_book,
+                None,
+            )
+            .unwrap();
+        let it_utx = UnsignedTx::express(Network::Mainnet, sender, it_recip, 50, 0, 3, 10);
+        let hybrid_signed = ks
+            .sign_hybrid_tx_crash_safe(&it_utx, &mut uss_book, None)
+            .unwrap();
+        let it_sig = match hybrid_signed.auth {
+            TxAuthProof::HybridDual { uss_sig, .. } => uss_sig,
+            _ => unreachable!("expected HybridDual"),
+        };
+        let it_signed = SignedTx {
+            tx: it_utx,
+            auth: TxAuthProof::ItUss { sig: it_sig },
+        };
+        let it_vtx = signed_tx_to_validated_tx(&it_signed).unwrap();
+
+        let overdraft_utx =
+            UnsignedTx::express(Network::Mainnet, sender, recipient, u64::MAX / 2, 0, 4, 10);
+        let overdraft_signed = ks.sign_tx_crash_safe(&overdraft_utx, None).unwrap();
+        let overdraft_vtx = signed_tx_to_validated_tx(&overdraft_signed).unwrap();
+
+        let txs_blind = vec![it_vtx, overdraft_vtx];
+        let blind_leaves: Vec<[u8; 32]> = txs_blind
+            .iter()
+            .map(ValidatedTx::leaf_hash::<Sha3StateHash256>)
+            .collect();
+        let blind_hdr = BlockValidityHeader {
+            height: 3,
+            epoch: 3,
+            prev_block_hash: pre_withdraw_engine.tip_header().header_hash::<Sha3StateHash256>(),
+            state_root: [0x99; 32],
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&blind_leaves),
+            nullifier_root: [0x88; 32],
+            supply: pre_withdraw_engine.supply(),
+        };
+        let pub_watcher = UnifiedTxAuthVerifier::public_ots(chain_id, 3);
+        let blind_fp = pre_withdraw_engine
+            .audit_proposed_block(&blind_hdr, &txs_blind, &pub_watcher)
+            .expect_err("R15-CRIT-03: ItUss at tx[0] MUST NOT blind audit_proposed_block to tx[1] overdraft!");
+        assert_eq!(blind_fp.kind, FraudProofKind::InsufficientBalance);
+        assert_eq!(blind_fp.tx_index, 1);
+        verify_state_fraud_proof::<Sha3StateHash256, _>(&blind_fp, &pub_watcher)
+            .expect("R15-CRIT-03: emitted tx[1] InsufficientBalance proof MUST verify statelessly!");
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&it_tmp);
     }
 }

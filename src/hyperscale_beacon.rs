@@ -814,8 +814,9 @@ impl SignedDealerReveal {
 /// Depth of the 256-leaf IT-VSS share Merkle tree (`log2(256) = 8`).
 pub const BEACON_VSS_TREE_DEPTH: usize = 8;
 
-/// Compute the domain-separated SHA3-256 leaf digest committing one holder's Shamir share
-/// `(holder_index, share_value, share_blinding)` for dealer `dealer_index` (H-01).
+/// Compute the domain-separated SHA3-256 leaf digest committing one holder's Shamir shares
+/// `(holder_index, share_value, blinding_shares, share_blinding)` for dealer `dealer_index`
+/// (`H-01`, `R15-CRIT-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_vss_share_leaf(
     chain_id: u64,
@@ -825,6 +826,7 @@ pub fn compute_vss_share_leaf(
     dealer_index: u16,
     holder_index: u16,
     share_value: PublicField,
+    blinding_shares: &[PublicField; 3],
     share_blinding: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
@@ -836,6 +838,9 @@ pub fn compute_vss_share_leaf(
     h.update(&dealer_index.to_le_bytes());
     h.update(&holder_index.to_le_bytes());
     h.update(&share_value.as_u128().to_le_bytes());
+    for bs in blinding_shares {
+        h.update(&bs.as_u128().to_le_bytes());
+    }
     h.update(share_blinding);
     h.finalize()
 }
@@ -865,7 +870,8 @@ pub fn compute_vss_commitment_signing_message(
     h.finalize()
 }
 
-/// Compute the canonical signing message for a Phase-2 WOTS+-signed threshold recovery share (H-01).
+/// Compute the canonical signing message for a Phase-2 WOTS+-signed threshold recovery share
+/// (`H-01`, `R15-CRIT-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_recovery_share_signing_message(
     chain_id: u64,
@@ -876,6 +882,7 @@ pub fn compute_recovery_share_signing_message(
     holder_index: u16,
     holder_pubkey: &[u8; 32],
     share_value: PublicField,
+    blinding_shares: &[PublicField; 3],
     share_blinding: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
@@ -888,6 +895,9 @@ pub fn compute_recovery_share_signing_message(
     h.update(&holder_index.to_le_bytes());
     h.update(holder_pubkey);
     h.update(&share_value.as_u128().to_le_bytes());
+    for bs in blinding_shares {
+        h.update(&bs.as_u128().to_le_bytes());
+    }
     h.update(share_blinding);
     h.finalize()
 }
@@ -906,13 +916,46 @@ pub struct SignedDealerVssCommitment {
     pub signature: ValidatorVoteSig,
 }
 
-/// One holder's Shamir share and Merkle proof against `vss_shares_root` (H-01).
+/// One holder's Shamir secret + commitment-blinding shares and Merkle proof against
+/// `vss_shares_root` (`H-01`, `R15-CRIT-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DealerVssShare {
     pub holder_index: u16,
     pub share_value: PublicField,
+    /// Shamir evaluations of the 3 blinding-limb polynomials `Q0, Q1, Q2` (`120 + 120 + 16 = 256` bits)
+    /// binding `P(0)` and `blinding` directly to Phase-1 `commitment`.
+    pub blinding_shares: [PublicField; 3],
     pub share_blinding: [u8; 32],
     pub share_merkle_path: Vec<[u8; 32]>,
+}
+
+/// Split a 32-byte dealer commitment blinding into 3 canonical `< PRIME_P` limbs `(120, 120, 16 bits)`.
+fn split_blinding_into_field_limbs(blinding: &[u8; 32]) -> [u128; 3] {
+    let mut b0_bytes = [0u8; 16];
+    b0_bytes[..15].copy_from_slice(&blinding[0..15]);
+    let mut b1_bytes = [0u8; 16];
+    b1_bytes[..15].copy_from_slice(&blinding[15..30]);
+    let b2 = u16::from_le_bytes([blinding[30], blinding[31]]) as u128;
+    [
+        u128::from_le_bytes(b0_bytes),
+        u128::from_le_bytes(b1_bytes),
+        b2,
+    ]
+}
+
+/// Reassemble a 32-byte dealer commitment blinding from 3 reconstructed limbs, enforcing strict bit bounds.
+fn reassemble_blinding_from_field_limbs(limbs: [u128; 3]) -> Option<[u8; 32]> {
+    if limbs[0] >= (1u128 << 120) || limbs[1] >= (1u128 << 120) || limbs[2] >= (1u128 << 16) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let b0_bytes = limbs[0].to_le_bytes();
+    let b1_bytes = limbs[1].to_le_bytes();
+    let b2_bytes = (limbs[2] as u16).to_le_bytes();
+    out[0..15].copy_from_slice(&b0_bytes[..15]);
+    out[15..30].copy_from_slice(&b1_bytes[..15]);
+    out[30..32].copy_from_slice(&b2_bytes);
+    Some(out)
 }
 
 /// Result of dealing a `t`-of-`N` (`86`-of-`256`) Shamir IT-VSS polynomial over `F_(2^127 - 1)` (H-01).
@@ -923,8 +966,9 @@ pub struct VssDealerDealOutput {
 }
 
 impl VssDealerDealOutput {
-    /// Deal a degree-`(BEACON_THRESHOLD_T - 1)` Shamir polynomial `P(X)` with `P(0) = secret`
-    /// across all `256` sub-committee members, committing every share in `vss_shares_root`.
+    /// Deal degree-`(BEACON_THRESHOLD_T - 1)` Shamir polynomials `P(X)` (`P(0) = secret`) and
+    /// `Q0(X), Q1(X), Q2(X)` (`Q(0) = blinding`) across all `256` sub-committee members,
+    /// committing every share tuple in `vss_shares_root` (`H-01`, `R15-CRIT-01`).
     #[allow(clippy::too_many_arguments)]
     pub fn deal(
         chain_id: u64,
@@ -937,7 +981,7 @@ impl VssDealerDealOutput {
         poly_seed: &[u8; 32],
         signer_key: &HashOtsValidatorKey,
     ) -> Result<Self, HyperscaleBeaconError> {
-        // Derive t - 1 deterministic coefficients and 256 per-holder blindings from poly_seed via SHAKE256.
+        // Derive 4 x (t - 1) deterministic coefficients and 256 per-holder blindings from poly_seed via SHAKE256.
         let mut xof = Shake256Xof::new();
         xof.update(b"VRNM_BEACON_VSS_POLY_V4");
         xof.update(&chain_id.to_le_bytes());
@@ -948,31 +992,45 @@ impl VssDealerDealOutput {
         xof.update(poly_seed);
         let mut reader = xof.finalize_xof();
 
-        let mut coeffs = Vec::with_capacity(BEACON_THRESHOLD_T);
-        coeffs.push(secret.as_u128());
-        for _ in 1..BEACON_THRESHOLD_T {
-            let mut raw = [0u8; 16];
-            let c = loop {
-                reader.squeeze(&mut raw);
-                let v = u128::from_le_bytes(raw) & ((1u128 << 127) - 1);
-                if is_canonical(v) {
-                    break v;
-                }
-            };
-            coeffs.push(c);
-        }
+        let blinding_limbs = split_blinding_into_field_limbs(blinding);
+        let constants = [
+            secret.as_u128(),
+            blinding_limbs[0],
+            blinding_limbs[1],
+            blinding_limbs[2],
+        ];
+        let mut polys: [Vec<u128>; 4] = core::array::from_fn(|p| {
+            let mut coeffs = Vec::with_capacity(BEACON_THRESHOLD_T);
+            coeffs.push(constants[p]);
+            for _ in 1..BEACON_THRESHOLD_T {
+                let mut raw = [0u8; 16];
+                let c = loop {
+                    reader.squeeze(&mut raw);
+                    let v = u128::from_le_bytes(raw) & ((1u128 << 127) - 1);
+                    if is_canonical(v) {
+                        break v;
+                    }
+                };
+                coeffs.push(c);
+            }
+            coeffs
+        });
 
         let mut raw_shares = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
         let mut leaves = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
         for holder in 0..BEACON_SUBCOMMITTEE_SIZE {
             let x = (holder as u128) + 1;
-            // Horner evaluation of P(x) mod PRIME_P.
-            let mut acc = 0u128;
-            for &coeff in coeffs.iter().rev() {
-                acc = add_mod(mul_mod(acc, x), coeff);
+            let mut evals = [PublicField::ZERO; 4];
+            for (p, coeffs) in polys.iter().enumerate() {
+                let mut acc = 0u128;
+                for &coeff in coeffs.iter().rev() {
+                    acc = add_mod(mul_mod(acc, x), coeff);
+                }
+                evals[p] = PublicField::new(acc)
+                    .map_err(|_| HyperscaleBeaconError::NonCanonicalFieldElement)?;
             }
-            let share_value = PublicField::new(acc)
-                .map_err(|_| HyperscaleBeaconError::NonCanonicalFieldElement)?;
+            let share_value = evals[0];
+            let blinding_shares = [evals[1], evals[2], evals[3]];
             let mut share_blinding = [0u8; 32];
             reader.squeeze(&mut share_blinding);
             let leaf = compute_vss_share_leaf(
@@ -983,21 +1041,26 @@ impl VssDealerDealOutput {
                 dealer_index,
                 holder as u16,
                 share_value,
+                &blinding_shares,
                 &share_blinding,
             );
             leaves.push(leaf);
-            raw_shares.push((holder as u16, share_value, share_blinding));
+            raw_shares.push((holder as u16, share_value, blinding_shares, share_blinding));
+        }
+        for poly in &mut polys {
+            poly.fill(0);
         }
 
         let vss_shares_root = merkle_root_padded(&leaves)
             .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("vss merkle root failed"))?;
         let mut shares = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
-        for (holder_index, share_value, share_blinding) in raw_shares {
+        for (holder_index, share_value, blinding_shares, share_blinding) in raw_shares {
             let share_merkle_path = merkle_path_padded(&leaves, holder_index as usize)
                 .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("vss merkle path failed"))?;
             shares.push(DealerVssShare {
                 holder_index,
                 share_value,
+                blinding_shares,
                 share_blinding,
                 share_merkle_path,
             });
@@ -1042,7 +1105,7 @@ impl VssDealerDealOutput {
 }
 
 /// Phase-2 WOTS+-signed threshold recovery share submitted by an honest holder to reconstruct a
-/// withholding dealer's committed secret without aborting the round (H-01).
+/// withholding dealer's committed secret without aborting the round (`H-01`, `R15-CRIT-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedDealerRecoveryShare {
     pub chain_id: u64,
@@ -1052,6 +1115,7 @@ pub struct SignedDealerRecoveryShare {
     pub dealer_index: u16,
     pub holder_index: u16,
     pub share_value: PublicField,
+    pub blinding_shares: [PublicField; 3],
     pub share_blinding: [u8; 32],
     pub share_merkle_path: Vec<[u8; 32]>,
     pub signature: ValidatorVoteSig,
@@ -1078,6 +1142,7 @@ impl SignedDealerRecoveryShare {
             share.holder_index,
             &holder_key.public_commitment,
             share.share_value,
+            &share.blinding_shares,
             &share.share_blinding,
         );
         let signature = holder_key
@@ -1091,6 +1156,7 @@ impl SignedDealerRecoveryShare {
             dealer_index,
             holder_index: share.holder_index,
             share_value: share.share_value,
+            blinding_shares: share.blinding_shares,
             share_blinding: share.share_blinding,
             share_merkle_path: share.share_merkle_path.clone(),
             signature,
@@ -1098,30 +1164,75 @@ impl SignedDealerRecoveryShare {
     }
 }
 
-/// Exact Lagrange evaluation of the unique degree-`(points.len() - 1)` polynomial through `points`
-/// at `target_x` over `F_(2^127 - 1)` (used for `t`-of-`N` IT-VSS secret recovery at `x = 0` and
-/// degree consistency verification at `x = k + 1`, H-01).
-fn lagrange_eval_at(points: &[(u128, u128)], target_x: u128) -> Result<u128, HyperscaleBeaconError> {
-    let mut acc = 0u128;
-    for (i, &(xi, yi)) in points.iter().enumerate() {
-        let mut num = 1u128;
+/// Fast barycentric Lagrange evaluator & degree-`< t` consistency checker over `F_(2^127 - 1)`
+/// (`R15-CRIT-01`). Precomputes the `t` denominator inverses once (`O(t^2)`), then evaluates
+/// all `4` polynomials (`P, Q0, Q1, Q2`) at `x = 0` and every extra point `x_k` (`k >= t`)
+/// using prefix/suffix products with ZERO inversions per extra point!
+fn verify_vss_degree_and_reconstruct_all(
+    all_points: &[(u128, [u128; 4])],
+    subcommittee_id: u8,
+    dealer_index: u16,
+) -> Result<[u128; 4], HyperscaleBeaconError> {
+    if all_points.len() < BEACON_THRESHOLD_T {
+        return Err(HyperscaleBeaconError::InvalidVssShare {
+            subcommittee_id,
+            dealer_index,
+            holder_index: 0,
+        });
+    }
+    let basis = &all_points[..BEACON_THRESHOLD_T];
+    let t = basis.len();
+    let mut weights = vec![0u128; t];
+    for i in 0..t {
+        let xi = basis[i].0;
         let mut den = 1u128;
-        for (j, &(xj, _)) in points.iter().enumerate() {
+        for (j, &(xj, _)) in basis.iter().enumerate() {
             if i == j {
                 continue;
             }
-            num = mul_mod(num, sub_mod(target_x, xj));
             den = mul_mod(den, sub_mod(xi, xj));
         }
-        let inv_den = inv_mod(den).ok_or(HyperscaleBeaconError::InvalidVssShare {
-            subcommittee_id: 0,
-            dealer_index: 0,
-            holder_index: 0,
+        weights[i] = inv_mod(den).ok_or(HyperscaleBeaconError::InvalidVssShare {
+            subcommittee_id,
+            dealer_index,
+            holder_index: (xi - 1) as u16,
         })?;
-        let basis = mul_mod(num, inv_den);
-        acc = add_mod(acc, mul_mod(yi, basis));
     }
-    Ok(acc)
+
+    let mut pref = vec![1u128; t + 1];
+    let mut suff = vec![1u128; t + 1];
+    let eval_all_at = |target_x: u128, pref: &mut [u128], suff: &mut [u128]| -> [u128; 4] {
+        pref[0] = 1;
+        for i in 0..t {
+            pref[i + 1] = mul_mod(pref[i], sub_mod(target_x, basis[i].0));
+        }
+        suff[t] = 1;
+        for i in (0..t).rev() {
+            suff[i] = mul_mod(suff[i + 1], sub_mod(target_x, basis[i].0));
+        }
+        let mut out = [0u128; 4];
+        for i in 0..t {
+            let li = mul_mod(mul_mod(pref[i], suff[i + 1]), weights[i]);
+            for p in 0..4 {
+                out[p] = add_mod(out[p], mul_mod(basis[i].1[p], li));
+            }
+        }
+        out
+    };
+
+    // Verify exact degree-(t - 1) consistency for EVERY share beyond the first t points.
+    for &(extra_x, extra_ys) in &all_points[t..] {
+        let expected_ys = eval_all_at(extra_x, &mut pref, &mut suff);
+        if expected_ys != extra_ys {
+            return Err(HyperscaleBeaconError::InvalidVssShare {
+                subcommittee_id,
+                dealer_index,
+                holder_index: (extra_x - 1) as u16,
+            });
+        }
+    }
+
+    Ok(eval_all_at(0, &mut pref, &mut suff))
 }
 
 /// Finalized `2f + 1` (`>= 171 / 256`) WOTS+-authenticated beacon output produced by one of the
@@ -1381,7 +1492,8 @@ pub struct HyperscaleBeaconCluster {
     auth_registry: ValidatorAuthRegistry,
     dealer_commitments: [Vec<Option<[u8; 32]>>; BEACON_SUBCOMMITTEES_K],
     dealer_vss_roots: [Vec<Option<[u8; 32]>>; BEACON_SUBCOMMITTEES_K],
-    dealer_recovery_shares: [Vec<BTreeMap<u16, PublicField>>; BEACON_SUBCOMMITTEES_K],
+    dealer_recovery_shares:
+        [Vec<BTreeMap<u16, (PublicField, [PublicField; 3])>>; BEACON_SUBCOMMITTEES_K],
     dealer_reveals: [Vec<Option<PublicField>>; BEACON_SUBCOMMITTEES_K],
     finalized_outputs: [Option<SubCommitteeBeaconOutput>; BEACON_SUBCOMMITTEES_K],
     slashed_members: [[bool; BEACON_SUBCOMMITTEE_SIZE]; BEACON_SUBCOMMITTEES_K],
@@ -1837,27 +1949,52 @@ impl HyperscaleBeaconCluster {
             &msg.signature,
             &mut pending_leaves,
         )?;
+        if let Some(existing) = self.dealer_reveals[cid][msg.member_index as usize] {
+            if existing != msg.secret {
+                return Err(HyperscaleBeaconError::InvalidDealerReveal {
+                    subcommittee_id: msg.subcommittee_id,
+                    member_index: msg.member_index,
+                });
+            }
+        }
         self.used_wots_leaves.extend(pending_leaves);
         self.dealer_reveals[cid][msg.member_index as usize] = Some(msg.secret);
         Ok(())
     }
 
-    /// Phase 2a-VSS (`H-01`): Submit an unslashed holder's WOTS+-signed Shamir recovery share
-    /// for a committed IT-VSS dealer who withheld its direct reveal.
+    /// Phase 2a-VSS (`H-01`, `R15-CRIT-01`): Submit an unslashed holder's WOTS+-signed Shamir
+    /// recovery share for a committed IT-VSS dealer who withheld its direct reveal past
+    /// `self.reveal_deadline_secs`.
     ///
-    /// Once `>= t = BEACON_THRESHOLD_T (86)` Merkle-verified shares are collected (with exact
-    /// degree-`(t - 1)` consistency verified on any additional shares), reconstructs `s_d = P_d(0)`
-    /// via exact Lagrange interpolation over `F_(2^127 - 1)` and populates `dealer_reveals`,
-    /// returning `Ok(Some(reconstructed_secret))`. Withholding dealers are slashed/banned and
-    /// gain ZERO selective-abort or grinding leverage.
+    /// Security invariants (`R15-CRIT-01`):
+    /// 1. Enforces `now_secs >= self.reveal_deadline_secs` BEFORE accepting recovery shares or
+    ///    slashing/banning the dealer (zero premature slashing during the open reveal window).
+    /// 2. Requires `>= BEACON_BFT_QUORUM (171 = 2f + 1 = f + t)` Merkle-verified shares with exact
+    ///    degree-`< BEACON_THRESHOLD_T (86)` polynomial consistency across ALL collected shares for
+    ///    both `P(X)` and blinding polynomials `Q0, Q1, Q2`. By the Reed-Solomon uniqueness bound
+    ///    (`2 * 171 - 256 = 86 = t`), at most ONE degree-`< 86` polynomial can match `>= 171` of
+    ///    the `256` committed leaves, eliminating subset divergence across honest validators!
+    /// 3. Cryptographically binds `P(0)` and reconstructed `blinding = (Q0(0), Q1(0), Q2(0))`
+    ///    directly to the dealer's Phase-1 `commitment` via `verify_dealer_reveal`, eliminating
+    ///    2-value randomness grinding / equivocation between direct reveal and VSS recovery!
+    /// 4. Validates degree consistency and commitment binding on a temporary view strictly BEFORE
+    ///    mutating `shares_map`, `used_wots_leaves`, `dealer_reveals`, or `slashed_members`
+    ///    (zero state poisoning on error!).
     pub fn submit_recovery_share(
         &mut self,
         msg: SignedDealerRecoveryShare,
+        now_secs: u64,
     ) -> Result<Option<PublicField>, HyperscaleBeaconError> {
         if self.phase != BeaconRoundPhase::RevealPhase {
             return Err(HyperscaleBeaconError::InvalidPhase(
                 "recovery shares are only accepted during RevealPhase",
             ));
+        }
+        if now_secs < self.reveal_deadline_secs {
+            return Err(HyperscaleBeaconError::RevealDeadlineNotReached {
+                now: now_secs,
+                deadline: self.reveal_deadline_secs,
+            });
         }
         let cid = msg.subcommittee_id as usize;
         if cid >= BEACON_SUBCOMMITTEES_K {
@@ -1886,9 +2023,20 @@ impl HyperscaleBeaconCluster {
                 "recovery share does not match active (chain_id, rotation_epoch, retry_nonce)",
             ));
         }
-        if !is_canonical(msg.share_value.as_u128()) {
+        if !is_canonical(msg.share_value.as_u128())
+            || msg
+                .blinding_shares
+                .iter()
+                .any(|bs| !is_canonical(bs.as_u128()))
+        {
             return Err(HyperscaleBeaconError::NonCanonicalFieldElement);
         }
+        let expected_commit = self.dealer_commitments[cid][msg.dealer_index as usize].ok_or(
+            HyperscaleBeaconError::DealerNotCommitted {
+                subcommittee_id: msg.subcommittee_id,
+                member_index: msg.dealer_index,
+            },
+        )?;
         let expected_vss_root = self.dealer_vss_roots[cid][msg.dealer_index as usize].ok_or(
             HyperscaleBeaconError::DealerNotCommitted {
                 subcommittee_id: msg.subcommittee_id,
@@ -1910,6 +2058,7 @@ impl HyperscaleBeaconCluster {
             msg.dealer_index,
             msg.holder_index,
             msg.share_value,
+            &msg.blinding_shares,
             &msg.share_blinding,
         );
         let folded_root = fold_merkle_path_slice(
@@ -1939,6 +2088,7 @@ impl HyperscaleBeaconCluster {
             msg.holder_index,
             &holder_root,
             msg.share_value,
+            &msg.blinding_shares,
             &msg.share_blinding,
         );
         let mut pending_leaves = BTreeMap::new();
@@ -1949,37 +2099,127 @@ impl HyperscaleBeaconCluster {
             &msg.signature,
             &mut pending_leaves,
         )?;
-        self.used_wots_leaves.extend(pending_leaves);
 
-        let shares_map = &mut self.dealer_recovery_shares[cid][msg.dealer_index as usize];
-        shares_map.insert(msg.holder_index, msg.share_value);
-
-        if shares_map.len() < BEACON_THRESHOLD_T {
-            return Ok(None);
-        }
-
-        // Exact Lagrange interpolation on the first t = 86 verified shares at X = 0.
-        let all_points: Vec<(u128, u128)> = shares_map
-            .iter()
-            .map(|(&h, &v)| ((h as u128) + 1, v.as_u128()))
-            .collect();
-        let basis_points = &all_points[..BEACON_THRESHOLD_T];
-        let secret_val = lagrange_eval_at(basis_points, 0)?;
-        // Verify degree-(t - 1) consistency for any extra verified shares beyond t.
-        for &(extra_x, extra_y) in &all_points[BEACON_THRESHOLD_T..] {
-            let expected_y = lagrange_eval_at(basis_points, extra_x)?;
-            if expected_y != extra_y {
+        let share_tuple = (msg.share_value, msg.blinding_shares);
+        let existing_shares = &self.dealer_recovery_shares[cid][msg.dealer_index as usize];
+        if let Some(&prev_tuple) = existing_shares.get(&msg.holder_index) {
+            if prev_tuple != share_tuple {
                 return Err(HyperscaleBeaconError::InvalidVssShare {
                     subcommittee_id: msg.subcommittee_id,
                     dealer_index: msg.dealer_index,
-                    holder_index: (extra_x - 1) as u16,
+                    holder_index: msg.holder_index,
                 });
             }
+            self.used_wots_leaves.extend(pending_leaves);
+            return Ok(self.dealer_reveals[cid][msg.dealer_index as usize]);
         }
-        let reconstructed = PublicField::new(secret_val)
-            .map_err(|_| HyperscaleBeaconError::NonCanonicalFieldElement)?;
 
-        // If the dealer did not directly reveal, populate its secret and slash/ban it for forcing recovery.
+        // Build candidate point set in strictly ascending holder order WITHOUT mutating state!
+        let candidate_count = existing_shares.len() + 1;
+        let mut reconstructed_opt: Option<PublicField> = None;
+
+        if candidate_count > BEACON_THRESHOLD_T {
+            let mut all_points: Vec<(u128, [u128; 4])> = Vec::with_capacity(candidate_count);
+            let mut inserted = false;
+            for (&h, &(sv, bs)) in existing_shares.iter() {
+                if !inserted && msg.holder_index < h {
+                    all_points.push((
+                        (msg.holder_index as u128) + 1,
+                        [
+                            msg.share_value.as_u128(),
+                            msg.blinding_shares[0].as_u128(),
+                            msg.blinding_shares[1].as_u128(),
+                            msg.blinding_shares[2].as_u128(),
+                        ],
+                    ));
+                    inserted = true;
+                }
+                all_points.push((
+                    (h as u128) + 1,
+                    [
+                        sv.as_u128(),
+                        bs[0].as_u128(),
+                        bs[1].as_u128(),
+                        bs[2].as_u128(),
+                    ],
+                ));
+            }
+            if !inserted {
+                all_points.push((
+                    (msg.holder_index as u128) + 1,
+                    [
+                        msg.share_value.as_u128(),
+                        msg.blinding_shares[0].as_u128(),
+                        msg.blinding_shares[1].as_u128(),
+                        msg.blinding_shares[2].as_u128(),
+                    ],
+                ));
+            }
+
+            // Verify exact degree < BEACON_THRESHOLD_T across ALL collected shares (P, Q0, Q1, Q2).
+            let evals_at_zero = verify_vss_degree_and_reconstruct_all(
+                &all_points,
+                msg.subcommittee_id,
+                msg.dealer_index,
+            )?;
+
+            // Only finalize reconstruction once >= BEACON_BFT_QUORUM (171 = 2f + 1 = f + t) shares
+            // agree on the SAME degree-< 86 polynomial, guaranteeing uniqueness across all honest
+            // validators (2 * 171 - 256 = 86 = t) AND verifying P(0) + blinding match commitment!
+            if candidate_count >= BEACON_BFT_QUORUM {
+                let reconstructed = PublicField::new(evals_at_zero[0])
+                    .map_err(|_| HyperscaleBeaconError::NonCanonicalFieldElement)?;
+                let reconstructed_blinding = reassemble_blinding_from_field_limbs([
+                    evals_at_zero[1],
+                    evals_at_zero[2],
+                    evals_at_zero[3],
+                ])
+                .ok_or(HyperscaleBeaconError::InvalidVssShare {
+                    subcommittee_id: msg.subcommittee_id,
+                    dealer_index: msg.dealer_index,
+                    holder_index: msg.holder_index,
+                })?;
+                let dealer_root = self.subcommittee_key_roots[cid][msg.dealer_index as usize];
+                if !verify_dealer_reveal(
+                    self.chain_id,
+                    self.rotation_epoch,
+                    self.retry_nonce,
+                    msg.subcommittee_id,
+                    &dealer_root,
+                    reconstructed,
+                    &reconstructed_blinding,
+                    &expected_commit,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidVssShare {
+                        subcommittee_id: msg.subcommittee_id,
+                        dealer_index: msg.dealer_index,
+                        holder_index: msg.holder_index,
+                    });
+                }
+                if let Some(existing_reveal) = self.dealer_reveals[cid][msg.dealer_index as usize] {
+                    if existing_reveal != reconstructed {
+                        return Err(HyperscaleBeaconError::InvalidVssShare {
+                            subcommittee_id: msg.subcommittee_id,
+                            dealer_index: msg.dealer_index,
+                            holder_index: msg.holder_index,
+                        });
+                    }
+                }
+                reconstructed_opt = Some(reconstructed);
+            }
+        }
+
+        // Atomic commit ONLY after all degree-consistency & commitment-binding checks succeed!
+        self.used_wots_leaves.extend(pending_leaves);
+        self.dealer_recovery_shares[cid][msg.dealer_index as usize]
+            .insert(msg.holder_index, share_tuple);
+
+        let Some(reconstructed) = reconstructed_opt else {
+            return Ok(None);
+        };
+
+        // If the dealer did not directly reveal before the deadline, populate its secret and
+        // slash/ban it for forcing threshold recovery.
         if self.dealer_reveals[cid][msg.dealer_index as usize].is_none() {
             self.dealer_reveals[cid][msg.dealer_index as usize] = Some(reconstructed);
             if !self.slashed_members[cid][msg.dealer_index as usize] {
@@ -3460,8 +3700,20 @@ impl WatchtowerFaultKind {
     }
 }
 
+/// Kind of step-chaining discontinuity proven by [`WatchtowerFaultWitness::StepChainMismatch`]
+/// (`R15-CRIT-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepChainDiscontinuityKind {
+    /// Adjacent steps `step[step_index].post_step_state_root != step[step_index + 1].pre_step_state_root`.
+    AdjacentSteps,
+    /// First step `step[0].pre_step_state_root != prev_ckpt.shard_state_root`.
+    StepZeroPreMismatch,
+    /// Last step `step[step_count - 1].post_step_state_root != curr_ckpt.shard_state_root`.
+    FinalStepPostMismatch,
+}
+
 /// Cryptographic fault witness objectively proving a [`WatchtowerFaultKind`] against finalized L1
-/// `GlobalCheckpointRoot`s (`CRIT-05`, `C-01`, `C-02`, `C-03`, `H-02`).
+/// `GlobalCheckpointRoot`s (`CRIT-05`, `C-01`, `C-02`, `C-03`, `H-02`, `R15-CRIT-02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchtowerFaultWitness {
     /// Legacy compact `ForgedCumIn` witness (retained for non-mainnet demo compatibility;
@@ -3473,12 +3725,16 @@ pub enum WatchtowerFaultWitness {
         outbox_root: [u8; 32],
         inbound_claim_amounts: Vec<u128>,
     },
-    /// Proves `UnauthorizedDebit` (`C-01` + `H-02`): the exact `(validator_id, debit_tx_digest,
-    /// committed_invalid_sig)` committed in the shard's L1-anchored `accounts_root` fails WOTS+
+    /// Proves `UnauthorizedDebit` (`C-01` + `H-02` + `R15-CRIT-02`): for ANY single-tx or multi-tx
+    /// wave (`step_count >= 1`), the exact `(validator_id, debit_tx_digest, committed_invalid_sig)`
+    /// committed at step `step_index` in the shard's L1-anchored wave header fails WOTS+
     /// verification for `account_owner_pk` (accepting empty/malformed non-`VW2+` bytes!).
     UnauthorizedDebit {
         prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
         curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        step_index: u64,
+        step_count: u64,
+        step_merkle_path: Vec<[u8; 32]>,
         prev_accounts_root: [u8; 32],
         prev_outbox_root: [u8; 32],
         prev_spent_nullifiers_root: [u8; 32],
@@ -3497,10 +3753,11 @@ pub enum WatchtowerFaultWitness {
         debit_tx_digest: [u8; 32],
         committed_invalid_sig: ValidatorVoteSig,
     },
-    /// Proves `InvalidStateRoot` (`C-02`): re-executing a canonical structured [`ShardDebitTx`]
-    /// at step `step_index` of `step_count` (verified inside the L1-committed wave header)
-    /// deterministically derives all 4 post-step roots (zero unconstrained attacker roots/amounts!)
-    /// and proves `reexecuted_state_root != claimed_post_step_state_root`.
+    /// Proves `InvalidStateRoot` (`C-02`, `R15-CRIT-02`): re-executing a canonical structured
+    /// [`ShardDebitTx`] at step `step_index` of `step_count` (verified inside the L1-committed
+    /// wave header) deterministically derives all 4 post-step roots (or detects overdraft /
+    /// zero-debit / self-transfer / recipient-overflow invalid executions) and proves
+    /// `reexecuted_state_root != claimed_post_step_state_root`.
     InvalidStateRoot {
         prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
         curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
@@ -3539,6 +3796,24 @@ pub enum WatchtowerFaultWitness {
         spent_nullifiers_root: [u8; 32],
         inbound_claims_proof: InboundClaimsSumFraudWitness,
     },
+    /// Proves `InvalidStateRoot` via step-chaining discontinuity (`R15-CRIT-02`): either
+    /// `step[i].post_step_state_root != step[i + 1].pre_step_state_root`, or
+    /// `step[0].pre_step_state_root != prev_ckpt.shard_state_root`, or
+    /// `step[step_count - 1].post_step_state_root != curr_ckpt.shard_state_root`
+    /// inside an L1-committed multi-tx wave header.
+    StepChainMismatch {
+        prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        discontinuity_kind: StepChainDiscontinuityKind,
+        step_index: u64,
+        step_count: u64,
+        left_pre_state_root: [u8; 32],
+        left_post_state_root: [u8; 32],
+        left_tx_digest: [u8; 32],
+        left_step_merkle_path: Vec<[u8; 32]>,
+        /// Required when `discontinuity_kind == AdjacentSteps` (opening `step_index + 1`).
+        right_step: Option<([u8; 32], [u8; 32], [u8; 32], Vec<[u8; 32]>)>,
+    },
 }
 
 impl WatchtowerFaultWitness {
@@ -3576,6 +3851,9 @@ impl WatchtowerFaultWitness {
             Self::UnauthorizedDebit {
                 prev_shard_inclusion_proof,
                 curr_shard_inclusion_proof,
+                step_index,
+                step_count,
+                step_merkle_path,
                 prev_accounts_root,
                 prev_outbox_root,
                 prev_spent_nullifiers_root,
@@ -3597,6 +3875,9 @@ impl WatchtowerFaultWitness {
                 out.push(2);
                 out.extend_from_slice(&prev_shard_inclusion_proof.to_wire_bytes());
                 out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(&step_index.to_le_bytes());
+                out.extend_from_slice(&step_count.to_le_bytes());
+                encode_hash_vec(step_merkle_path, out)?;
                 out.extend_from_slice(prev_accounts_root);
                 out.extend_from_slice(prev_outbox_root);
                 out.extend_from_slice(prev_spent_nullifiers_root);
@@ -3694,6 +3975,44 @@ impl WatchtowerFaultWitness {
                 out.extend_from_slice(spent_nullifiers_root);
                 inbound_claims_proof.encode_into(out)?;
             }
+            Self::StepChainMismatch {
+                prev_shard_inclusion_proof,
+                curr_shard_inclusion_proof,
+                discontinuity_kind,
+                step_index,
+                step_count,
+                left_pre_state_root,
+                left_post_state_root,
+                left_tx_digest,
+                left_step_merkle_path,
+                right_step,
+            } => {
+                out.push(6);
+                out.extend_from_slice(&prev_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+                let kind_byte = match discontinuity_kind {
+                    StepChainDiscontinuityKind::AdjacentSteps => 1u8,
+                    StepChainDiscontinuityKind::StepZeroPreMismatch => 2u8,
+                    StepChainDiscontinuityKind::FinalStepPostMismatch => 3u8,
+                };
+                out.push(kind_byte);
+                out.extend_from_slice(&step_index.to_le_bytes());
+                out.extend_from_slice(&step_count.to_le_bytes());
+                out.extend_from_slice(left_pre_state_root);
+                out.extend_from_slice(left_post_state_root);
+                out.extend_from_slice(left_tx_digest);
+                encode_hash_vec(left_step_merkle_path, out)?;
+                match right_step {
+                    None => out.push(0),
+                    Some((r_pre, r_post, r_tx, r_path)) => {
+                        out.push(1);
+                        out.extend_from_slice(r_pre);
+                        out.extend_from_slice(r_post);
+                        out.extend_from_slice(r_tx);
+                        encode_hash_vec(r_path, out)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3761,6 +4080,9 @@ impl WatchtowerFaultWitness {
             2 => {
                 let prev_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
                 let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let step_index = read_u64(bytes, off)?;
+                let step_count = read_u64(bytes, off)?;
+                let step_merkle_path = decode_hash_vec(bytes, off)?;
                 let prev_accounts_root = read_32(bytes, off)?;
                 let prev_outbox_root = read_32(bytes, off)?;
                 let prev_spent_nullifiers_root = read_32(bytes, off)?;
@@ -3781,6 +4103,9 @@ impl WatchtowerFaultWitness {
                 Ok(Self::UnauthorizedDebit {
                     prev_shard_inclusion_proof,
                     curr_shard_inclusion_proof,
+                    step_index,
+                    step_count,
+                    step_merkle_path,
                     prev_accounts_root,
                     prev_outbox_root,
                     prev_spent_nullifiers_root,
@@ -3894,6 +4219,66 @@ impl WatchtowerFaultWitness {
                     outbox_root,
                     spent_nullifiers_root,
                     inbound_claims_proof,
+                })
+            }
+            6 => {
+                let prev_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                if bytes.len().saturating_sub(*off) < 1 {
+                    return Err(HyperscaleBeaconError::WireDecodeError(
+                        "truncated StepChainMismatch kind",
+                    ));
+                }
+                let discontinuity_kind = match bytes[*off] {
+                    1 => StepChainDiscontinuityKind::AdjacentSteps,
+                    2 => StepChainDiscontinuityKind::StepZeroPreMismatch,
+                    3 => StepChainDiscontinuityKind::FinalStepPostMismatch,
+                    _ => {
+                        return Err(HyperscaleBeaconError::WireDecodeError(
+                            "invalid StepChainMismatch kind",
+                        ));
+                    }
+                };
+                *off += 1;
+                let step_index = read_u64(bytes, off)?;
+                let step_count = read_u64(bytes, off)?;
+                let left_pre_state_root = read_32(bytes, off)?;
+                let left_post_state_root = read_32(bytes, off)?;
+                let left_tx_digest = read_32(bytes, off)?;
+                let left_step_merkle_path = decode_hash_vec(bytes, off)?;
+                if bytes.len().saturating_sub(*off) < 1 {
+                    return Err(HyperscaleBeaconError::WireDecodeError(
+                        "truncated StepChainMismatch right_step flag",
+                    ));
+                }
+                let has_right = bytes[*off];
+                *off += 1;
+                let right_step = match has_right {
+                    0 => None,
+                    1 => {
+                        let r_pre = read_32(bytes, off)?;
+                        let r_post = read_32(bytes, off)?;
+                        let r_tx = read_32(bytes, off)?;
+                        let r_path = decode_hash_vec(bytes, off)?;
+                        Some((r_pre, r_post, r_tx, r_path))
+                    }
+                    _ => {
+                        return Err(HyperscaleBeaconError::WireDecodeError(
+                            "invalid StepChainMismatch right_step flag",
+                        ));
+                    }
+                };
+                Ok(Self::StepChainMismatch {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    discontinuity_kind,
+                    step_index,
+                    step_count,
+                    left_pre_state_root,
+                    left_post_state_root,
+                    left_tx_digest,
+                    left_step_merkle_path,
+                    right_step,
                 })
             }
             _ => Err(HyperscaleBeaconError::WireDecodeError(
@@ -4185,12 +4570,20 @@ impl WatchtowerChallengeVerifier {
         }
 
         // CRIT-05 (Timestamps): Anchor src_checkpoint_seq and src_timestamp_secs strictly to L1
-        // finalized GlobalCheckpointRoot, and verify maturity window against L1 consensus time!
+        // finalized GlobalCheckpointRoot, authenticate assignment.rotation_epoch against the L1
+        // checkpoint timestamp (R15-MED-01), and verify maturity window against L1 consensus time!
         if challenge.src_checkpoint_seq != l1_ctx.anchored_global_ckpt.checkpoint_seq.0
             || challenge.src_timestamp_secs != l1_ctx.anchored_global_ckpt.timestamp_secs
         {
             return Err(HyperscaleBeaconError::ContextMismatch(
                 "challenge checkpoint_seq or src_timestamp_secs disagrees with L1 GlobalCheckpointRoot",
+            ));
+        }
+        let expected_rotation_epoch =
+            rotation_epoch_for_timestamp(l1_ctx.anchored_global_ckpt.timestamp_secs);
+        if assignment.rotation_epoch != expected_rotation_epoch {
+            return Err(HyperscaleBeaconError::ContextMismatch(
+                "WatchtowerAssignment rotation_epoch disagrees with L1 GlobalCheckpointRoot timestamp",
             ));
         }
         if challenge.challenge_timestamp_secs < l1_ctx.anchored_global_ckpt.timestamp_secs
@@ -4573,6 +4966,9 @@ impl WatchtowerChallengeVerifier {
                 WatchtowerFaultWitness::UnauthorizedDebit {
                     prev_shard_inclusion_proof,
                     curr_shard_inclusion_proof,
+                    step_index,
+                    step_count,
+                    step_merkle_path,
                     prev_accounts_root,
                     prev_outbox_root,
                     prev_spent_nullifiers_root,
@@ -4611,6 +5007,11 @@ impl WatchtowerChallengeVerifier {
                 if l1_ctx.anchored_global_ckpt.checkpoint_seq.0 != expected_seq {
                     return Err(HyperscaleBeaconError::InvalidFaultWitness(
                         "UnauthorizedDebit checkpoints must be contiguous (C - 1 -> C)",
+                    ));
+                }
+                if *step_count == 0 || *step_index >= *step_count {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit step_index out of bounds for step_count",
                     ));
                 }
                 if claimed_balance >= expected_balance {
@@ -4655,11 +5056,21 @@ impl WatchtowerChallengeVerifier {
                     curr_spent_nullifiers_root,
                     curr_inbound_claims_root,
                 );
-                if !ct_eq_32(&prev_state, &prev_shard_inclusion_proof.shard_state_root)
-                    || !ct_eq_32(&curr_state, &curr_shard_inclusion_proof.shard_state_root)
+                // R15-CRIT-02: Anchor boundary steps (step 0 pre-state and final step post-state)
+                // to the L1 checkpoint shard_state_root, while authenticating intermediate steps
+                // directly through the L1-committed `steps_merkle_root`!
+                if *step_index == 0
+                    && !ct_eq_32(&prev_state, &prev_shard_inclusion_proof.shard_state_root)
                 {
                     return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                        "UnauthorizedDebit state root preimage mismatch",
+                        "UnauthorizedDebit step 0 pre-state root preimage mismatch",
+                    ));
+                }
+                if *step_index + 1 == *step_count
+                    && !ct_eq_32(&curr_state, &curr_shard_inclusion_proof.shard_state_root)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit final step post-state root preimage mismatch",
                     ));
                 }
 
@@ -4746,12 +5157,35 @@ impl WatchtowerChallengeVerifier {
                     ));
                 }
 
-                let expected_wave_hdr = compute_wave_header_digest(
-                    challenge.shard_id,
-                    challenge.wave_height,
+                // R15-CRIT-02: Authenticate step leaf at `step_index` of `step_count` directly
+                // inside `compute_wave_header_digest_v4` (works for BOTH single-tx and multi-tx waves!).
+                let step_depth = padded_merkle_depth(*step_count as usize)
+                    .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("bad step_count"))?;
+                if step_merkle_path.len() != step_depth {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit step_merkle_path depth mismatch",
+                    ));
+                }
+                let step_leaf = hash_execution_step_leaf(
+                    *step_index,
                     &prev_state,
                     &curr_state,
                     debit_tx_digest,
+                );
+                let steps_merkle_root =
+                    fold_merkle_path_slice(step_leaf, *step_index as usize, step_merkle_path)
+                        .map_err(|_| {
+                            HyperscaleBeaconError::InvalidFaultWitness(
+                                "UnauthorizedDebit step Merkle fold failed",
+                            )
+                        })?;
+                let expected_wave_hdr = compute_wave_header_digest_v4(
+                    challenge.shard_id,
+                    challenge.wave_height,
+                    &prev_shard_inclusion_proof.shard_state_root,
+                    &curr_shard_inclusion_proof.shard_state_root,
+                    *step_count,
+                    &steps_merkle_root,
                 );
                 if !ct_eq_32(&challenge.committed_wave_header_digest, &expected_wave_hdr)
                     || !ct_eq_32(&expected_wave_hdr, l1_wave_hdr)
@@ -4921,14 +5355,10 @@ impl WatchtowerChallengeVerifier {
                     ));
                 }
 
-                // Verify the pre-state sender leaf and valid WOTS+ signature over tx.digest().
-                if *account_count == 0
-                    || *account_leaf_index >= *account_count
-                    || tx.debit_amount == 0
-                    || tx.debit_amount > *prev_balance
-                {
+                // Verify the pre-state sender leaf inside pre_accounts_root.
+                if *account_count == 0 || *account_leaf_index >= *account_count {
                     return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                        "InvalidStateRoot invalid account or debit_amount",
+                        "InvalidStateRoot invalid account_leaf_index or account_count",
                     ));
                 }
                 let depth = padded_merkle_depth(*account_count as usize)
@@ -4957,117 +5387,129 @@ impl WatchtowerChallengeVerifier {
                     ));
                 }
 
-                validate_ots_pubkey(account_owner_pk)?;
-                if !ct_eq_32(&account_owner_pk.key_root(), &tx.sender)
-                    || valid_tx_sig.validator_id != account_owner_pk.validator_id
-                    || !account_owner_pk.verify(&tx_digest, valid_tx_sig)
+                // R15-CRIT-02: Explicitly handle invalid execution transactions committed inside
+                // the L1 wave header (overdraft `debit_amount > prev_balance`, `debit_amount == 0`,
+                // or self-transfer `recipient == sender`). Honest shards reject these without
+                // changing state, so `computed_reexec = pre_step_state_root`!
+                let is_self_transfer = !ct_eq_32(&tx.recipient, &[0u8; 32])
+                    && ct_eq_32(&tx.recipient, &tx.sender);
+                let computed_reexec = if tx.debit_amount == 0
+                    || tx.debit_amount > *prev_balance
+                    || is_self_transfer
                 {
-                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                        "InvalidStateRoot transaction signature failed verification",
-                    ));
-                }
-
-                // Deterministic replay of sender debit (+ optional recipient credit for dual-account transfer).
-                let new_sender_balance = prev_balance - tx.debit_amount;
-                let new_auth = compute_tx_auth_commitment(
-                    valid_tx_sig.validator_id,
-                    &tx_digest,
-                    &valid_tx_sig.ots_sig_bytes,
-                );
-                let new_sender_leaf =
-                    hash_shard_account_leaf(&tx.sender, new_sender_balance, &new_auth);
-                let mid_tree_root = fold_merkle_path_slice(
-                    new_sender_leaf,
-                    *account_leaf_index as usize,
-                    prev_account_merkle_path,
-                )
-                .map_err(|_| {
-                    HyperscaleBeaconError::InvalidFaultWitness("reexecuted sender Merkle fold failed")
-                })?;
-                let mid_accounts_root =
-                    finalize_shard_accounts_root(*account_count, &mid_tree_root);
-
-                let reexec_accounts_root = if ct_eq_32(&tx.recipient, &[0u8; 32]) {
-                    if recipient_witness.is_some() {
-                        return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                            "InvalidStateRoot unexpected recipient_witness for zero-recipient debit",
-                        ));
-                    }
-                    mid_accounts_root
+                    pre_step_state_root
                 } else {
-                    if ct_eq_32(&tx.recipient, &tx.sender) {
-                        return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                            "InvalidStateRoot self-transfer recipient equals sender",
-                        ));
-                    }
-                    let rw = recipient_witness.as_ref().ok_or(
-                        HyperscaleBeaconError::InvalidFaultWitness(
-                            "InvalidStateRoot dual-account transfer requires recipient_witness",
-                        ),
-                    )?;
-                    if rw.recipient_leaf_index == *account_leaf_index
-                        || rw.recipient_leaf_index >= *account_count
-                        || rw.recipient_mid_merkle_path.len() != depth
+                    validate_ots_pubkey(account_owner_pk)?;
+                    if !ct_eq_32(&account_owner_pk.key_root(), &tx.sender)
+                        || valid_tx_sig.validator_id != account_owner_pk.validator_id
+                        || !account_owner_pk.verify(&tx_digest, valid_tx_sig)
                     {
                         return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                            "InvalidStateRoot invalid recipient_leaf_index or path depth",
+                            "InvalidStateRoot transaction signature failed verification",
                         ));
                     }
-                    let recip_pre_leaf = hash_shard_account_leaf(
-                        &tx.recipient,
-                        rw.recipient_prev_balance,
-                        &rw.recipient_prev_auth_digest,
-                    );
-                    let recip_check_root = fold_merkle_path_slice(
-                        recip_pre_leaf,
-                        rw.recipient_leaf_index as usize,
-                        &rw.recipient_mid_merkle_path,
-                    )
-                    .map_err(|_| {
-                        HyperscaleBeaconError::InvalidFaultWitness(
-                            "recipient pre-credit Merkle fold failed",
-                        )
-                    })?;
-                    if !ct_eq_32(
-                        &finalize_shard_accounts_root(*account_count, &recip_check_root),
-                        &mid_accounts_root,
-                    ) {
-                        return Err(HyperscaleBeaconError::InvalidFaultWitness(
-                            "InvalidStateRoot recipient leaf not committed in mid_accounts_root",
-                        ));
-                    }
-                    let recip_new_bal = rw
-                        .recipient_prev_balance
-                        .checked_add(tx.debit_amount)
-                        .ok_or(HyperscaleBeaconError::ArithmeticOverflow(
-                            "recipient balance overflow",
-                        ))?;
-                    let recip_post_leaf = hash_shard_account_leaf(
-                        &tx.recipient,
-                        recip_new_bal,
-                        &rw.recipient_prev_auth_digest,
-                    );
-                    let post_tree_root = fold_merkle_path_slice(
-                        recip_post_leaf,
-                        rw.recipient_leaf_index as usize,
-                        &rw.recipient_mid_merkle_path,
-                    )
-                    .map_err(|_| {
-                        HyperscaleBeaconError::InvalidFaultWitness(
-                            "recipient post-credit Merkle fold failed",
-                        )
-                    })?;
-                    finalize_shard_accounts_root(*account_count, &post_tree_root)
-                };
 
-                // C-02: Derive ALL post-step sub-roots deterministically from pre-step state
-                // (outbox_root, spent_nullifiers_root, inbound_claims_root are unchanged by local tx!).
-                let computed_reexec = compute_shard_state_root_v4(
-                    &reexec_accounts_root,
-                    pre_outbox_root,
-                    pre_spent_nullifiers_root,
-                    pre_inbound_claims_root,
-                );
+                    // Deterministic replay of sender debit (+ optional recipient credit for dual-account transfer).
+                    let new_sender_balance = prev_balance - tx.debit_amount;
+                    let new_auth = compute_tx_auth_commitment(
+                        valid_tx_sig.validator_id,
+                        &tx_digest,
+                        &valid_tx_sig.ots_sig_bytes,
+                    );
+                    let new_sender_leaf =
+                        hash_shard_account_leaf(&tx.sender, new_sender_balance, &new_auth);
+                    let mid_tree_root = fold_merkle_path_slice(
+                        new_sender_leaf,
+                        *account_leaf_index as usize,
+                        prev_account_merkle_path,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "reexecuted sender Merkle fold failed",
+                        )
+                    })?;
+                    let mid_accounts_root =
+                        finalize_shard_accounts_root(*account_count, &mid_tree_root);
+
+                    if ct_eq_32(&tx.recipient, &[0u8; 32]) {
+                        if recipient_witness.is_some() {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "InvalidStateRoot unexpected recipient_witness for zero-recipient debit",
+                            ));
+                        }
+                        compute_shard_state_root_v4(
+                            &mid_accounts_root,
+                            pre_outbox_root,
+                            pre_spent_nullifiers_root,
+                            pre_inbound_claims_root,
+                        )
+                    } else {
+                        let rw = recipient_witness.as_ref().ok_or(
+                            HyperscaleBeaconError::InvalidFaultWitness(
+                                "InvalidStateRoot dual-account transfer requires recipient_witness",
+                            ),
+                        )?;
+                        if rw.recipient_leaf_index == *account_leaf_index
+                            || rw.recipient_leaf_index >= *account_count
+                            || rw.recipient_mid_merkle_path.len() != depth
+                        {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "InvalidStateRoot invalid recipient_leaf_index or path depth",
+                            ));
+                        }
+                        let recip_pre_leaf = hash_shard_account_leaf(
+                            &tx.recipient,
+                            rw.recipient_prev_balance,
+                            &rw.recipient_prev_auth_digest,
+                        );
+                        let recip_check_root = fold_merkle_path_slice(
+                            recip_pre_leaf,
+                            rw.recipient_leaf_index as usize,
+                            &rw.recipient_mid_merkle_path,
+                        )
+                        .map_err(|_| {
+                            HyperscaleBeaconError::InvalidFaultWitness(
+                                "recipient pre-credit Merkle fold failed",
+                            )
+                        })?;
+                        if !ct_eq_32(
+                            &finalize_shard_accounts_root(*account_count, &recip_check_root),
+                            &mid_accounts_root,
+                        ) {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "InvalidStateRoot recipient leaf not committed in mid_accounts_root",
+                            ));
+                        }
+                        match rw.recipient_prev_balance.checked_add(tx.debit_amount) {
+                            None => pre_step_state_root,
+                            Some(recip_new_bal) => {
+                                let recip_post_leaf = hash_shard_account_leaf(
+                                    &tx.recipient,
+                                    recip_new_bal,
+                                    &rw.recipient_prev_auth_digest,
+                                );
+                                let post_tree_root = fold_merkle_path_slice(
+                                    recip_post_leaf,
+                                    rw.recipient_leaf_index as usize,
+                                    &rw.recipient_mid_merkle_path,
+                                )
+                                .map_err(|_| {
+                                    HyperscaleBeaconError::InvalidFaultWitness(
+                                        "recipient post-credit Merkle fold failed",
+                                    )
+                                })?;
+                                let reexec_accounts_root =
+                                    finalize_shard_accounts_root(*account_count, &post_tree_root);
+                                compute_shard_state_root_v4(
+                                    &reexec_accounts_root,
+                                    pre_outbox_root,
+                                    pre_spent_nullifiers_root,
+                                    pre_inbound_claims_root,
+                                )
+                            }
+                        }
+                    }
+                };
                 if !ct_eq_32(&computed_reexec, &reexecuted_state_root) {
                     return Err(HyperscaleBeaconError::InvalidFaultWitness(
                         "InvalidStateRoot reexecuted_state_root does not match deterministic replay",
@@ -5077,6 +5519,217 @@ impl WatchtowerChallengeVerifier {
                     return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
                         "reexecuted state root matches committed state root",
                     ));
+                }
+                Ok(())
+            }
+            (
+                WatchtowerFaultKind::InvalidStateRoot {
+                    committed_state_root,
+                    reexecuted_state_root,
+                },
+                WatchtowerFaultWitness::StepChainMismatch {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    discontinuity_kind,
+                    step_index,
+                    step_count,
+                    left_pre_state_root,
+                    left_post_state_root,
+                    left_tx_digest,
+                    left_step_merkle_path,
+                    right_step,
+                },
+            ) => {
+                // R15-CRIT-02: Objective step-chaining discontinuity witness proving either:
+                // - `step[i].post_step_state_root != step[i + 1].pre_step_state_root`, OR
+                // - `step[0].pre_step_state_root != prev_ckpt.shard_state_root`, OR
+                // - `step[step_count - 1].post_step_state_root != curr_ckpt.shard_state_root`
+                // directly inside the L1-committed `steps_merkle_root`!
+                let (prev_ckpt, prev_root) = l1_ctx.prev_global_ckpt.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch requires prev_global_ckpt in WatchtowerL1Context",
+                    ),
+                )?;
+                let l1_wave_hdr = l1_ctx.expected_wave_header_digest.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch requires expected_wave_header_digest in WatchtowerL1Context",
+                    ),
+                )?;
+                let expected_seq = prev_ckpt
+                    .checkpoint_seq
+                    .0
+                    .checked_add(1)
+                    .ok_or(HyperscaleBeaconError::ArithmeticOverflow("checkpoint_seq"))?;
+                if l1_ctx.anchored_global_ckpt.checkpoint_seq.0 != expected_seq {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch checkpoints must be contiguous (C - 1 -> C)",
+                    ));
+                }
+                if *step_count == 0 || *step_index >= *step_count {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch step_index out of bounds for step_count",
+                    ));
+                }
+                if prev_shard_inclusion_proof.shard_id != challenge.shard_id
+                    || curr_shard_inclusion_proof.shard_id != challenge.shard_id
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch inclusion proof shard_id mismatch",
+                    ));
+                }
+                prev_shard_inclusion_proof
+                    .verify_against_checkpoint(prev_ckpt, prev_root)
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "StepChainMismatch prev shard inclusion proof failed",
+                        )
+                    })?;
+                curr_shard_inclusion_proof
+                    .verify_against_checkpoint(
+                        l1_ctx.anchored_global_ckpt,
+                        l1_ctx.expected_global_root,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "StepChainMismatch curr shard inclusion proof failed",
+                        )
+                    })?;
+
+                let step_depth = padded_merkle_depth(*step_count as usize)
+                    .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("bad step_count"))?;
+                if left_step_merkle_path.len() != step_depth {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch left_step_merkle_path depth mismatch",
+                    ));
+                }
+                let left_leaf = hash_execution_step_leaf(
+                    *step_index,
+                    left_pre_state_root,
+                    left_post_state_root,
+                    left_tx_digest,
+                );
+                let steps_merkle_root = fold_merkle_path_slice(
+                    left_leaf,
+                    *step_index as usize,
+                    left_step_merkle_path,
+                )
+                .map_err(|_| {
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch left step Merkle fold failed",
+                    )
+                })?;
+                let expected_wave_hdr = compute_wave_header_digest_v4(
+                    challenge.shard_id,
+                    challenge.wave_height,
+                    &prev_shard_inclusion_proof.shard_state_root,
+                    &curr_shard_inclusion_proof.shard_state_root,
+                    *step_count,
+                    &steps_merkle_root,
+                );
+                if !ct_eq_32(&challenge.committed_wave_header_digest, &expected_wave_hdr)
+                    || !ct_eq_32(&expected_wave_hdr, l1_wave_hdr)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "StepChainMismatch wave header digest does not match L1 committed wave",
+                    ));
+                }
+
+                match discontinuity_kind {
+                    StepChainDiscontinuityKind::AdjacentSteps => {
+                        let next_index = step_index
+                            .checked_add(1)
+                            .ok_or(HyperscaleBeaconError::ArithmeticOverflow("next step_index"))?;
+                        if next_index >= *step_count {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepChainMismatch AdjacentSteps requires step_index + 1 < step_count",
+                            ));
+                        }
+                        let (r_pre, r_post, r_tx, r_path) = right_step.as_ref().ok_or(
+                            HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepChainMismatch AdjacentSteps requires right_step",
+                            ),
+                        )?;
+                        if r_path.len() != step_depth {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepChainMismatch right_step_merkle_path depth mismatch",
+                            ));
+                        }
+                        let right_leaf =
+                            hash_execution_step_leaf(next_index, r_pre, r_post, r_tx);
+                        let right_root =
+                            fold_merkle_path_slice(right_leaf, next_index as usize, r_path)
+                                .map_err(|_| {
+                                    HyperscaleBeaconError::InvalidFaultWitness(
+                                        "StepChainMismatch right step Merkle fold failed",
+                                    )
+                                })?;
+                        if !ct_eq_32(&right_root, &steps_merkle_root) {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepChainMismatch right step does not authenticate against same steps_merkle_root",
+                            ));
+                        }
+                        if !ct_eq_32(&committed_state_root, r_pre)
+                            || !ct_eq_32(&reexecuted_state_root, left_post_state_root)
+                        {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepChainMismatch fault roots do not match adjacent step state roots",
+                            ));
+                        }
+                        if ct_eq_32(left_post_state_root, r_pre) {
+                            return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                                "adjacent steps chain cleanly; no discontinuity",
+                            ));
+                        }
+                    }
+                    StepChainDiscontinuityKind::StepZeroPreMismatch => {
+                        if *step_index != 0 || right_step.is_some() {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepZeroPreMismatch requires step_index == 0 and right_step == None",
+                            ));
+                        }
+                        if !ct_eq_32(&committed_state_root, left_pre_state_root)
+                            || !ct_eq_32(
+                                &reexecuted_state_root,
+                                &prev_shard_inclusion_proof.shard_state_root,
+                            )
+                        {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "StepZeroPreMismatch fault roots do not match step 0 / prev ckpt roots",
+                            ));
+                        }
+                        if ct_eq_32(
+                            left_pre_state_root,
+                            &prev_shard_inclusion_proof.shard_state_root,
+                        ) {
+                            return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                                "step 0 pre-state matches prev checkpoint root; no mismatch",
+                            ));
+                        }
+                    }
+                    StepChainDiscontinuityKind::FinalStepPostMismatch => {
+                        if *step_index + 1 != *step_count || right_step.is_some() {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "FinalStepPostMismatch requires step_index == step_count - 1 and right_step == None",
+                            ));
+                        }
+                        if !ct_eq_32(
+                            &committed_state_root,
+                            &curr_shard_inclusion_proof.shard_state_root,
+                        ) || !ct_eq_32(&reexecuted_state_root, left_post_state_root)
+                        {
+                            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                                "FinalStepPostMismatch fault roots do not match final step / curr ckpt roots",
+                            ));
+                        }
+                        if ct_eq_32(
+                            left_post_state_root,
+                            &curr_shard_inclusion_proof.shard_state_root,
+                        ) {
+                            return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                                "final step post-state matches curr checkpoint root; no mismatch",
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -5834,7 +6487,7 @@ mod tests {
         tree.update_shard(0, [0x01u8; 32], s0_out).unwrap();
         tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
         let ckpt_prev = tree
-            .finalize_checkpoint(CheckpointSeq(99), 9_968, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(99), 27_068, EmissionEpoch(0))
             .unwrap();
         let prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
 
@@ -5855,7 +6508,7 @@ mod tests {
         tree.update_shard(42, forged_s42_root, s42_forged_cum_in)
             .unwrap();
         let ckpt_curr = tree
-            .finalize_checkpoint(CheckpointSeq(100), 10_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(100), 27_100, EmissionEpoch(0))
             .unwrap();
         let curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
 
@@ -5863,7 +6516,7 @@ mod tests {
             expected_global_root: &ckpt_curr.global_root,
             anchored_global_ckpt: &ckpt_curr,
             prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
-            l1_now_secs: 10_015,
+            l1_now_secs: 27_115,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -5880,8 +6533,8 @@ mod tests {
             wt_idx,
             wt_key,
             100,
-            10_000,
-            10_012,
+            27_100,
+            27_112,
             45_000,
             WatchtowerFaultKind::ForgedCumIn {
                 claimed_cum_in: 500 * vrnm,
@@ -5928,8 +6581,8 @@ mod tests {
                 wt_idx,
                 &outsider_key,
                 100,
-                10_000,
-                10_012,
+                27_100,
+                27_112,
                 45_000,
                 challenge.fault,
                 [0xAAu8; 32],
@@ -5940,7 +6593,7 @@ mod tests {
 
         // CRIT-05 Adversarial #3: Self-supplied fake timestamps when L1 l1_now_secs is past T_maturity MUST fail!
         let late_l1_ctx = WatchtowerL1Context {
-            l1_now_secs: 10_064, // elapsed == 64 >= T_MATURITY_SECS!
+            l1_now_secs: 27_164, // elapsed == 64 >= T_MATURITY_SECS!
             ..l1_ctx
         };
         assert!(matches!(
@@ -5957,13 +6610,13 @@ mod tests {
         let mut honest_tree = FractalSumTree::new();
         honest_tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
         let honest_ckpt = honest_tree
-            .finalize_checkpoint(CheckpointSeq(100), 10_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(100), 27_100, EmissionEpoch(0))
             .unwrap();
         let honest_l1 = WatchtowerL1Context {
             expected_global_root: &honest_ckpt.global_root,
             anchored_global_ckpt: &honest_ckpt,
             prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
-            l1_now_secs: 10_015,
+            l1_now_secs: 27_115,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -5983,7 +6636,7 @@ mod tests {
         let mut cap_tree = FractalSumTree::new();
         cap_tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
         let cap_prev_ckpt = cap_tree
-            .finalize_checkpoint(CheckpointSeq(10), 20_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(10), 27_200, EmissionEpoch(0))
             .unwrap();
         let cap_prev_incl = cap_tree.build_shard_inclusion_proof(42).unwrap();
         let s42_bypass = FractalSupplyVectorV3 {
@@ -5998,14 +6651,14 @@ mod tests {
         };
         cap_tree.update_shard(42, [0x43u8; 32], s42_bypass).unwrap();
         let cap_curr_ckpt = cap_tree
-            .finalize_checkpoint(CheckpointSeq(11), 20_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(11), 27_232, EmissionEpoch(0))
             .unwrap();
         let cap_curr_incl = cap_tree.build_shard_inclusion_proof(42).unwrap();
         let cap_ctx = WatchtowerL1Context {
             expected_global_root: &cap_curr_ckpt.global_root,
             anchored_global_ckpt: &cap_curr_ckpt,
             prev_global_ckpt: Some((&cap_prev_ckpt, &cap_prev_ckpt.global_root)),
-            l1_now_secs: 20_050,
+            l1_now_secs: 27_250,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -6014,8 +6667,8 @@ mod tests {
             wt_idx,
             wt_key,
             11,
-            20_032,
-            20_045,
+            27_232,
+            27_245,
             50_000,
             WatchtowerFaultKind::TurnstileCapBypass {
                 prev_cum_out: 0,
@@ -6079,12 +6732,12 @@ mod tests {
         let mut deb_tree = FractalSumTree::new();
         deb_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
         let deb_prev_ckpt = deb_tree
-            .finalize_checkpoint(CheckpointSeq(20), 30_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(20), 27_300, EmissionEpoch(0))
             .unwrap();
         let deb_prev_incl = deb_tree.build_shard_inclusion_proof(42).unwrap();
         deb_tree.update_shard(42, curr_st_root, s42_prev).unwrap();
         let deb_curr_ckpt = deb_tree
-            .finalize_checkpoint(CheckpointSeq(21), 30_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(21), 27_332, EmissionEpoch(0))
             .unwrap();
         let deb_curr_incl = deb_tree.build_shard_inclusion_proof(42).unwrap();
 
@@ -6094,7 +6747,7 @@ mod tests {
             expected_global_root: &deb_curr_ckpt.global_root,
             anchored_global_ckpt: &deb_curr_ckpt,
             prev_global_ckpt: Some((&deb_prev_ckpt, &deb_prev_ckpt.global_root)),
-            l1_now_secs: 30_040,
+            l1_now_secs: 27_340,
             prev_shard_total_bond: None,
             expected_wave_header_digest: Some(&deb_wave_hdr),
         };
@@ -6103,8 +6756,8 @@ mod tests {
             wt_idx,
             wt_key,
             21,
-            30_032,
-            30_038,
+            27_332,
+            27_338,
             60_000,
             WatchtowerFaultKind::UnauthorizedDebit {
                 account: victim_addr,
@@ -6115,6 +6768,9 @@ mod tests {
             WatchtowerFaultWitness::UnauthorizedDebit {
                 prev_shard_inclusion_proof: Box::new(deb_prev_incl),
                 curr_shard_inclusion_proof: Box::new(deb_curr_incl),
+                step_index: 0,
+                step_count: 1,
+                step_merkle_path: Vec::new(),
                 prev_accounts_root: prev_acct_root,
                 prev_outbox_root: [0x01u8; 32],
                 prev_spent_nullifiers_root: [0x02u8; 32],
@@ -6176,14 +6832,14 @@ mod tests {
         let mut isr_tree = FractalSumTree::new();
         isr_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
         let isr_prev_ckpt = isr_tree
-            .finalize_checkpoint(CheckpointSeq(30), 40_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(30), 27_400, EmissionEpoch(0))
             .unwrap();
         let isr_prev_incl = isr_tree.build_shard_inclusion_proof(42).unwrap();
         isr_tree
             .update_shard(42, wrong_committed_state_root, s42_prev)
             .unwrap();
         let isr_curr_ckpt = isr_tree
-            .finalize_checkpoint(CheckpointSeq(31), 40_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(31), 27_432, EmissionEpoch(0))
             .unwrap();
         let isr_curr_incl = isr_tree.build_shard_inclusion_proof(42).unwrap();
         let isr_wave_hdr = compute_wave_header_digest(
@@ -6197,7 +6853,7 @@ mod tests {
             expected_global_root: &isr_curr_ckpt.global_root,
             anchored_global_ckpt: &isr_curr_ckpt,
             prev_global_ckpt: Some((&isr_prev_ckpt, &isr_prev_ckpt.global_root)),
-            l1_now_secs: 40_045,
+            l1_now_secs: 27_445,
             prev_shard_total_bond: None,
             expected_wave_header_digest: Some(&isr_wave_hdr),
         };
@@ -6206,8 +6862,8 @@ mod tests {
             wt_idx,
             wt_key,
             31,
-            40_032,
-            40_040,
+            27_432,
+            27_440,
             70_000,
             WatchtowerFaultKind::InvalidStateRoot {
                 committed_state_root: wrong_committed_state_root,
@@ -6283,14 +6939,14 @@ mod tests {
         let mut honest_deb_tree = FractalSumTree::new();
         honest_deb_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
         let hd_prev = honest_deb_tree
-            .finalize_checkpoint(CheckpointSeq(40), 50_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(40), 27_500, EmissionEpoch(0))
             .unwrap();
         let hd_prev_incl = honest_deb_tree.build_shard_inclusion_proof(42).unwrap();
         honest_deb_tree
             .update_shard(42, honest_curr_st, s42_prev)
             .unwrap();
         let hd_curr = honest_deb_tree
-            .finalize_checkpoint(CheckpointSeq(41), 50_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(41), 27_532, EmissionEpoch(0))
             .unwrap();
         let hd_curr_incl = honest_deb_tree.build_shard_inclusion_proof(42).unwrap();
         let hd_wave_hdr = compute_wave_header_digest(
@@ -6304,7 +6960,7 @@ mod tests {
             expected_global_root: &hd_curr.global_root,
             anchored_global_ckpt: &hd_curr,
             prev_global_ckpt: Some((&hd_prev, &hd_prev.global_root)),
-            l1_now_secs: 50_040,
+            l1_now_secs: 27_540,
             prev_shard_total_bond: None,
             expected_wave_header_digest: Some(&hd_wave_hdr),
         };
@@ -6313,8 +6969,8 @@ mod tests {
             wt_idx,
             wt_key,
             41,
-            50_032,
-            50_038,
+            27_532,
+            27_538,
             80_000,
             WatchtowerFaultKind::UnauthorizedDebit {
                 account: victim_addr,
@@ -6325,6 +6981,9 @@ mod tests {
             WatchtowerFaultWitness::UnauthorizedDebit {
                 prev_shard_inclusion_proof: Box::new(hd_prev_incl),
                 curr_shard_inclusion_proof: Box::new(hd_curr_incl),
+                step_index: 0,
+                step_count: 1,
+                step_merkle_path: Vec::new(),
                 prev_accounts_root: prev_acct_root,
                 prev_outbox_root: [0x01u8; 32],
                 prev_spent_nullifiers_root: [0x02u8; 32],
@@ -6508,12 +7167,12 @@ mod tests {
         let mut tree = FractalSumTree::new();
         tree.update_shard(42, prev_st, s42).unwrap();
         let ckpt_prev = tree
-            .finalize_checkpoint(CheckpointSeq(10), 10_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(10), 45_000, EmissionEpoch(0))
             .unwrap();
         let prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
         tree.update_shard(42, honest_curr_st, s42).unwrap();
         let ckpt_curr = tree
-            .finalize_checkpoint(CheckpointSeq(11), 10_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(11), 45_032, EmissionEpoch(0))
             .unwrap();
         let curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
         let wave_hdr = compute_wave_header_digest(42, 100, &prev_st, &honest_curr_st, &honest_tx);
@@ -6521,7 +7180,7 @@ mod tests {
             expected_global_root: &ckpt_curr.global_root,
             anchored_global_ckpt: &ckpt_curr,
             prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
-            l1_now_secs: 10_040,
+            l1_now_secs: 45_040,
             prev_shard_total_bond: None,
             expected_wave_header_digest: Some(&wave_hdr),
         };
@@ -6533,8 +7192,8 @@ mod tests {
             wt_idx,
             &wt_key,
             11,
-            10_032,
-            10_038,
+            45_032,
+            45_038,
             100,
             WatchtowerFaultKind::UnauthorizedDebit {
                 account: victim_addr,
@@ -6545,6 +7204,9 @@ mod tests {
             WatchtowerFaultWitness::UnauthorizedDebit {
                 prev_shard_inclusion_proof: Box::new(prev_incl.clone()),
                 curr_shard_inclusion_proof: Box::new(curr_incl.clone()),
+                step_index: 0,
+                step_count: 1,
+                step_merkle_path: Vec::new(),
                 prev_accounts_root: prev_acct_root,
                 prev_outbox_root: [0x01u8; 32],
                 prev_spent_nullifiers_root: [0x02u8; 32],
@@ -6607,12 +7269,12 @@ mod tests {
             let mut mal_tree = FractalSumTree::new();
             mal_tree.update_shard(42, prev_st, s42).unwrap();
             let m_prev = mal_tree
-                .finalize_checkpoint(CheckpointSeq(20), 20_000, EmissionEpoch(0))
+                .finalize_checkpoint(CheckpointSeq(20), 45_100, EmissionEpoch(0))
                 .unwrap();
             let m_prev_incl = mal_tree.build_shard_inclusion_proof(42).unwrap();
             mal_tree.update_shard(42, mal_st, s42).unwrap();
             let m_curr = mal_tree
-                .finalize_checkpoint(CheckpointSeq(21), 20_032, EmissionEpoch(0))
+                .finalize_checkpoint(CheckpointSeq(21), 45_132, EmissionEpoch(0))
                 .unwrap();
             let m_curr_incl = mal_tree.build_shard_inclusion_proof(42).unwrap();
             let mal_wave_hdr = compute_wave_header_digest(42, 200, &prev_st, &mal_st, &mal_tx);
@@ -6620,7 +7282,7 @@ mod tests {
                 expected_global_root: &m_curr.global_root,
                 anchored_global_ckpt: &m_curr,
                 prev_global_ckpt: Some((&m_prev, &m_prev.global_root)),
-                l1_now_secs: 20_040,
+                l1_now_secs: 45_140,
                 prev_shard_total_bond: None,
                 expected_wave_header_digest: Some(&mal_wave_hdr),
             };
@@ -6629,8 +7291,8 @@ mod tests {
                 wt_idx,
                 &wt_key,
                 21,
-                20_032,
-                20_038,
+                45_132,
+                45_138,
                 200,
                 WatchtowerFaultKind::UnauthorizedDebit {
                     account: victim_addr,
@@ -6641,6 +7303,9 @@ mod tests {
                 WatchtowerFaultWitness::UnauthorizedDebit {
                     prev_shard_inclusion_proof: Box::new(m_prev_incl),
                     curr_shard_inclusion_proof: Box::new(m_curr_incl),
+                    step_index: 0,
+                    step_count: 1,
+                    step_merkle_path: Vec::new(),
                     prev_accounts_root: prev_acct_root,
                     prev_outbox_root: [0x01u8; 32],
                     prev_spent_nullifiers_root: [0x02u8; 32],
@@ -6782,19 +7447,19 @@ mod tests {
         let mut htree = FractalSumTree::new();
         htree.update_shard(42, ckpt_prev_st, s42).unwrap();
         let h_prev = htree
-            .finalize_checkpoint(CheckpointSeq(10), 10_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(10), 45_000, EmissionEpoch(0))
             .unwrap();
         let h_prev_incl = htree.build_shard_inclusion_proof(42).unwrap();
         htree.update_shard(42, ckpt_curr_st, s42).unwrap();
         let h_curr = htree
-            .finalize_checkpoint(CheckpointSeq(11), 10_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(11), 45_032, EmissionEpoch(0))
             .unwrap();
         let h_curr_incl = htree.build_shard_inclusion_proof(42).unwrap();
         let h_ctx = WatchtowerL1Context {
             expected_global_root: &h_curr.global_root,
             anchored_global_ckpt: &h_curr,
             prev_global_ckpt: Some((&h_prev, &h_prev.global_root)),
-            l1_now_secs: 10_040,
+            l1_now_secs: 45_040,
             prev_shard_total_bond: None,
             expected_wave_header_digest: Some(&honest_wave_hdr),
         };
@@ -6807,8 +7472,8 @@ mod tests {
             wt_idx,
             &wt_key,
             11,
-            10_032,
-            10_038,
+            45_032,
+            45_038,
             500,
             WatchtowerFaultKind::InvalidStateRoot {
                 committed_state_root: honest_post_st,
@@ -6870,8 +7535,8 @@ mod tests {
             wt_idx,
             &wt_key,
             11,
-            10_032,
-            10_038,
+            45_032,
+            45_038,
             500,
             WatchtowerFaultKind::InvalidStateRoot {
                 committed_state_root: bad_post_st,
@@ -6953,7 +7618,7 @@ mod tests {
             src_shard_id: 0,
             dst_shard_id: 42,
             src_checkpoint_seq: CheckpointSeq(1),
-            src_timestamp_secs: 1_000,
+            src_timestamp_secs: 45_000,
             outbox_index: 0,
             sender: [0x01u8; 32],
             recipient: [0x42u8; 32],
@@ -6980,7 +7645,7 @@ mod tests {
         )
         .unwrap();
         let ckpt1 = tree
-            .finalize_checkpoint(CheckpointSeq(1), 1_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(1), 45_000, EmissionEpoch(0))
             .unwrap();
         let s0_incl = tree.build_shard_inclusion_proof(0).unwrap();
         let outbox_proof = TeleportOutboxInclusionProof::build(
@@ -6993,7 +7658,7 @@ mod tests {
         )
         .unwrap();
         let ckpt2 = tree
-            .finalize_checkpoint(CheckpointSeq(2), 1_064, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(2), 45_064, EmissionEpoch(0))
             .unwrap();
         let s42_prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
 
@@ -7007,7 +7672,7 @@ mod tests {
                 &ckpt2,
                 &s42_prev_incl,
                 &ckpt2.global_root,
-                1_064,
+                45_064,
             )
             .unwrap();
         for _ in 1..1_000 {
@@ -7029,7 +7694,7 @@ mod tests {
         };
         tree.update_shard(42, unified_s42_root, s42_forged).unwrap();
         let ckpt3 = tree
-            .finalize_checkpoint(CheckpointSeq(3), 1_520, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(3), 45_520, EmissionEpoch(0))
             .unwrap();
         let s42_curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
 
@@ -7060,7 +7725,7 @@ mod tests {
             expected_global_root: &ckpt3.global_root,
             anchored_global_ckpt: &ckpt3,
             prev_global_ckpt: Some((&ckpt2, &ckpt2.global_root)),
-            l1_now_secs: 1_540,
+            l1_now_secs: 45_540,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -7069,8 +7734,8 @@ mod tests {
             wt_idx,
             &wt_key,
             3,
-            1_520,
-            1_535,
+            45_520,
+            45_535,
             900,
             WatchtowerFaultKind::ForgedCumIn {
                 claimed_cum_in: 2_500 * vrnm,
@@ -7130,7 +7795,7 @@ mod tests {
         t2.update_shard(0, [0x01u8; 32], s0_out).unwrap();
         t2.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
         let p_ckpt = t2
-            .finalize_checkpoint(CheckpointSeq(10), 2_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(10), 45_600, EmissionEpoch(0))
             .unwrap();
         let p_incl = t2.build_shard_inclusion_proof(42).unwrap();
         let s42_lied = FractalSupplyVectorV3 {
@@ -7140,7 +7805,7 @@ mod tests {
         };
         t2.update_shard(42, bad_tree_state, s42_lied).unwrap();
         let c_ckpt = t2
-            .finalize_checkpoint(CheckpointSeq(11), 2_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(11), 45_632, EmissionEpoch(0))
             .unwrap();
         let c_incl = t2.build_shard_inclusion_proof(42).unwrap();
         let internal_ch = WatchtowerFraudChallenge::create_signed(
@@ -7148,8 +7813,8 @@ mod tests {
             wt_idx,
             &wt_key,
             11,
-            2_032,
-            2_040,
+            45_632,
+            45_640,
             901,
             WatchtowerFaultKind::ForgedCumIn {
                 claimed_cum_in: 999 * vrnm,
@@ -7175,7 +7840,7 @@ mod tests {
             expected_global_root: &c_ckpt.global_root,
             anchored_global_ckpt: &c_ckpt,
             prev_global_ckpt: Some((&p_ckpt, &p_ckpt.global_root)),
-            l1_now_secs: 2_045,
+            l1_now_secs: 45_645,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -7335,11 +8000,33 @@ mod tests {
         run_reveals_for_subcommittee(&mut vss_cluster, &vss_sks, 9, BEACON_THRESHOLD_T - 1, 777);
         assert!(vss_cluster.expected_subcommittee_field_output(9).unwrap().is_none());
 
-        // 86 honest holders (indices 100..186) submit their Merkle-verified Shamir shares,
-        // plus 87th holder (186) confirms exact degree-85 polynomial consistency!
+        // R15-CRIT-01: Premature recovery BEFORE reveal_deadline_secs (39_999 < 40_000) MUST fail
+        // without slashing the dealer!
         let deal = withheld_deal.unwrap();
         let dealer_idx = (BEACON_THRESHOLD_T - 1) as u16;
-        for h in 100..(100 + BEACON_THRESHOLD_T + 1) {
+        let early_share = SignedDealerRecoveryShare::sign(
+            1,
+            RotationEpoch(20),
+            0,
+            9,
+            dealer_idx,
+            &deal.shares[0],
+            &vss_sks[9][0],
+        )
+        .unwrap();
+        assert_eq!(
+            vss_cluster.submit_recovery_share(early_share, 39_999),
+            Err(HyperscaleBeaconError::RevealDeadlineNotReached {
+                now: 39_999,
+                deadline: 40_000,
+            })
+        );
+        assert!(!vss_cluster.is_member_slashed(9, dealer_idx));
+
+        // 171 honest holders (BEACON_BFT_QUORUM = 2f + 1 = f + t) submit Merkle-verified Shamir
+        // shares post-deadline, guaranteeing Reed-Solomon uniqueness (2*171 - 256 = 86 = t) and
+        // Phase-1 commitment binding!
+        for h in 80..(80 + BEACON_BFT_QUORUM) {
             let rec_share = SignedDealerRecoveryShare::sign(
                 1,
                 RotationEpoch(20),
@@ -7350,8 +8037,8 @@ mod tests {
                 &vss_sks[9][h],
             )
             .unwrap();
-            let res = vss_cluster.submit_recovery_share(rec_share).unwrap();
-            if h + 1 >= 100 + BEACON_THRESHOLD_T {
+            let res = vss_cluster.submit_recovery_share(rec_share, 40_000).unwrap();
+            if h + 1 >= 80 + BEACON_BFT_QUORUM {
                 assert_eq!(res, Some(withheld_true_secret));
             } else {
                 assert_eq!(res, None);
@@ -7467,7 +8154,7 @@ mod tests {
         let mut t_prev = FractalSumTree::new();
         t_prev.update_shard(42, [0x42u8; 32], prev_sup).unwrap();
         let ckpt_prev = t_prev
-            .finalize_checkpoint(CheckpointSeq(10), 10_000, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(10), 45_000, EmissionEpoch(0))
             .unwrap();
         let incl_prev = t_prev.build_shard_inclusion_proof(42).unwrap();
 
@@ -7476,7 +8163,7 @@ mod tests {
             .update_shard(42, [0x43u8; 32], curr_regressed_sup)
             .unwrap();
         let ckpt_curr = t_curr
-            .finalize_checkpoint(CheckpointSeq(11), 10_032, EmissionEpoch(0))
+            .finalize_checkpoint(CheckpointSeq(11), 45_032, EmissionEpoch(0))
             .unwrap();
         let incl_curr = t_curr.build_shard_inclusion_proof(42).unwrap();
 
@@ -7486,7 +8173,7 @@ mod tests {
             expected_global_root: &ckpt_curr.global_root,
             anchored_global_ckpt: &ckpt_curr,
             prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
-            l1_now_secs: 10_045,
+            l1_now_secs: 45_045,
             prev_shard_total_bond: Some(500 * vrnm),
             expected_wave_header_digest: None,
         };
@@ -7495,8 +8182,8 @@ mod tests {
             wt_idx,
             &wt_key,
             11,
-            10_032,
-            10_040,
+            45_032,
+            45_040,
             1234,
             WatchtowerFaultKind::TurnstileCapBypass {
                 prev_cum_out: 500 * vrnm,
@@ -7514,5 +8201,539 @@ mod tests {
             WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &ctx, &ch)
                 .unwrap();
         assert_eq!(order.shard_id, 42);
+    }
+
+    #[test]
+    fn test_r15_crit01_vss_degree_binding_uniqueness_and_no_state_poisoning() {
+        let (sks, pks) = make_10x256_keys(950_000);
+        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(25), pks).unwrap();
+        let dealer_idx = 0u16;
+
+        // Malicious dealer 0 commits:
+        // Case A: valid degree-85 polynomial for secret_B, but Phase-1 commitment is for secret_A != secret_B!
+        let (secret_a, blinding_a) = dealer_secret_and_blinding(0, 0, 111);
+        let (secret_b, blinding_b) = dealer_secret_and_blinding(0, 0, 222);
+        assert_ne!(secret_a, secret_b);
+        let deal_b = VssDealerDealOutput::deal(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            dealer_idx,
+            secret_b,
+            &blinding_b,
+            &[0x77u8; 32],
+            &sks[0][0],
+        )
+        .unwrap();
+        let commit_a = compute_dealer_commitment(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            &sks[0][0].public_commitment,
+            secret_a,
+            &blinding_a,
+        );
+        let mismatched_sign_msg = compute_vss_commitment_signing_message(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            dealer_idx,
+            &sks[0][0].public_commitment,
+            &commit_a,
+            &deal_b.signed_commitment.vss_shares_root,
+        );
+        let mismatched_vss = SignedDealerVssCommitment {
+            chain_id: 1,
+            rotation_epoch: RotationEpoch(25),
+            retry_nonce: 0,
+            subcommittee_id: 0,
+            member_index: dealer_idx,
+            commitment: commit_a,
+            vss_shares_root: deal_b.signed_commitment.vss_shares_root,
+            signature: sks[0][0].try_sign_message(&mismatched_sign_msg).unwrap(),
+        };
+        cluster.submit_dealer_vss_commitment(mismatched_vss).unwrap();
+
+        // Malicious dealer 1 commits 256 arbitrary non-degree-85 leaves!
+        let mut bad_leaves = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+        let mut bad_shares = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+        for h in 0..BEACON_SUBCOMMITTEE_SIZE {
+            let sv = PublicField::from_u64(((h as u64) * (h as u64) + 12345) ^ (if h == 86 { 999_999 } else { 0 }));
+            let bs = [PublicField::from_u64(1), PublicField::from_u64(2), PublicField::from_u64(3)];
+            let sb = [h as u8; 32];
+            bad_leaves.push(compute_vss_share_leaf(
+                1,
+                RotationEpoch(25),
+                0,
+                0,
+                1,
+                h as u16,
+                sv,
+                &bs,
+                &sb,
+            ));
+            bad_shares.push((sv, bs, sb));
+        }
+        let bad_root = merkle_root_padded(&bad_leaves).unwrap();
+        let mut bad_vss_shares = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+        for h in 0..BEACON_SUBCOMMITTEE_SIZE {
+            bad_vss_shares.push(DealerVssShare {
+                holder_index: h as u16,
+                share_value: bad_shares[h].0,
+                blinding_shares: bad_shares[h].1,
+                share_blinding: bad_shares[h].2,
+                share_merkle_path: merkle_path_padded(&bad_leaves, h).unwrap(),
+            });
+        }
+        let (s1, b1) = dealer_secret_and_blinding(0, 1, 333);
+        let c1 = compute_dealer_commitment(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            &sks[0][1].public_commitment,
+            s1,
+            &b1,
+        );
+        let bad_sign_msg = compute_vss_commitment_signing_message(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            1,
+            &sks[0][1].public_commitment,
+            &c1,
+            &bad_root,
+        );
+        cluster
+            .submit_dealer_vss_commitment(SignedDealerVssCommitment {
+                chain_id: 1,
+                rotation_epoch: RotationEpoch(25),
+                retry_nonce: 0,
+                subcommittee_id: 0,
+                member_index: 1,
+                commitment: c1,
+                vss_shares_root: bad_root,
+                signature: sks[0][1].try_sign_message(&bad_sign_msg).unwrap(),
+            })
+            .unwrap();
+
+        // Fill remaining commitments so RevealPhase opens cleanly.
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            let start_m = if c == 0 { 2 } else { 0 };
+            for m in start_m..BEACON_THRESHOLD_T {
+                let (secret, blinding) = dealer_secret_and_blinding(c as u8, m, 444);
+                let commit = compute_dealer_commitment(
+                    1,
+                    RotationEpoch(25),
+                    0,
+                    c as u8,
+                    &sks[c][m].public_commitment,
+                    secret,
+                    &blinding,
+                );
+                let signed = SignedDealerCommitment::sign(
+                    1,
+                    RotationEpoch(25),
+                    0,
+                    c as u8,
+                    m as u16,
+                    commit,
+                    &sks[c][m],
+                )
+                .unwrap();
+                cluster.submit_dealer_commitment(signed).unwrap();
+            }
+        }
+        cluster.open_reveal_phase(50_000).unwrap();
+
+        // 1. Dealer 0 (P(0) != commitment): first 170 shares collect, 171st share MUST reject with
+        //    InvalidVssShare WITHOUT populating dealer_reveals or poisoning shares_map!
+        for h in 0..(BEACON_BFT_QUORUM - 1) {
+            let rs = SignedDealerRecoveryShare::sign(
+                1,
+                RotationEpoch(25),
+                0,
+                0,
+                0,
+                &deal_b.shares[h],
+                &sks[0][h],
+            )
+            .unwrap();
+            assert_eq!(cluster.submit_recovery_share(rs, 50_000).unwrap(), None);
+        }
+        let rs_171 = SignedDealerRecoveryShare::sign(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            0,
+            &deal_b.shares[BEACON_BFT_QUORUM - 1],
+            &sks[0][BEACON_BFT_QUORUM - 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            cluster.submit_recovery_share(rs_171, 50_000),
+            Err(HyperscaleBeaconError::InvalidVssShare {
+                subcommittee_id: 0,
+                dealer_index: 0,
+                ..
+            })
+        ));
+        assert!(cluster.dealer_reveals[0][0].is_none());
+        assert_eq!(cluster.dealer_recovery_shares[0][0].len(), BEACON_BFT_QUORUM - 1);
+
+        // 2. Dealer 1 (non-degree-85 polynomial): 87th share (index 86) MUST reject BEFORE mutating
+        //    shares_map, and 88th honest-degree share (index 87) STILL evaluates against unpoisoned 86!
+        for h in 0..BEACON_THRESHOLD_T {
+            let rs = SignedDealerRecoveryShare::sign(
+                1,
+                RotationEpoch(25),
+                0,
+                0,
+                1,
+                &bad_vss_shares[h],
+                &sks[0][h],
+            )
+            .unwrap();
+            assert_eq!(cluster.submit_recovery_share(rs, 50_000).unwrap(), None);
+        }
+        let rs_bad86 = SignedDealerRecoveryShare::sign(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            1,
+            &bad_vss_shares[86],
+            &sks[0][86],
+        )
+        .unwrap();
+        assert!(matches!(
+            cluster.submit_recovery_share(rs_bad86, 50_000),
+            Err(HyperscaleBeaconError::InvalidVssShare {
+                subcommittee_id: 0,
+                dealer_index: 1,
+                holder_index: 86,
+            })
+        ));
+        // Zero state poisoning: share 86 was NOT inserted into shares_map!
+        assert_eq!(cluster.dealer_recovery_shares[0][1].len(), BEACON_THRESHOLD_T);
+        assert!(!cluster.dealer_recovery_shares[0][1].contains_key(&86));
+        assert!(cluster.dealer_reveals[0][1].is_none());
+        // Share 87 lies on the degree-2 quadratic (h^2 + 12345), so it succeeds on the unpoisoned map!
+        let rs_ok87 = SignedDealerRecoveryShare::sign(
+            1,
+            RotationEpoch(25),
+            0,
+            0,
+            1,
+            &bad_vss_shares[87],
+            &sks[0][87],
+        )
+        .unwrap();
+        assert_eq!(cluster.submit_recovery_share(rs_ok87, 50_000).unwrap(), None);
+        assert_eq!(cluster.dealer_recovery_shares[0][1].len(), BEACON_THRESHOLD_T + 1);
+    }
+
+    #[test]
+    fn test_r15_crit02_and_med01_multitx_unauthorized_debit_step_chain_overdraft_and_epoch_binding() {
+        let (_beacon, assign, auth_registry, wt_idx, wt_key) = setup_test_watchtower(960_000, 42);
+        let vrnm = VERN_PER_VRNM as u128;
+        let s42 = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let empty_claims = empty_inbound_claims_root();
+        let victim_key = make_validator_key(961_001);
+        let victim_pk = victim_key.public_key();
+        let victim_addr = victim_pk.key_root();
+
+        let pre_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 1_000, &[0u8; 32]),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0u8; 32]),
+        ];
+        let pre_acct = compute_shard_accounts_root(&pre_leaves).unwrap();
+        let pre_st =
+            compute_shard_state_root_v4(&pre_acct, &[0x01u8; 32], &[0x02u8; 32], &empty_claims);
+
+        // 1. Multi-tx (step_count = 4) UnauthorizedDebit at intermediate step_index = 2!
+        let bad_tx = [0xDEu8; 32];
+        let bad_sig = ValidatorVoteSig {
+            validator_id: victim_pk.validator_id,
+            ots_sig_bytes: b"FORGED_MULTITX_SIG".to_vec(),
+            uss_tag: None,
+        };
+        let bad_auth =
+            compute_tx_auth_commitment(bad_sig.validator_id, &bad_tx, &bad_sig.ots_sig_bytes);
+        let post_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 100, &bad_auth),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0u8; 32]),
+        ];
+        let post_acct = compute_shard_accounts_root(&post_leaves).unwrap();
+        let post_st =
+            compute_shard_state_root_v4(&post_acct, &[0x01u8; 32], &[0x02u8; 32], &empty_claims);
+
+        let ckpt_prev_st = [0x10u8; 32];
+        let ckpt_curr_st = [0x20u8; 32];
+        let step_leaves = vec![
+            hash_execution_step_leaf(0, &ckpt_prev_st, &[0x11u8; 32], &[0xA0u8; 32]),
+            hash_execution_step_leaf(1, &[0x11u8; 32], &pre_st, &[0xA1u8; 32]),
+            hash_execution_step_leaf(2, &pre_st, &post_st, &bad_tx),
+            hash_execution_step_leaf(3, &post_st, &ckpt_curr_st, &[0xA3u8; 32]),
+        ];
+        let steps_root = merkle_root_padded(&step_leaves).unwrap();
+        let step2_path = merkle_path_padded(&step_leaves, 2).unwrap();
+        let wave_hdr = compute_wave_header_digest_v4(
+            42,
+            700,
+            &ckpt_prev_st,
+            &ckpt_curr_st,
+            4,
+            &steps_root,
+        );
+        let mut tree = FractalSumTree::new();
+        tree.update_shard(42, ckpt_prev_st, s42).unwrap();
+        let ckpt_prev = tree
+            .finalize_checkpoint(CheckpointSeq(10), 45_000, EmissionEpoch(0))
+            .unwrap();
+        let prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
+        tree.update_shard(42, ckpt_curr_st, s42).unwrap();
+        let ckpt_curr = tree
+            .finalize_checkpoint(CheckpointSeq(11), 45_032, EmissionEpoch(0))
+            .unwrap();
+        let curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
+        let ctx = WatchtowerL1Context {
+            expected_global_root: &ckpt_curr.global_root,
+            anchored_global_ckpt: &ckpt_curr,
+            prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
+            l1_now_secs: 45_040,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: Some(&wave_hdr),
+        };
+        let multitx_unauth = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            &wt_key,
+            11,
+            45_032,
+            45_038,
+            700,
+            WatchtowerFaultKind::UnauthorizedDebit {
+                account: victim_addr,
+                claimed_balance: 100,
+                expected_balance: 1_000,
+            },
+            wave_hdr,
+            WatchtowerFaultWitness::UnauthorizedDebit {
+                prev_shard_inclusion_proof: Box::new(prev_incl.clone()),
+                curr_shard_inclusion_proof: Box::new(curr_incl.clone()),
+                step_index: 2,
+                step_count: 4,
+                step_merkle_path: step2_path,
+                prev_accounts_root: pre_acct,
+                prev_outbox_root: [0x01u8; 32],
+                prev_spent_nullifiers_root: [0x02u8; 32],
+                prev_inbound_claims_root: empty_claims,
+                curr_accounts_root: post_acct,
+                curr_outbox_root: [0x01u8; 32],
+                curr_spent_nullifiers_root: [0x02u8; 32],
+                curr_inbound_claims_root: empty_claims,
+                account_leaf_index: 0,
+                prev_account_count: 2,
+                curr_account_count: 2,
+                prev_auth_digest: [0u8; 32],
+                prev_account_merkle_path: merkle_path_padded(&pre_leaves, 0).unwrap(),
+                curr_account_merkle_path: merkle_path_padded(&post_leaves, 0).unwrap(),
+                account_owner_pk: victim_pk.clone(),
+                debit_tx_digest: bad_tx,
+                committed_invalid_sig: bad_sig,
+            },
+        )
+        .unwrap();
+        let wire = multitx_unauth.to_wire_bytes().unwrap();
+        assert!(wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
+        let dec = WatchtowerFraudChallenge::from_wire_bytes(&wire).unwrap();
+        assert_eq!(dec, multitx_unauth);
+        let order =
+            WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &ctx, &dec)
+                .unwrap();
+        assert_eq!(order.shard_id, 42);
+
+        // 2. R15-CRIT-02: Adjacent-step discontinuity (step[0].post = S1_honest != step[1].pre = S1_forged)!
+        let s1_honest = [0x11u8; 32];
+        let s1_forged = [0x99u8; 32];
+        let disc_leaves = vec![
+            hash_execution_step_leaf(0, &ckpt_prev_st, &s1_honest, &[0xB0u8; 32]),
+            hash_execution_step_leaf(1, &s1_forged, &ckpt_curr_st, &[0xB1u8; 32]),
+        ];
+        let disc_root = merkle_root_padded(&disc_leaves).unwrap();
+        let disc_wave_hdr = compute_wave_header_digest_v4(
+            42,
+            701,
+            &ckpt_prev_st,
+            &ckpt_curr_st,
+            2,
+            &disc_root,
+        );
+        let disc_ctx = WatchtowerL1Context {
+            expected_wave_header_digest: Some(&disc_wave_hdr),
+            ..ctx
+        };
+        let disc_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            &wt_key,
+            11,
+            45_032,
+            45_038,
+            701,
+            WatchtowerFaultKind::InvalidStateRoot {
+                committed_state_root: s1_forged,
+                reexecuted_state_root: s1_honest,
+            },
+            disc_wave_hdr,
+            WatchtowerFaultWitness::StepChainMismatch {
+                prev_shard_inclusion_proof: Box::new(prev_incl.clone()),
+                curr_shard_inclusion_proof: Box::new(curr_incl.clone()),
+                discontinuity_kind: StepChainDiscontinuityKind::AdjacentSteps,
+                step_index: 0,
+                step_count: 2,
+                left_pre_state_root: ckpt_prev_st,
+                left_post_state_root: s1_honest,
+                left_tx_digest: [0xB0u8; 32],
+                left_step_merkle_path: merkle_path_padded(&disc_leaves, 0).unwrap(),
+                right_step: Some((
+                    s1_forged,
+                    ckpt_curr_st,
+                    [0xB1u8; 32],
+                    merkle_path_padded(&disc_leaves, 1).unwrap(),
+                )),
+            },
+        )
+        .unwrap();
+        let disc_wire = disc_ch.to_wire_bytes().unwrap();
+        assert!(disc_wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
+        let disc_dec = WatchtowerFraudChallenge::from_wire_bytes(&disc_wire).unwrap();
+        assert_eq!(disc_dec, disc_ch);
+        WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &disc_ctx, &disc_dec)
+            .unwrap();
+
+        // 3. R15-CRIT-02: Overdraft execution (`debit_amount = 5_000 > prev_balance = 1_000`) caught!
+        let overdraft_tx = ShardDebitTx {
+            chain_id: assign.chain_id,
+            shard_id: 42,
+            sender: victim_addr,
+            recipient: [0u8; 32],
+            debit_amount: 5_000, // Exceeds prev_balance = 1_000!
+            nonce: 9,
+            pre_step_state_root: pre_st,
+        };
+        let od_digest = overdraft_tx.digest();
+        let od_sig = victim_key.try_sign_message(&od_digest).unwrap();
+        let od_forged_post = [0xDDu8; 32];
+        let mut od_tree = FractalSumTree::new();
+        od_tree.update_shard(42, pre_st, s42).unwrap();
+        let od_prev = od_tree
+            .finalize_checkpoint(CheckpointSeq(10), 45_100, EmissionEpoch(0))
+            .unwrap();
+        let od_prev_incl = od_tree.build_shard_inclusion_proof(42).unwrap();
+        od_tree.update_shard(42, od_forged_post, s42).unwrap();
+        let od_curr = od_tree
+            .finalize_checkpoint(CheckpointSeq(11), 45_132, EmissionEpoch(0))
+            .unwrap();
+        let od_curr_incl = od_tree.build_shard_inclusion_proof(42).unwrap();
+        let od_wave_hdr =
+            compute_wave_header_digest(42, 702, &pre_st, &od_forged_post, &od_digest);
+        let od_ctx = WatchtowerL1Context {
+            expected_global_root: &od_curr.global_root,
+            anchored_global_ckpt: &od_curr,
+            prev_global_ckpt: Some((&od_prev, &od_prev.global_root)),
+            l1_now_secs: 45_140,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: Some(&od_wave_hdr),
+        };
+        let od_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            &wt_key,
+            11,
+            45_132,
+            45_138,
+            702,
+            WatchtowerFaultKind::InvalidStateRoot {
+                committed_state_root: od_forged_post,
+                reexecuted_state_root: pre_st,
+            },
+            od_wave_hdr,
+            WatchtowerFaultWitness::InvalidStateRoot {
+                prev_shard_inclusion_proof: Box::new(od_prev_incl),
+                curr_shard_inclusion_proof: Box::new(od_curr_incl),
+                step_index: 0,
+                step_count: 1,
+                step_merkle_path: Vec::new(),
+                pre_accounts_root: pre_acct,
+                pre_outbox_root: [0x01u8; 32],
+                pre_spent_nullifiers_root: [0x02u8; 32],
+                pre_inbound_claims_root: empty_claims,
+                claimed_post_step_state_root: od_forged_post,
+                account_leaf_index: 0,
+                account_count: 2,
+                prev_balance: 1_000,
+                prev_auth_digest: [0u8; 32],
+                prev_account_merkle_path: merkle_path_padded(&pre_leaves, 0).unwrap(),
+                tx: overdraft_tx,
+                recipient_witness: None,
+                valid_tx_sig: od_sig,
+                account_owner_pk: victim_pk,
+            },
+        )
+        .unwrap();
+        WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &od_ctx, &od_ch)
+            .unwrap();
+
+        // 4. R15-MED-01: Stale WatchtowerAssignment from wrong RotationEpoch MUST be rejected!
+        let mut stale_tree = FractalSumTree::new();
+        stale_tree.update_shard(42, ckpt_prev_st, s42).unwrap();
+        let st_prev = stale_tree
+            .finalize_checkpoint(CheckpointSeq(10), 10_000, EmissionEpoch(0))
+            .unwrap();
+        stale_tree.update_shard(42, ckpt_curr_st, s42).unwrap();
+        let st_curr = stale_tree
+            .finalize_checkpoint(CheckpointSeq(11), 10_032, EmissionEpoch(0))
+            .unwrap();
+        let st_ctx = WatchtowerL1Context {
+            expected_global_root: &st_curr.global_root,
+            anchored_global_ckpt: &st_curr,
+            prev_global_ckpt: Some((&st_prev, &st_prev.global_root)),
+            l1_now_secs: 10_040,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: Some(&disc_wave_hdr),
+        };
+        let stale_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            &wt_key,
+            11,
+            10_032,
+            10_038,
+            701,
+            disc_ch.fault,
+            disc_wave_hdr,
+            disc_ch.witness,
+        )
+        .unwrap();
+        assert!(matches!(
+            WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &st_ctx, &stale_ch),
+            Err(HyperscaleBeaconError::ContextMismatch(_))
+        ));
     }
 }

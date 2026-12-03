@@ -165,9 +165,14 @@ impl TxAuthError {
     }
 }
 
-/// Canonical signing preimage for SPDZ/MPC committee quorum withdrawal authorizations (C-10).
+/// Canonical signing preimage for SPDZ/MPC committee quorum withdrawal authorizations
+/// (`C-10`, `R15-MED-02`: domain-bumped `V2` binding `shard_id` and `epoch` to prevent
+/// cross-shard and post-Glass-Break recovery replay!).
+#[allow(clippy::too_many_arguments)]
 pub fn shield_withdraw_auth_sign_bytes(
     chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
     block_height: u64,
     sender_addr: &[u8; 32],
     recipient_addr: &[u8; 32],
@@ -175,9 +180,11 @@ pub fn shield_withdraw_auth_sign_bytes(
     fee_burn: u64,
     ots_leaf_index: u64,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"VRNM_SHIELD_WITHDRAW_AUTH_V1");
+    let mut out = Vec::with_capacity(140);
+    out.extend_from_slice(b"VRNM_SHIELD_WITHDRAW_AUTH_V2");
     out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(&shard_id.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
     out.extend_from_slice(&block_height.to_le_bytes());
     out.extend_from_slice(sender_addr);
     out.extend_from_slice(recipient_addr);
@@ -234,6 +241,39 @@ pub trait TxAuthVerifier {
         _block_height: u64,
     ) -> Result<(), TxAuthError> {
         Err(TxAuthError::InvalidSignature)
+    }
+
+    /// Epoch-bound `ShieldWithdraw` committee quorum verification (`R15-MED-02`).
+    fn verify_shield_withdraw_auth_at_epoch(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        _epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        self.verify_shield_withdraw_auth(tx, block_height)
+    }
+
+    /// Fraud-proof `ShieldWithdraw` verifier accepting BOTH full `VSW3` Mode `0x00` / legacy `VSW2`
+    /// payloads AND compact `O(log N)` `VSW3` Mode `0x01`/`0x02` fraud witnesses (`R15-HIGH-02`).
+    fn verify_shield_withdraw_auth_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        epoch: u64,
+    ) -> Result<(), TxAuthError> {
+        self.verify_shield_withdraw_auth_at_epoch(tx, block_height, epoch)
+    }
+
+    /// Shrink an invalid full `VSW3` `ShieldWithdraw` transaction into a compact `O(log N)`
+    /// `VSW3` Mode `0x01`/`0x02` fraud witness sharing the exact same `ValidatedTx::leaf_hash`
+    /// so every 1-of-N fraud proof fits strictly under `COMPACT_FRAUD_MAX_BYTES` (`R15-HIGH-02`).
+    fn shrink_invalid_tx_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        _block_height: u64,
+        _epoch: u64,
+    ) -> ValidatedTx {
+        tx.clone()
     }
 }
 
@@ -349,13 +389,33 @@ impl ValidatedTx {
         out
     }
 
-    /// 32-byte domain-separated commitment to `self.auth_payload` (H-15).
+    /// 32-byte domain-separated commitment to `self.auth_payload` (`H-15`, `R15-HIGH-02`).
+    ///
+    /// For canonical Merkle-committed `VSW3` `ShieldWithdraw` payloads (full Mode `0x00` OR compact
+    /// `O(log N)` fraud witness Modes `0x01`/`0x02`), hashes the immutable `VSW3` header bytes so
+    /// shrunk 1-of-N fraud witnesses share the EXACT same `ValidatedTx::leaf_hash` as full block txs!
     pub fn auth_payload_hash<H: StateHash256>(&self) -> [u8; 32] {
+        if self.kind == TxKind::ShieldWithdraw
+            && let Some((hdr, _, _)) = parse_vsw3_canonical_header(&self.auth_payload)
+        {
+            return H::hash(b"VRNM-VSW3-AUTH", hdr);
+        }
         H::hash(b"VRNM-TX-AUTH", &self.auth_payload)
     }
 
-    /// Convert to fixed 125-byte [`CompactTxSummary`] sharing the exact same `leaf_hash` (H-15, C-04).
+    /// Convert to fixed 125-byte [`CompactTxSummary`] sharing the exact same `leaf_hash`
+    /// (`H-15`, `C-04`, `R15-HIGH-02`).
     pub fn to_compact_summary<H: StateHash256>(&self) -> CompactTxSummary {
+        let (auth_payload_hash, auth_payload_len) = if self.kind == TxKind::ShieldWithdraw
+            && let Some((hdr, full_len, _)) = parse_vsw3_canonical_header(&self.auth_payload)
+        {
+            (H::hash(b"VRNM-VSW3-AUTH", hdr), full_len | VSW3_LEN_FLAG)
+        } else {
+            (
+                H::hash(b"VRNM-TX-AUTH", &self.auth_payload),
+                u32::try_from(self.auth_payload.len()).unwrap_or(u32::MAX & !VSW3_LEN_FLAG),
+            )
+        };
         CompactTxSummary {
             kind: self.kind,
             sender_addr: self.sender_addr,
@@ -363,8 +423,8 @@ impl ValidatedTx {
             amount: self.amount,
             fee_burn: self.fee_burn,
             ots_leaf_index: self.ots_leaf_index,
-            auth_payload_hash: self.auth_payload_hash::<H>(),
-            auth_payload_len: u32::try_from(self.auth_payload.len()).unwrap_or(u32::MAX),
+            auth_payload_hash,
+            auth_payload_len,
         }
     }
 
@@ -639,18 +699,252 @@ pub const MAX_BLOCK_TXS: usize = 12;
 /// accounts are proven invalid statelessly from `compact_block_txs` alone (~2 KB, HIGH-14).
 pub const MAX_BLOCK_TOUCHED_ACCOUNTS: usize = 10;
 
-/// Strict consensus upper bound on `ValidatedTx::auth_payload.len()` (`10,240 B`, C-04).
+/// Strict consensus upper bound on non-`VSW3` `ValidatedTx::auth_payload.len()` (`10,240 B`, C-04).
 ///
-/// Guarantees that EVERY valid transaction's `InvalidSignature` fraud proof (including full
-/// `VSW2` committee-certified `ShieldWithdraw` payloads and outer `UniversalFraudCert` `SFAQ`
-/// offender vote signatures) fits strictly inside `COMPACT_FRAUD_MAX_BYTES` (`15,360 B`) and
-/// `MAX_UNIVERSAL_FRAUD_CERT_BYTES` (`16,384 B`). Any transaction exceeding this cap is proven
-/// invalid in `O(log N)` (~700 B) via its committed `CompactTxSummary::auth_payload_len` without
-/// embedding raw payload bytes!
+/// Guarantees that EVERY non-`VSW3` transaction's `InvalidSignature` fraud proof fits strictly
+/// inside `COMPACT_FRAUD_MAX_BYTES` (`15,360 B`) and `MAX_UNIVERSAL_FRAUD_CERT_BYTES` (`16,384 B`).
+/// Large-committee `TxKind::ShieldWithdraw` transactions use Merkle-committed `VSW3` payloads up
+/// to [`MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES`] (`524,288 B`), whose invalid-signature fraud proofs
+/// shrink to `O(log N)` Mode `0x01`/`0x02` witnesses (`<= 8.5 KB << 15,360 B`, `R15-HIGH-02`).
 pub const MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES: usize = 10_240;
 
 /// Alias for [`MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`] (C-04).
 pub const MAX_TX_AUTH_PAYLOAD_BYTES: usize = MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES;
+
+/// Wire magic for Merkle-committed committee quorum `ShieldWithdraw` payloads (`R15-HIGH-02`).
+pub const SHIELD_WITHDRAW_MERKLE_MAGIC: &[u8; 4] = b"VSW3";
+
+/// Upper bound on full Mode `0x00` `VSW3` `ShieldWithdraw` payloads (`512 KiB`), supporting
+/// committees up to `N = 256` with `h = 12` WOTS+ signatures (`~447 KiB <= 512 KiB`) without
+/// ever freezing `shielded_pool_locked` (`R15-HIGH-02`).
+pub const MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES: usize = 524_288;
+
+/// Maximum inner user `SignedTx` bytes permitted inside a `VSW3` envelope (`6 KiB`), guaranteeing
+/// every Mode `0x01`/`0x02` fraud witness fits comfortably under `COMPACT_FRAUD_MAX_BYTES`.
+pub const MAX_VSW3_SIGNED_TX_BYTES: usize = 6_144;
+
+/// Maximum committee signatures committed in a single `VSW3` quorum Merkle tree.
+pub const MAX_VSW3_COMMITTEE_SIGS: usize = 256;
+
+/// High-bit flag on `CompactTxSummary::auth_payload_len` marking a canonical `VSW3` `ShieldWithdraw`
+/// leaf so stateless `O(log N)` oversized-payload fraud proofs apply the exact `512 KiB` vs `10 KiB` cap.
+pub const VSW3_LEN_FLAG: u32 = 0x8000_0000;
+
+/// Canonical SHA3-256 leaf digest for one committee signature inside a `VSW3` Merkle tree (`R15-HIGH-02`).
+pub fn vsw3_sig_leaf(index: u32, validator_id: u64, ots_sig_bytes: &[u8]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_VSW3_SIG_LEAF_V1");
+    h.update(&index.to_le_bytes());
+    h.update(&validator_id.to_le_bytes());
+    h.update(&(ots_sig_bytes.len() as u32).to_le_bytes());
+    h.update(ots_sig_bytes);
+    h.finalize()
+}
+
+fn vsw3_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_VSW3_SIG_NODE_V1");
+    h.update(left);
+    h.update(right);
+    h.finalize()
+}
+
+/// Padded binary Merkle depth for `count >= 1` leaves (`0` for `count == 1`).
+pub fn vsw3_merkle_depth(count: usize) -> usize {
+    if count <= 1 {
+        0
+    } else {
+        count.next_power_of_two().trailing_zeros() as usize
+    }
+}
+
+/// Compute the padded binary SHA3-256 Merkle root over `leaves` for `VSW3` committee signatures.
+pub fn vsw3_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let size = leaves.len().next_power_of_two();
+    let mut level = Vec::with_capacity(size);
+    level.extend_from_slice(leaves);
+    while level.len() < size {
+        level.push([0u8; 32]);
+    }
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            next.push(vsw3_merkle_node(&pair[0], &pair[1]));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// Extract the `O(log N)` Merkle sibling path for leaf `index` in a `VSW3` signature tree.
+pub fn vsw3_merkle_path(leaves: &[[u8; 32]], index: usize) -> Option<Vec<[u8; 32]>> {
+    if leaves.is_empty() || index >= leaves.len() {
+        return None;
+    }
+    let size = leaves.len().next_power_of_two();
+    let mut level = Vec::with_capacity(size);
+    level.extend_from_slice(leaves);
+    while level.len() < size {
+        level.push([0u8; 32]);
+    }
+    let mut idx = index;
+    let mut path = Vec::with_capacity(vsw3_merkle_depth(leaves.len()));
+    while level.len() > 1 {
+        let sibling = if idx & 1 == 0 { idx + 1 } else { idx - 1 };
+        path.push(level[sibling]);
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            next.push(vsw3_merkle_node(&pair[0], &pair[1]));
+        }
+        level = next;
+        idx >>= 1;
+    }
+    Some(path)
+}
+
+/// Fold a `VSW3` signature leaf up its `O(log N)` Merkle sibling path.
+pub fn vsw3_fold_path(leaf: [u8; 32], index: usize, path: &[[u8; 32]]) -> [u8; 32] {
+    let mut cur = leaf;
+    let mut idx = index;
+    for sibling in path {
+        cur = if idx & 1 == 0 {
+            vsw3_merkle_node(&cur, sibling)
+        } else {
+            vsw3_merkle_node(sibling, &cur)
+        };
+        idx >>= 1;
+    }
+    cur
+}
+
+/// Validate a canonical `VSW3` `ShieldWithdraw` payload (Mode `0x00` full, Mode `0x01` single-sig
+/// fraud witness, or Mode `0x02` header-only fraud witness) and return
+/// `Some((header_bytes, full_payload_len, mode))` (`R15-HIGH-02`).
+pub fn parse_vsw3_canonical_header(payload: &[u8]) -> Option<(&[u8], u32, u8)> {
+    if payload.len() < 12 || &payload[0..4] != SHIELD_WITHDRAW_MERKLE_MAGIC {
+        return None;
+    }
+    let full_payload_len = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    if (full_payload_len as usize) > MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES {
+        return None;
+    }
+    let stx_len = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    if stx_len == 0 || stx_len > MAX_VSW3_SIGNED_TX_BYTES {
+        return None;
+    }
+    let stx_end = 12usize.checked_add(stx_len)?;
+    if stx_end.checked_add(4 + 32)? > payload.len() {
+        return None;
+    }
+    let sig_count = u32::from_le_bytes(payload[stx_end..stx_end + 4].try_into().ok()?) as usize;
+    if sig_count == 0 || sig_count > MAX_VSW3_COMMITTEE_SIGS {
+        return None;
+    }
+    let root_start = stx_end + 4;
+    let mut sigs_merkle_root = [0u8; 32];
+    sigs_merkle_root.copy_from_slice(&payload[root_start..root_start + 32]);
+    let ids_start = root_start + 32;
+    let ids_bytes = sig_count.checked_mul(8)?;
+    let header_end = ids_start.checked_add(ids_bytes)?;
+    if header_end >= payload.len() {
+        return None;
+    }
+    let header_bytes = &payload[..header_end];
+    let mode = payload[header_end];
+    let mut off = header_end + 1;
+    match mode {
+        0 => {
+            if payload.len() != full_payload_len as usize {
+                return None;
+            }
+            let mut leaves = Vec::with_capacity(sig_count);
+            for i in 0..sig_count {
+                if off + 4 > payload.len() {
+                    return None;
+                }
+                let sig_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+                off += 4;
+                if sig_len == 0
+                    || sig_len > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+                    || off.checked_add(sig_len)? > payload.len()
+                {
+                    return None;
+                }
+                let vid_off = ids_start + i * 8;
+                let vid = u64::from_le_bytes(payload[vid_off..vid_off + 8].try_into().ok()?);
+                leaves.push(vsw3_sig_leaf(i as u32, vid, &payload[off..off + sig_len]));
+                off += sig_len;
+            }
+            if off != payload.len() {
+                return None;
+            }
+            if vsw3_merkle_root(&leaves) != sigs_merkle_root {
+                return None;
+            }
+            Some((header_bytes, full_payload_len, 0))
+        }
+        1 => {
+            if payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES || off + 9 > payload.len() {
+                return None;
+            }
+            let bad_idx = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            let bad_sig_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if bad_idx >= sig_count
+                || bad_sig_len == 0
+                || bad_sig_len > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+                || off.checked_add(bad_sig_len)?.checked_add(1)? > payload.len()
+            {
+                return None;
+            }
+            let bad_sig_bytes = &payload[off..off + bad_sig_len];
+            off += bad_sig_len;
+            let path_len = payload[off] as usize;
+            off += 1;
+            if path_len != vsw3_merkle_depth(sig_count)
+                || off.checked_add(path_len.checked_mul(32)?)? != payload.len()
+            {
+                return None;
+            }
+            let mut path = Vec::with_capacity(path_len);
+            for _ in 0..path_len {
+                let mut sib = [0u8; 32];
+                sib.copy_from_slice(&payload[off..off + 32]);
+                off += 32;
+                path.push(sib);
+            }
+            let vid_off = ids_start + bad_idx * 8;
+            let vid = u64::from_le_bytes(payload[vid_off..vid_off + 8].try_into().ok()?);
+            let leaf = vsw3_sig_leaf(bad_idx as u32, vid, bad_sig_bytes);
+            if vsw3_fold_path(leaf, bad_idx, &path) != sigs_merkle_root {
+                return None;
+            }
+            Some((header_bytes, full_payload_len, 1))
+        }
+        2 => {
+            if off != payload.len() || payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES {
+                return None;
+            }
+            Some((header_bytes, full_payload_len, 2))
+        }
+        _ => None,
+    }
+}
+
+/// Return `true` iff `tx` violates its per-transaction `auth_payload` size cap (`C-04`, `R15-HIGH-02`).
+#[inline]
+pub fn tx_exceeds_auth_payload_cap(tx: &ValidatedTx) -> bool {
+    if tx.kind == TxKind::ShieldWithdraw
+        && let Some((_, _, 0)) = parse_vsw3_canonical_header(&tx.auth_payload)
+    {
+        return tx.auth_payload.len() > MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES;
+    }
+    tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+}
 
 const SMT_MULTIPROOF_ACCT_MAGIC: u64 = 0x534D_5441_0000_0000;
 const SMT_MULTIPROOF_NULL_MAGIC: u64 = 0x534D_544E_0000_0000;
@@ -2298,9 +2592,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         // COMPACT_FRAUD_MAX_BYTES and MAX_UNIVERSAL_FRAUD_CERT_BYTES even at trillion-account scale.
         if txs.len() > MAX_BLOCK_TXS
             || collect_touched_accounts_from_txs(txs).len() > MAX_BLOCK_TOUCHED_ACCOUNTS
-            || txs
-                .iter()
-                .any(|tx| tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES)
+            || txs.iter().any(tx_exceeds_auth_payload_cap)
         {
             return Err(FraudProofKind::InvalidStateRoot);
         }
@@ -2524,12 +2816,30 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 // state_root or nullifier_root commitments against stateless light clients.
                 return Ok((tx.sender_addr, tx.ots_leaf_index));
             };
-            let res = if readonly {
-                v.verify_tx_auth_readonly(tx, height)
+            if readonly {
+                // R15-CRIT-03: In read-only audit mode (`audit_proposed_block`), NEVER short-circuit
+                // on non-slashable local-state auth errors (`ItUss`, unprovisioned/burned local USS
+                // slots, or policy mismatch) so an attacker prepending an `ItUss` / `HybridDual` tx
+                // at `tx[0]` can NEVER blind downstream balance, nullifier, supply, or root checks!
+                // If local USS state is absent/burned on a `HybridDual` tx, still probe the public
+                // OTS half via `verify_tx_auth_for_fraud_proof` to catch forged OTS signatures.
+                match v.verify_tx_auth_readonly(tx, height) {
+                    Ok(nk) => Ok(nk),
+                    Err(e) if e.is_non_slashable_local_state() => {
+                        match v.verify_tx_auth_for_fraud_proof(tx, height) {
+                            Ok(nk) => Ok(nk),
+                            Err(e2) if e2.is_non_slashable_local_state() => {
+                                Ok((tx.sender_addr, tx.ots_leaf_index))
+                            }
+                            Err(_) => Err((FraudProofKind::InvalidSignature, idx)),
+                        }
+                    }
+                    Err(_) => Err((FraudProofKind::InvalidSignature, idx)),
+                }
             } else {
                 v.verify_tx_auth_at_height(tx, height)
-            };
-            res.map_err(|_| (FraudProofKind::InvalidSignature, idx))
+                    .map_err(|_| (FraudProofKind::InvalidSignature, idx))
+            }
         };
 
         for (idx, tx) in txs.iter().enumerate() {
@@ -2664,12 +2974,17 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         return Err((FraudProofKind::SpentNullifierReplay, idx));
                     }
                     let nkey = verify_tx(tx, idx)?;
-                    // C-10: Require cryptographic committee quorum / shielded-note withdrawal
-                    // authorization bound to `shielded_pool_locked` before any pool debit (skipped
-                    // only in signature-free InvalidStateRoot replay where `verifier` is `None`).
+                    // C-10, R15-CRIT-03 & R15-MED-02: Require epoch-bound cryptographic committee
+                    // quorum withdrawal authorization before any pool debit (skipped only in
+                    // signature-free InvalidStateRoot replay where `verifier` is `None`). In
+                    // read-only audit mode, non-slashable unconfigured-committee errors MUST NOT
+                    // short-circuit downstream pool, balance, supply, and root verification!
                     if let Some(v) = verifier {
-                        v.verify_shield_withdraw_auth(tx, height)
-                            .map_err(|_| (FraudProofKind::InvalidSignature, idx))?;
+                        match v.verify_shield_withdraw_auth_at_epoch(tx, height, epoch) {
+                            Ok(()) => {}
+                            Err(e) if readonly && e.is_non_slashable_local_state() => {}
+                            Err(_) => return Err((FraudProofKind::InvalidSignature, idx)),
+                        }
                     }
                     if nullifiers.contains(&nkey) {
                         return Err((FraudProofKind::SpentNullifierReplay, idx));
@@ -2827,13 +3142,13 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             });
         }
 
-        // 1d. C-04: Oversized `tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES` is
-        // proven in a single O(log N) Merkle witness carrying only the 125-byte `CompactTxSummary`
-        // (~700 B total << 15,360 B, ZERO raw payload bytes needed!).
+        // 1d. C-04 & R15-HIGH-02: Oversized `tx.auth_payload` (> 10 KiB for non-VSW3, or > 512 KiB
+        // for canonical VSW3 ShieldWithdraw) is proven in a single O(log N) Merkle witness carrying
+        // only the 125-byte `CompactTxSummary` (~700 B total << 15,360 B, ZERO raw payload bytes!).
         if let Some((over_idx, over_tx)) = txs
             .iter()
             .enumerate()
-            .find(|(_, tx)| tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES)
+            .find(|(_, tx)| tx_exceeds_auth_payload_cap(tx))
         {
             return Err(StateFraudProof {
                 offending_height: bad_header.height,
@@ -3105,6 +3420,15 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 // `SupplyInflation` omit multi-KB raw `auth_payload` bytes and verify strictly
                 // over compact 125 B `CompactTxSummary` entries!
                 let include_raw_tx = kind == FraudProofKind::InvalidSignature;
+                let fraud_tx = if include_raw_tx {
+                    Some(verifier.shrink_invalid_tx_for_fraud_proof(
+                        &tx,
+                        bad_header.height,
+                        bad_header.epoch,
+                    ))
+                } else {
+                    None
+                };
                 let compact_block_txs = if !include_raw_tx || need_compact_block_txs {
                     Some(
                         txs.iter()
@@ -3122,7 +3446,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     bad_header: bad_header.clone(),
                     kind,
                     tx_index: idx as u32,
-                    tx: if include_raw_tx { Some(tx) } else { None },
+                    tx: fraud_tx,
                     tx_witness,
                     pre_state_balance,
                     pre_state_witness,
@@ -3775,12 +4099,17 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             if tx.kind == TxKind::MintSubsidy {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
             }
-            // C-09: For ShieldWithdraw, ALWAYS verify the publicly-verifiable VSW2 committee
-            // withdrawal certificate BEFORE checking `verify_tx_auth_for_fraud_proof` so an
+            // C-09, R15-HIGH-02 & R15-MED-02: For ShieldWithdraw, ALWAYS verify the publicly-verifiable
+            // VSW3/VSW2 committee withdrawal certificate at `(height, epoch)` (including O(log N)
+            // Mode 0x01/0x02 witnesses) BEFORE checking `verify_tx_auth_for_fraud_proof` so an
             // `AuthTier::ItUss` wrapper can NEVER short-circuit and immunize a missing/forged
             // committee withdrawal quorum against stateless 1-of-N fraud proofs!
             let shield_withdraw_local_missing = if tx.kind == TxKind::ShieldWithdraw {
-                match verifier.verify_shield_withdraw_auth(tx, proof.bad_header.height) {
+                match verifier.verify_shield_withdraw_auth_for_fraud_proof(
+                    tx,
+                    proof.bad_header.height,
+                    proof.bad_header.epoch,
+                ) {
                     Ok(()) => false,
                     Err(e) if e.is_non_slashable_local_state() => true,
                     Err(_) => return Ok(()),
@@ -4180,15 +4509,20 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::InvalidStateRoot => {
-            // H-06 & C-04: Single O(log N) Merkle witness proving either:
+            // H-06, C-04 & R15-HIGH-02: Single O(log N) Merkle witness proving either:
             // (a) block exceeded `MAX_BLOCK_TXS`, OR
-            // (b) a committed tx exceeded `MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`!
+            // (b) a committed tx exceeded its auth_payload cap (10 KiB non-VSW3, 512 KiB VSW3)!
             if let (Some(over_s), Some(over_w)) =
                 (&proof.earlier_tx_summary, &proof.earlier_tx_witness)
             {
                 let violates_tx_cap = over_w.leaf_index >= MAX_BLOCK_TXS as u64;
-                let violates_auth_cap =
-                    (over_s.auth_payload_len as usize) > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES;
+                let violates_auth_cap = if (over_s.auth_payload_len & VSW3_LEN_FLAG) != 0 {
+                    let actual_len = (over_s.auth_payload_len & !VSW3_LEN_FLAG) as usize;
+                    over_s.kind != TxKind::ShieldWithdraw
+                        || actual_len > MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES
+                } else {
+                    (over_s.auth_payload_len as usize) > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+                };
                 if (violates_tx_cap || violates_auth_cap)
                     && over_w.leaf_hash == over_s.leaf_hash::<H>()
                     && verify_merkle_witness::<H>(over_w, &proof.bad_header.tx_root)
