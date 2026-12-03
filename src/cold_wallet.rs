@@ -9,7 +9,7 @@
 //!      OS entropy, creates `OtsKeystoreWal` (+ `UssWalBook` in Hybrid mode), writes
 //!      `watch_only.json` (zero spend secrets!), and exports per-verifier `UssVerifierExportBundle`
 //!      files so each validator receives ONLY its own independent Pure-IT share.
-//!    - Prints the deterministic `vrnm1...` address — ready to receive funds immediately!
+//!    - Prints the deterministic `vrnm1...` address - ready to receive funds immediately!
 //! 2. **Online Watch-Only Preparation (online machine, 0 spend secrets)**:
 //!    - [`WatchOnlyWallet::load_json`] imports `watch_only.json` and builds an [`UnsignedTxFile`]
 //!      containing the canonical [`UnsignedTx`] plus the on-chain `min_unused_leaf` high-water mark.
@@ -482,6 +482,11 @@ fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<()
     opts.mode(if owner_only { 0o600 } else { 0o644 });
     let mut f = opts.open(&tmp)?;
     let write_res = (|| -> std::io::Result<()> {
+        // L-08: Enforce owner-only permissions on the open FD pre-rename (zero path TOCTOU).
+        #[cfg(unix)]
+        if owner_only {
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(content)?;
         f.sync_all()?;
         Ok(())
@@ -491,10 +496,10 @@ fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<()
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    if owner_only {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        // L-08: Clean up temp file if atomic rename fails.
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
     if let Some(parent) = path.parent() {
         sync_dir_strict(parent)?;
@@ -503,13 +508,13 @@ fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<()
 }
 
 // ============================================================================
-// Watch-Only Wallet (Online Machine — ZERO Spend Keys)
+// Watch-Only Wallet (Online Machine - ZERO Spend Keys)
 // ============================================================================
 
 /// Watch-only public wallet profile safe to keep on an internet-connected machine.
 ///
 /// Structurally incapable of holding `sk_seed`, `sk_prf`, or USS signing polynomials!
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WatchOnlyWallet {
     pub name: String,
     pub network: Network,
@@ -519,6 +524,31 @@ pub struct WatchOnlyWallet {
     /// Optional domain-isolated view key for shielded scanning (grants ZERO spend rights).
     pub view_key: Option<[u8; 32]>,
     pub node_url: String,
+}
+
+impl std::fmt::Debug for WatchOnlyWallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchOnlyWallet")
+            .field("name", &self.name)
+            .field("network", &self.network)
+            .field("auth_tier", &self.auth_tier)
+            .field("address", &self.address)
+            .field("pubkey", &self.pubkey)
+            .field(
+                "view_key",
+                &self.view_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("node_url", &self.node_url)
+            .finish()
+    }
+}
+
+impl Drop for WatchOnlyWallet {
+    fn drop(&mut self) {
+        if let Some(ref mut vk) = self.view_key {
+            crate::field::zeroize_slice(vk);
+        }
+    }
 }
 
 impl WatchOnlyWallet {
@@ -612,12 +642,18 @@ impl WatchOnlyWallet {
             .ok_or_else(|| OtsError::InvalidEncoding("invalid 'auth_tier'".into()))?;
         let view_key = match json_opt_nullable_str_strict(&map, "view_key_hex")? {
             Some(hex) if !hex.is_empty() => {
-                let raw = hex_to_bytes(&hex)?;
+                let raw_res = hex_to_bytes(&hex);
+                // L-09: Zeroize transient hex string containing view_key secret material.
+                let mut hex_bytes = hex.into_bytes();
+                crate::field::zeroize_slice(&mut hex_bytes);
+                let mut raw = raw_res?;
                 if raw.len() != 32 {
+                    crate::field::zeroize_slice(&mut raw);
                     return Err(OtsError::InvalidEncoding("view_key_hex must be 32 bytes".into()));
                 }
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&raw);
+                crate::field::zeroize_slice(&mut raw);
                 Some(arr)
             }
             _ => None,
@@ -638,13 +674,20 @@ impl WatchOnlyWallet {
     /// Persist watch-only wallet JSON to disk.
     pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), OtsError> {
         let owner_only = self.view_key.is_some();
-        write_file_atomic(path.as_ref(), self.to_json_string().as_bytes(), owner_only)
+        let mut json_bytes = self.to_json_string().into_bytes();
+        let res = write_file_atomic(path.as_ref(), &json_bytes, owner_only);
+        // L-09: Zeroize transient JSON buffer (may hold view_key_hex).
+        crate::field::zeroize_slice(&mut json_bytes);
+        res
     }
 
     /// Load and verify watch-only wallet JSON from disk (bounded + O_NOFOLLOW, M-9).
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
         let content = read_string_bounded(path.as_ref(), MAX_TRANSFER_JSON_BYTES)?;
-        Self::from_json_str(&content)
+        let res = Self::from_json_str(&content);
+        let mut content_bytes = content.into_bytes();
+        crate::field::zeroize_slice(&mut content_bytes);
+        res
     }
 }
 
@@ -798,6 +841,15 @@ impl UnsignedTxFile {
         }
 
         let min_unused_uss_slot = json_opt_nullable_u64_strict(&map, "min_unused_uss_slot")?;
+        // H-08: HybridDual envelopes MUST carry an explicit non-null `min_unused_uss_slot` so
+        // a malicious online watch-only/RPC node cannot strip it and trigger USS slot reuse on
+        // a backup-restored cold wallet.
+        if auth_tier == AuthTier::HybridDual && min_unused_uss_slot.is_none() {
+            return Err(OtsError::InvalidEncoding(
+                "H-08: HybridDual UnsignedTxFile requires explicit non-null 'min_unused_uss_slot'"
+                    .into(),
+            ));
+        }
         let note = json_opt_nullable_str_strict(&map, "note")?;
         Ok(Self {
             tx,
@@ -1100,7 +1152,10 @@ impl UssVerifierExportBundle {
             for s in shares {
                 let mut tagged = s.clone();
                 tagged.set_required_auth_tier_u8(auth_tier.to_u8())?;
-                plain.extend_from_slice(&tagged.to_bytes());
+                let mut share_bytes = tagged.to_bytes();
+                plain.extend_from_slice(&share_bytes);
+                // L-09: Zeroize stack plaintext verifier evaluation bytes immediately.
+                crate::field::zeroize_slice(&mut share_bytes);
             }
 
             let mut verifier_key = [0u8; 32];
@@ -1461,6 +1516,9 @@ pub fn airgapped_keygen_hybrid(
 }
 
 /// Step 2 (Online Watch-Only): Prepare an unsigned transaction file carrying on-chain `min_unused_leaf`.
+///
+/// For `AuthTier::HybridDual` wallets, callers MUST use [`online_prepare_unsigned_tx_with_uss_hwm`]
+/// with an explicit `Some(min_unused_uss_slot)` (`H-08`).
 #[allow(clippy::too_many_arguments)]
 pub fn online_prepare_unsigned_tx(
     watch: &WatchOnlyWallet,
@@ -1473,6 +1531,12 @@ pub fn online_prepare_unsigned_tx(
     note: Option<String>,
     out_path: impl AsRef<Path>,
 ) -> Result<UnsignedTxFile, OtsError> {
+    if watch.auth_tier == AuthTier::HybridDual {
+        return Err(OtsError::InvalidEncoding(
+            "H-08: HybridDual watch-only wallets must call online_prepare_unsigned_tx_with_uss_hwm with an explicit Some(min_unused_uss_slot)"
+                .into(),
+        ));
+    }
     online_prepare_unsigned_tx_with_uss_hwm(
         watch,
         recipient,
@@ -1487,7 +1551,7 @@ pub fn online_prepare_unsigned_tx(
     )
 }
 
-/// Step 2 (Online Watch-Only, H-13): Prepare an unsigned transaction file carrying both
+/// Step 2 (Online Watch-Only, H-08 / H-13): Prepare an unsigned transaction file carrying both
 /// on-chain `min_unused_leaf` AND `min_unused_uss_slot` for backup-restore fast-forward safety.
 #[allow(clippy::too_many_arguments)]
 pub fn online_prepare_unsigned_tx_with_uss_hwm(
@@ -1502,6 +1566,11 @@ pub fn online_prepare_unsigned_tx_with_uss_hwm(
     note: Option<String>,
     out_path: impl AsRef<Path>,
 ) -> Result<UnsignedTxFile, OtsError> {
+    if watch.auth_tier == AuthTier::HybridDual && min_unused_uss_slot.is_none() {
+        return Err(OtsError::InvalidEncoding(
+            "H-08: HybridDual UnsignedTxFile requires explicit Some(min_unused_uss_slot)".into(),
+        ));
+    }
     let tx = UnsignedTx::express(
         watch.network,
         watch.address,
@@ -1639,23 +1708,28 @@ pub fn airgapped_sign_hybrid_tx_in_memory(
         )));
     }
     let mut uss_book = UssWalBook::open_encrypted(cold_dir.join("uss_slots.bin"), passphrase)?;
-    if let Some(min_uss) = unsigned.min_unused_uss_slot {
-        let local_next_uss = uss_book
-            .peek_next_slot_id()
-            .unwrap_or_else(|| uss_book.next_slot_id());
-        if !allow_large_leaf_jump
-            && min_uss > local_next_uss.saturating_add(MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD)
-        {
-            return Err(OtsError::InvalidEncoding(format!(
-                "untrusted min_unused_uss_slot {min_uss} exceeds local next_uss_slot {local_next_uss} + MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD ({MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD}); use explicit operator override"
-            )));
-        }
+    // H-08: Require explicit `min_unused_uss_slot` for every HybridDual signature so backup
+    // restores can NEVER fast-forward OTS leaves while reusing an already-spent USS slot.
+    let min_uss = unsigned.min_unused_uss_slot.ok_or_else(|| {
+        OtsError::InvalidEncoding(
+            "H-08: HybridDual air-gapped signing requires explicit min_unused_uss_slot".into(),
+        )
+    })?;
+    let local_next_uss = uss_book
+        .peek_next_slot_id()
+        .unwrap_or_else(|| uss_book.next_slot_id());
+    if !allow_large_leaf_jump
+        && min_uss > local_next_uss.saturating_add(MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD)
+    {
+        return Err(OtsError::InvalidEncoding(format!(
+            "untrusted min_unused_uss_slot {min_uss} exceeds local next_uss_slot {local_next_uss} + MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD ({MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD}); use explicit operator override"
+        )));
     }
     let signed_tx = ks.sign_hybrid_tx_crash_safe_with_uss_hwm(
         &unsigned.tx,
         &mut uss_book,
         Some(unsigned.min_unused_leaf),
-        unsigned.min_unused_uss_slot,
+        Some(min_uss),
     )?;
     let file = SignedTxFile { signed_tx };
     file.save_json(signed_out_path)?;
@@ -1968,7 +2042,7 @@ mod tests {
 
         let recipient = VernamAddress::from_bytes([0x9Au8; 32]);
         let unsigned_path = online.path().join("unsigned_tx.json");
-        let unsigned = online_prepare_unsigned_tx(
+        let unsigned = online_prepare_unsigned_tx_with_uss_hwm(
             &watch,
             recipient,
             50_000,
@@ -1976,6 +2050,7 @@ mod tests {
             1,
             500,
             0,
+            Some(0),
             Some("cold-payment-1".to_string()),
             &unsigned_path,
         )
@@ -2093,7 +2168,7 @@ mod tests {
         let recip = VernamAddress::from_bytes([0x88u8; 32]);
         let uns_path = xfer.path().join("unsigned.json");
         let sig_path = xfer.path().join("signed.json");
-        let uns = online_prepare_unsigned_tx(
+        let uns = online_prepare_unsigned_tx_with_uss_hwm(
             &watch,
             recip,
             100,
@@ -2101,6 +2176,7 @@ mod tests {
             0,
             500,
             0,
+            Some(0),
             None,
             &uns_path,
         )
@@ -2403,5 +2479,98 @@ mod tests {
                 "M-9: symlink target must remain untouched"
             );
         }
+    }
+
+    #[test]
+    fn test_r11_h08_l08_l09_cold_wallet_regressions() {
+        let cold = TempDir::new("r11_h08_cold");
+        let xfer = TempDir::new("r11_h08_xfer");
+        let pw = b"r11-h08-passphrase";
+        let params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+        let (watch, _wp, _bundle) = airgapped_keygen_hybrid(
+            cold.path(),
+            "r11_hyb",
+            Network::Mainnet,
+            4,
+            params,
+            4,
+            Some(pw),
+            false,
+        )
+        .expect("hybrid keygen");
+
+        // L-09: Debug formatting MUST redact view_key secret material.
+        let mut watch_with_vk = watch.clone();
+        watch_with_vk.view_key = Some([0xABu8; 32]);
+        let dbg_str = format!("{watch_with_vk:?}");
+        assert!(dbg_str.contains("[REDACTED]"), "L-09: Debug must redact view_key");
+        assert!(!dbg_str.contains("171, 171"), "L-09: raw view_key bytes must not leak in Debug");
+
+        // H-08: online_prepare_unsigned_tx MUST fail closed for HybridDual wallets.
+        let recip = VernamAddress::from_bytes([0x44u8; 32]);
+        let uns_path = xfer.path().join("u_h08.json");
+        assert!(
+            online_prepare_unsigned_tx(&watch, recip, 100, 10, 0, 500, 2, None, &uns_path).is_err(),
+            "H-08: online_prepare_unsigned_tx must reject HybridDual without min_unused_uss_slot"
+        );
+        assert!(
+            online_prepare_unsigned_tx_with_uss_hwm(
+                &watch, recip, 100, 10, 0, 500, 2, None, None, &uns_path
+            )
+            .is_err(),
+            "H-08: online_prepare_unsigned_tx_with_uss_hwm must reject HybridDual with None"
+        );
+
+        // H-08: Stripping min_unused_uss_slot to null in JSON MUST be rejected by from_json_str.
+        let env = online_prepare_unsigned_tx_with_uss_hwm(
+            &watch,
+            recip,
+            100,
+            10,
+            0,
+            500,
+            2,
+            Some(2),
+            None,
+            &uns_path,
+        )
+        .expect("prepare valid hybrid envelope");
+        let stripped_json = env
+            .to_json_string()
+            .replace("\"min_unused_uss_slot\": 2", "\"min_unused_uss_slot\": null");
+        assert!(
+            UnsignedTxFile::from_json_str(&stripped_json).is_err(),
+            "H-08: HybridDual UnsignedTxFile with null min_unused_uss_slot must fail closed"
+        );
+
+        // H-08: In-memory UnsignedTxFile with min_unused_uss_slot: None MUST fail closed in
+        // airgapped_sign_hybrid_tx_in_memory without burning OTS leaves or USS slots!
+        let mut forged = env.clone();
+        forged.min_unused_uss_slot = None;
+        let sig_path = xfer.path().join("s_h08.json");
+        assert!(
+            airgapped_sign_hybrid_tx_in_memory(cold.path(), Some(pw), &forged, &sig_path, false)
+                .is_err(),
+            "H-08: airgapped_sign_hybrid_tx_in_memory must reject None min_unused_uss_slot"
+        );
+        let ks_check = OtsKeystoreWal::open(cold.path(), Some(pw)).unwrap();
+        assert_eq!(ks_check.next_leaf_index(), 0, "H-08: OTS leaf must not be burned");
+        let uss_check =
+            UssWalBook::open_encrypted(cold.path().join("uss_slots.bin"), Some(pw)).unwrap();
+        assert_eq!(uss_check.peek_next_slot_id(), Some(0), "H-08: USS slot must not be burned");
+
+        // L-08: write_file_atomic cleans up temp file when rename fails (e.g., target is a dir).
+        let dir_target = xfer.path().join("target_is_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_file_atomic(&dir_target, b"payload", true).is_err());
+        let leftover_tmps: Vec<_> = fs::read_dir(xfer.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "L-08: failed atomic rename must clean up temp file, found {leftover_tmps:?}"
+        );
     }
 }

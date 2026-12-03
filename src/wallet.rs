@@ -906,18 +906,22 @@ impl WalletMetadata {
         Self::from_kv_str_with_mac(&content)
     }
 
-    /// Load and parse metadata from `<wallet_dir>/wallet.meta`.
+    /// Load and parse metadata from `<wallet_dir>/wallet.meta` (`L-12`: requires `meta_mac`!).
     pub fn load(path: &Path) -> Result<Self, WalletError> {
         let (meta, stored_mac) = Self::load_with_mac(path)?;
-        if let Some(mac) = stored_mac {
-            // If unencrypted (no pad_kek_salt), verify devnet integrity MAC automatically.
-            if meta.pad_kek_salt.is_none() {
-                let expected = meta.compute_meta_mac(None);
-                if !ct_eq_32(&mac, &expected) {
-                    return Err(WalletError::CorruptMetadata(
-                        "wallet.meta integrity MAC verification failed".into(),
-                    ));
-                }
+        let mac = stored_mac.ok_or_else(|| {
+            WalletError::CorruptMetadata(
+                "L-12: wallet.meta missing required meta_mac integrity tag".into(),
+            )
+        })?;
+        // If unencrypted (no pad_kek_salt), verify devnet integrity MAC automatically.
+        // Passphrase-protected metadata is verified with the derived KEK by `open_with_passphrase`.
+        if meta.pad_kek_salt.is_none() {
+            let expected = meta.compute_meta_mac(None);
+            if !ct_eq_32(&mac, &expected) {
+                return Err(WalletError::CorruptMetadata(
+                    "wallet.meta integrity MAC verification failed".into(),
+                ));
             }
         }
         Ok(meta)
@@ -1194,17 +1198,50 @@ fn save_auth_keys_atomic(
     Ok(())
 }
 
+/// Maximum `auth_keys.bin` size read into RAM (`M-19`: prevents OOM DoS on untrusted files).
+const MAX_AUTH_KEYS_BYTES: u64 = 16 * 1024 * 1024;
+
 fn load_auth_keys(
     path: &Path,
     passphrase: Option<&[u8]>,
 ) -> Result<(VecDeque<WalletAuthKey>, BTreeSet<u64>), WalletError> {
-    // H-05: Fail closed if auth_keys.bin is missing (never silently reset burned pad_id history!).
-    if !path.exists() {
+    // H-05 / M-19: Open directly without TOCTOU `exists()`, enforcing O_NOFOLLOW, regular-file
+    // fstat, and bounded read cap (`MAX_AUTH_KEYS_BYTES`).
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WalletError::CorruptMetadata(
+                "missing auth_keys.bin (fail closed: refusing to reset burned pad_id history)"
+                    .into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
         return Err(WalletError::CorruptMetadata(
-            "missing auth_keys.bin (fail closed: refusing to reset burned pad_id history)".into(),
+            "M-19: auth_keys.bin is not a regular file".into(),
         ));
     }
-    let mut raw = fs::read(path)?;
+    if meta.len() > MAX_AUTH_KEYS_BYTES {
+        return Err(WalletError::CorruptMetadata(format!(
+            "M-19: auth_keys.bin exceeds MAX_AUTH_KEYS_BYTES ({MAX_AUTH_KEYS_BYTES})"
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_AUTH_KEYS_BYTES + 1).read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_AUTH_KEYS_BYTES {
+        zeroize_slice(&mut raw);
+        return Err(WalletError::CorruptMetadata(format!(
+            "M-19: auth_keys.bin exceeds MAX_AUTH_KEYS_BYTES ({MAX_AUTH_KEYS_BYTES})"
+        )));
+    }
     let parsed: Result<(VecDeque<WalletAuthKey>, BTreeSet<u64>), WalletError> = (|| {
         const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 32 + 4; // 56 B
         if raw.len() < HEADER_LEN + 8 + 32 {
@@ -1328,6 +1365,7 @@ fn load_auth_keys(
             }
 
             let mut keys = VecDeque::with_capacity(count);
+            let mut seen_active = BTreeSet::new();
             for i in 0..count {
                 let base = 4 + i * AUTH_KEY_RECORD_BYTES;
                 let pad_id = u64::from_le_bytes(plain[base..base + 8].try_into().unwrap());
@@ -1341,6 +1379,12 @@ fn load_auth_keys(
                 if burned.contains(&pad_id) {
                     return Err(WalletError::CorruptMetadata(format!(
                         "auth_keys.bin active pad_id {pad_id} conflicts with burned history"
+                    )));
+                }
+                // M-19: Reject duplicate active pad_id entries to prevent CW-MAC key reuse!
+                if !seen_active.insert(pad_id) {
+                    return Err(WalletError::CorruptMetadata(format!(
+                        "M-19: auth_keys.bin contains duplicate active pad_id {pad_id}"
                     )));
                 }
                 keys.push_back(WalletAuthKey { pad_id, r, s });
@@ -2175,23 +2219,29 @@ impl VernamWallet {
         self.sign_and_burn_auth(AUTH_DOMAIN_P2P_TX, recipient as u64, amount, nonce)
     }
 
-    /// Find a common unused `target_page_id` present in EVERY validator pad book without burning
-    /// any pages yet (M-11: prevents permanent cross-validator pad desynchronization!).
+    /// Find the lowest common unused `target_page_id` present in EVERY validator pad book without
+    /// burning any pages yet (`M-11` / `M-20`: searches upward across misaligned burned holes or
+    /// staggered QKD replenishments instead of deadlocking at `max(min_id)`).
     fn find_common_unused_page_id(&self) -> Result<u64, WalletError> {
-        let mut target_page_id = 0u64;
-        for (v, book) in self.pad_books.iter().enumerate() {
-            let next_id = book
-                .next_unused_page_id()
-                .ok_or(WalletError::PadExhausted { validator_id: v })?;
-            target_page_id = target_page_id.max(next_id);
+        if self.pad_books.is_empty() {
+            return Err(WalletError::PadExhausted { validator_id: 0 });
         }
-        // Verify every validator book has `target_page_id` unused before burning any book!
-        for (v, book) in self.pad_books.iter().enumerate() {
-            if !book.has_unused(target_page_id) {
-                return Err(WalletError::PadExhausted { validator_id: v });
+        let mut candidate = 0u64;
+        loop {
+            let mut advanced = false;
+            for (v, book) in self.pad_books.iter().enumerate() {
+                let next_id = book
+                    .next_unused_page_id_from(candidate)
+                    .ok_or(WalletError::PadExhausted { validator_id: v })?;
+                if next_id > candidate {
+                    candidate = next_id;
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                return Ok(candidate);
             }
         }
-        Ok(target_page_id)
     }
 
     /// Prepare a crash-safe express lane transfer bundle:
@@ -3004,25 +3054,55 @@ impl WalletRpcClient {
         Ok(extract_peer_addrs_from_json(&raw))
     }
 
-    /// Query `GET /status` with automatic bounded peer failover across discovered P2P nodes (L-11).
+    /// Query `GET /status` with automatic bounded peer failover across discovered P2P nodes (`H-11`).
     pub fn status_with_failover(&self) -> Result<(String, String), WalletError> {
         if let Ok(body) = self.status() {
             return Ok((format!("http://{}:{}", self.host, self.port), body));
         }
-        let seed_is_loopback = is_loopback_host(&self.host) || self.host.eq_ignore_ascii_case("localhost");
+        let seed_is_loopback =
+            is_loopback_host(&self.host) || self.host.eq_ignore_ascii_case("localhost");
         let per_peer_timeout = self.timeout.min(Duration::from_secs(2));
         if let Ok(peers) = self.discover_peers() {
             for peer in peers.into_iter().take(8) {
-                let Ok((peer_host, peer_port, _)) = parse_http_endpoint(&peer) else {
-                    continue;
-                };
-                // L-11: Prevent SSRF from a malicious remote seed redirecting failover onto
-                // loopback, link-local, or private internal hosts.
-                if !seed_is_loopback && !is_safe_remote_failover_target(&peer_host, peer_port) {
+                // H-11: Reject discovered peers with query strings, fragments, or non-empty paths!
+                if peer.contains('?') || peer.contains('#') {
                     continue;
                 }
-                if let Ok(client) = WalletRpcClient::with_timeout(&peer, per_peer_timeout)
-                    && let Ok(body) = client.status()
+                let Ok((peer_host, peer_port, peer_base_path)) = parse_http_endpoint(&peer) else {
+                    continue;
+                };
+                if !peer_base_path.is_empty() {
+                    continue;
+                }
+                // H-11: Resolve ONCE and pin the validated SocketAddr (zero DNS-rebinding TOCTOU),
+                // blocking IPv4-mapped IPv6, CGNAT 100.64.0.0/10, 0.0.0.0/8, loopback, link-local,
+                // RFC1918, and ULA targets for remote seeds!
+                let pinned_addr = if seed_is_loopback {
+                    let addr_str = if peer_host.contains(':') && !peer_host.starts_with('[') {
+                        format!("[{peer_host}]:{peer_port}")
+                    } else {
+                        format!("{peer_host}:{peer_port}")
+                    };
+                    let Ok(mut addrs) = addr_str.to_socket_addrs() else {
+                        continue;
+                    };
+                    let Some(sa) = addrs.next() else {
+                        continue;
+                    };
+                    sa
+                } else {
+                    let Some(sa) = resolve_safe_remote_failover_target(&peer_host, peer_port) else {
+                        continue;
+                    };
+                    sa
+                };
+                let client = WalletRpcClient {
+                    host: peer_host,
+                    port: peer_port,
+                    base_path: String::new(),
+                    timeout: per_peer_timeout,
+                };
+                if let Ok(body) = client.request_to_resolved_addr(pinned_addr, "GET", "/status", None)
                 {
                     return Ok((peer, body));
                 }
@@ -3082,7 +3162,18 @@ impl WalletRpcClient {
                 self.host
             )));
         }
+        self.request_to_resolved_addr(sock_addr, method, path, json_body)
+    }
 
+    /// Execute an HTTP/1.1 request directly against an already-resolved and validated `SocketAddr`
+    /// (`H-11`: eliminates second-lookup DNS-rebinding TOCTOU).
+    fn request_to_resolved_addr(
+        &self,
+        sock_addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+    ) -> Result<String, WalletError> {
         let mut stream = TcpStream::connect_timeout(&sock_addr, self.timeout).map_err(|e| {
             WalletError::RpcError(format!("failed to connect to {sock_addr}: {e}"))
         })?;
@@ -3348,7 +3439,7 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
         ));
     }
 
-    let decoded_body = if is_chunked {
+    let mut decoded_body = if is_chunked {
         decode_chunked_body(body_bytes)?
     } else {
         // L-04: Enforce exact `body.len() == Content-Length` when Content-Length is declared.
@@ -3364,6 +3455,9 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
     };
 
     let body_text = String::from_utf8_lossy(&decoded_body).into_owned();
+    // L-13: Volatile-zeroize heap `decoded_body` buffer so secret CW-MAC keys returned by
+    // `/account/register` are not left behind on the heap.
+    zeroize_slice(&mut decoded_body);
     if (200..300).contains(&status) {
         Ok(body_text)
     } else {
@@ -3686,41 +3780,75 @@ pub fn parse_json_str(json: &str, key: &str) -> Option<String> {
     unescape_json_string_literal(&rest[..end])
 }
 
-/// Verify a remote failover candidate does not resolve to loopback, link-local, RFC1918, or
-/// unspecified addresses (L-11 SSRF prevention).
-fn is_safe_remote_failover_target(host: &str, port: u16) -> bool {
+/// Check whether an IP address is safe for remote peer failover (`H-11`: unwraps IPv4-mapped
+/// and IPv4-compatible IPv6 addresses, and blocks `0.0.0.0/8`, `100.64.0.0/10` CGNAT, loopback,
+/// link-local/IMDS, RFC1918, broadcast, multicast, and IPv6 ULA/link-local).
+fn is_safe_remote_failover_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_this_network = oct[0] == 0;
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_this_network
+                && !is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_safe_remote_failover_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            // Reject deprecated IPv4-compatible IPv6 (`::a.b.c.d`) targeting non-public IPv4 too.
+            let segs = v6.segments();
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_safe_remote_failover_ip(std::net::IpAddr::V4(compat_v4));
+            }
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Resolve a remote failover candidate ONCE and return its validated `SocketAddr` iff EVERY
+/// resolved IP passes [`is_safe_remote_failover_ip`] (`H-11`: eliminates DNS-rebinding TOCTOU).
+fn resolve_safe_remote_failover_target(host: &str, port: u16) -> Option<std::net::SocketAddr> {
     if host.eq_ignore_ascii_case("localhost") || is_loopback_host(host) {
-        return false;
+        return None;
     }
     let addr_str = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let Ok(addrs) = addr_str.to_socket_addrs() else {
-        return false;
-    };
-    let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+    let resolved: Vec<std::net::SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
     if resolved.is_empty() {
-        return false;
+        return None;
     }
-    resolved.iter().all(|sa| match sa.ip() {
-        std::net::IpAddr::V4(ip) => {
-            !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-                && !ip.is_multicast()
-        }
-        std::net::IpAddr::V6(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_unique_local()
-                && !ip.is_unicast_link_local()
-        }
-    })
+    if resolved.iter().all(|sa| is_safe_remote_failover_ip(sa.ip())) {
+        Some(resolved[0])
+    } else {
+        None
+    }
+}
+
+/// Verify a remote failover candidate does not resolve to loopback, link-local, RFC1918, CGNAT,
+/// `0.0.0.0/8`, IPv4-mapped IPv6 internal, or unspecified addresses (`H-11` SSRF prevention).
+#[cfg(test)]
+fn is_safe_remote_failover_target(host: &str, port: u16) -> bool {
+    resolve_safe_remote_failover_target(host, port).is_some()
 }
 
 /// Structurally parse a JSON array of peer objects (`[{"addr":"..."}, ...]`), ignoring
@@ -4972,5 +5100,75 @@ mod tests {
                 "M-10: symlink target must NOT be zero-overwritten by save_auth_keys_atomic"
             );
         }
+    }
+
+    #[test]
+    fn test_r11_h11_m19_m20_l12_l13_wallet_regressions() {
+        // H-11: IPv4-mapped IPv6, IPv4-compatible IPv6, CGNAT 100.64.0.0/10, and 0.0.0.0/8
+        // MUST all be rejected by remote failover SSRF guard!
+        assert!(!is_safe_remote_failover_target("::ffff:127.0.0.1", 8080));
+        assert!(!is_safe_remote_failover_target("::ffff:169.254.169.254", 80));
+        assert!(!is_safe_remote_failover_target("::ffff:10.0.0.1", 8080));
+        assert!(!is_safe_remote_failover_target("::ffff:100.64.0.1", 8080));
+        assert!(!is_safe_remote_failover_target("::127.0.0.1", 8080));
+        assert!(!is_safe_remote_failover_target("100.64.0.1", 8080));
+        assert!(!is_safe_remote_failover_target("100.127.255.254", 8080));
+        assert!(!is_safe_remote_failover_target("0.0.0.1", 8080));
+        assert!(is_safe_remote_failover_target("1.1.1.1", 8080));
+        assert!(is_safe_remote_failover_target("2606:4700:4700::1111", 8080));
+
+        // L-12: WalletMetadata::load MUST fail closed when meta_mac= line is stripped!
+        let tmp = TempWalletDir::new("r11_wallet_reg");
+        let w = VernamWallet::create(
+            tmp.path(),
+            "r11_w",
+            1,
+            4,
+            4,
+            DEFAULT_NODE_URL,
+        )
+        .expect("create dev wallet");
+        drop(w);
+        let meta_path = VernamWallet::metadata_path(tmp.path());
+        let orig_meta = fs::read_to_string(&meta_path).unwrap();
+        let stripped_meta: String = orig_meta
+            .lines()
+            .filter(|l| !l.starts_with("meta_mac="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&meta_path, &stripped_meta).unwrap();
+        assert!(
+            WalletMetadata::load(&meta_path).is_err(),
+            "L-12: WalletMetadata::load must reject wallet.meta missing meta_mac"
+        );
+        fs::write(&meta_path, &orig_meta).unwrap();
+        WalletMetadata::load(&meta_path).expect("restored wallet.meta with valid MAC loads");
+
+        // M-19: Symlink at auth_keys.bin MUST fail closed via O_NOFOLLOW in load_auth_keys!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let ak_path = VernamWallet::auth_keys_path(tmp.path());
+            let ak_backup = tmp.path().join("ak_backup.bin");
+            fs::rename(&ak_path, &ak_backup).unwrap();
+            symlink(&ak_backup, &ak_path).unwrap();
+            assert!(
+                load_auth_keys(&ak_path, None).is_err(),
+                "M-19: symlink auth_keys.bin must be rejected by O_NOFOLLOW"
+            );
+            fs::remove_file(&ak_path).unwrap();
+            fs::rename(&ak_backup, &ak_path).unwrap();
+        }
+
+        // M-20: Misaligned burned holes across validator pad books MUST advance to the lowest
+        // common unused page_id instead of deadlocking with PadExhausted!
+        let mut w_m20 = VernamWallet::open(tmp.path()).expect("reopen wallet");
+        // Burn page 0 on validator 0, and burn page 1 on validator 1 -> lowest common unused is 2!
+        w_m20.pad_books[0].burn(0).unwrap();
+        w_m20.pad_books[1].burn(1).unwrap();
+        assert_eq!(
+            w_m20.find_common_unused_page_id().expect("M-20 must find common page 2"),
+            2
+        );
     }
 }

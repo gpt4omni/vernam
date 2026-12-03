@@ -1,5 +1,5 @@
 //! Pure Information-Theoretic (`P = NP`-Proof) Unconditionally Secure One-Time Signatures (`ItUss`)
-//! over the Mersenne prime field `F_(2^127 - 1)` (Hanaoka–Shikata–Zheng–Imai / Desmedt–Frankel–Yung
+//! over the Mersenne prime field `F_(2^127 - 1)` (Hanaoka-Shikata-Zheng-Imai / Desmedt-Frankel-Yung
 //! Multireceiver Polynomial Authentication).
 //!
 //! # Honest Threat Model & Mathematical Guarantee
@@ -38,7 +38,56 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Companion MAC-authenticated USS WAL + next_slot_id high-water mark magic (`M-16`, `M-17`).
+const USS_HWM_MAGIC: &[u8; 8] = b"VRUSSHW1";
+/// Fixed byte length of `<path>.hwm`: magic(8) + wal_seq(8) + last_wal_mac(32) + min_next_slot_id(8) + mac(32).
+const USS_HWM_LEN: usize = 8 + 8 + 32 + 8 + 32;
 
 use crate::field::{
     PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, zeroize_slice, zeroize_u128,
@@ -47,7 +96,7 @@ use crate::hw_entropy::discover_best_entropy_source;
 use crate::qkd::EntropySource;
 
 /// Number of canonical 120-bit field message limbs per `ItUss` signature (`10 * 15 = 150` bytes
-/// injective capacity — zero hashing required for canonical Vernam transactions!).
+/// injective capacity - zero hashing required for canonical Vernam transactions!).
 pub const USS_MSG_LIMBS: usize = 10;
 
 /// Number of polynomials per one-time signing slot (`A_0` pad polynomial + `A_1..A_10` message polynomials).
@@ -279,7 +328,7 @@ impl UssParams {
 /// with **zero hashing** so even an adversary with `P = NP` / unbounded compute cannot find a
 /// message collision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UssMessageLimbs(pub [u128; USS_MSG_LIMBS]);
+pub struct UssMessageLimbs([u128; USS_MSG_LIMBS]);
 
 impl UssMessageLimbs {
     /// Injectively pack `bytes` (`<= 148` bytes) with a 2-byte big-endian length prefix into 10
@@ -648,6 +697,11 @@ impl UssSigningSlot {
     /// Consume this one-time signing slot to sign `msg`, immediately volatile-zeroizing all secret
     /// polynomial coefficients on drop.
     pub fn sign_and_consume(self, msg: &UssMessageLimbs) -> UssSignature {
+        // L-10: Enforce canonical field elements strictly `< PRIME_P` on every message limb.
+        assert!(
+            msg.0.iter().all(|&m_l| m_l < PRIME_P),
+            "L-10: non-canonical message limb >= PRIME_P"
+        );
         let poly_len = self.params.poly_len();
         let mut sig_coeffs = crate::ct_hardening::ZeroizeU128Vec::zeroed(poly_len);
 
@@ -830,7 +884,7 @@ impl UssVerifierKeyStore {
         };
         share.verify(msg, sig)?;
 
-        // Verified in constant time — permanently burn and zeroize share immediately!
+        // Verified in constant time - permanently burn and zeroize share immediately!
         let consumed = self.active_shares.remove(&key);
         drop(consumed);
         self.burned_slots.insert(key);
@@ -1017,13 +1071,27 @@ impl ExclusiveLockGuard {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            create_owner_dir_all(parent)?;
         }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        {
+            opts.mode(0o600);
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
         let file = opts.open(&path)?;
+        // H-09: Verify regular file via fstat before locking or changing permissions.
+        if !file.metadata()?.file_type().is_file() {
+            return Err(UssError::CorruptStorage(format!(
+                "H-09: USS lock path {} is not a regular file",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.try_lock().map_err(|_| {
             UssError::LockContention(format!(
                 "lockfile {} already held by another process",
@@ -1032,6 +1100,116 @@ impl ExclusiveLockGuard {
         })?;
         Ok(Self { _file: file })
     }
+}
+
+fn compute_uss_hwm_mac(wal_mac_key: &[u8; 32], body: &[u8; 56]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_USS_HWM_V1");
+    h.update(wal_mac_key);
+    h.update(body);
+    h.finalize()
+}
+
+fn encode_uss_hwm(
+    wal_mac_key: &[u8; 32],
+    wal_seq: u64,
+    last_wal_mac: &[u8; 32],
+    min_next_slot_id: u64,
+) -> [u8; USS_HWM_LEN] {
+    let mut body = [0u8; 56];
+    body[0..8].copy_from_slice(USS_HWM_MAGIC);
+    body[8..16].copy_from_slice(&wal_seq.to_be_bytes());
+    body[16..48].copy_from_slice(last_wal_mac);
+    body[48..56].copy_from_slice(&min_next_slot_id.to_be_bytes());
+    let mac = compute_uss_hwm_mac(wal_mac_key, &body);
+    let mut out = [0u8; USS_HWM_LEN];
+    out[..56].copy_from_slice(&body);
+    out[56..88].copy_from_slice(&mac);
+    out
+}
+
+fn persist_uss_hwm_atomic(
+    hwm_path: &Path,
+    wal_mac_key: &[u8; 32],
+    wal_seq: u64,
+    last_wal_mac: &[u8; 32],
+    min_next_slot_id: u64,
+) -> io::Result<()> {
+    let payload = encode_uss_hwm(wal_mac_key, wal_seq, last_wal_mac, min_next_slot_id);
+    let mut nonce = [0u8; 8];
+    crate::field::fill_os_random(&mut nonce);
+    let rand_u64 = u64::from_le_bytes(nonce);
+    let mut tmp_os = hwm_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{rand_u64:016x}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let mut tmp_file = open_owner_file_create_new(&tmp_path)?;
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(&payload)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, hwm_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    sync_parent_dir(hwm_path)?;
+    Ok(())
+}
+
+/// Read and authenticate `<path>.hwm` (`O_NOFOLLOW` + regular-file + exact size + MAC, `H-09`, `M-16`, `M-17`).
+/// Returns `Ok(None)` strictly if the file does not exist (`NotFound`).
+fn read_and_verify_uss_hwm(
+    hwm_path: &Path,
+    wal_mac_key: &[u8; 32],
+) -> Result<Option<(u64, [u8; 32], u64)>, UssError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut f = match opts.open(hwm_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(UssError::CorruptStorage(format!(
+            "H-09: USS HWM path {} is not a regular file",
+            hwm_path.display()
+        )));
+    }
+    if meta.len() != USS_HWM_LEN as u64 {
+        return Err(UssError::CorruptStorage(format!(
+            "M-16: USS HWM {} has invalid length {} (expected {USS_HWM_LEN})",
+            hwm_path.display(),
+            meta.len()
+        )));
+    }
+    let mut buf = [0u8; USS_HWM_LEN];
+    f.read_exact(&mut buf)?;
+    if &buf[0..8] != USS_HWM_MAGIC {
+        return Err(UssError::CorruptStorage("M-16: invalid USS HWM magic".into()));
+    }
+    let body: [u8; 56] = buf[..56].try_into().unwrap();
+    let stored_mac: [u8; 32] = buf[56..88].try_into().unwrap();
+    let expected_mac = compute_uss_hwm_mac(wal_mac_key, &body);
+    if !crate::keccak::ct_eq_32(&expected_mac, &stored_mac) {
+        return Err(UssError::CorruptStorage(
+            "M-16: USS HWM MAC verification failed (tampered anchor)".into(),
+        ));
+    }
+    let wal_seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+    let mut last_wal_mac = [0u8; 32];
+    last_wal_mac.copy_from_slice(&buf[16..48]);
+    let min_next_slot_id = u64::from_be_bytes(buf[48..56].try_into().unwrap());
+    Ok(Some((wal_seq, last_wal_mac, min_next_slot_id)))
 }
 
 fn xor_uss_stream(domain: &[u8], enc_key: &[u8; 32], salt: &[u8; 32], tweak: &[u8], buf: &mut [u8]) {
@@ -1074,6 +1252,7 @@ fn compute_uss_slot_mac(wal_mac_key: &[u8; 32], rec_prefix: &[u8]) -> [u8; 32] {
 pub struct UssWalBook {
     data_path: PathBuf,
     wal_path: PathBuf,
+    hwm_path: PathBuf,
     _lock: ExclusiveLockGuard,
     data_file: File,
     wal_file: File,
@@ -1104,6 +1283,13 @@ impl UssWalBook {
     pub fn wal_path_for(path: &Path) -> PathBuf {
         let mut os = path.as_os_str().to_os_string();
         os.push(".wal");
+        PathBuf::from(os)
+    }
+
+    /// Companion MAC-authenticated high-water mark path (`<path>.hwm`, `M-16`, `M-17`).
+    pub fn hwm_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".hwm");
         PathBuf::from(os)
     }
 
@@ -1140,6 +1326,13 @@ impl UssWalBook {
         passphrase: Option<&[u8]>,
         kdf_rounds: u32,
     ) -> Result<(Self, Vec<Vec<UssVerifierShare>>), UssError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(UssError::InvalidEncoding(
+                "H-10: plaintext unencrypted UssWalBook creation is forbidden in mainnet builds; supply a non-empty passphrase"
+                    .into(),
+            ));
+        }
         if kdf_rounds > crate::ots_wal::MAX_KDF_ROUNDS {
             return Err(UssError::InvalidParams(format!(
                 "kdf_rounds {kdf_rounds} exceeds MAX_KDF_ROUNDS"
@@ -1147,21 +1340,19 @@ impl UssWalBook {
         }
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
+        let hwm_path = Self::hwm_path_for(&data_path);
         let lock_path = Self::lock_path_for(&data_path);
         if let Some(parent) = data_path.parent()
             && !parent.as_os_str().is_empty()
-            && !parent.exists()
         {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            create_owner_dir_all(parent)?;
         }
         let lock = ExclusiveLockGuard::acquire(lock_path)?;
 
-        // M-03: Never silently overwrite an existing USS slot book or WAL!
-        if data_path.exists() || wal_path.exists() {
+        // M-03: Never silently overwrite an existing USS slot book, WAL, or HWM anchor!
+        if data_path.exists() || wal_path.exists() || hwm_path.exists() {
             return Err(UssError::CorruptStorage(format!(
-                "USS slot book or WAL already exists at {} (refusing to overwrite)",
+                "USS slot book, WAL, or HWM already exists at {} (refusing to overwrite)",
                 data_path.display()
             )));
         }
@@ -1247,6 +1438,7 @@ impl UssWalBook {
         let mut book = Self {
             data_path,
             wal_path,
+            hwm_path,
             _lock: lock,
             data_file,
             wal_file,
@@ -1276,6 +1468,14 @@ impl UssWalBook {
             initial_slots.push(slot);
         }
         book.append_slots(initial_slots)?;
+        // M-16 / M-17: Persist initial MAC-authenticated HWM anchor unconditionally (even when num_slots == 0).
+        persist_uss_hwm_atomic(
+            &book.hwm_path,
+            &book.wal_mac_key,
+            book.wal_seq,
+            &book.last_wal_mac,
+            book.next_slot_id,
+        )?;
         Ok((book, per_verifier))
     }
 
@@ -1291,8 +1491,16 @@ impl UssWalBook {
         path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, UssError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(UssError::InvalidEncoding(
+                "H-10: plaintext unencrypted UssWalBook open is forbidden in mainnet builds; supply a non-empty passphrase"
+                    .into(),
+            ));
+        }
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
+        let hwm_path = Self::hwm_path_for(&data_path);
         let lock = ExclusiveLockGuard::acquire(Self::lock_path_for(&data_path))?;
 
         let mut data_file = open_owner_file(&data_path, false)?;
@@ -1321,6 +1529,12 @@ impl UssWalBook {
             )));
         }
         let encrypted = (flags & USS_FLAG_ENCRYPTED) != 0;
+        #[cfg(feature = "mainnet")]
+        if !encrypted {
+            return Err(UssError::CorruptStorage(
+                "H-10: unencrypted UssWalBook header is forbidden in mainnet builds".into(),
+            ));
+        }
         if encrypted && rounds < crate::ots_wal::MIN_KDF_ROUNDS {
             return Err(UssError::CorruptStorage(format!(
                 "USS keystore kdf_rounds {rounds} below MIN_KDF_ROUNDS ({})",
@@ -1391,23 +1605,34 @@ impl UssWalBook {
             needs_sync = true;
         }
 
-        // H-04: Authenticate and replay companion WAL STRICTLY BEFORE scanning `data_file` slot
-        // MACs so a torn multi-sector zero-wipe crash on an already WAL-burned slot recovers
-        // cleanly instead of bricking the entire keystore!
-        let mut wal_file = if wal_path.exists() {
-            open_owner_file(&wal_path, false)?
-        } else if total_records > 0 {
+        // H-04 / H-09: Open companion WAL directly without TOCTOU `exists()` check, then
+        // authenticate and replay WAL STRICTLY BEFORE scanning `data_file` slot MACs.
+        let mut wal_file = match open_owner_file(&wal_path, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if total_records > 0 {
+                    return Err(UssError::CorruptStorage(
+                        "companion USS WAL file missing for non-empty keystore (refusing to risk reuse)"
+                            .into(),
+                    ));
+                }
+                let mut f = open_owner_file_create_new(&wal_path)?;
+                f.write_all(USS_WAL_MAGIC)?;
+                f.sync_all()?;
+                sync_parent_dir(&wal_path)?;
+                f
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        // M-16 / M-17: Authenticate companion MAC-anchored `.hwm` before accepting WAL length.
+        let hwm_state = read_and_verify_uss_hwm(&hwm_path, wal_mac_key_guard.as_bytes())?;
+        if hwm_state.is_none() && total_records > 0 {
             return Err(UssError::CorruptStorage(
-                "companion USS WAL file missing for non-empty keystore (refusing to risk reuse)"
+                "M-16: companion USS HWM anchor missing for non-empty keystore (refusing rollback risk)"
                     .into(),
             ));
-        } else {
-            let mut f = open_owner_file_create_new(&wal_path)?;
-            f.write_all(USS_WAL_MAGIC)?;
-            f.sync_all()?;
-            sync_parent_dir(&wal_path)?;
-            f
-        };
+        }
 
         let wal_len = wal_file.metadata()?.len();
         let mut wal_burned = BTreeSet::new();
@@ -1423,9 +1648,20 @@ impl UssWalBook {
 
         let wal_body = wal_len - USS_WAL_HEADER_LEN;
         let num_wal_recs = wal_body / USS_WAL_RECORD_LEN as u64;
+        if let Some((hwm_seq, _, _)) = hwm_state
+            && num_wal_recs < hwm_seq
+        {
+            return Err(UssError::CorruptStorage(format!(
+                "M-16: USS WAL truncated/rolled back (records={num_wal_recs} < hwm_seq={hwm_seq})"
+            )));
+        }
         let mut valid_wal_end = USS_WAL_HEADER_LEN;
         let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
         let mut prev_wal_mac = [0u8; 32];
+        let mut mac_at_hwm_seq: Option<[u8; 32]> = match hwm_state {
+            Some((0, _, _)) => Some([0u8; 32]),
+            _ => None,
+        };
 
         for i in 0..num_wal_recs {
             wal_file.read_exact(&mut wal_rec)?;
@@ -1450,12 +1686,28 @@ impl UssWalBook {
                     )));
                 }
                 prev_wal_mac = stored_mac;
+                if let Some((hwm_seq, _, _)) = hwm_state
+                    && i + 1 == hwm_seq
+                {
+                    mac_at_hwm_seq = Some(stored_mac);
+                }
                 valid_wal_end = USS_WAL_HEADER_LEN + (i + 1) * USS_WAL_RECORD_LEN as u64;
             } else {
                 // C-18 / M-03: NEVER silently truncate a corrupted or out-of-sequence WAL record!
                 return Err(UssError::CorruptStorage(format!(
                     "corrupt or unchained USS WAL record at index {i} (refusing to roll back burned slots)"
                 )));
+            }
+        }
+
+        if let Some((_, hwm_mac, _)) = hwm_state {
+            match mac_at_hwm_seq {
+                Some(observed) if crate::keccak::ct_eq_32(&observed, &hwm_mac) => {}
+                _ => {
+                    return Err(UssError::CorruptStorage(
+                        "M-16: USS WAL MAC chain diverges from authenticated HWM anchor".into(),
+                    ));
+                }
             }
         }
 
@@ -1585,9 +1837,30 @@ impl UssWalBook {
         drop(enc_key_guard);
         drop(wal_mac_key_guard);
 
+        // M-17: Restore durable `next_slot_id` floor from authenticated HWM anchor.
+        let mut hwm_needs_refresh = hwm_state.is_none();
+        if let Some((hwm_seq, _, hwm_min_next)) = hwm_state {
+            if hwm_min_next > next_slot_id {
+                next_slot_id = hwm_min_next;
+            }
+            if num_wal_recs > hwm_seq || next_slot_id > hwm_min_next {
+                hwm_needs_refresh = true;
+            }
+        }
+        if hwm_needs_refresh {
+            persist_uss_hwm_atomic(
+                &hwm_path,
+                &wal_mac_key,
+                num_wal_recs,
+                &prev_wal_mac,
+                next_slot_id,
+            )?;
+        }
+
         Ok(Self {
             data_path,
             wal_path,
+            hwm_path,
             _lock: lock,
             data_file,
             wal_file,
@@ -1668,6 +1941,15 @@ impl UssWalBook {
         }
         if self.next_slot_id < min_unused_slot {
             self.next_slot_id = min_unused_slot;
+            // M-17: Durably persist the advanced next_slot_id floor in `.hwm` so reopening
+            // before replenishment can never allocate colliding slot IDs.
+            persist_uss_hwm_atomic(
+                &self.hwm_path,
+                &self.wal_mac_key,
+                self.wal_seq,
+                &self.last_wal_mac,
+                self.next_slot_id,
+            )?;
         }
         Ok(skipped)
     }
@@ -1748,6 +2030,14 @@ impl UssWalBook {
             self.slot_offsets.insert(slot.slot_id, rec_idx);
             self.slots.insert(slot.slot_id, slot);
         }
+        // M-16 / M-17: Keep authenticated HWM synchronized with updated next_slot_id.
+        persist_uss_hwm_atomic(
+            &self.hwm_path,
+            &self.wal_mac_key,
+            self.wal_seq,
+            &self.last_wal_mac,
+            self.next_slot_id,
+        )?;
         Ok(())
     }
 
@@ -1815,6 +2105,16 @@ impl UssWalBook {
         self.burned.insert(slot_id);
         let slot = self.slots.remove(&slot_id).expect("slots/offsets in sync");
 
+        // M-16: Persist MAC-authenticated `.hwm` anchor BEFORE returning the slot so truncating
+        // `.wal` back to its 8-byte header is detected and rejected on reopen.
+        persist_uss_hwm_atomic(
+            &self.hwm_path,
+            &self.wal_mac_key,
+            self.wal_seq,
+            &self.last_wal_mac,
+            self.next_slot_id,
+        )?;
+
         // Step 2: Overwrite state + all polynomial coefficients on disk with zeros + fsync.
         let rec_bytes = Self::record_bytes_for(self.params);
         let wipe_off = USS_DATA_HEADER_LEN + rec_idx * rec_bytes as u64 + 8;
@@ -1838,6 +2138,14 @@ impl fmt::Debug for UssWalBook {
     }
 }
 
+fn create_owner_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)
+}
+
 fn open_owner_file(path: &Path, create_new_trunc: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
@@ -1845,8 +2153,20 @@ fn open_owner_file(path: &Path, create_new_trunc: bool) -> io::Result<File> {
         opts.create(true).truncate(true);
     }
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let file = opts.open(path)?;
+    // H-09: Verify regular file via fstat BEFORE changing permissions or mutating data.
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("H-09: refusing non-regular file {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -1856,8 +2176,19 @@ fn open_owner_file_create_new(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("H-09: refusing non-regular file {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -1902,12 +2233,13 @@ mod tests {
     fn cleanup_book(path: &Path) {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(UssWalBook::wal_path_for(path));
+        let _ = fs::remove_file(UssWalBook::hwm_path_for(path));
         let _ = fs::remove_file(UssWalBook::lock_path_for(path));
     }
 
     #[test]
     fn test_it_uss_n_minus_1_collusion_unconditional_forgery_resistance() {
-        // N = 16 verifiers, k = 15 (93.75% dishonest majority — 15 of 16 colluding verifiers!).
+        // N = 16 verifiers, k = 15 (93.75% dishonest majority - 15 of 16 colluding verifiers!).
         let n = 16usize;
         let params = UssParams::full_dishonest_majority(n).expect("valid params");
         assert_eq!(params.collusion_threshold_k, 15);
@@ -1930,7 +2262,7 @@ mod tests {
         // single remaining honest verifier V_15 (x = 16)!
         // Algebraically: even knowing all 15 corrupt evaluations A_l(1..15) AND sigma(1..16),
         // the adversary tries substituting any degree-15 polynomial matching all 15 corrupt verifiers'
-        // expected target values on `forged_msg` — its value at x = 16 is information-theoretically
+        // expected target values on `forged_msg` - its value at x = 16 is information-theoretically
         // independent of V_15's true target (only 1 / (2^127 - 1) chance of matching!).
         let forged_msg = UssMessageLimbs::pack_bytes_injective(b"transfer:alice->mallory:999999:nonce=1")
             .expect("pack forged");
@@ -2262,5 +2594,96 @@ mod tests {
         ));
 
         cleanup_book(&path);
+    }
+
+    #[test]
+    fn test_r11_h09_m16_m17_l10_uss_it_regressions() {
+        let params = UssParams::new(4, 1).unwrap();
+
+        // L-10: Non-canonical limbs (>= PRIME_P) MUST be rejected by from_canonical.
+        let mut bad_limbs = [0u128; USS_MSG_LIMBS];
+        bad_limbs[0] = PRIME_P;
+        assert!(matches!(
+            UssMessageLimbs::from_canonical(bad_limbs),
+            Err(UssError::NonCanonicalFieldElement)
+        ));
+
+        // M-16: Truncating `.wal` back to its 8-byte header MUST fail closed via `.hwm` anchor!
+        let path_m16 = temp_path("r11_m16_hwm");
+        cleanup_book(&path_m16);
+        {
+            let (mut book, _) = UssWalBook::create_offline(&path_m16, params, 3).unwrap();
+            let msg = UssMessageLimbs::pack_bytes_injective(b"m16-burn").unwrap();
+            let _ = book.sign_next_crash_safe(&msg).unwrap();
+        }
+        // Truncate `.wal` back to 8-byte magic header (simulating rollback attack).
+        {
+            let wal_path = UssWalBook::wal_path_for(&path_m16);
+            let wf = OpenOptions::new().write(true).open(&wal_path).unwrap();
+            wf.set_len(USS_WAL_HEADER_LEN).unwrap();
+            wf.sync_all().unwrap();
+        }
+        assert!(
+            matches!(UssWalBook::open(&path_m16), Err(UssError::CorruptStorage(_))),
+            "M-16: truncated WAL must be detected and rejected by authenticated HWM anchor"
+        );
+        cleanup_book(&path_m16);
+
+        // M-17: fast_forward_to beyond existing slots MUST durably persist next_slot_id across reopen!
+        let path_m17 = temp_path("r11_m17_ff");
+        cleanup_book(&path_m17);
+        {
+            let (mut book, _) = UssWalBook::create_offline(&path_m17, params, 2).unwrap();
+            let skipped = book.fast_forward_to(10).unwrap();
+            assert_eq!(skipped, 2);
+            assert_eq!(book.next_slot_id(), 10);
+        }
+        {
+            let reopened = UssWalBook::open(&path_m17).unwrap();
+            assert_eq!(
+                reopened.next_slot_id(),
+                10,
+                "M-17: fast_forward_to next_slot_id floor must persist across reopen"
+            );
+        }
+        cleanup_book(&path_m17);
+
+        // H-09: Symlink at data/wal/lock paths MUST fail closed without modifying victim permissions/contents!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let path_h09 = temp_path("r11_h09_symlink");
+            cleanup_book(&path_h09);
+            let victim = temp_path("r11_h09_victim");
+            fs::write(&victim, b"SACRED_VICTIM_CONTENT").unwrap();
+            fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+            // Symlink at data path:
+            symlink(&victim, &path_h09).unwrap();
+            assert!(UssWalBook::open(&path_h09).is_err(), "H-09: symlink data path must fail");
+            assert_eq!(
+                fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "H-09: symlink target permissions must not be hijacked"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"SACRED_VICTIM_CONTENT");
+            let _ = fs::remove_file(&path_h09);
+
+            // Symlink at lock path:
+            let lock_p = UssWalBook::lock_path_for(&path_h09);
+            let _ = fs::remove_file(&lock_p);
+            symlink(&victim, &lock_p).unwrap();
+            assert!(
+                UssWalBook::create_offline(&path_h09, params, 1).is_err(),
+                "H-09: symlink lock path must fail"
+            );
+            assert_eq!(
+                fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "H-09: symlink lock target permissions must remain unchanged"
+            );
+            let _ = fs::remove_file(&victim);
+            cleanup_book(&path_h09);
+        }
     }
 }

@@ -48,7 +48,89 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Maximum hot session WAL file size read into RAM (`L-20`: bounds OOM DoS on untrusted WAL files).
+const MAX_HOT_SESSION_WAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Process-local lock registry ensuring exclusive hot-session WAL ownership even on non-Linux
+/// POSIX targets where `fcntl`/`flock` semantics are per-process (`L-20`).
+fn hot_wal_inproc_locks() -> &'static Mutex<BTreeSet<PathBuf>> {
+    static LOCKS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+struct HotWalInProcGuard(PathBuf);
+
+impl HotWalInProcGuard {
+    fn acquire(path: &Path) -> Result<Self, SessionError> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut guard = hot_wal_inproc_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return Err(SessionError::Ots(format!(
+                "L-20: hot WAL {} is already open in this process",
+                path.display()
+            )));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for HotWalInProcGuard {
+    fn drop(&mut self) {
+        let mut guard = hot_wal_inproc_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.0);
+    }
+}
 
 use crate::address::VernamAddress;
 use crate::field::{
@@ -379,6 +461,30 @@ impl SessionDelegationCert {
         expected_chain_id: u64,
         current_epoch: u64,
     ) -> Result<(), SessionError> {
+        // L-23: Re-validate header.version, max_seq > 0, epoch window, and Express owner_account_idx
+        // on manually constructed in-memory structs as well as wire-decoded certificates.
+        if self.header.version != SESSION_DELEGATION_VERSION {
+            return Err(SessionError::InvalidParameters(
+                "L-23: unsupported session delegation version",
+            ));
+        }
+        if self.header.max_seq == 0 {
+            return Err(SessionError::InvalidParameters(
+                "L-23: session delegation max_seq must be > 0",
+            ));
+        }
+        if self.header.epoch_start > self.header.epoch_end {
+            return Err(SessionError::InvalidParameters(
+                "L-23: session delegation epoch_start > epoch_end",
+            ));
+        }
+        if self.header.allowed_lane == SessionLane::Express
+            && self.header.owner_account_idx.is_none()
+        {
+            return Err(SessionError::InvalidParameters(
+                "L-23: Express lane delegation requires explicit owner_account_idx",
+            ));
+        }
         if self.header.chain_id != expected_chain_id {
             return Err(SessionError::ChainIdMismatch {
                 expected: expected_chain_id,
@@ -404,6 +510,39 @@ impl SessionDelegationCert {
             &self.header.signing_bytes(),
             &self.owner_sig,
         )?;
+        Ok(())
+    }
+
+    /// Stateful verification and replay-burning helper (`M-22`):
+    /// - Enforces [`Self::verify_offline`].
+    /// - Enforces verifier-side `AuthTier::HybridDual` / `AuthTier::ItUss` tier pins on
+    ///   `SpentLeafRegistry` (rejecting OTS-only delegation certs for hybrid/USS accounts).
+    /// - Rejects duplicate `cert_id`s in `seen_certs`.
+    /// - Atomically burns `(owner_address, owner_sig.leaf_index, cert_id)` in `leaf_registry`
+    ///   so replaying a delegation cert into a fresh `SessionCapTracker` cannot reset its spend cap.
+    pub fn verify_and_burn_stateful(
+        &self,
+        expected_chain_id: u64,
+        current_epoch: u64,
+        leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        seen_certs: &mut BTreeSet<[u8; 32]>,
+    ) -> Result<(), SessionError> {
+        self.verify_offline(expected_chain_id, current_epoch)?;
+        if let Some(pinned_tier) = leaf_registry.required_auth_tier(&self.header.owner_address)
+            && pinned_tier != crate::ots_sig::AuthTier::OtsHash
+        {
+            return Err(SessionError::Ots(format!(
+                "M-22: owner account pins {pinned_tier:?}; OTS-only session delegation rejected"
+            )));
+        }
+        let cid = self.cert_id();
+        if seen_certs.contains(&cid) {
+            return Err(SessionError::Ots(
+                "M-22: session delegation cert_id already activated (replay rejected)".into(),
+            ));
+        }
+        leaf_registry.mark_spent(self.header.owner_address, self.owner_sig.leaf_index, cid)?;
+        seen_certs.insert(cid);
         Ok(())
     }
 
@@ -790,14 +929,46 @@ fn read_and_verify_hot_sess_hwm(
     hwm_path: &Path,
     mac_key: &[u8; 32],
 ) -> Result<(u16, u64), SessionError> {
-    if !hwm_path.exists() {
+    // L-20: Open HWM directly with O_NOFOLLOW + regular-file fstat + exact size check.
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let mut f = match opts.open(hwm_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SessionError::InvalidEncoding(
+                "missing companion hot session HWM anchor (refusing WAL rollback risk)".into(),
+            ));
+        }
+        Err(e) => {
+            return Err(SessionError::Ots(format!(
+                "read hot session HWM failed: {e}"
+            )));
+        }
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| SessionError::Ots(format!("stat hot session HWM failed: {e}")))?;
+    if !meta.file_type().is_file() {
         return Err(SessionError::InvalidEncoding(
-            "missing companion hot session HWM anchor (refusing WAL rollback risk)".into(),
+            "L-20: hot session HWM path is not a regular file".into(),
         ));
     }
-    let raw = fs::read(hwm_path)
+    if meta.len() != HOT_SESS_HWM_LEN as u64 {
+        return Err(SessionError::InvalidEncoding(
+            "corrupted hot session HWM anchor header or length".into(),
+        ));
+    }
+    let mut raw = [0u8; HOT_SESS_HWM_LEN];
+    f.read_exact(&mut raw)
         .map_err(|e| SessionError::Ots(format!("read hot session HWM failed: {e}")))?;
-    if raw.len() != HOT_SESS_HWM_LEN || &raw[0..8] != HOT_SESS_HWM_MAGIC {
+    if &raw[0..8] != HOT_SESS_HWM_MAGIC {
         return Err(SessionError::InvalidEncoding(
             "corrupted hot session HWM anchor header or length".into(),
         ));
@@ -847,6 +1018,7 @@ struct HotSessionWal {
     hwm_path: std::path::PathBuf,
     mac_key: [u8; 32],
     next_seq: u64,
+    _inproc_lock: HotWalInProcGuard,
 }
 
 impl Drop for HotSessionWal {
@@ -1047,6 +1219,13 @@ impl HotSessionOtsTree {
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(SessionError::InvalidEncoding(
+                "L-20: hot session WAL passphrase must not be empty".into(),
+            ));
+        }
         let wal_path = wal_path.as_ref();
         let hwm_path = hot_sess_hwm_path(wal_path);
         if hwm_path.exists() {
@@ -1058,17 +1237,17 @@ impl HotSessionOtsTree {
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            // LOW-05: Only chmod 0700 when we actually create a new private directory
-            // (never chmod shared parent directories like /tmp!).
-            let parent_existed = parent.exists();
-            fs::create_dir_all(parent)
-                .map_err(|e| SessionError::Ots(format!("hot WAL mkdir failed: {e}")))?;
+            // L-20 / LOW-05: Create new directories atomically with 0o700 (no 0755 -> 0700 race;
+            // DirBuilder::recursive does not alter permissions of pre-existing parent dirs like /tmp).
+            let mut db = fs::DirBuilder::new();
+            db.recursive(true);
             #[cfg(unix)]
-            if !parent_existed {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| SessionError::Ots(format!("hot WAL chmod dir failed: {e}")))?;
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
             }
+            db.create(parent)
+                .map_err(|e| SessionError::Ots(format!("hot WAL mkdir failed: {e}")))?;
         }
         let mut seed = ZeroizeKey32([0u8; 32]);
         let mut pub_seed = [0u8; 32];
@@ -1109,10 +1288,29 @@ impl HotSessionOtsTree {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
         }
         let mut file = opts
             .open(wal_path)
             .map_err(|e| SessionError::Ots(format!("create hot WAL failed: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| SessionError::Ots(format!("stat hot WAL failed: {e}")))?;
+        if !meta.file_type().is_file() {
+            zeroize_slice(&mut hdr);
+            return Err(SessionError::Ots("L-20: hot WAL path is not a regular file".into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| SessionError::Ots(format!("hot WAL chmod failed: {e}")))?;
+        }
+        let inproc_lock = HotWalInProcGuard::acquire(wal_path).inspect_err(|_| {
+            zeroize_slice(&mut hdr);
+        })?;
         file.try_lock().map_err(|e| {
             zeroize_slice(&mut hdr);
             SessionError::Ots(format!("hot WAL exclusive lock contention: {e}"))
@@ -1133,6 +1331,7 @@ impl HotSessionOtsTree {
             hwm_path,
             mac_key: mac_key.0,
             next_seq: 0,
+            _inproc_lock: inproc_lock,
         });
         Ok(tree)
     }
@@ -1151,13 +1350,47 @@ impl HotSessionOtsTree {
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(SessionError::InvalidEncoding(
+                "L-20: hot session WAL passphrase must not be empty".into(),
+            ));
+        }
         let wal_path = wal_path.as_ref();
         let hwm_path = hot_sess_hwm_path(wal_path);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        let mut file = opts
             .open(wal_path)
             .map_err(|e| SessionError::Ots(format!("open hot WAL failed: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| SessionError::Ots(format!("stat hot WAL failed: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(SessionError::Ots(
+                "L-20: hot WAL path is not a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o077) != 0 {
+                return Err(SessionError::Ots(format!(
+                    "L-20: hot WAL {} has overly permissive mode {:04o} (expected 0600)",
+                    wal_path.display(),
+                    meta.permissions().mode() & 0o777
+                )));
+            }
+        }
+        let inproc_lock = HotWalInProcGuard::acquire(wal_path)?;
         // H-01: Exclusive kernel advisory lock prevents concurrent hot-signer leaf reuse!
         file.try_lock().map_err(|e| {
             SessionError::Ots(format!(
@@ -1165,9 +1398,22 @@ impl HotSessionOtsTree {
                 wal_path.display()
             ))
         })?;
+        if meta.len() > MAX_HOT_SESSION_WAL_BYTES {
+            return Err(SessionError::InvalidEncoding(format!(
+                "L-20: hot WAL exceeds MAX_HOT_SESSION_WAL_BYTES ({MAX_HOT_SESSION_WAL_BYTES})"
+            )));
+        }
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw)
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_HOT_SESSION_WAL_BYTES + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| SessionError::Ots(format!("read hot WAL failed: {e}")))?;
+        if (raw.len() as u64) > MAX_HOT_SESSION_WAL_BYTES {
+            zeroize_slice(&mut raw);
+            return Err(SessionError::InvalidEncoding(format!(
+                "L-20: hot WAL exceeds MAX_HOT_SESSION_WAL_BYTES ({MAX_HOT_SESSION_WAL_BYTES})"
+            )));
+        }
         if raw.len() < 8 {
             zeroize_slice(&mut raw);
             return Err(SessionError::InvalidEncoding("truncated hot session WAL header".into()));
@@ -1331,6 +1577,7 @@ impl HotSessionOtsTree {
             hwm_path,
             mac_key: mac_key.0,
             next_seq: expected_seq,
+            _inproc_lock: inproc_lock,
         });
         Ok(tree)
     }
@@ -2211,6 +2458,19 @@ impl SessionCapTracker {
         }
     }
 
+    /// Stateful constructor (`M-22`): verifies `cert`, enforces `SpentLeafRegistry` tier pins,
+    /// deduplicates `cert_id`, and burns the owner's OTS leaf before creating the tracker.
+    pub fn from_verified_cert_stateful(
+        cert: &SessionDelegationCert,
+        expected_chain_id: u64,
+        current_epoch: u64,
+        leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        seen_certs: &mut BTreeSet<[u8; 32]>,
+    ) -> Result<Self, SessionError> {
+        cert.verify_and_burn_stateful(expected_chain_id, current_epoch, leaf_registry, seen_certs)?;
+        Ok(Self::from_verified_cert(cert))
+    }
+
     /// Permanently revoke this hot session certificate at `revocation_epoch` (`H-11`).
     /// Spends with `current_epoch <= revocation_epoch` are rejected non-slashably as potential
     /// pre-revocation in-flight transactions; only spends with `current_epoch > revocation_epoch`
@@ -2374,26 +2634,9 @@ impl SessionCapTracker {
             }))
         };
 
-        if self.revoked {
-            // H-11: Only emit a slashable SessionRevoked breach proof when the signed spend epoch
-            // is strictly greater than `revocation_epoch`! Pre-revocation withheld spends fail
-            // closed non-slashably.
-            if let Some(rev_ep) = self.revocation_epoch
-                && current_epoch > rev_ep
-            {
-                return Err(build_proof(
-                    DelegationBreachKind::SessionRevoked,
-                    current_epoch,
-                    rev_ep,
-                    self.cumulative_spent,
-                    self.last_seq,
-                ));
-            }
-            return Err(SessionSpendError::PreRevocationSpend {
-                spend_epoch: current_epoch,
-                revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
-            });
-        }
+        // L-22: Check stateless independently-provable policy violations (lane, shard, epoch window,
+        // tx payload, seq limit, single-tx cap) BEFORE non-slashable `PreRevocationSpend` so a
+        // signer cannot evade slashing on blatantly illegal spends after `revoke()` without epoch.
         if lane != self.header.allowed_lane {
             return Err(build_proof(
                 DelegationBreachKind::LaneMismatch,
@@ -2420,6 +2663,44 @@ impl SessionCapTracker {
                 self.cumulative_spent,
                 self.last_seq,
             ));
+        }
+        if seq == 0 || seq > self.header.max_seq {
+            return Err(build_proof(
+                DelegationBreachKind::SeqLimitExceeded,
+                seq,
+                self.header.max_seq,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        }
+        if amount > self.header.max_spend_cap {
+            return Err(build_proof(
+                DelegationBreachKind::SpendCapExceeded,
+                amount,
+                self.header.max_spend_cap,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        }
+        if self.revoked {
+            // H-11: Only emit a slashable SessionRevoked breach proof when the signed spend epoch
+            // is strictly greater than `revocation_epoch`! Pre-revocation withheld spends fail
+            // closed non-slashably.
+            if let Some(rev_ep) = self.revocation_epoch
+                && current_epoch > rev_ep
+            {
+                return Err(build_proof(
+                    DelegationBreachKind::SessionRevoked,
+                    current_epoch,
+                    rev_ep,
+                    self.cumulative_spent,
+                    self.last_seq,
+                ));
+            }
+            return Err(SessionSpendError::PreRevocationSpend {
+                spend_epoch: current_epoch,
+                revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+            });
         }
         // C-10 / C-11: Strictly restrict `tx_bytes` to canonical 20B CompactFastTx or 138B UnsignedTx,
         // validating `chain_id`, `sender`, `domain <-> allowed_lane`, `effective_spend = amount + fee`,
@@ -3737,9 +4018,11 @@ pub fn bisect_invalid_tx_anchored(
         || gamma == 0
         || gamma >= PRIME_P
         || committed_folded_claim >= PRIME_P
+        || expected_per_tx.iter().any(|&v| v >= PRIME_P)
+        || proposer_claimed_per_tx.iter().any(|&v| v >= PRIME_P)
     {
         return Err(SessionError::InvalidParameters(
-            "invalid bisection input slices, committed claim, or gamma",
+            "L-21: invalid or non-canonical (>= PRIME_P) bisection input slices, committed claim, or gamma",
         ));
     }
 
@@ -3811,9 +4094,15 @@ pub fn bisect_invalid_tx(
     gamma: u128,
 ) -> Result<BisectionOutcome, SessionError> {
     let n = expected_per_tx.len();
-    if n == 0 || proposer_claimed_per_tx.len() != n || gamma == 0 || gamma >= PRIME_P {
+    if n == 0
+        || proposer_claimed_per_tx.len() != n
+        || gamma == 0
+        || gamma >= PRIME_P
+        || expected_per_tx.iter().any(|&v| v >= PRIME_P)
+        || proposer_claimed_per_tx.iter().any(|&v| v >= PRIME_P)
+    {
         return Err(SessionError::InvalidParameters(
-            "invalid bisection input slices or gamma",
+            "L-21: invalid or non-canonical (>= PRIME_P) bisection input slices or gamma",
         ));
     }
     let mut committed = 0u128;
@@ -5087,6 +5376,145 @@ mod tests {
             genuine.verify().expect("genuine outer lane escape proof must verify");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r11_m22_l20_l21_l22_l23_ots_session_regressions() {
+        let dir = temp_dir("r11_ots_session");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seed = OtsSecretSeed::generate_offline();
+        let cold_dir = dir.join("cold");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &cold_dir,
+            seed,
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let chain_id = Network::Mainnet.chain_id();
+
+        // L-20: Empty passphrase Some(b"") MUST fail closed on create & open!
+        let wal_path = dir.join("hot.wal");
+        assert!(HotSessionOtsTree::create_persistent_encrypted(&wal_path, Some(b"")).is_err());
+
+        // L-20: Create valid hot WAL, verify concurrent in-process reopen fails, and reject world-readable mode.
+        let mut hot = HotSessionOtsTree::create_persistent_encrypted(&wal_path, Some(b"pw123"))
+            .expect("create encrypted hot WAL");
+        assert!(
+            HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"pw123")).is_err(),
+            "L-20: concurrent in-process open must fail closed"
+        );
+        let session_root = hot.session_key_root();
+
+        let header = SessionDelegationHeader::new(
+            chain_id,
+            1,
+            10,
+            20,
+            1_000,
+            5,
+            SessionLane::Express,
+            ks.address(),
+            session_root,
+        )
+        .unwrap()
+        .with_owner_account_idx(42);
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None)
+            .expect("sign delegation cert");
+
+        // L-23: In-memory tampering of header.version or header.max_seq == 0 MUST fail verify_offline!
+        let mut bad_ver = cert.clone();
+        bad_ver.header.version = 99;
+        assert!(bad_ver.verify_offline(chain_id, 15).is_err());
+        let mut bad_seq = cert.clone();
+        bad_seq.header.max_seq = 0;
+        assert!(bad_seq.verify_offline(chain_id, 15).is_err());
+
+        // M-22: Stateful cert activation burns owner leaf + cert_id (rejecting replay) and enforces HybridDual pins!
+        let mut leaf_reg = crate::ots_sig::SpentLeafRegistry::default();
+        let mut seen_certs = BTreeSet::new();
+        let mut tracker = SessionCapTracker::from_verified_cert_stateful(
+            &cert,
+            chain_id,
+            15,
+            &mut leaf_reg,
+            &mut seen_certs,
+        )
+        .expect("first stateful activation succeeds");
+        assert!(
+            SessionCapTracker::from_verified_cert_stateful(
+                &cert,
+                chain_id,
+                15,
+                &mut leaf_reg,
+                &mut seen_certs,
+            )
+            .is_err(),
+            "M-22: replaying delegation cert into a fresh tracker must fail closed"
+        );
+        let mut pinned_reg = crate::ots_sig::SpentLeafRegistry::default();
+        pinned_reg
+            .set_required_auth_tier(cert.header.owner_address, crate::ots_sig::AuthTier::HybridDual)
+            .unwrap();
+        let mut seen2 = BTreeSet::new();
+        assert!(
+            cert.verify_and_burn_stateful(chain_id, 15, &mut pinned_reg, &mut seen2)
+                .is_err(),
+            "M-22: HybridDual-pinned account must reject OTS-only delegation cert"
+        );
+
+        // L-22: After revoke() without epoch, an independently provable stateless violation (wrong shard)
+        // MUST still emit a slashable Breach instead of non-slashable PreRevocationSpend!
+        tracker.revoke();
+        let tx = CompactFastTx {
+            sender_idx: 42,
+            recipient_idx: 99,
+            amount: 50,
+            nonce: 1,
+            flags: 0,
+        }
+        .to_bytes();
+        let bad_shard_sig = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 9, 15, 50, 1, &tx)
+            .unwrap();
+        let err = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                9,
+                15,
+                50,
+                1,
+                &tx,
+                &bad_shard_sig,
+            )
+            .expect_err("wrong shard after revoke() must fail");
+        let breach = err
+            .into_breach()
+            .expect("L-22: stateless shard mismatch after revoke() must still emit slashable Breach");
+        assert_eq!(breach.breach_kind, DelegationBreachKind::ShardMismatch);
+        breach.verify().expect("L-22 breach proof must verify");
+
+        // L-21: Non-canonical field elements (>= PRIME_P) MUST be rejected by bisection helpers!
+        assert!(bisect_invalid_tx(&[PRIME_P], &[0], 7).is_err());
+        assert!(bisect_invalid_tx(&[0], &[PRIME_P], 7).is_err());
+        assert!(bisect_invalid_tx_anchored(0, &[PRIME_P], &[0], 7).is_err());
+        assert!(bisect_invalid_tx_anchored(0, &[0], &[PRIME_P], 7).is_err());
+
+        drop(hot);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"pw123")).is_err(),
+                "L-20: world-readable hot WAL must fail closed"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

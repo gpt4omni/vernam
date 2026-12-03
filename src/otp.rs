@@ -599,6 +599,12 @@ impl MemPadBook {
         self.pages.keys().next().copied()
     }
 
+    /// Returns the lowest-ID unused `page_id >= min_id` (without exposing secret key bytes, `M-20`).
+    #[inline]
+    pub fn next_unused_page_id_from(&self, min_id: u64) -> Option<u64> {
+        self.pages.range(min_id..).next().map(|(&id, _)| id)
+    }
+
     /// Borrow an unused page by `page_id` without burning it (gated to test/bench-sim builds;
     /// mainnet callers MUST use `has_unused` + consuming `pop_page`, `MED-10`).
     #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
@@ -878,12 +884,37 @@ fn persist_pad_hwm(
     Ok(())
 }
 
-fn read_and_verify_pad_hwm(
+/// M-18: Open `<path>.hwm` without TOCTOU `exists()` check, enforcing `O_NOFOLLOW`, regular-file
+/// `fstat`, and exact `HWM_RECORD_LEN` bounded read before MAC verification.
+fn try_read_and_verify_pad_hwm(
     hwm_path: &Path,
     mac_key: &[u8; 32],
-) -> Result<(u64, [u8; 32]), OtpError> {
-    let raw = fs::read(hwm_path)?;
-    if raw.len() != HWM_RECORD_LEN || &raw[0..8] != HWM_MAGIC {
+) -> Result<Option<(u64, [u8; 32])>, OtpError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut f = match opts.open(hwm_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(OtpError::CorruptStorage(
+            "M-18: pad book HWM anchor path is not a regular file".into(),
+        ));
+    }
+    if meta.len() != HWM_RECORD_LEN as u64 {
+        return Err(OtpError::CorruptStorage(
+            "corrupted pad book HWM anchor header or length".into(),
+        ));
+    }
+    let mut raw = [0u8; HWM_RECORD_LEN];
+    f.read_exact(&mut raw)?;
+    if &raw[0..8] != HWM_MAGIC {
         return Err(OtpError::CorruptStorage(
             "corrupted pad book HWM anchor header or length".into(),
         ));
@@ -899,7 +930,7 @@ fn read_and_verify_pad_hwm(
             "pad book HWM anchor MAC verification failed".into(),
         ));
     }
-    Ok((burn_count, chain_tip))
+    Ok(Some((burn_count, chain_tip)))
 }
 
 /// Crash-safe, disk-backed one-time pad book with authenticated + encrypted slots, a
@@ -1279,16 +1310,13 @@ impl WalPadBook {
         let total_slots = body_len / record_size as u64;
         let valid_len = PAD_HEADER_LEN + total_slots * record_size as u64;
 
-        // Read companion HWM anchor BEFORE WAL replay so truncation/rollback fails closed!
-        let hwm_state = if hwm_path.exists() {
-            Some(read_and_verify_pad_hwm(&hwm_path, auth_mac_key_guard.as_bytes())?)
-        } else if require_hwm_file {
+        // M-18: Read companion HWM anchor directly (no TOCTOU exists(), O_NOFOLLOW + bounded read).
+        let hwm_state = try_read_and_verify_pad_hwm(&hwm_path, auth_mac_key_guard.as_bytes())?;
+        if hwm_state.is_none() && require_hwm_file {
             return Err(OtpError::CorruptStorage(
                 "missing companion pad book HWM anchor (refusing WAL rollback risk)".into(),
             ));
-        } else {
-            None
-        };
+        }
 
         // M-01: Open, lock, and replay MAC-chained `<path>.wal` FIRST before scanning data slots.
         let mut wal_file = match open_secret_file(&wal_path, false) {
@@ -1588,9 +1616,9 @@ impl WalPadBook {
         Ok(rec_off)
     }
 
-    /// Step 1: Append MAC-chained BURN record to WAL, `fsync`, and advance companion HWM anchor
-    /// BEFORE touching data file or returning page (closing M-15 & MED-10).
-    fn append_wal_burn(&mut self, page_id: u64) -> Result<(), OtpError> {
+    /// Step 1a: Append MAC-chained BURN record to WAL and `fsync` BEFORE retiring RAM or
+    /// updating HWM (so `pop_page` can unconditionally retire the page from RAM even if HWM fails, L-11).
+    fn append_wal_burn_record(&mut self, page_id: u64) -> Result<(u64, [u8; 32]), OtpError> {
         let seq = self.wal_seq;
         let page_id_inv = !page_id;
         let rec_mac = pad_wal_chain_mac(
@@ -1624,12 +1652,9 @@ impl WalPadBook {
         let next_seq = seq
             .checked_add(1)
             .ok_or_else(|| OtpError::CorruptStorage("pad WAL sequence overflow".into()))?;
-        // Advance live handle seq & chain tip immediately upon WAL fsync so an HWM error
-        // can never cause a duplicate seq or broken MAC chain on retry.
         self.wal_seq = next_seq;
         self.wal_chain_tip = rec_mac;
-        persist_pad_hwm(&self.hwm_path, next_seq, &rec_mac, &self.auth_mac_key)?;
-        Ok(())
+        Ok((next_seq, rec_mac))
     }
 
     /// Step 2: Overwrite state, encrypted key/MAC bytes, and `slot_mac` on disk with zeros + `fsync`.
@@ -1679,6 +1704,12 @@ impl WalPadBook {
         self.pages.keys().next().copied()
     }
 
+    /// Returns the lowest-ID unused `page_id >= min_id` (without exposing secret key bytes, `M-20`).
+    #[inline]
+    pub fn next_unused_page_id_from(&self, min_id: u64) -> Option<u64> {
+        self.pages.range(min_id..).next().map(|(&id, _)| id)
+    }
+
     /// Borrow an unused page by `page_id` without burning it (gated to test/bench-sim builds;
     /// mainnet callers MUST use `has_unused` + consuming `pop_page`, `MED-10`).
     #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
@@ -1712,17 +1743,24 @@ impl WalPadBook {
             return Err(OtpError::PageNotFound(page_id));
         };
 
-        // Step 1: Durability FIRST - fsync MAC-chained WAL burn + atomic HWM anchor before releasing RAM.
-        self.append_wal_burn(page_id)?;
+        // Step 1a: Durability FIRST - fsync MAC-chained WAL burn before releasing RAM.
+        let (next_seq, rec_mac) = self.append_wal_burn_record(page_id)?;
 
-        // Immediately retire page from RAM (`pages`/`slot_map`) and mark `burned` even if Step 2
-        // disk wipe fails, guaranteeing zero reuse within the live process.
+        // L-11: Immediately retire page from RAM (`pages`/`slot_map`) and mark `burned` as soon
+        // as WAL fsync succeeds, BEFORE `persist_pad_hwm` and disk wipe, so an HWM error can
+        // NEVER leave a WAL-burned page usable in RAM on the live handle.
         self.slot_map.remove(&page_id);
         self.burned.insert(page_id);
         let page = self
             .pages
             .remove(&page_id)
             .ok_or(OtpError::PageNotFound(page_id))?;
+
+        // Step 1b: Advance companion atomic HWM anchor.
+        if let Err(err) = persist_pad_hwm(&self.hwm_path, next_seq, &rec_mac, &self.auth_mac_key) {
+            drop(page); // Volatile-zeroize in RAM.
+            return Err(err);
+        }
 
         // Step 2: Overwrite on-disk key bytes with zeros + fsync.
         if let Err(err) = self.wipe_disk_slot(slot_idx) {
@@ -2698,5 +2736,59 @@ mod tests {
         assert_eq!(ok_strict.remaining(), 1);
         drop(ok_strict);
         cleanup_wal_files(&strict_path);
+    }
+
+    #[test]
+    fn test_r11_m18_l11_otp_hwm_symlink_and_ram_retire_regressions() {
+        // M-18: Symlink at `.hwm` path MUST fail closed via O_NOFOLLOW!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let path = unique_temp_path("r11_m18_hwm_symlink");
+            cleanup_wal_files(&path);
+            {
+                let _b = WalPadBook::create(
+                    &path,
+                    FRAME_BYTES,
+                    vec![PadPage::generate(0, FRAME_BYTES)],
+                )
+                .unwrap();
+            }
+            let hwm_p = WalPadBook::hwm_path_for(&path);
+            let target = unique_temp_path("r11_m18_target");
+            fs::copy(&hwm_p, &target).unwrap();
+            fs::remove_file(&hwm_p).unwrap();
+            symlink(&target, &hwm_p).unwrap();
+            assert!(
+                WalPadBook::open_strict(&path).is_err(),
+                "M-18: symlink at .hwm must be rejected by O_NOFOLLOW"
+            );
+            let _ = fs::remove_file(&target);
+            cleanup_wal_files(&path);
+        }
+
+        // L-11: If persist_pad_hwm fails after WAL fsync, page_id MUST remain burned in RAM!
+        let path_l11 = unique_temp_path("r11_l11_hwm_fail");
+        cleanup_wal_files(&path_l11);
+        let mut book = WalPadBook::create(
+            &path_l11,
+            FRAME_BYTES,
+            vec![PadPage::generate(0, FRAME_BYTES), PadPage::generate(1, FRAME_BYTES)],
+        )
+        .unwrap();
+        // Replace `.hwm` with a non-empty directory so `fs::rename(tmp, hwm_path)` fails!
+        let hwm_p = WalPadBook::hwm_path_for(&path_l11);
+        fs::remove_file(&hwm_p).unwrap();
+        fs::create_dir_all(hwm_p.join("blocker")).unwrap();
+        assert!(book.pop_page(0).is_err(), "L-11: HWM rename failure must return Err");
+        assert!(book.is_burned(0), "L-11: WAL-burned page 0 must be marked burned in RAM");
+        assert!(!book.has_unused(0), "L-11: WAL-burned page 0 must be removed from unused RAM map");
+        assert!(
+            matches!(book.pop_page(0), Err(OtpError::PageAlreadyBurned(0))),
+            "L-11: retrying pop_page(0) on live handle must fail as PageAlreadyBurned"
+        );
+        drop(book);
+        let _ = fs::remove_dir_all(&hwm_p);
+        cleanup_wal_files(&path_l11);
     }
 }

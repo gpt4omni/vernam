@@ -1,16 +1,27 @@
-# Vernam (VRNM) Testnet - Hardened Multi-Stage Dockerfile
+# Vernam (VRNM) - Hardened Multi-Stage Dockerfile (L-29)
 # Zero external crate dependencies: builds completely offline from Cargo.toml, src/, and workspace crates.
 #
-# Build from repository root:
-#   docker build -f deploy/Dockerfile -t vernam-testnet:latest .
+# Production mainnet build (default, excludes devnet/faucet/bench-sim):
+#   docker build -f deploy/Dockerfile -t vernam-node:latest .
 #
-# Note: Edition 2024 requires Rust >= 1.85. `rust:1-slim` tracks the latest
-# Rust 1.x release on Docker Hub (you can pin e.g. `rust:1.98-slim` if desired).
+# Reproducible digest-pinned build (recommended for production):
+#   docker build -f deploy/Dockerfile \
+#     --build-arg RUST_IMAGE=rust:1.86.0-slim-bookworm@sha256:<VERIFIED_DIGEST> \
+#     --build-arg RUNTIME_IMAGE=debian:bookworm-20250407-slim@sha256:<VERIFIED_DIGEST> \
+#     -t vernam-node:latest .
+#
+# Optional testnet build:
+#   docker build -f deploy/Dockerfile --build-arg CARGO_FEATURES="simd,testnet-http" -t vernam-testnet:latest .
+
+ARG RUST_IMAGE=rust:1.86.0-slim-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-20250407-slim
 
 # -----------------------------------------------------------------------------
 # Stage 1: Offline Rust Release Builder
 # -----------------------------------------------------------------------------
-FROM rust:1-slim AS builder
+FROM ${RUST_IMAGE} AS builder
+
+ARG CARGO_FEATURES="mainnet,simd"
 
 WORKDIR /build
 
@@ -24,8 +35,8 @@ COPY vernam-primitives ./vernam-primitives
 COPY vernam-kernel ./vernam-kernel
 COPY vernam-persist ./vernam-persist
 
-# Build optimized release binary offline and normalize name to `vrnm`
-RUN cargo build --release --offline && \
+# Build hardened release binary offline and normalize name to `vrnm`
+RUN cargo build --release --offline --no-default-features --features "${CARGO_FEATURES}" && \
     if [ -f target/release/vernam-rs ]; then \
         cp target/release/vernam-rs /tmp/vrnm; \
     else \
@@ -36,7 +47,7 @@ RUN cargo build --release --offline && \
 # -----------------------------------------------------------------------------
 # Stage 2: Minimal Hardened Runtime Image
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM ${RUNTIME_IMAGE} AS runtime
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
@@ -46,7 +57,7 @@ RUN apt-get update && \
         --home-dir /var/lib/vernam \
         --shell /usr/sbin/nologin \
         --no-create-home vernam && \
-    mkdir -p /var/lib/vernam && \
+    mkdir -p /var/lib/vernam /etc/vernam && \
     chown vernam:vernam /var/lib/vernam && \
     chmod 0700 /var/lib/vernam
 
@@ -68,6 +79,5 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/vrnm"]
-# Hardened mode is the default for non-loopback binds; mount operator validator keys at /etc/vernam/validators.json
-# or override CMD with `testnet --bind 127.0.0.1:8080` for local loopback-only devnet testing.
-CMD ["testnet", "--hardened", "--validator-keys", "/etc/vernam/validators.json", "--bind", "0.0.0.0:8080"]
+# Hardened mainnet node is the default; mount operator validator keys at /etc/vernam/validators.json.
+CMD ["node", "--validator-keys", "/etc/vernam/validators.json", "--bind", "0.0.0.0:8080"]

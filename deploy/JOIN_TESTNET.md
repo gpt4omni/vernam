@@ -1,6 +1,6 @@
-# Joining the Decentralized Vernam (`VRNM`) P2P Testnet
+# Joining the Decentralized Vernam (`VRNM`) P2P Network
 
-Vernam (`VRNM`) v0.4 runs a **zero-dependency, 100% information-theoretically secure** peer-to-peer mesh. You never have to memorize or manually maintain a list of validator IPs: point a new node or wallet at **any single seed peer**, and `/p2p/peers` gossip automatically discovers the entire network transitively.
+Vernam (`VRNM`) runs a **zero-dependency, 100% information-theoretically secure** peer-to-peer mesh. Point a new node or wallet at **any single seed peer**, and `/p2p/peers` gossip automatically discovers the rest of the network transitively.
 
 ---
 
@@ -11,99 +11,99 @@ Vernam has **zero external crates** (`std` only) and compiles cleanly on any Lin
 ```bash
 git clone https://github.com/gpt4omni/vernam.git
 cd vernam
-cargo build --release --offline
+cargo build --release --offline --no-default-features --features mainnet,simd
 sudo install -m 0755 target/release/vernam-rs /usr/local/bin/vrnm
 ```
 
-*(Prefer a 1-command Ubuntu/Debian systemd installer? See [DEPLOY_VPS.md](./DEPLOY_VPS.md).)*
+*(Prefer a bare-metal Ubuntu/Debian systemd installer? See [DEPLOY_VPS.md](./DEPLOY_VPS.md).)*
 
 ---
 
 ## 1. Launch Your Own Seed Node on a VPS
 
-On your first VPS (for example `203.0.113.10`), open TCP port `8080` and start the genesis seed validator:
+Hardened non-loopback `vrnm node` instances require an explicit operator validator key registry (`--validator-keys /etc/vernam/validators.json` containing 4+ distinct validator public keys) and should be fronted by TLS (see `deploy/Caddyfile`) for external RPC/wallet access:
 
 ```bash
-# Optional: allow port 8080 if UFW is active
-sudo ufw allow 8080/tcp
-
-# Start P2P seed validator #0 (advertises your public VPS IP:port to incoming peers)
+# Start P2P seed validator #0 (bound to loopback behind TLS reverse proxy or private mesh IP)
 vrnm node \
   --id 0 \
-  --bind 0.0.0.0:8080 \
-  --advertise <YOUR_VPS_IP>:8080
+  --validator-keys /etc/vernam/validators.json \
+  --bind 127.0.0.1:8080 \
+  --advertise <YOUR_NODE_ADDRESS>:8080
 ```
 
-> **Single-Node Quick Demo Mode:** If you only want a standalone all-in-one 4-validator simulator + Web Explorer on a single machine without P2P peers, you can still run:
+> **Local Loopback Devnet Mode (Non-Mainnet Builds Only):** For local single-machine testing on loopback only, build without `--features mainnet` and run:
 > ```bash
-> vrnm testnet --bind 0.0.0.0:8080
+> vrnm testnet --bind 127.0.0.1:8080
 > ```
 
-Open your browser to `http://<YOUR_VPS_IP>:8080/` to view the live **Vernam Testnet v0.4 Explorer** (complete with a dynamic copy-paste **Quick-Connect Kit** pre-filled with your node's address).
-
-Verify health & live status from the terminal:
+Verify health and live status locally (or via your HTTPS reverse proxy):
 
 ```bash
-curl -fsS http://<YOUR_VPS_IP>:8080/health
-curl -fsS http://<YOUR_VPS_IP>:8080/status
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/status
 ```
 
 ---
 
-## 2. Join an Existing Testnet With Just ONE Seed IP
+## 2. Join an Existing Network With Just ONE Seed Peer
 
-Anyone else can join your live testnet from a separate VPS, home server, or laptop by supplying **only one** `--seed` address:
+Operators join an existing mesh by supplying their shared `--validator-keys` file and **one** `--seed` peer:
 
 ```bash
-# Friend / Validator #1 joins via Seed Node #0
+# Validator #1 joins via Seed Node #0
 vrnm node \
   --id 1 \
-  --bind 0.0.0.0:8080 \
-  --advertise <NODE_1_PUBLIC_IP>:8080 \
-  --seed <SEED_VPS_IP>:8080
+  --validator-keys /etc/vernam/validators.json \
+  --bind 127.0.0.1:8080 \
+  --advertise <NODE_1_ADDRESS>:8080 \
+  --seed <SEED_NODE_ADDRESS>:8080
 ```
 
-A third operator doesn't even need Seed Node #0's IP — they can connect to Validator #1 and still discover the entire mesh automatically via `/p2p/peers` gossip:
+A third operator can connect ONLY via Validator #1 and still discover Seed Node #0 automatically via `/p2p/peers` gossip:
 
 ```bash
-# Friend / Validator #2 joins ONLY via Node #1 — automatically discovers Node #0!
+# Validator #2 joins ONLY via Node #1 - automatically discovers Node #0!
 vrnm node \
   --id 2 \
-  --bind 0.0.0.0:8080 \
-  --advertise <NODE_2_PUBLIC_IP>:8080 \
-  --seed <NODE_1_PUBLIC_IP>:8080
+  --validator-keys /etc/vernam/validators.json \
+  --bind 127.0.0.1:8080 \
+  --advertise <NODE_2_ADDRESS>:8080 \
+  --seed <NODE_1_ADDRESS>:8080
 ```
 
 ### How Transitive Auto-Discovery Works
 
 ```text
-  [Node 3] ──--seed──► [Node 2] ──--seed──► [Node 1] ──--seed──► [Node 0 (Seed)]
-     │                                                                  ▲
-     └────────── automatically discovers Node 1 & Node 0 via ───────────┘
+  [Node 3] --seed--> [Node 2] --seed--> [Node 1] --seed--> [Node 0 (Seed)]
+     |                                                            ^
+     +---------- automatically discovers Node 1 & Node 0 via -----+
                         periodic /p2p/peers gossip!
 ```
 
-Verify that every node discovered the full mesh and run a **Proof-of-Pad (`PoP`)** entropy audit & epoch mine:
+Verify that every node discovered the full mesh and inspect live finality status:
 
 ```bash
-# Inspect auto-discovered peer mesh
-curl -fsS http://<NODE_2_PUBLIC_IP>:8080/p2p/peers
-
-# Run Proof-of-Pad entropy audit (Monobit + Runs + Beaver Triple + BB84 QBER) & mine epoch
-curl -fsS -X POST http://<NODE_2_PUBLIC_IP>:8080/pop/mine
+# Inspect auto-discovered peer mesh (over HTTPS or local loopback)
+curl -fsS https://<YOUR_NODE_DOMAIN>/p2p/peers
+curl -fsS https://<YOUR_NODE_DOMAIN>/status
 ```
+
+To participate in Proof-of-Pad (`PoP`) entropy mining with an authenticated WOTS+ validator keystore and hardware ETSI GS QKD 014 KME, use the interactive `vrnm miner` CLI (the legacy single-shot `POST /pop/mine` route is disabled).
 
 ---
 
-## 3. Run the 4-Container Decentralized Mesh (Local or VPS)
+## 3. Run the 4-Container Decentralized Mesh (Loopback-Bound)
 
-Test a complete 4-validator multi-container P2P cluster on a single machine or VPS with one command:
+Place your 4+ validator `validators.json` inside `deploy/config/validators.json`, then test a 4-validator multi-container P2P cluster locally:
 
 ```bash
+mkdir -p deploy/config
+cp /path/to/validators.json deploy/config/validators.json
 docker compose -f deploy/docker-compose.multi-node.yml up -d --build
 ```
 
-This launches 4 isolated, hardened validator containers chained by single seeds to prove transitive peer discovery:
+This launches 4 isolated, hardened validator containers bound strictly to `127.0.0.1:8080..8083`:
 
 | Container | Host Port | Seed Flag | What It Auto-Discovers |
 | :--- | :--- | :--- | :--- |
@@ -121,46 +121,41 @@ curl -fsS http://127.0.0.1:8083/p2p/peers
 # Stream logs from all 4 validators
 docker compose -f deploy/docker-compose.multi-node.yml logs -f
 
-# Stop and clean up containers + ephemeral testnet volumes
+# Stop and clean up containers + ephemeral volumes
 docker compose -f deploy/docker-compose.multi-node.yml down -v
 ```
 
-Open any validator's explorer in your browser (`http://127.0.0.1:8080` through `:8083`) to watch the **Decentralized P2P Peer Mesh** panel populate live!
-
 ---
 
-## 4. Connect `vrnm wallet` with Auto-Discovery & Automatic Failover
+## 4. Connect `vrnm wallet` Over HTTPS (Air-Gapped Offline-First Flow)
 
-Point your local `vrnm wallet` at **any one** live node (either your VPS seed or `http://127.0.0.1:8080` from Docker Compose):
+Always connect to remote nodes over **HTTPS** (`https://<YOUR_NODE_DOMAIN>`) or an SSH/TLS tunnel to `http://127.0.0.1:8080`:
 
 ```bash
-export VRNM_NODE="http://<ANY_NODE_IP>:8080"
+export VRNM_NODE="https://<YOUR_NODE_DOMAIN>"
 
-# 1. Create two crash-safe local OTP wallets
-vrnm wallet create --name alice --node "$VRNM_NODE"
-vrnm wallet create --name bob   --node "$VRNM_NODE"
+# 1. Generate air-gapped offline OTS/Hybrid wallets (encrypted at rest)
+vrnm wallet keygen --name alice --passphrase-file ~/.vernam/alice.pass
+vrnm wallet keygen --name bob   --passphrase-file ~/.vernam/bob.pass
 
-# 2. Drip Express (VRNM-Fast) + Shielded (VRNM-Private) testnet funds
-vrnm wallet faucet --name alice --node "$VRNM_NODE"
+# 2. Prepare unsigned transaction online using watch_only.json
+vrnm wallet prepare-tx --from ~/.vernam/wallets/alice/watch_only.json \
+  --to <BOB_VRNM1_ADDRESS> --amount 500000 --out unsigned_tx.json --node "$VRNM_NODE"
 
-# 3. Check Express balance, Shielded balance, and raw 127-bit Shamir shares
-vrnm wallet balance --name alice --node "$VRNM_NODE"
+# 3. Sign offline on the air-gapped wallet and broadcast online
+vrnm wallet sign-offline --name alice --in unsigned_tx.json --out signed_tx.json \
+  --passphrase-file ~/.vernam/alice.pass
+vrnm wallet broadcast --in signed_tx.json --node "$VRNM_NODE"
 
-# 4. Send an Express Lane (2-Phase OTP + Carter-Wegman BFT) transfer
-vrnm wallet send --from alice --to bob --amount 50 --node "$VRNM_NODE"
-
-# 5. Send a Shielded Lane (IT-MPC Beaver-Triple private) transfer
-vrnm wallet send-private --from alice --to bob --amount 25 --node "$VRNM_NODE"
-
-# 6. Check node & discovered mesh status
-vrnm wallet status --name alice --node "$VRNM_NODE"
+# 4. Check node & discovered mesh status
+vrnm wallet status --node "$VRNM_NODE"
 ```
 
 ### Automatic Peer Discovery & Failover
 
-When `vrnm wallet` talks to `VRNM_NODE`, it queries `GET /p2p/peers` to learn every other healthy validator in the mesh and caches the active peer list locally. If your configured primary node goes offline, restarts, or drops packets, `vrnm wallet` **automatically fails over** to the next healthy discovered peer — zero manual URL switching required.
+When `vrnm wallet` talks to `VRNM_NODE`, it queries `GET /p2p/peers` to learn other healthy validators in the mesh. If your primary node goes offline, restarts, or drops packets, `vrnm wallet` fails over across validated public peers (with SSRF protection blocking private/loopback/metadata redirections).
 
-You can test failover live with the 4-container mesh:
+You can test failover live with the 4-container loopback mesh:
 
 ```bash
 # 1. Start interacting through node-0 (port 8080)
@@ -170,7 +165,7 @@ vrnm wallet status --node "$VRNM_NODE"
 # 2. Take node-0 offline to simulate a VPS outage
 docker compose -f deploy/docker-compose.multi-node.yml stop vrnm-node-0
 
-# 3. Query again — wallet fails over seamlessly to discovered peers (8081..8083)!
+# 3. Query again - wallet fails over seamlessly to discovered peers (8081..8083)!
 vrnm wallet status --node "$VRNM_NODE"
 
 # 4. Bring node-0 back online
@@ -179,8 +174,8 @@ docker compose -f deploy/docker-compose.multi-node.yml start vrnm-node-0
 
 ---
 
-## Security & OTP Pad Hygiene (Critical)
+## Security & OTP/OTS Pad Hygiene (Critical)
 
-- **Never clone or share OTP pad volumes across nodes:** Every validator container in `docker-compose.multi-node.yml` mounts its own isolated data volume (`vrnm-node-0-data` .. `vrnm-node-3-data`). Cloning a burned `WalPadBook` volume onto another machine causes **two-time pad reuse**, breaking information-theoretic security.
+- **Never clone or share keystore/pad volumes across nodes:** Every validator container in `docker-compose.multi-node.yml` mounts its own isolated data volume (`vrnm-node-0-data` .. `vrnm-node-3-data`). Cloning a burned `WalPadBook` or WOTS+/USS WAL volume onto another machine causes **two-time pad/leaf reuse**, breaking security.
 - **No VM snapshots of burned pads:** Exclude `/var/lib/vernam` from VM rollback snapshots. On disk loss, start with fresh OS/QKD entropy pads and resync from healthy peers.
-- **HTTPS for public endpoints:** When exposing a public explorer/RPC endpoint to external wallets, front port `8080` with Caddy TLS (see `--profile https` in [DEPLOY_VPS.md](./DEPLOY_VPS.md)).
+- **HTTPS for all remote endpoints:** Always front port `8080` with Caddy TLS (see `--profile https` in [DEPLOY_VPS.md](./DEPLOY_VPS.md)) before connecting external wallets.

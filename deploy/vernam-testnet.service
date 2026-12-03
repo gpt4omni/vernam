@@ -1,8 +1,9 @@
 [Unit]
-Description=Vernam (VRNM) Information-Theoretically Secure Testnet Node
+Description=Vernam (VRNM) Information-Theoretically Secure Node
 Documentation=https://github.com/gpt4omni/vernam
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=/etc/vernam/validators.json
 
 [Service]
 Type=simple
@@ -11,10 +12,11 @@ Group=vernam
 WorkingDirectory=/var/lib/vernam
 StateDirectory=vernam
 StateDirectoryMode=0700
-Environment=VRNM_BIND=0.0.0.0:8080
+ReadWritePaths=/var/lib/vernam
+Environment=VRNM_BIND=127.0.0.1:8080
 Environment=VRNM_DATA_DIR=/var/lib/vernam
 Environment=VRNM_VALIDATOR_KEYS=/etc/vernam/validators.json
-ExecStart=/usr/local/bin/vrnm testnet --hardened --validator-keys /etc/vernam/validators.json --bind 0.0.0.0:8080
+ExecStart=/usr/local/bin/vrnm node --validator-keys /etc/vernam/validators.json --bind 127.0.0.1:8080
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

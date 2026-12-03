@@ -36,13 +36,13 @@ pub mod fractal_wan_mesh;
 pub mod geo_triangulation;
 pub mod glass_break;
 pub mod hw_entropy;
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 pub mod hyper_bench;
 pub mod hyper_engine;
 pub mod it_stream_channel;
 pub mod keccak;
 pub mod key_transport;
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 pub mod localnet_harness;
 #[cfg(feature = "mpc-vm")]
 pub mod mpc_bytecode;
@@ -68,7 +68,23 @@ pub mod spdz_mpc;
 pub mod spdz_simd_batch;
 pub mod state_validity;
 pub mod storage;
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 pub mod testnet_server;
+#[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
+#[allow(dead_code)]
+pub(crate) mod testnet_server;
+
+/// Production-safe wire/JSON/validator-key helpers exported in all builds (including
+/// `--features mainnet`) without exposing `testnet_server`, `TestnetServer`, `TestnetState`,
+/// `/faucet`, or devnet genesis validator keys (`H-13`).
+pub mod wire_json {
+    pub use crate::testnet_server::{
+        format_validator_pubkeys_json, is_devnet_genesis_validator_pubkey,
+        load_checkpoints_file, load_validator_pubkeys_file, parse_hex_16, parse_hex_32,
+        parse_hex_u128, parse_json_str, parse_json_u64, parse_json_u64_array,
+        pop_http_commit_sign_bytes, pop_http_submit_sign_bytes,
+    };
+}
 pub mod tokenomics;
 pub mod turbo_crypto;
 pub mod turbo_express;

@@ -31,7 +31,55 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Maximum leaf fast-forward delta synced through `vernam_persist::OtsWalStore` in a single
+/// operation (`L-17`: prevents multi-hour per-leaf `fsync` DoS on large `H=20` jumps).
+pub const MAX_FAST_FORWARD_SYNC_DELTA: u64 = 4_096;
 
 use crate::address::{Network, VernamAddress};
 use crate::field::zeroize_slice;
@@ -113,18 +161,31 @@ struct OtsLockGuard {
 
 impl OtsLockGuard {
     fn acquire(dir: &Path) -> Result<Self, OtsError> {
-        let existed = dir.exists();
-        fs::create_dir_all(dir)?;
+        // L-19: Create directory directly with owner-only `0o700` mode (no `0755 -> 0700` race).
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
-        if !existed {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
+        builder.mode(0o700);
+        builder.create(dir)?;
         let path = dir.join(LOCK_FILENAME);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        {
+            opts.mode(0o600);
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
         let file = opts.open(&path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(OtsError::CorruptKeystore(format!(
+                "L-19: keystore lock {} is not a regular file",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.try_lock().map_err(|_| {
             OtsError::LockContention(format!(
                 "keystore lock {} is already held by another process",
@@ -267,9 +328,11 @@ impl OtsKeystoreWal {
         let ks_path = dir.join(KEYSTORE_FILENAME);
         let wal_path = dir.join(WAL_FILENAME);
         let hwm_path = dir.join(HWM_FILENAME);
-        if ks_path.exists() || wal_path.exists() || hwm_path.exists() {
+        let nest_dir = dir.join(NEST_OTS_WAL_DIR);
+        // M-21: Also check `nest_ots_wal/` BEFORE writing any top-level files!
+        if ks_path.exists() || wal_path.exists() || hwm_path.exists() || nest_dir.exists() {
             return Err(OtsError::CorruptKeystore(format!(
-                "keystore, WAL, or HWM anchor already exists in {} (refusing to overwrite and risk WOTS+ leaf reuse)",
+                "keystore, WAL, HWM anchor, or nest_ots_wal already exists in {} (refusing to overwrite and risk WOTS+ leaf reuse)",
                 dir.display()
             )));
         }
@@ -474,16 +537,18 @@ impl OtsKeystoreWal {
         let wal_mac_key = *wal_mac_key_guard.as_bytes();
         drop(wal_mac_key_guard);
 
-        // Open and synchronize Ring 2 sealed OtsWalStore in `nest_ots_wal/` (CRIT-01).
+        // M-21: Open existing Ring 2 sealed OtsWalStore strictly via `open_existing` so a deleted
+        // or missing `nest_ots_wal/` directory fails closed instead of silently re-initializing at
+        // genesis leaf 0 and syncing to a rolled-back top-level WAL.
         let mut nest_seed = derive_nest_ots_wal_seed(&wal_mac_key);
-        let mut nest_wal = vernam_persist::OtsWalStore::open(
+        let mut nest_wal = vernam_persist::OtsWalStore::open_existing(
             dir.join(NEST_OTS_WAL_DIR),
             network.chain_id(),
             nest_seed,
         )
         .map_err(|e| {
             zeroize_slice(&mut nest_seed);
-            OtsError::CorruptKeystore(format!("nest OtsWalStore open failed: {e:?}"))
+            OtsError::CorruptKeystore(format!("nest OtsWalStore open_existing failed: {e:?}"))
         })?;
         zeroize_slice(&mut nest_seed);
 
@@ -530,6 +595,13 @@ impl OtsKeystoreWal {
             last_signed = None;
             persist_hwm_anchor(&dir, next_leaf_index, next_wal_seq, &wal_mac_key)?;
         } else {
+            // L-17: Bound per-open nest_wal forward-sync delta to avoid multi-hour fsync DoS.
+            let delta = (next_leaf_index as u64).saturating_sub(nest_wal.next_leaf_index());
+            if delta > MAX_FAST_FORWARD_SYNC_DELTA {
+                return Err(OtsError::CorruptKeystore(format!(
+                    "L-17: nest_ots_wal forward-sync delta {delta} exceeds MAX_FAST_FORWARD_SYNC_DELTA ({MAX_FAST_FORWARD_SYNC_DELTA})"
+                )));
+            }
             while nest_wal.next_leaf_index() < next_leaf_index as u64 {
                 let _ = nest_wal
                     .burn_leaf_and_fsync([0u8; 32], auth_tier.to_u8())
@@ -660,6 +732,14 @@ impl OtsKeystoreWal {
         };
         if min_unused_leaf >= limit {
             return Err(OtsError::TreeExhausted);
+        }
+        // L-17: Enforce bounded per-call fast-forward delta BEFORE writing WAL_OP_FAST_FORWARD so
+        // an extreme H=20 jump cannot trigger multi-hour single-leaf fsync DoS.
+        let sync_delta = (min_unused_leaf as u64).saturating_sub(self.nest_wal.next_leaf_index());
+        if sync_delta > MAX_FAST_FORWARD_SYNC_DELTA {
+            return Err(OtsError::InvalidEncoding(format!(
+                "L-17: fast_forward_to delta {sync_delta} exceeds MAX_FAST_FORWARD_SYNC_DELTA ({MAX_FAST_FORWARD_SYNC_DELTA}); advance in bounded steps or rotate keystore"
+            )));
         }
         let target_burned = min_unused_leaf - 1;
         // HIGH-02: Commit WAL_OP_FAST_FORWARD to ots_state.wal + ots_hwm.bin FIRST!
@@ -1017,6 +1097,12 @@ impl OtsKeystoreWal {
                 self.nest_wal.next_leaf_index()
             )));
         }
+        let skip_delta = target.saturating_sub(self.nest_wal.next_leaf_index());
+        if skip_delta > MAX_FAST_FORWARD_SYNC_DELTA {
+            return Err(OtsError::InvalidEncoding(format!(
+                "L-17: nest OtsWalStore skip delta {skip_delta} exceeds MAX_FAST_FORWARD_SYNC_DELTA ({MAX_FAST_FORWARD_SYNC_DELTA})"
+            )));
+        }
         while self.nest_wal.next_leaf_index() < target {
             let _ = self
                 .nest_wal
@@ -1158,10 +1244,19 @@ pub(crate) fn derive_keystore_keys(
         h.finalize()
     };
     if passphrase.is_some() {
-        // M-04: Balloon KDF with data-independent indexing (salt + pass + block), delta = 3,
-        // >= 3 passes, and minimum 2,048 blocks (64 KiB floor; up to 2 MiB at high rounds).
-        let num_passes: u32 = 3;
+        // M-04 / L-18: Balloon KDF with data-independent indexing (salt + pass + block), delta = 3,
+        // minimum 2,048 blocks (64 KiB floor; 2 MiB cap at 65,536 blocks), and proportional
+        // `num_passes` scaling when `rounds > 65_536` so higher `kdf_rounds` (up to MAX_KDF_ROUNDS)
+        // genuinely increase work factor instead of silently clamping at 65,536!
         let num_blocks = (rounds as usize).clamp(2_048, 65_536);
+        let num_passes: u32 = 3u32.saturating_add(rounds.saturating_sub(1) / 65_536);
+        if rounds > 65_536 {
+            let mut domain_h = Sha3_256::new();
+            domain_h.update(b"VRNM_KS_ROUNDS_V3");
+            domain_h.update(&state);
+            domain_h.update(&rounds.to_be_bytes());
+            state = domain_h.finalize();
+        }
         let mut mem = crate::ct_hardening::ZeroizeBytes::zeroed(num_blocks * 32);
         // Phase 1: Sequential hash-chain expansion filling the full RAM buffer.
         for i in 0..num_blocks {
@@ -1530,8 +1625,19 @@ fn open_owner_rw(path: &Path, create_trunc: bool) -> io::Result<File> {
         opts.create(true).truncate(true);
     }
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L-19: refusing non-regular file {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(f)
@@ -1541,8 +1647,19 @@ fn open_owner_create_new(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L-19: refusing non-regular file {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(f)
@@ -2181,5 +2298,109 @@ mod tests {
             ),
             "HIGH-02: true >=2 leaf WAL rollback against nest_wal MUST still fail closed"
         );
+    }
+
+    #[test]
+    fn test_r11_m21_l17_l18_l19_ots_wal_regressions() {
+        // M-21: Deleting `nest_ots_wal/` MUST fail closed in open() instead of re-initializing genesis!
+        let dir = TempDir::new("r11_m21_missing_nest");
+        {
+            let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+                dir.path(),
+                OtsSecretSeed::from_master_seed(&[0x51u8; 32]),
+                Network::Mainnet,
+                4,
+                None,
+                0,
+            )
+            .unwrap();
+            let _ = ks
+                .sign_message_crash_safe(TxDomain::Express, Network::Mainnet.chain_id(), b"m0")
+                .unwrap();
+        }
+        fs::remove_dir_all(dir.path().join(NEST_OTS_WAL_DIR)).unwrap();
+        assert!(
+            matches!(
+                OtsKeystoreWal::open(dir.path(), None),
+                Err(OtsError::CorruptKeystore(_))
+            ),
+            "M-21: missing nest_ots_wal/ must fail closed via open_existing"
+        );
+
+        // M-21b: create_* MUST fail closed if nest_ots_wal/ already exists!
+        let dir_pre = TempDir::new("r11_m21_preexisting_nest");
+        fs::create_dir_all(dir_pre.path().join(NEST_OTS_WAL_DIR)).unwrap();
+        assert!(
+            matches!(
+                OtsKeystoreWal::create_from_seed_with_kdf(
+                    dir_pre.path(),
+                    OtsSecretSeed::from_master_seed(&[0x52u8; 32]),
+                    Network::Mainnet,
+                    4,
+                    None,
+                    0,
+                ),
+                Err(OtsError::CorruptKeystore(_))
+            ),
+            "M-21: preexisting nest_ots_wal/ must fail closed before writing top-level files"
+        );
+        assert!(
+            !dir_pre.path().join(KEYSTORE_FILENAME).exists(),
+            "M-21: top-level keystore file must not be written when nest_ots_wal already exists"
+        );
+
+        // L-17: Fast-forward exceeding MAX_FAST_FORWARD_SYNC_DELTA MUST fail closed BEFORE WAL commit!
+        let dir_ff = TempDir::new("r11_l17_large_ff");
+        {
+            let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+                dir_ff.path(),
+                OtsSecretSeed::from_master_seed(&[0x53u8; 32]),
+                Network::Mainnet,
+                13, // 8192 leaves (> 4096)
+                None,
+                0,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    ks.fast_forward_to((MAX_FAST_FORWARD_SYNC_DELTA + 5) as u32),
+                    Err(OtsError::InvalidEncoding(_))
+                ),
+                "L-17: fast_forward_to > MAX_FAST_FORWARD_SYNC_DELTA must fail closed"
+            );
+            assert_eq!(ks.next_leaf_index(), 0, "L-17: leaf index must remain unchanged");
+        }
+
+        // L-18: kdf_rounds > 65_536 MUST produce distinct keys and additional passes (never silently clamped).
+        let salt = [0x33u8; 32];
+        let k65k = derive_keystore_keys(Some(b"test-pw"), &salt, 65_536);
+        let k70k = derive_keystore_keys(Some(b"test-pw"), &salt, 70_000);
+        assert_ne!(
+            k65k, k70k,
+            "L-18: kdf_rounds=70_000 must not silently clamp to kdf_rounds=65_536"
+        );
+
+        // L-19: Symlink at `.ots.lock` or `ots_state.wal` MUST fail closed via O_NOFOLLOW!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir_sym = TempDir::new("r11_l19_symlink");
+            fs::create_dir_all(dir_sym.path()).unwrap();
+            let victim = dir_sym.path().join("victim.txt");
+            fs::write(&victim, b"UNCHANGED").unwrap();
+            symlink(&victim, dir_sym.path().join(LOCK_FILENAME)).unwrap();
+            assert!(
+                OtsKeystoreWal::create_from_seed_with_kdf(
+                    dir_sym.path(),
+                    OtsSecretSeed::from_master_seed(&[0x54u8; 32]),
+                    Network::Mainnet,
+                    4,
+                    None,
+                    0,
+                )
+                .is_err(),
+                "L-19: symlink .ots.lock must be rejected"
+            );
+        }
     }
 }
