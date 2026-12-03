@@ -39,6 +39,8 @@ pub mod hw_entropy;
 #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 pub mod hyper_bench;
 pub mod hyper_engine;
+pub mod hyperscale_beacon;
+pub mod hyperscale_das;
 pub mod it_stream_channel;
 pub mod keccak;
 pub mod key_transport;
