@@ -38,7 +38,7 @@ use vernam_primitives::field::PublicField;
 use vernam_rs::field::{random_field_elem, random_nonzero_field_elem};
 use vernam_rs::hyper_engine::{
     HyperShardedCluster, ModeAVerifierKey, ShardBatchAuth, ShardTxBatchSoA,
-    compute_batch_poly_words_scalar, compute_per_owner_object_tag, compute_per_sender_tx_tag,
+    compute_batch_poly_words_scalar, compute_per_owner_transfer_tag, compute_per_sender_tx_tag,
 };
 use vernam_rs::hyperscale_das::{
     DAS_2R, DAS_CELL_ELEMS, DAS_CELL_SAMPLE_WIRE_BYTES, DAS_MATRIX_RAW_BYTES, DAS_R,
@@ -705,22 +705,37 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
             .zip(per_shard_keys.iter())
             .map(|(c, k)| c.sign_owned_object_fast_batch(0, &indices, &deltas, k))
             .collect();
+        let per_shard_counterparty_objs: Vec<Vec<u64>> = owned_clusters
+            .iter()
+            .map(|c| {
+                let objects = c.owned_objects(0);
+                indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| objects[indices[i ^ 1]].object_id)
+                    .collect()
+            })
+            .collect();
+        let counterparty_owners: Vec<u32> = (0..batch_n).map(|i| owners[i ^ 1]).collect();
         let per_shard_owner_tags: Vec<Vec<u128>> = owned_clusters
             .iter()
             .zip(owned_owner_keys.iter())
-            .map(|(c, okeys)| {
+            .zip(per_shard_counterparty_objs.iter())
+            .map(|((c, okeys), cp_objs)| {
                 let objects = c.owned_objects(0);
                 indices
                     .iter()
                     .enumerate()
                     .map(|(i, &idx)| {
-                        compute_per_owner_object_tag(
+                        compute_per_owner_transfer_tag(
                             okeys[i],
                             0,
                             objects[idx].object_id,
                             owners[i],
                             versions[i],
                             deltas[i],
+                            cp_objs[i],
+                            counterparty_owners[i],
                         )
                     })
                     .collect()
@@ -730,20 +745,33 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
 
         let t_own = Instant::now();
         std::thread::scope(|sc| {
-            for (((c, k), &tag), otags) in owned_clusters
+            for ((((c, k), &tag), otags), cp_objs) in owned_clusters
                 .iter_mut()
                 .zip(per_shard_keys.iter())
                 .zip(per_shard_tags.iter())
                 .zip(per_shard_owner_tags.iter())
+                .zip(per_shard_counterparty_objs.iter())
             {
                 let ind = &indices;
                 let own = &owners;
                 let ver = &versions;
                 let del = &deltas;
+                let cp_own = &counterparty_owners;
                 let vid = k.verifier_id();
                 sc.spawn(move || {
-                    c.execute_owned_object_fast_batch(0, ind, own, ver, del, vid, tag, Some(otags))
-                        .unwrap();
+                    c.execute_owned_object_fast_batch_bound(
+                        0,
+                        ind,
+                        own,
+                        ver,
+                        del,
+                        cp_objs,
+                        cp_own,
+                        vid,
+                        tag,
+                        Some(otags),
+                    )
+                    .unwrap();
                 });
             }
         });

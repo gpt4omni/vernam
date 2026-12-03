@@ -2141,6 +2141,7 @@ mod tests {
             global_root: [0x5Au8; 32],
             global_supply: FractalSupplyVectorV3::zero(),
             frozen_shard_bitmap: [0u64; HYPERSCALE_BUCKETS],
+            cumulative_freeze_paused_secs: 0,
         }
     }
 

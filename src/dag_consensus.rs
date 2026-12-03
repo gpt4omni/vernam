@@ -2482,12 +2482,12 @@ pub fn run_live_tcp_dag_cluster_bench(
         ));
     }
 
-    let link_key = WireLinkKey::generate();
     let r_epoch = 0x1357_9BDF_2468_ACE1u128;
     let s_batch = 0x2468_ACE1_1357_9BDFu128;
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let mut server_addrs = Vec::with_capacity(num_validators);
+    let mut peer_link_keys = Vec::with_capacity(num_validators);
     let mut pipes = Vec::new();
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
@@ -2506,15 +2506,22 @@ pub fn run_live_tcp_dag_cluster_bench(
             pipes.push(p);
             la
         };
+        let per_val_key = WireLinkKey::generate();
         server_addrs.push(target_addr);
+        peer_link_keys.push(per_val_key.clone());
 
-        let srv_key = link_key.clone();
+        let srv_base_key = per_val_key;
         let stop = Arc::clone(&shutdown);
         let h = thread::spawn(move || {
-            let Ok((stream, _)) = listener.accept() else {
+            let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
             let _ = stream.set_nodelay(true);
+            let Ok((srv_key, _session_id)) =
+                PeerTcpPool::accept_ephemeral_handshake(&mut stream, vid, u32::MAX, &srv_base_key)
+            else {
+                return;
+            };
             let Ok(read_stream) = stream.try_clone() else {
                 return;
             };
@@ -2564,16 +2571,14 @@ pub fn run_live_tcp_dag_cluster_bench(
     let batch_bytes = batch.to_bytes()?;
     let batch_digest = batch.digest()?;
 
-    let mut pool = PeerTcpPool::new(
-        PeerPoolConfig {
-            local_sender_id: u32::MAX,
-            max_in_flight_waves: in_flight_window,
-            simulated_one_way_delay: one_way_delay,
-            ..PeerPoolConfig::default()
-        },
-        link_key,
-    );
-    for &addr in &server_addrs {
+    let mut pool = PeerTcpPool::new_strict(PeerPoolConfig {
+        local_sender_id: u32::MAX,
+        max_in_flight_waves: in_flight_window,
+        simulated_one_way_delay: one_way_delay,
+        ..PeerPoolConfig::default()
+    });
+    for (vid, (&addr, key)) in server_addrs.iter().zip(peer_link_keys.into_iter()).enumerate() {
+        pool.register_peer_key(addr, vid as u32, key);
         pool.connect_peer(addr)
             .map_err(|e| DagError::Wire(e.to_string()))?;
     }
