@@ -1,0 +1,15 @@
+[package]
+name = "vernam-mainnet-node"
+version = "6.2.0"
+edition = "2024"
+description = "Ultra-minimal zero-dependency Vernam (VRNM) v6.2 mainnet node backed strictly by audited Ring-0 and Ring-2 crates"
+
+[[bin]]
+name = "vernam-node"
+path = "src/main.rs"
+
+[dependencies]
+vernam-primitives = { path = "../vernam-primitives" }
+vernam-persist = { path = "../vernam-persist" }
+vernam-mem = { path = "../vernam-mem" }
+vernam-rdtsc = { path = "../vernam-rdtsc" }

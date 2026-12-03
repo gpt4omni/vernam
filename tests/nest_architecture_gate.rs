@@ -906,6 +906,22 @@ fn test_nest_cargo_dag_sealing() {
         "vernam-persist must depend ONLY on vernam-kernel, vernam-primitives, and vernam-mem"
     );
 
+    // 5b. vernam-mainnet-node depends ONLY on vernam-primitives, vernam-persist, vernam-mem,
+    // and vernam-rdtsc (NEVER vernam-kernel and NEVER vernam-rs).
+    let expected_minimal_node: BTreeSet<String> = [
+        "vernam-mem".to_string(),
+        "vernam-persist".to_string(),
+        "vernam-primitives".to_string(),
+        "vernam-rdtsc".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        get_deps("vernam-mainnet-node"),
+        &expected_minimal_node,
+        "vernam-mainnet-node must depend ONLY on vernam-primitives, vernam-persist, vernam-mem, and vernam-rdtsc"
+    );
+
     // 6. CRIT-R2-01 sealing check:
     // No non-root workspace crate other than `vernam-persist` may EVER depend on `vernam-kernel`.
     // Once `vernam-rs` wires `vernam-persist` in `[dependencies]`, `vernam-rs` MUST ALSO NOT
@@ -1001,6 +1017,14 @@ fn test_stable_rust_lexer_self_check_and_kernel_purity() {
             "vernam-persist/src/lib.rs",
             &["#![forbid(unsafe_code)]"][..],
         ),
+        (
+            "vernam-mainnet-node/src/lib.rs",
+            &["#![forbid(unsafe_code)]"][..],
+        ),
+        (
+            "vernam-mainnet-node/src/main.rs",
+            &["#![forbid(unsafe_code)]"][..],
+        ),
     ] {
         let p = manifest_dir().join(rel);
         let src = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {}", rel, e));
@@ -1078,6 +1102,7 @@ fn test_zero_em_en_dashes() {
         "vernam-primitives",
         "vernam-kernel",
         "vernam-persist",
+        "vernam-mainnet-node",
         "vernam-mem",
         "vernam-rdtsc",
         "vernam-simd",

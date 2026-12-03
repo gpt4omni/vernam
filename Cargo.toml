@@ -7,6 +7,7 @@ members = [
     "vernam-primitives",
     "vernam-kernel",
     "vernam-persist",
+    "vernam-mainnet-node",
     "vernam-subnet-kit",
     "vernam-bench",
 ]
