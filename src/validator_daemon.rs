@@ -648,7 +648,27 @@ pub struct ValidatorDaemon {
     durable_kernel: Option<crate::storage::LiveDurableKernelGuard>,
     /// Ephemeral temp dir cleaned up on Drop when no explicit operator data_dir was configured.
     ephemeral_kernel_dir: Option<PathBuf>,
+    /// Latched Emergency Safety Freeze flag propagated from cluster `FinalityGuard` (`HIGH-09`).
+    safety_frozen: bool,
     stopped: bool,
+}
+
+fn resolve_validator_chain_id() -> Result<u64, String> {
+    if let Ok(raw) = std::env::var("VRNM_CHAIN_ID") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<u64>()
+                .map_err(|e| format!("CRIT-02: invalid VRNM_CHAIN_ID '{trimmed}': {e}"));
+        }
+    }
+    if cfg!(feature = "mainnet") {
+        return Err(
+            "CRIT-02: VRNM_CHAIN_ID must be explicitly configured under --features mainnet"
+                .to_string(),
+        );
+    }
+    Ok(crate::address::Network::Testnet.chain_id())
 }
 
 fn init_validator_durable_kernel(
@@ -661,6 +681,11 @@ fn init_validator_durable_kernel(
     } else if let Ok(env_dir) = std::env::var("VRNM_VALIDATOR_DATA_DIR") {
         let p = PathBuf::from(env_dir).join(format!("validator_{validator_id}"));
         (p, None)
+    } else if cfg!(feature = "mainnet") {
+        return Err(
+            "CRIT-02: persistent data_dir (or VRNM_VALIDATOR_DATA_DIR) is required under --features mainnet; refusing ephemeral /tmp storage"
+                .to_string(),
+        );
     } else {
         let seq = EPHEMERAL_VAL_KERNEL_SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
@@ -669,11 +694,13 @@ fn init_validator_durable_kernel(
         ));
         (p.clone(), Some(p))
     };
-    let mut seed = [0u8; 32];
-    seed[0..4].copy_from_slice(&validator_id.to_le_bytes());
-    seed[4..12].copy_from_slice(b"VALDAEMN");
-    let guard =
-        crate::storage::LiveDurableKernelGuard::open_or_genesis(&base_dir, chain_id, seed, &[])?;
+    // CRIT-02: Never use hardcoded public `VALDAEMN` seed! Generate/load a persistent OS-random
+    // `0600` keyfile (`kernel_manifest.key`) inside `base_dir`.
+    let guard = crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(
+        &base_dir,
+        chain_id,
+        &[],
+    )?;
     Ok((guard, ephemeral_dir))
 }
 
@@ -799,10 +826,11 @@ impl ValidatorDaemon {
             None
         };
 
+        let chain_id = resolve_validator_chain_id()?;
         let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
             config.validator_id,
             None,
-            crate::address::Network::Testnet.chain_id(),
+            chain_id,
         )?;
 
         Ok(Self {
@@ -816,6 +844,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
+            safety_frozen: false,
             stopped: false,
         })
     }
@@ -878,6 +907,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: None,
             ephemeral_kernel_dir: None,
+            safety_frozen: false,
             stopped: false,
         })
     }
@@ -946,10 +976,11 @@ impl ValidatorDaemon {
         } else {
             None
         };
+        let chain_id = resolve_validator_chain_id()?;
         let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
             config.validator_id,
             None,
-            crate::address::Network::Testnet.chain_id(),
+            chain_id,
         )?;
 
         Ok(Self {
@@ -963,6 +994,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
+            safety_frozen: false,
             stopped: false,
         })
     }
@@ -1005,10 +1037,11 @@ impl ValidatorDaemon {
             None
         };
 
+        let chain_id = resolve_validator_chain_id()?;
         let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
             config.validator_id,
             None,
-            crate::address::Network::Testnet.chain_id(),
+            chain_id,
         )?;
 
         Ok(Self {
@@ -1022,6 +1055,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
+            safety_frozen: false,
             stopped: false,
         })
     }
@@ -1174,15 +1208,33 @@ impl ValidatorDaemon {
         self.durable_kernel.as_ref()
     }
 
+    /// Returns `true` if either this daemon's latched safety freeze OR its Ring 2 `DurableKernel`
+    /// has entered Emergency Safety Freeze (`HIGH-09`).
+    pub fn is_safety_or_kernel_frozen(&self) -> bool {
+        self.safety_frozen
+            || self.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen())
+    }
+
+    /// Latch Emergency Safety Freeze on this daemon (`HIGH-09`).
+    pub fn latch_safety_freeze(&mut self) {
+        self.safety_frozen = true;
+    }
+
     /// Commit a finalized block checkpoint into this daemon's Ring 2 `DurableKernel`, enforcing
-    /// freeze, supply, conservation, and atomic `MANIFEST.current` durability (`CRIT-01`).
+    /// freeze, supply, conservation, and atomic `MANIFEST.current` durability (`CRIT-01`, `HIGH-09`).
     pub fn commit_block_to_kernel(
         &mut self,
         view: u64,
         circulating_supply: u64,
     ) -> Result<u64, String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: daemon safety freeze active; refusing DurableKernel commit".to_string(),
+            );
+        }
+        let epoch = self.epoch_clock.current_epoch();
         if let Some(ref mut dk) = self.durable_kernel {
-            dk.commit_block_checkpoint(view, circulating_supply)
+            dk.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply)
         } else {
             Ok(0)
         }
@@ -1301,6 +1353,9 @@ pub struct ValidatorClusterOrchestrator {
     finality_guard: FinalityGuard,
     /// Monotonic chain height across finalized blocks.
     chain_height: u64,
+    /// Explicit devnet/test opt-in allowing software-simulated `Bb84Channel` PoP mining
+    /// (`PopTransportProvenance::SimulatedDevnet`). Defaults to `false` (fail-closed, CRIT-07)!
+    allow_simulated_provenance: bool,
     /// Monotonic counter for test-only extended-committee shielded transfer IDs & PSS refresh IDs.
     #[cfg(test)]
     next_extended_tx_id: u64,
@@ -1515,11 +1570,27 @@ impl ValidatorClusterOrchestrator {
             auth_registry,
             finality_guard,
             chain_height: 0,
+            allow_simulated_provenance: false,
             #[cfg(test)]
             next_extended_tx_id: 0,
             #[cfg(test)]
             next_extended_refresh_id: 1,
         })
+    }
+
+    /// Explicit opt-in for devnet/test simulated BB84 QKD provenance (`CRIT-07`).
+    ///
+    /// Defaults to `false` so software-simulated `Bb84Channel` PoP batches (accurately tagged
+    /// `PopTransportProvenance::SimulatedDevnet`) NEVER bypass `allow_simulated_provenance = false`.
+    pub fn set_allow_simulated_provenance(&mut self, allow: bool) {
+        self.allow_simulated_provenance = allow;
+    }
+
+    /// Returns `true` if either `FinalityGuard` or any daemon's Ring 2 `DurableKernel` has
+    /// latched an Emergency Safety Freeze (`HIGH-09`).
+    pub fn is_safety_or_kernel_frozen(&self) -> bool {
+        self.finality_guard.is_safety_frozen()
+            || self.daemons.iter().any(|d| d.is_safety_or_kernel_frozen())
     }
 
     /// Test-only helper to opt an in-process local cluster into a non-default
@@ -1556,6 +1627,11 @@ impl ValidatorClusterOrchestrator {
         account_id: u32,
         amount: u128,
     ) -> Result<(), String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: cluster is in Emergency Safety Freeze; refusing shielded mint".to_string(),
+            );
+        }
         let (bucket_id, slot) = self.account_to_bucket_slot(account_id)?;
         if let Some(ref mut client) = self.wallet_client {
             client
@@ -1620,6 +1696,12 @@ impl ValidatorClusterOrchestrator {
         recipient_account_id: u32,
         amount: u128,
     ) -> Result<TransferReceipt, String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: cluster is in Emergency Safety Freeze; refusing shielded transfer"
+                    .to_string(),
+            );
+        }
         let (sender_bucket, sender_slot) = self.account_to_bucket_slot(sender_account_id)?;
         let (recip_bucket, recip_slot) = self.account_to_bucket_slot(recipient_account_id)?;
         if sender_bucket != recip_bucket {
@@ -1647,6 +1729,12 @@ impl ValidatorClusterOrchestrator {
         recipient_slot: usize,
         amount: u128,
     ) -> Result<TransferReceipt, String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: cluster is in Emergency Safety Freeze; refusing bucket shielded transfer"
+                    .to_string(),
+            );
+        }
         if bucket_id >= self.num_buckets {
             return Err(format!(
                 "bucket_id {bucket_id} out of range 0..{}",
@@ -1848,6 +1936,15 @@ impl ValidatorClusterOrchestrator {
                 .tokenomics
                 .slash_validator(vid, SlashingOffense::Equivocation);
         }
+        // HIGH-09: Propagate Emergency Safety Freeze onto every daemon so no daemon or
+        // DurableKernel commit can execute while frozen!
+        if matches!(action, FraudAction::SlashAndSafetyFreeze { .. })
+            || self.finality_guard.is_safety_frozen()
+        {
+            for d in &mut self.daemons {
+                d.latch_safety_freeze();
+            }
+        }
         Ok(action)
     }
 
@@ -1856,7 +1953,7 @@ impl ValidatorClusterOrchestrator {
         &mut self,
         txs: Vec<BinaryTx>,
     ) -> Result<Option<BlockCertificate>, String> {
-        if self.finality_guard.is_safety_frozen() {
+        if self.is_safety_or_kernel_frozen() {
             return Err(format!(
                 "cluster is in Emergency Safety Freeze: {}",
                 self.finality_guard
@@ -1934,7 +2031,27 @@ impl ValidatorClusterOrchestrator {
     where
         F: FnMut(u32, u32) -> u32,
     {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: cluster is in Emergency Safety Freeze; refusing autonomous epoch cycle"
+                    .to_string(),
+            );
+        }
         let n = self.num_validators;
+        // MED-06: Proactively rotate any validator's HashOtsValidatorKey BEFORE Phase 3a when
+        // fewer than 4 single-use leaves remain in its 128-leaf WOTS+ tree (each epoch uses 3
+        // leaves: commitment, proof, counterparty receipt), eliminating the deterministic epoch-43
+        // leaf-exhaustion panic while keeping all 3 epoch signatures under one consistent key!
+        for vid in 0..n {
+            if self.validator_keys[vid].next_leaf_index() >= 124 {
+                let mut fresh_seed = [0u8; 32];
+                crate::field::fill_os_random(&mut fresh_seed);
+                let new_vk = HashOtsValidatorKey::from_seed(vid as u64, fresh_seed);
+                crate::field::zeroize_slice(&mut fresh_seed);
+                self.auth_registry.register_public_key(new_vk.public_key());
+                self.validator_keys[vid] = new_vk;
+            }
+        }
         let blocks_needed = self.daemons[0]
             .epoch_clock
             .blocks_until_next_epoch()
@@ -2030,8 +2147,9 @@ impl ValidatorClusterOrchestrator {
                 commitment,
                 validator_sig: placeholder_sig,
             };
-            auth_commit.validator_sig =
-                self.validator_keys[vid as usize].sign_message(&auth_commit.canonical_sign_bytes());
+            auth_commit.validator_sig = self.validator_keys[vid as usize]
+                .try_sign_message(&auth_commit.canonical_sign_bytes())
+                .map_err(|e| format!("MED-06: validator {vid} commit signing failed: {e}"))?;
             commit_window
                 .register_commitment(auth_commit.clone(), &self.auth_registry)
                 .map_err(|e| format!("validator {vid} pre-beacon commit lock failed: {e}"))?;
@@ -2075,19 +2193,27 @@ impl ValidatorClusterOrchestrator {
                 ots_sig_bytes: Vec::new(),
                 uss_tag: None,
             };
+            // CRIT-07: Batches mined via in-process software `Bb84Channel::default_channel()` MUST
+            // be tagged `PopTransportProvenance::SimulatedDevnet` (0 bps mainnet weight), NEVER
+            // `PopTransportProvenance::Tier1EtsiQkd`!
             let mut auth_sub = AuthenticatedPopSubmission {
                 authenticated_commitment: auth_commit,
                 proof,
                 proof_sig: placeholder_sig.clone(),
                 peer_receipt: receipt,
                 counterparty_sig: placeholder_sig,
-                provenance: PopTransportProvenance::Tier1EtsiQkd,
+                provenance: PopTransportProvenance::SimulatedDevnet,
             };
-            auth_sub.proof_sig =
-                self.validator_keys[vid as usize].sign_message(&auth_sub.proof_sign_bytes());
+            auth_sub.proof_sig = self.validator_keys[vid as usize]
+                .try_sign_message(&auth_sub.proof_sign_bytes())
+                .map_err(|e| format!("MED-06: validator {vid} proof signing failed: {e}"))?;
             let cp_idx = chosen_cp as usize;
             if let Some(cp_key) = self.validator_keys.get(cp_idx) {
-                auth_sub.counterparty_sig = cp_key.sign_message(&auth_sub.receipt_sign_bytes());
+                auth_sub.counterparty_sig = cp_key
+                    .try_sign_message(&auth_sub.receipt_sign_bytes())
+                    .map_err(|e| {
+                        format!("MED-06: counterparty {chosen_cp} receipt signing failed: {e}")
+                    })?;
             }
 
             submissions.push(AuthenticatedBeaconPopSubmission {
@@ -2096,7 +2222,9 @@ impl ValidatorClusterOrchestrator {
             });
         }
 
-        // Step 4: Audit & settle epoch via authenticated `PopEpochCoordinator` (C-14, H-29, H-38, H-39, H-41).
+        // Step 4: Audit & settle epoch via authenticated `PopEpochCoordinator` (C-14, H-29, H-38,
+        // H-39, H-41, CRIT-07). Defaults to `allow_simulated_provenance = false`, rejecting
+        // software-simulated pads unless explicitly opted in for devnet/test!
         let pop_report = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch(
             &commit_window,
             &active_validators,
@@ -2106,7 +2234,7 @@ impl ValidatorClusterOrchestrator {
             &mut self.replay_registry,
             &submissions,
             &self.auth_registry,
-            false,
+            self.allow_simulated_provenance,
         )
         .map_err(|e| format!("PopEpochCoordinator failed: {e}"))?;
 
@@ -2924,9 +3052,10 @@ mod tests {
         assert!(iso_before.under_threshold_zero_info_verified);
         let shares_ep0: Vec<u128> = iso_before.daemon_shares.iter().map(|&(_, y)| y).collect();
 
-        // 5. Run Autonomous Epoch Cycle #1:
+        // 5. Run Autonomous Epoch Cycle #1 (explicit devnet simulated-QKD opt-in, CRIT-07):
         //    Live Threshold Beacon Gamma_1 -> Sattolo Beacon-Paired Bilateral PoP ->
         //    Tokenomics settlement -> Live TCP PSS share rotation (epoch 1 -> 2).
+        cluster.set_allow_simulated_provenance(true);
         let ep1 = cluster
             .run_autonomous_epoch_cycle()
             .expect("autonomous epoch cycle 1");
@@ -3047,6 +3176,7 @@ mod tests {
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 2)
             .expect("spawn 4-daemon cluster");
         cluster.set_mpc_security_policy(crate::distributed_mpc::DaemonSecurityPolicy::permissive());
+        cluster.set_allow_simulated_provenance(true);
 
         // Two colluding validators ignore the beacon-assigned counterparty and co-sign with an
         // unauthorized buddy (strictly != expected_counterparty and != self).
@@ -3167,6 +3297,7 @@ mod tests {
     fn test_7_validator_extended_committee_cluster_cycle() {
         let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
             .expect("spawn 7-validator extended simulation cluster");
+        cluster.set_allow_simulated_provenance(true);
         assert_eq!(cluster.num_validators(), 7);
         // C-05: BGW unique-decoding beacon degree d = f = 2 => threshold = f + 1 = 3, quorum = N - f = 5.
         assert_eq!(cluster.daemon(0).unwrap().beacon_config().threshold, 3);
@@ -3302,6 +3433,7 @@ mod tests {
         //    sender_balance (blocks 0-balance PRIME_P wraparound infinite minting!).
         let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
             .expect("spawn 7-validator extended simulation cluster");
+        cluster.set_allow_simulated_provenance(true);
         assert_eq!(cluster.query_shielded_balance_over_tcp(0).unwrap(), 0);
         let err = cluster
             .execute_shielded_transfer_in_bucket_over_tcp(0, 0, 1_000_000, 1, 500_000)
@@ -3445,5 +3577,93 @@ mod tests {
         for d in daemons {
             d.shutdown();
         }
+    }
+
+    #[test]
+    fn test_r9_crit07_simulated_provenance_rejected_by_default_and_high09_freeze_blocks_shielded() {
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, HashOtsValidatorKey,
+            ValidatorAuthRegistry, VotePhase,
+        };
+
+        let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 1)
+            .expect("spawn 4-validator cluster");
+        cluster.set_mpc_security_policy(crate::distributed_mpc::DaemonSecurityPolicy::permissive());
+
+        // CRIT-07: By default (`allow_simulated_provenance == false`), simulated Bb84Channel PoP
+        // submissions are tagged `PopTransportProvenance::SimulatedDevnet` and REJECTED with
+        // `PopError::SimulatedProvenanceForbidden` instead of minting Tier-1 mainnet rewards!
+        let ep1 = cluster
+            .run_autonomous_epoch_cycle()
+            .expect("epoch cycle completes audit");
+        assert!(
+            ep1.pop_report.accepted.is_empty(),
+            "CRIT-07: simulated Bb84Channel batches must NOT be accepted when allow_simulated_provenance == false"
+        );
+        assert_eq!(ep1.pop_report.rejected.len(), 4);
+        assert!(
+            ep1.pop_report
+                .rejected
+                .iter()
+                .all(|(_, err, _)| matches!(err, PopError::SimulatedProvenanceForbidden)),
+            "CRIT-07: all simulated batches must fail with SimulatedProvenanceForbidden"
+        );
+
+        // HIGH-09: Once frozen via >f equivocation proofs, shielded mint & transfer MUST fail closed
+        // and every daemon must latch `is_safety_or_kernel_frozen() == true`!
+        let mut auth = ValidatorAuthRegistry::new();
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0x51; 32], 4);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0x52; 32], 4);
+        auth.register_public_key(k0.public_key());
+        auth.register_public_key(k1.public_key());
+        for (vid, sk) in [(0u64, &k0), (1u64, &k1)] {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                epoch: 1,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                state_root: [0x11; 32],
+                tx_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                validator_set_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_700_000_000,
+            };
+            let mut hb = ha.clone();
+            hb.state_root = [0x99; 32];
+            let ep = EquivocationProof {
+                validator_id: vid,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: Some(VotePhase::Commit),
+                sig_a: sk.sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                sig_b: sk.sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                header_b: hb,
+            };
+            cluster
+                .ingest_fraud_proof(FraudProof::Equivocation(ep), &auth)
+                .unwrap();
+        }
+        assert!(cluster.is_safety_or_kernel_frozen());
+        assert!(
+            cluster.mint_shielded_balance_over_tcp(0, 100).is_err(),
+            "HIGH-09: frozen cluster must reject shielded mint"
+        );
+        assert!(
+            cluster.execute_shielded_transfer_over_tcp(0, 1, 10).is_err(),
+            "HIGH-09: frozen cluster must reject shielded transfer"
+        );
+        assert!(
+            cluster.daemon(0).unwrap().is_safety_or_kernel_frozen(),
+            "HIGH-09: freeze must propagate to every ValidatorDaemon"
+        );
+        cluster.shutdown();
     }
 }

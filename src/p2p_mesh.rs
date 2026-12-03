@@ -407,8 +407,11 @@ impl HandshakeResponse {
             if !v.verify_validator_vote(vid, &msg, sig) {
                 return Err(format!("validator {vid} failed handshake signature check"));
             }
-        } else if !allow_non_validator_sig && self.vote_sig.is_some() {
-            return Err("handshake provided vote_sig without validator_id".to_string());
+        } else if !allow_non_validator_sig {
+            return Err(
+                "HIGH-12: unauthenticated handshake response (validator_id=None) rejected; require validator signature or verify_authenticated_peer"
+                    .to_string(),
+            );
         }
         Ok(msg)
     }
@@ -1886,6 +1889,32 @@ mod tests {
         assert!(
             tbl.tried.contains_key(honest_addr) && tbl.outbound.contains_key(honest_addr),
             "H-32: remove_unverified_addr must never purge honest peers in the same /24"
+        );
+    }
+
+    #[test]
+    fn test_r9_high12_unauthenticated_handshake_response_rejected() {
+        let ch = HandshakeChallenge {
+            challenger_id: derive_node_id(b"node", 1),
+            nonce: [0x5A; 32],
+            timestamp_secs: 1_700_000_000,
+        };
+        let unauth = HandshakeResponse::build(
+            &ch,
+            derive_node_id(b"node", 2),
+            "203.0.113.9:8080".to_string(),
+            None,
+            None,
+        );
+        assert!(
+            unauth.verify(&ch, None).is_err(),
+            "HIGH-12: HandshakeResponse::verify must reject validator_id=None unauthenticated responses"
+        );
+        assert!(
+            unauth
+                .verify_with_freshness(&ch, None, 1_700_000_005, 60)
+                .is_err(),
+            "HIGH-12: verify_with_freshness must reject validator_id=None unauthenticated responses"
         );
     }
 }

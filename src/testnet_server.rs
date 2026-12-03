@@ -84,8 +84,39 @@ pub const AUTH_DOMAIN_SHIELDED: u64 = 2;
 /// Domain separation constant for `POST /balance/private` owner balance disclosure.
 pub const AUTH_DOMAIN_BALANCE: u64 = 3;
 
-/// Domain separation constant for authenticated key refill via `POST /account/register`.
+/// Domain separation constant for authenticated generated-batch key refill via `POST /account/register`.
 pub const AUTH_DOMAIN_REGISTER: u64 = 4;
+
+/// Explicit alias for generated-batch `POST /account/register` refill domain (`CRIT-04`).
+pub const AUTH_DOMAIN_REGISTER_GENERATED: u64 = AUTH_DOMAIN_REGISTER;
+
+/// Distinct domain separation constant for explicit `(pad_id, r, s)` `POST /account/register`
+/// refills (`CRIT-04`), disjoint from `AUTH_DOMAIN_REGISTER_GENERATED (4)` and `AUTH_DOMAIN_P2P_TX (5)`.
+pub const AUTH_DOMAIN_REGISTER_EXPLICIT: u64 = 6;
+
+/// Minimum on-chain Bech32m address balance required to enroll a new account via unauthenticated
+/// `POST /uss/share` Path A (`HIGH-10`: defeats zero-cost 4,096-account permanent global DoS).
+pub const MIN_USS_ENROLL_BALANCE_VERN: u64 = 1_000;
+
+/// Compute the 128-bit `(arg2, arg3)` SHA3-256 binding digest over `(account_id, new_pad_id, r, s)`
+/// authenticated inside `AccountAuthKeyBook::refill_explicit` (`CRIT-04`).
+pub fn compute_explicit_register_binding(
+    account_id: u32,
+    new_pad_id: u64,
+    r: u128,
+    s: u128,
+) -> (u64, u64) {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_AUTH_REGISTER_EXPLICIT_BIND_V1");
+    h.update(&account_id.to_le_bytes());
+    h.update(&new_pad_id.to_le_bytes());
+    h.update(&r.to_le_bytes());
+    h.update(&s.to_le_bytes());
+    let d = h.finalize();
+    let arg2 = u64::from_le_bytes(d[0..8].try_into().unwrap());
+    let arg3 = u64::from_le_bytes(d[8..16].try_into().unwrap());
+    (arg2, arg3)
+}
 
 /// Maximum active single-use Carter-Wegman authentication keys retained per account.
 pub const MAX_AUTH_KEYS_PER_ACCOUNT: usize = 256;
@@ -906,7 +937,7 @@ impl AccountAuthKeyBook {
             )));
         }
         self.verify_and_consume(
-            AUTH_DOMAIN_REGISTER,
+            AUTH_DOMAIN_REGISTER_GENERATED,
             account_id,
             count as u64,
             0,
@@ -927,7 +958,8 @@ impl AccountAuthKeyBook {
     }
 
     /// Refill an ALREADY-registered account with a client-supplied `(pad_id, r, s)` key after
-    /// verifying ownership via `AUTH_DOMAIN_REGISTER` (burning `auth_pad_id` atomically).
+    /// verifying ownership via `AUTH_DOMAIN_REGISTER_EXPLICIT` binding `(account_id, new_pad_id, r, s)`
+    /// into the Carter-Wegman MAC (`CRIT-04`, burning `auth_pad_id` atomically).
     pub fn refill_explicit(
         &mut self,
         account_id: u32,
@@ -959,12 +991,13 @@ impl AccountAuthKeyBook {
                 )));
             }
         }
+        let (bind_lo, bind_hi) = compute_explicit_register_binding(account_id, new_pad_id, r, s);
         self.verify_and_consume(
-            AUTH_DOMAIN_REGISTER,
+            AUTH_DOMAIN_REGISTER_EXPLICIT,
             account_id,
             new_pad_id,
-            0,
-            0,
+            bind_lo,
+            bind_hi,
             auth_pad_id,
             auth_tag,
         )
@@ -1364,10 +1397,26 @@ impl TestnetState {
 
         // 0. Open optional crash-safe on-disk persistence store & load verified snapshot if present.
         let mut store = match config.data_dir.as_ref() {
-            Some(dir) => Some(
-                CrashSafeChainStore::open(dir)
-                    .map_err(|e| format!("failed to open crash-safe chain store at {}: {e}", dir.display()))?,
-            ),
+            Some(dir) => {
+                let opened = if let Ok(kek_hex) = std::env::var("VRNM_STORAGE_KEK") {
+                    let raw = decode_hex_bytes(kek_hex.trim())
+                        .filter(|b| b.len() == 32)
+                        .ok_or_else(|| {
+                            "HIGH-07: VRNM_STORAGE_KEK must be 64 hex characters (32 bytes)"
+                                .to_string()
+                        })?;
+                    let mut kek = [0u8; 32];
+                    kek.copy_from_slice(&raw);
+                    let res = CrashSafeChainStore::open_with_kek(dir, &kek);
+                    crate::field::zeroize_slice(&mut kek);
+                    res
+                } else {
+                    CrashSafeChainStore::open(dir)
+                };
+                Some(opened.map_err(|e| {
+                    format!("failed to open crash-safe chain store at {}: {e}", dir.display())
+                })?)
+            }
             None => None,
         };
         let (loaded_snapshot, loaded_wal, loaded_aux_opt, loaded_staged_aux_opt, loaded_snapshot_epoch) =
@@ -1622,15 +1671,28 @@ impl TestnetState {
                 );
             }
             restored_address_balances = aux.address_balances;
-            for (addr, leaf_idx, tx_hash) in &aux.spent_leaves {
-                let _ = spent_leaf_registry.mark_spent(*addr, *leaf_idx, *tx_hash);
+            // CRIT-03: Restore canonical v2 `SpentLeafRegistry` (preserving `required_tiers`!) and
+            // `UssVerifierKeyStore` (preserving `burned_slots` + `active_shares`!) so restarting
+            // NEVER downgrades `HybridDual -> OtsHash` or un-burns spent USS slots!
+            if let Some(ref reg_bytes) = aux.spent_leaf_registry_bytes {
+                spent_leaf_registry = SpentLeafRegistry::from_bytes(reg_bytes)
+                    .map_err(|e| format!("CRIT-03: failed to restore SpentLeafRegistry: {e}"))?;
+            } else {
+                for (addr, leaf_idx, tx_hash) in &aux.spent_leaves {
+                    let _ = spent_leaf_registry.mark_spent(*addr, *leaf_idx, *tx_hash);
+                }
             }
             restored_spent_leaves = aux.spent_leaves;
-            for ((acct_bytes, slot_id), share_raw) in &aux.uss_shares {
-                if !aux.burned_uss.contains(&(*acct_bytes, *slot_id))
-                    && let Ok(share) = UssVerifierShare::from_bytes(share_raw)
-                {
-                    let _ = uss_verifier_store.install_share(*acct_bytes, share);
+            if let Some(ref uss_bytes) = aux.uss_verifier_store_bytes {
+                uss_verifier_store = UssVerifierKeyStore::from_bytes(uss_bytes)
+                    .map_err(|e| format!("CRIT-03: failed to restore UssVerifierKeyStore: {e}"))?;
+            } else {
+                for ((acct_bytes, slot_id), share_raw) in &aux.uss_shares {
+                    if !aux.burned_uss.contains(&(*acct_bytes, *slot_id))
+                        && let Ok(share) = UssVerifierShare::from_bytes(share_raw)
+                    {
+                        let _ = uss_verifier_store.install_share(*acct_bytes, share);
+                    }
                 }
             }
             restored_uss_shares = aux.uss_shares;
@@ -1803,18 +1865,16 @@ impl TestnetState {
             validator_auth_registry.register_public_key(pk);
         }
 
+        // CRIT-01 & CRIT-02: Never use hardcoded zero-entropy `b"TESTNETK"` seeds! Load or
+        // atomically create a persistent OS-random `0600` keyfile inside `dir`.
         let durable_kernel = match config.data_dir.as_ref() {
-            Some(dir) => {
-                let mut seed = [0u8; 32];
-                seed[0..8].copy_from_slice(b"TESTNETK");
-                seed[8..16].copy_from_slice(&Network::Testnet.chain_id().to_le_bytes());
-                Some(crate::storage::LiveDurableKernelGuard::open_or_genesis(
+            Some(dir) => Some(
+                crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(
                     dir,
                     Network::Testnet.chain_id(),
-                    seed,
                     &[],
-                )?)
-            }
+                )?,
+            ),
             None => None,
         };
 
@@ -2096,17 +2156,21 @@ impl TestnetState {
 
     /// 3. Promote `aux_state.bin` atomically, and commit a verified Ring 2 `DurableKernel` wave
     ///    enforcing supply/conservation/freeze invariants & atomic `MANIFEST.current` durability (`CRIT-01`).
-    /// A crash or `ENOSPC` between any two phases recovers cleanly on restart without bricking.
-    pub fn persist_snapshot(&mut self) {
+    ///
+    /// HIGH-09: Returns `Result<(), String>` so mutating handlers fail closed on persistence or
+    /// `DurableKernel` errors instead of returning HTTP 200 OK while dropping writes on disk.
+    pub fn try_persist_snapshot(&mut self) -> Result<(), String> {
         if self.store.is_none() {
-            return;
+            return Ok(());
         }
         let circulating_supply = self.tokenomics.liquid_supply();
+        let current_epoch = self.tokenomics.current_epoch();
         if let Some(ref mut dk) = self.durable_kernel
-            && let Err(e) = dk.commit_block_checkpoint(0, circulating_supply)
+            && let Err(e) = dk.commit_block_checkpoint_at_epoch(0, current_epoch, circulating_supply)
         {
-            self.last_persist_error = Some(format!("DurableKernel commit_wave failed: {e}"));
-            return;
+            let msg = format!("DurableKernel commit_wave failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
         }
         let snap = self.export_snapshot();
         let next_epoch = match self
@@ -2117,8 +2181,9 @@ impl TestnetState {
         {
             Ok(ep) => ep,
             Err(e) => {
-                self.last_persist_error = Some(format!("next_snapshot_epoch failed: {e}"));
-                return;
+                let msg = format!("next_snapshot_epoch failed: {e}");
+                self.last_persist_error = Some(msg.clone());
+                return Err(msg);
             }
         };
         let bound_commit = compute_snapshot_aux_commitment(next_epoch, &snap);
@@ -2126,8 +2191,9 @@ impl TestnetState {
         if let Some(ref mut store) = self.store
             && let Err(e) = store.save_aux_blob("aux_state.staged", &aux_bytes)
         {
-            self.last_persist_error = Some(format!("save_aux_blob(staged) failed: {e}"));
-            return;
+            let msg = format!("save_aux_blob(staged) failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
         }
         let save_snap_res = self
             .store
@@ -2135,16 +2201,25 @@ impl TestnetState {
             .expect("store checked above")
             .save_snapshot(&snap);
         if let Err(e) = save_snap_res {
-            self.last_persist_error = Some(format!("save_snapshot failed: {e}"));
-            return;
+            let msg = format!("save_snapshot failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
         }
         if let Some(ref mut store) = self.store {
             if let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes) {
-                self.last_persist_error = Some(format!("save_aux_blob failed: {e}"));
-                return;
+                let msg = format!("save_aux_blob failed: {e}");
+                self.last_persist_error = Some(msg.clone());
+                return Err(msg);
             }
             self.last_persist_error = None;
         }
+        Ok(())
+    }
+
+    /// Backwards-compatible wrapper over [`Self::try_persist_snapshot`] recording any error into
+    /// `self.last_persist_error`. Prefer [`Self::try_persist_snapshot`] in all mutating handlers.
+    pub fn persist_snapshot(&mut self) {
+        let _ = self.try_persist_snapshot();
     }
 
     fn encode_aux_state(
@@ -2157,13 +2232,19 @@ impl TestnetState {
         let diff_bytes = self.difficulty_controller.to_bytes();
         let pop_replay_bytes = self.pop_replay_registry.to_bytes();
         let auth_keys_bytes = self.auth_keys.to_bytes();
+        // CRIT-03: Serialize canonical v2 SpentLeafRegistry (with `required_tiers`) and
+        // UssVerifierKeyStore (with `burned_slots` + `active_shares`) inside VTNAUX06!
+        let spent_leaf_reg_bytes = self.spent_leaf_registry.to_bytes();
+        let uss_store_bytes = self.uss_verifier_store.to_bytes();
         let fs = self.finality_guard.freeze_status();
         let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
         let mut out = Vec::with_capacity(
-            160 + tok_bytes.len()
+            180 + tok_bytes.len()
                 + diff_bytes.len()
                 + pop_replay_bytes.len()
                 + auth_keys_bytes.len()
+                + spent_leaf_reg_bytes.len()
+                + uss_store_bytes.len()
                 + self.address_balances.len() * 40
                 + self.persisted_spent_leaves.len() * 68
                 + (self.used_pop_commit_digests.len()
@@ -2171,7 +2252,7 @@ impl TestnetState {
                     + self.seen_fraud_proof_ids.len())
                     * 32,
         );
-        out.extend_from_slice(b"VTNAUX05");
+        out.extend_from_slice(b"VTNAUX06");
         out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
         out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
         out.extend_from_slice(&bound_snapshot_commitment);
@@ -2227,6 +2308,12 @@ impl TestnetState {
         for pid in &self.seen_fraud_proof_ids {
             out.extend_from_slice(pid);
         }
+        // CRIT-03: Canonical v2 SpentLeafRegistry (with `required_tiers`) & UssVerifierKeyStore
+        // (with `burned_slots`) blobs.
+        out.extend_from_slice(&(spent_leaf_reg_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&spent_leaf_reg_bytes);
+        out.extend_from_slice(&(uss_store_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uss_store_bytes);
         out
     }
 
@@ -2307,7 +2394,7 @@ impl TestnetState {
         express: u64,
         shielded: u64,
     ) -> Result<FaucetReceipt, String> {
-        if self.finality_guard.is_safety_frozen() {
+        if self.is_safety_or_kernel_frozen() {
             return Err("EMERGENCY SAFETY FREEZE active: refusing faucet disbursement".to_string());
         }
         self.validate_account_id(account_id)?;
@@ -2336,8 +2423,12 @@ impl TestnetState {
             ));
         }
 
-        // Pre-validate shielded range ceiling before committing any BFT block so faucet is atomic.
+        // LOW-01: Pre-validate ALL shielded mint preconditions BEFORE committing any Express BFT block.
         if shielded > 0 {
+            let _ = self
+                .shielded_ledger
+                .account_location(account_id as usize)
+                .map_err(|e| format!("invalid shielded account location: {e}"))?;
             let current = self
                 .shielded_ledger
                 .reconstruct_balance(account_id as usize)
@@ -2357,8 +2448,16 @@ impl TestnetState {
             let cert = self
                 .finalize_authenticated_bft_batch(vec![tx])
                 .map_err(|e| format!("BFT faucet settlement failed: {e}"))?;
-            self.blocks_finalized = self.restored_blocks_base.saturating_add(cert.height);
+            // HIGH-08: Strictly monotonic `blocks_finalized` (never rolls back!).
+            self.blocks_finalized = self
+                .blocks_finalized
+                .saturating_add(1)
+                .max(self.restored_blocks_base.saturating_add(cert.height));
             block_height = Some(self.blocks_finalized);
+            // LOW-01: Deduct Express disbursement immediately upon Express BFT settlement!
+            self.faucet_treasury_remaining_vern = self
+                .faucet_treasury_remaining_vern
+                .saturating_sub(express);
             self.record_online_validators_contribution(EpochContribution {
                 pad_pages_supplied: 1,
                 beaver_triples_contributed: 0,
@@ -2368,15 +2467,20 @@ impl TestnetState {
         }
 
         if shielded > 0 {
-            self.shielded_ledger
+            if let Err(e) = self
+                .shielded_ledger
                 .mint_initial_balance(account_id as usize, shielded as u128)
-                .map_err(|e| format!("shielded faucet mint failed: {e}"))?;
+            {
+                // LOW-01: If Express already settled, persist the decremented treasury + BFT block!
+                if express > 0 {
+                    let _ = self.try_persist_snapshot();
+                }
+                return Err(format!("shielded faucet mint failed: {e}"));
+            }
+            self.faucet_treasury_remaining_vern = self
+                .faucet_treasury_remaining_vern
+                .saturating_sub(shielded);
         }
-
-        // Deduct BOTH express and shielded disbursements from the genesis-backed faucet treasury.
-        self.faucet_treasury_remaining_vern = self
-            .faucet_treasury_remaining_vern
-            .saturating_sub(total_disbursement);
 
         let express_balance = self.bft.validators[0].ledger.balance_of(account_id);
         let shielded_balance = self
@@ -2391,7 +2495,8 @@ impl TestnetState {
                 .map(|h| format!(" (BFT block #{h})"))
                 .unwrap_or_default()
         ));
-        self.persist_snapshot();
+        // HIGH-09: Fail closed if durable persistence or Ring 2 DurableKernel fails!
+        self.try_persist_snapshot()?;
 
         Ok(FaucetReceipt {
             account_id,
@@ -2425,8 +2530,15 @@ impl TestnetState {
                 auth_tag,
             )
             .map_err(AuthenticatedOpError::Unauthorized)?;
-        self.express_transfer(sender, recipient, amount)
-            .map_err(AuthenticatedOpError::BadRequest)
+        match self.express_transfer(sender, recipient, amount) {
+            Ok(rcpt) => Ok(rcpt),
+            Err(e) => {
+                // MED-01: Durably persist the burned `auth_pad_id` even when transfer fails so a
+                // crash/restart cannot allow replaying the observed CW-MAC request!
+                let _ = self.try_persist_snapshot();
+                Err(AuthenticatedOpError::BadRequest(e))
+            }
+        }
     }
 
     /// Authenticate `sender` via single-use Carter-Wegman MAC (`AUTH_DOMAIN_SHIELDED`),
@@ -2453,8 +2565,14 @@ impl TestnetState {
                 auth_tag,
             )
             .map_err(AuthenticatedOpError::Unauthorized)?;
-        self.shielded_transfer(sender, recipient_bucket, recipient_slot, amount)
-            .map_err(AuthenticatedOpError::BadRequest)
+        match self.shielded_transfer(sender, recipient_bucket, recipient_slot, amount) {
+            Ok(rcpt) => Ok(rcpt),
+            Err(e) => {
+                // MED-01: Durably persist the burned `auth_pad_id` on post-auth transfer failure!
+                let _ = self.try_persist_snapshot();
+                Err(AuthenticatedOpError::BadRequest(e))
+            }
+        }
     }
 
     /// Authenticate account ownership via single-use Carter-Wegman MAC (`AUTH_DOMAIN_BALANCE`),
@@ -2479,6 +2597,9 @@ impl TestnetState {
                 auth_tag,
             )
             .map_err(AuthenticatedOpError::Unauthorized)?;
+        // MED-01: Durably persist the burned `auth_pad_id` before returning!
+        self.try_persist_snapshot()
+            .map_err(AuthenticatedOpError::BadRequest)?;
         let express_balance = self.bft.validators[0].ledger.balance_of(account_id);
         let (bucket_id, slot_in_bucket) = self
             .shielded_ledger
@@ -2508,7 +2629,7 @@ impl TestnetState {
         recipient: u32,
         amount: u64,
     ) -> Result<ExpressTxReceipt, String> {
-        if self.finality_guard.is_safety_frozen() {
+        if self.is_safety_or_kernel_frozen() {
             return Err("EMERGENCY SAFETY FREEZE active: refusing Express transfer".to_string());
         }
         self.validate_account_id(sender)?;
@@ -2582,7 +2703,11 @@ impl TestnetState {
         });
 
         self.express_txs += 1;
-        self.blocks_finalized = self.restored_blocks_base.saturating_add(cert.height);
+        // HIGH-08: Strictly monotonic `blocks_finalized` (never rolls back!).
+        self.blocks_finalized = self
+            .blocks_finalized
+            .saturating_add(1)
+            .max(self.restored_blocks_base.saturating_add(cert.height));
 
         let new_sender_bal = self.bft.validators[0].ledger.balance_of(sender);
         let new_recip_bal = self.bft.validators[0].ledger.balance_of(recipient);
@@ -2592,7 +2717,7 @@ impl TestnetState {
             "EXPRESS BFT Block #{}: #{sender} -> #{recipient} ({amount} VRNM) | burned {} vern",
             self.blocks_finalized, fee.burn_share
         ));
-        self.persist_snapshot();
+        self.try_persist_snapshot()?;
 
         Ok(ExpressTxReceipt {
             sender,
@@ -2617,7 +2742,7 @@ impl TestnetState {
         recipient_slot: usize,
         amount: u64,
     ) -> Result<ShieldedTxReceipt, String> {
-        if self.finality_guard.is_safety_frozen() {
+        if self.is_safety_or_kernel_frozen() {
             return Err("EMERGENCY SAFETY FREEZE active: refusing Shielded transfer".to_string());
         }
         if sender >= self.config.max_accounts {
@@ -2716,19 +2841,25 @@ impl TestnetState {
             .execute_sharded_transfer(&req, &mut self.beaver_pool)
             .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
 
-        // H-34: Actually debit the Shielded fee from sender's Express gas balance across all BFT
-        // validators and commit collect_fee ONLY after MPC execution succeeds!
+        // H-34 & HIGH-08: Debit the Shielded fee from sender's Express gas balance through real
+        // 2-phase BFT consensus (never mutating `v.ledger.balances` outside BFT!) and commit
+        // `collect_fee` ONLY after MPC + BFT execution succeed!
         if fee_preview.total_fee > 0 {
-            for v in &mut self.bft.validators {
-                let sb = v.ledger.balance_of(sender_u32);
-                v.ledger
-                    .balances
-                    .insert(sender_u32, sb.saturating_sub(fee_preview.total_fee));
-                let tb = v.ledger.balance_of(TREASURY_ACCOUNT_ID);
-                v.ledger
-                    .balances
-                    .insert(TREASURY_ACCOUNT_ID, tb.saturating_add(fee_preview.total_fee));
-            }
+            let (fee_page_id, fee_nonce) = self.alloc_page_and_nonce(sender_u32);
+            let fee_tx = BinaryTx::new(
+                sender_u32,
+                TREASURY_ACCOUNT_ID,
+                fee_preview.total_fee,
+                fee_page_id,
+                fee_nonce,
+            );
+            let cert = self
+                .finalize_authenticated_bft_batch(vec![fee_tx])
+                .map_err(|e| format!("BFT shielded fee settlement failed: {e}"))?;
+            self.blocks_finalized = self
+                .blocks_finalized
+                .saturating_add(1)
+                .max(self.restored_blocks_base.saturating_add(cert.height));
         }
         let fee = self
             .tokenomics
@@ -2749,7 +2880,7 @@ impl TestnetState {
             "SHIELDED MPC: Acct #{sender} -> Bucket #{recipient_bucket} (recipient & amount blinded, {needed} triples) | burned {} vern",
             fee.burn_share
         ));
-        self.persist_snapshot();
+        self.try_persist_snapshot()?;
 
         Ok(ShieldedTxReceipt {
             sender,
@@ -3946,19 +4077,22 @@ struct DecodedTestnetAuxState {
     used_pop_submit_digests: BTreeSet<[u8; 32]>,
     auth_keys: Option<AccountAuthKeyBook>,
     seen_fraud_proof_ids: BTreeSet<Digest32>,
+    spent_leaf_registry_bytes: Option<Vec<u8>>,
+    uss_verifier_store_bytes: Option<Vec<u8>>,
 }
 
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    // M-19 & M-23: Strict fail-closed sequence-bound VTNAUX05/VTNAUX04 format only.
-    let has_seen_fraud_ids = match &bytes[0..8] {
-        b"VTNAUX05" => true,
-        b"VTNAUX04" => false,
+    // M-19, M-23, CRIT-03: Strict fail-closed sequence-bound VTNAUX06/VTNAUX05/VTNAUX04 format only.
+    let (has_seen_fraud_ids, has_v2_auth_stores) = match &bytes[0..8] {
+        b"VTNAUX06" => (true, true),
+        b"VTNAUX05" => (true, false),
+        b"VTNAUX04" => (false, false),
         _ => {
             return Err(
-                "invalid aux_state.bin magic (expected sequence-bound VTNAUX05)".to_string(),
+                "invalid aux_state.bin magic (expected sequence-bound VTNAUX06/VTNAUX05)".to_string(),
             );
         }
     };
@@ -4103,6 +4237,15 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         }
     }
 
+    let mut spent_leaf_registry_bytes = None;
+    let mut uss_verifier_store_bytes = None;
+    if has_v2_auth_stores {
+        let reg_len = read_u32(&mut off)? as usize;
+        spent_leaf_registry_bytes = Some(read_slice(&mut off, reg_len)?.to_vec());
+        let uss_len = read_u32(&mut off)? as usize;
+        uss_verifier_store_bytes = Some(read_slice(&mut off, uss_len)?.to_vec());
+    }
+
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
     }
@@ -4124,6 +4267,8 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         used_pop_submit_digests,
         auth_keys,
         seen_fraud_proof_ids,
+        spent_leaf_registry_bytes,
+        uss_verifier_store_bytes,
     })
 }
 
@@ -4910,8 +5055,8 @@ impl TestnetServer {
                 let auth_tag_str_opt = parse_json_str(&req.body, "auth_tag");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // H-34: Enforce Emergency Safety Freeze FIRST on ALL /account/register paths.
-                if guard.finality_guard.is_safety_frozen() {
+                // H-34 & HIGH-09: Enforce Emergency Safety Freeze & DurableKernel freeze FIRST on ALL /account/register paths.
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -5068,8 +5213,10 @@ impl TestnetServer {
                     };
                     match result {
                         Ok(keys) => {
-                            // C-24: Durably persist updated auth_keys into aux_state.bin!
-                            guard.persist_snapshot();
+                            // C-24 & HIGH-09: Durably persist updated auth_keys into aux_state.bin, failing closed!
+                            if let Err(e) = guard.try_persist_snapshot() {
+                                return HttpResponse::err_json(500, "Internal Server Error", &e);
+                            }
                             let mut keys_json = String::from("[");
                             for (i, &(pad_id, r, s)) in keys.iter().enumerate() {
                                 if i > 0 {
@@ -5118,8 +5265,10 @@ impl TestnetServer {
                     };
                     match result {
                         Ok(()) => {
-                            // C-24: Durably persist updated auth_keys into aux_state.bin!
-                            guard.persist_snapshot();
+                            // C-24 & HIGH-09: Durably persist updated auth_keys into aux_state.bin, failing closed!
+                            if let Err(e) = guard.try_persist_snapshot() {
+                                return HttpResponse::err_json(500, "Internal Server Error", &e);
+                            }
                             HttpResponse::ok_json(format!(
                                 "{{\"status\":\"registered\",\"account_id\":{},\"pad_id\":{},\"active_keys\":{}}}",
                                 account_id,
@@ -5478,6 +5627,10 @@ impl TestnetServer {
                 };
 
                 guard.used_pop_commit_digests.insert(commit_msg);
+                // MED-01 & HIGH-09: Durably persist used_pop_commit_digests BEFORE returning!
+                if let Err(e) = guard.try_persist_snapshot() {
+                    return HttpResponse::err_json(500, "Internal Server Error", &e);
+                }
 
                 let commitment = PopCommitment {
                     validator_id,
@@ -5902,8 +6055,8 @@ impl TestnetServer {
                 let diff_nonce_opt = parse_json_u64(&req.body, "difficulty_nonce");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // M-20: Block PoP settlement while Emergency Safety Freeze is active!
-                if guard.finality_guard.is_safety_frozen() {
+                // M-20 & HIGH-09: Block PoP settlement while FinalityGuard OR DurableKernel is frozen!
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -6282,8 +6435,9 @@ impl TestnetServer {
                         ))
                     }
                     Err(pop_err) => {
+                        let blamed_id = pop_err.slashed_validator_id(validator_id);
                         let slash_rcpt = pop_err.slashing_offense().and_then(|offense| {
-                            guard.tokenomics.slash_validator(validator_id, offense).ok()
+                            guard.tokenomics.slash_validator(blamed_id, offense).ok()
                         });
                         let (slashed, slashed_amount, remaining_bond) = match slash_rcpt {
                             Some(ref s) => (true, s.slashed_amount, s.remaining_bond),
@@ -6292,15 +6446,15 @@ impl TestnetServer {
                                 0,
                                 guard
                                     .tokenomics
-                                    .vault(validator_id)
+                                    .vault(blamed_id)
                                     .map_or(0, |v| v.bond),
                             ),
                         };
                         guard.push_event(format!(
                             "POP SLASH: V{} rejected in epoch #{session_epoch} ({pop_err}) | slashed={slashed_amount} vern",
-                            validator_id
+                            blamed_id
                         ));
-                        guard.persist_snapshot();
+                        let _ = guard.try_persist_snapshot();
 
                         HttpResponse::json(
                             400,
@@ -6355,7 +6509,7 @@ impl TestnetServer {
                     .unwrap_or(0);
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -6436,7 +6590,7 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -6529,7 +6683,7 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -6576,7 +6730,7 @@ impl TestnetServer {
                 }
                 {
                     let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.finality_guard.is_safety_frozen() {
+                    if guard.is_safety_or_kernel_frozen() {
                         return HttpResponse::err_json(
                             503,
                             "Service Unavailable",
@@ -6611,9 +6765,8 @@ impl TestnetServer {
                 zeroize_slice(&mut qkd_res.bob_key);
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // L-11: Re-check safety freeze and allow_dev_epoch_refresh after re-acquiring the
-                // mutex (a concurrent fraud proof or hardening transition may have occurred during QKD).
-                if guard.finality_guard.is_safety_frozen() {
+                // L-11 & HIGH-09: Re-check safety/kernel freeze and allow_dev_epoch_refresh!
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -6733,7 +6886,7 @@ impl TestnetServer {
                     "{{\"blocks_finalized\":{},\"max_reorg_depth\":{},\"safety_frozen\":{},\"checkpoint_count\":{},\"equivocation_count\":{},\"hardened_mode\":{}}}",
                     guard.blocks_finalized,
                     guard.finality_guard.max_reorg_depth(),
-                    guard.finality_guard.is_safety_frozen(),
+                    guard.is_safety_or_kernel_frozen(),
                     guard.finality_guard.checkpoints().len(),
                     guard.persisted_equivocations.len(),
                     guard.hardened_mode,
@@ -6854,6 +7007,22 @@ impl TestnetServer {
                             "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
                         );
                     }
+                    // HIGH-08: Forbid unilateral single-node BFT-bypass settlement in hardened mode,
+                    // and require live BFT quorum (>= 3 online validators) in devnet/testnet mode!
+                    if guard.hardened_mode {
+                        return HttpResponse::err_json(
+                            403,
+                            "Forbidden",
+                            "HIGH-08: unilateral single-node POST /tx/signed settlement is forbidden in hardened mode without BFT quorum certification",
+                        );
+                    }
+                    if guard.bft.online_ids().len() < 3 {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "HIGH-08: insufficient online BFT validator quorum (< 3) to finalize POST /tx/signed",
+                        );
+                    }
                     // H-26 & L-14: Enforce exact lane fee from TokenomicsEngine FeeSchedule so
                     // fee overpayments are NEVER silently destroyed outside supply accounting!
                     let fee_preview = guard
@@ -6948,28 +7117,64 @@ impl TestnetServer {
                             }
                         }
                     };
-                    let verify_res = {
-                        let TestnetState {
-                            uss_verifier_store,
-                            spent_leaf_registry,
-                            ..
-                        } = &mut *guard;
-                        // H-02: Always pass `Some(uss_verifier_store)` unconditionally so enrolled
-                        // HybridDual/ItUss accounts can NEVER silently downgrade to OtsHash!
-                        signed.verify_full(
-                            chain_id,
-                            height,
-                            Some(uss_verifier_store),
-                            Some(spent_leaf_registry),
-                        )
+                    // HIGH-09: Stage OTS/USS credential burns on clones so a DurableKernel or
+                    // storage persistence error never burns credentials without settlement!
+                    let mut staged_uss = match UssVerifierKeyStore::from_bytes(
+                        &guard.uss_verifier_store.to_bytes(),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                500,
+                                "Internal Server Error",
+                                &format!("internal uss_verifier_store clone failed: {e}"),
+                            );
+                        }
                     };
-                    if let Err(e) = verify_res {
+                    let mut staged_leaves = match SpentLeafRegistry::from_bytes(
+                        &guard.spent_leaf_registry.to_bytes(),
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                500,
+                                "Internal Server Error",
+                                &format!("internal spent_leaf_registry clone failed: {e}"),
+                            );
+                        }
+                    };
+                    // H-02: Always pass `Some(&mut staged_uss)` unconditionally so enrolled
+                    // HybridDual/ItUss accounts can NEVER silently downgrade to OtsHash!
+                    if let Err(e) = signed.verify_full(
+                        chain_id,
+                        height,
+                        Some(&mut staged_uss),
+                        Some(&mut staged_leaves),
+                    ) {
                         return HttpResponse::err_json(
                             401,
                             "Unauthorized",
                             &format!("cryptographic SignedTx verification failed: {e}"),
                         );
                     }
+
+                    let prev_uss = std::mem::replace(&mut guard.uss_verifier_store, staged_uss);
+                    let prev_leaves =
+                        std::mem::replace(&mut guard.spent_leaf_registry, staged_leaves);
+
+                    // H-26: Route fee through TokenomicsEngine::collect_fee (20% permanent burn + 80% validator rewards).
+                    let fee_bd = match guard.tokenomics.collect_fee(fee_lane) {
+                        Ok(bd) => bd,
+                        Err(e) => {
+                            guard.uss_verifier_store = prev_uss;
+                            guard.spent_leaf_registry = prev_leaves;
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("tokenomics fee collection failed: {e}"),
+                            );
+                        }
+                    };
 
                     // H-21 & H-26: Journal spent OTS leaves & burned USS slots and PRUNE burned
                     // USS shares from `persisted_uss_shares` so disk/RAM stay bounded!
@@ -6999,18 +7204,6 @@ impl TestnetServer {
                             ));
                         }
                     }
-
-                    // H-26: Route fee through TokenomicsEngine::collect_fee (20% permanent burn + 80% validator rewards).
-                    let fee_bd = match guard.tokenomics.collect_fee(fee_lane) {
-                        Ok(bd) => bd,
-                        Err(e) => {
-                            return HttpResponse::err_json(
-                                400,
-                                "Bad Request",
-                                &format!("tokenomics fee collection failed: {e}"),
-                            );
-                        }
-                    };
 
                     let new_sender_bal = if signed.tx.recipient == signed.tx.sender
                         && signed.tx.domain != TxDomain::Shielded
@@ -7048,7 +7241,10 @@ impl TestnetServer {
                         signed.tx.amount,
                         fee_bd.burn_share,
                     ));
-                    guard.persist_snapshot();
+                    // HIGH-09: Fail closed with HTTP 500 if DurableKernel or snapshot persistence fails!
+                    if let Err(e) = guard.try_persist_snapshot() {
+                        return HttpResponse::err_json(500, "Internal Server Error", &e);
+                    }
                     return HttpResponse::ok_json(format!(
                         "{{\"status\":\"finalized\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"burned_vern\":{},\"validator_reward_vern\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{}}}",
                         signed.auth_tier().to_u8(),
@@ -7118,7 +7314,7 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -7249,8 +7445,8 @@ impl TestnetServer {
                     let slot_id = share.slot_id;
                     let enroll_msg = uss_share_enrollment_message(verifier_x, &share_raw);
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    // H-26: Refuse USS share enrollment while Emergency Safety Freeze is active!
-                    if guard.finality_guard.is_safety_frozen() {
+                    // H-26 & HIGH-09: Refuse USS share enrollment while FinalityGuard OR DurableKernel is frozen!
+                    if guard.is_safety_or_kernel_frozen() {
                         return HttpResponse::err_json(
                             503,
                             "Service Unavailable",
@@ -7267,8 +7463,23 @@ impl TestnetServer {
                             ),
                         );
                     }
-                    // H-26: Enforce global slot/account cardinality caps BEFORE burning OTS leaf!
+                    // HIGH-10: Defeat unauthenticated zero-cost 4,096-account permanent global DoS
+                    // & fsync amplification: enrolling a brand-new account requires on-chain balance
+                    // >= MIN_USS_ENROLL_BALANCE_VERN!
                     let acct_bytes = *acct.as_bytes();
+                    if !guard.uss_verifier_store.has_enrolled_account(acct_bytes) {
+                        let acct_bal = guard.address_balances.get(&acct).copied().unwrap_or(0);
+                        if acct_bal < MIN_USS_ENROLL_BALANCE_VERN {
+                            return HttpResponse::err_json(
+                                402,
+                                "Payment Required",
+                                &format!(
+                                    "HIGH-10: enrolling a new account via POST /uss/share requires on-chain balance >= {MIN_USS_ENROLL_BALANCE_VERN} vern (have {acct_bal})"
+                                ),
+                            );
+                        }
+                    }
+                    // H-26: Enforce global slot/account cardinality caps BEFORE burning OTS leaf!
                     if guard.uss_verifier_store.remaining_slots(acct_bytes)
                         >= MAX_USS_SLOTS_PER_ACCOUNT
                     {
@@ -7313,31 +7524,72 @@ impl TestnetServer {
                         );
                     }
                     let enroll_hash = crate::keccak::sha3_256(&enroll_msg);
-                    if let Err(e) = guard.spent_leaf_registry.mark_spent(
-                        acct,
-                        owner_sig.leaf_index,
-                        enroll_hash,
+                    // Stage both `spent_leaf_registry` and `uss_verifier_store` on clones so
+                    // `install_share` errors or persistence failures never burn the OTS leaf!
+                    let mut staged_leaves = match SpentLeafRegistry::from_bytes(
+                        &guard.spent_leaf_registry.to_bytes(),
                     ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                500,
+                                "Internal Server Error",
+                                &format!("internal spent_leaf_registry clone failed: {e}"),
+                            );
+                        }
+                    };
+                    let mut staged_uss = match UssVerifierKeyStore::from_bytes(
+                        &guard.uss_verifier_store.to_bytes(),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                500,
+                                "Internal Server Error",
+                                &format!("internal uss_verifier_store clone failed: {e}"),
+                            );
+                        }
+                    };
+                    if let Err(e) =
+                        staged_leaves.mark_spent(acct, owner_sig.leaf_index, enroll_hash)
+                    {
                         return HttpResponse::err_json(
                             401,
                             "Unauthorized",
                             &format!("USS enrollment OTS leaf replay rejected: {e}"),
                         );
                     }
-                    if let Err(e) = guard
-                        .uss_verifier_store
-                        .install_share(*acct.as_bytes(), share)
-                    {
+                    if let Err(e) = staged_uss.install_share(*acct.as_bytes(), share) {
                         return HttpResponse::err_json(400, "Bad Request", &e.to_string());
                     }
+                    let prev_leaves =
+                        std::mem::replace(&mut guard.spent_leaf_registry, staged_leaves);
+                    let prev_uss = std::mem::replace(&mut guard.uss_verifier_store, staged_uss);
                     // H-21: Persist USS verifier share & enrollment OTS leaf across restarts.
                     guard
                         .persisted_spent_leaves
                         .push((acct, owner_sig.leaf_index, enroll_hash));
-                    guard
+                    let prev_share = guard
                         .persisted_uss_shares
                         .insert((*acct.as_bytes(), slot_id), share_raw);
-                    guard.persist_snapshot();
+                    if let Err(e) = guard.try_persist_snapshot() {
+                        guard.spent_leaf_registry = prev_leaves;
+                        guard.uss_verifier_store = prev_uss;
+                        guard.persisted_spent_leaves.pop();
+                        match prev_share {
+                            Some(old) => {
+                                guard
+                                    .persisted_uss_shares
+                                    .insert((*acct.as_bytes(), slot_id), old);
+                            }
+                            None => {
+                                guard
+                                    .persisted_uss_shares
+                                    .remove(&(*acct.as_bytes(), slot_id));
+                            }
+                        }
+                        return HttpResponse::err_json(500, "Internal Server Error", &e);
+                    }
                     let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
                     return HttpResponse::ok_json(format!(
                         "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",
@@ -7379,7 +7631,7 @@ impl TestnetServer {
                     );
                 }
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
@@ -7541,8 +7793,10 @@ impl TestnetServer {
                 let header_a_hash = proof.header_a.header_hash();
                 let header_b_hash = proof.header_b.header_hash();
 
-                // Feed into FinalityGuard so >f equivocators automatically trigger Emergency Safety Freeze!
-                let _ = {
+                // HIGH-09: NEVER discard FinalityGuard::submit_fraud_proof errors! Gate tokenomics
+                // slashing strictly on FinalityGuard accepting the fraud proof (prevents cross-shard
+                // or policy-rejected fraud proofs from falsely slashing validators).
+                let fg_action = {
                     let TestnetState {
                         finality_guard,
                         validator_auth_registry,
@@ -7553,6 +7807,24 @@ impl TestnetServer {
                         validator_auth_registry,
                     )
                 };
+                match fg_action {
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!("HIGH-09: FinalityGuard rejected fraud proof (no slashing applied): {e}"),
+                        );
+                    }
+                    Ok(crate::safety_finality::FraudAction::AlreadyProcessed) => {
+                        return HttpResponse::ok_json(format!(
+                            "{{\"status\":\"duplicate\",\"validator_id\":{},\"height\":{},\"equivocation_count\":{}}}",
+                            validator_id,
+                            height,
+                            guard.persisted_equivocations.len(),
+                        ));
+                    }
+                    Ok(_) => {}
+                }
 
                 if guard.seen_fraud_proof_ids.len() >= 16_384 {
                     if let Some(&first) = guard.seen_fraud_proof_ids.iter().next() {
@@ -7579,7 +7851,9 @@ impl TestnetServer {
                 guard.push_event(format!(
                     "EQUIVOCATION PROVEN: V{validator_id} at height {height} | slashed={slash_amt} vern"
                 ));
-                guard.persist_snapshot();
+                if let Err(e) = guard.try_persist_snapshot() {
+                    return HttpResponse::err_json(500, "Internal Server Error", &e);
+                }
 
                 HttpResponse::ok_json(format!(
                     "{{\"status\":\"equivocation_slashed\",\"validator_id\":{},\"height\":{},\"slashed_amount_vern\":{},\"equivocation_count\":{}}}",
@@ -8225,9 +8499,10 @@ mod tests {
         assert_ne!(v1_before, v1_after, "PSS must rotate V1's Shamir share");
 
         // 15. GET /status: verify aggregated telemetry across all engines
+        // (HIGH-08: 3 faucets + 1 express + 1 shielded BFT fee block = 5 finalized BFT blocks)
         let (code, _, body) = send_raw_http(addr, "GET", "/status", "");
         assert_eq!(code, 200, "status failed: {body}");
-        assert_eq!(parse_json_u64(&body, "blocks_finalized"), Some(4));
+        assert_eq!(parse_json_u64(&body, "blocks_finalized"), Some(5));
         assert_eq!(parse_json_u64(&body, "express_txs"), Some(1));
         assert_eq!(parse_json_u64(&body, "shielded_txs"), Some(1));
         assert_eq!(parse_json_u64(&body, "pss_epoch"), Some(2));
@@ -9205,8 +9480,9 @@ mod tests {
         }; // Simulated full server crash / process exit!
 
         // Reopen from disk: balances, Shamir shares, heights, and PSS epoch MUST survive!
+        // (HIGH-08: 3 faucets + 1 express + 1 shielded BFT fee block = 5 finalized blocks)
         let mut recovered = TestnetState::new(cfg).expect("recover persistent testnet");
-        assert_eq!(recovered.blocks_finalized, 4);
+        assert_eq!(recovered.blocks_finalized, 5);
         assert_eq!(recovered.express_txs, 1);
         assert_eq!(recovered.shielded_txs, 1);
         let acct1 = recovered.account_balance(1).unwrap();
@@ -9224,7 +9500,7 @@ mod tests {
         let tx = recovered
             .express_transfer(2, 3, 50)
             .expect("post-recovery express tx");
-        assert_eq!(tx.block_height, 5);
+        assert_eq!(tx.block_height, 6);
         assert_eq!(recovered.account_balance(3).unwrap().express_balance, 50);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -11089,6 +11365,236 @@ mod tests {
         );
 
         drop(st_arc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r9_crit03_crit04_high08_high10_testnet_regressions() {
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, TxAuthProof, TxDomain, UnsignedTx};
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        // CRIT-04: `refill_explicit` binds `(r, s)` into CW-MAC under `AUTH_DOMAIN_REGISTER_EXPLICIT`
+        // so MITM key replacement AND cross-mode `refill_generated` replay both fail!
+        let mut book = AccountAuthKeyBook::default();
+        let initial = book.register_new_generated(7, 4).unwrap();
+        let (auth_pad, auth_r, auth_s) = initial[0];
+        let good_r = 0x1111_2222_3333_4444u128;
+        let good_s = 0x5555_6666_7777_8888u128;
+        let evil_r = 0x9999_AAAA_BBBB_CCCCu128;
+        let (b_lo, b_hi) = compute_explicit_register_binding(7, 50, good_r, good_s);
+        let valid_explicit_tag = compute_account_auth_tag(
+            AUTH_DOMAIN_REGISTER_EXPLICIT,
+            7,
+            50,
+            b_lo,
+            b_hi,
+            auth_pad,
+            auth_r,
+            auth_s,
+        );
+        // MITM swapping r -> evil_r MUST fail!
+        assert!(
+            book.refill_explicit(7, 50, evil_r, good_s, auth_pad, &valid_explicit_tag)
+                .is_err(),
+            "CRIT-04: MITM swapping r in refill_explicit must fail MAC check"
+        );
+        // Cross-mode replay: generated tag for count=50 MUST fail in refill_explicit!
+        let (auth_pad2, auth_r2, auth_s2) = initial[1];
+        let gen_tag = compute_account_auth_tag(
+            AUTH_DOMAIN_REGISTER_GENERATED,
+            7,
+            50,
+            0,
+            0,
+            auth_pad2,
+            auth_r2,
+            auth_s2,
+        );
+        assert!(
+            book.refill_explicit(7, 50, good_r, good_s, auth_pad2, &gen_tag)
+                .is_err(),
+            "CRIT-04: cross-mode refill_generated tag must fail in refill_explicit"
+        );
+        // Genuine explicit refill with valid binding tag succeeds!
+        let (auth_pad3, auth_r3, auth_s3) = initial[2];
+        let valid_tag3 = compute_account_auth_tag(
+            AUTH_DOMAIN_REGISTER_EXPLICIT,
+            7,
+            50,
+            b_lo,
+            b_hi,
+            auth_pad3,
+            auth_r3,
+            auth_s3,
+        );
+        book.refill_explicit(7, 50, good_r, good_s, auth_pad3, &valid_tag3)
+            .expect("CRIT-04: genuine bound explicit refill must succeed");
+
+        // CRIT-03 & HIGH-10: Persist `required_tiers` + `burned_slots` via VTNAUX06 across reboot,
+        // AND reject zero-balance unauthenticated `POST /uss/share` DoS with 402!
+        let dir = std::env::temp_dir().join(format!("vernam_r9_crit03_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            data_dir: Some(dir.clone()),
+            ..TestnetConfig::default()
+        };
+        let seed = OtsSecretSeed::from_master_seed(&[0xC3; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        let sender_addr = tree.address();
+        let recip_addr = VernamAddress::from_bytes([0xD4; 32]);
+
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(0, params).unwrap();
+        let v_share = slot.derive_verifier_share(0).unwrap();
+        let share_raw = v_share.to_bytes();
+        let enroll_msg = uss_share_enrollment_message(v_share.verifier_x, &share_raw);
+        let enroll_sig = tree
+            .sign_leaf_raw(&seed, 0, TxDomain::KeyRotate, Network::Testnet.chain_id(), &enroll_msg)
+            .unwrap();
+        let uss_body = format!(
+            "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+            sender_addr.to_hex(),
+            hex_encode(&share_raw),
+            hex_encode(&tree.public_key().to_bytes()),
+            hex_encode(&enroll_sig.to_bytes()),
+        );
+        {
+            let st_arc = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).unwrap()));
+            // HIGH-10: Unfunded account (balance 0) MUST be rejected with 402!
+            let r_unfunded = TestnetServer::route_request(
+                &st_arc,
+                &HttpRequest::post_json("/uss/share", uss_body.clone()),
+            );
+            assert_eq!(
+                r_unfunded.status_code, 402,
+                "HIGH-10: zero-balance POST /uss/share must return 402: {}",
+                r_unfunded.body
+            );
+
+            // Fund address and enroll USS share, then spend a HybridDual tx burning slot 0!
+            st_arc.lock().unwrap().address_balances.insert(sender_addr, 100_000);
+            let r_ok = TestnetServer::route_request(
+                &st_arc,
+                &HttpRequest::post_json("/uss/share", uss_body.clone()),
+            );
+            assert_eq!(r_ok.status_code, 200, "funded /uss/share failed: {}", r_ok.body);
+
+            let u_tx = UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                5_000,
+                10_000,
+                1,
+                0,
+            );
+            let sign_bytes = u_tx.canonical_signing_bytes_for_tier(crate::ots_sig::AuthTier::HybridDual);
+            let ots_sig = tree
+                .sign_leaf_raw(&seed, 1, TxDomain::Express, Network::Testnet.chain_id(), &sign_bytes)
+                .unwrap();
+            let uss_limbs = u_tx.to_uss_limbs_for_tier(0, crate::ots_sig::AuthTier::HybridDual);
+            let uss_sig = slot.sign_and_consume(&uss_limbs);
+            let hybrid_tx = SignedTx {
+                tx: u_tx,
+                auth: TxAuthProof::HybridDual {
+                    sender_pubkey: tree.public_key(),
+                    ots_sig,
+                    uss_sig,
+                },
+            };
+            let r_hyb = TestnetServer::route_request(
+                &st_arc,
+                &HttpRequest::post_json(
+                    "/tx/signed",
+                    format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&hybrid_tx.to_bytes())),
+                ),
+            );
+            assert_eq!(r_hyb.status_code, 200, "HybridDual tx failed: {}", r_hyb.body);
+        }
+
+        // Reboot TestnetState from disk!
+        {
+            let st_reborn = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).unwrap()));
+            // CRIT-03 (1): Plain OtsHash downgrade tx MUST be rejected with 401 after reboot!
+            let u_down = UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                5_000,
+                10_000,
+                2,
+                0,
+            );
+            let ots_down = tree
+                .sign_leaf_raw(
+                    &seed,
+                    2,
+                    TxDomain::Express,
+                    Network::Testnet.chain_id(),
+                    &u_down.canonical_signing_bytes(),
+                )
+                .unwrap();
+            let down_tx = SignedTx {
+                tx: u_down,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: tree.public_key(),
+                    sig: ots_down,
+                },
+            };
+            let r_down = TestnetServer::route_request(
+                &st_reborn,
+                &HttpRequest::post_json(
+                    "/tx/signed",
+                    format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&down_tx.to_bytes())),
+                ),
+            );
+            assert_eq!(
+                r_down.status_code, 401,
+                "CRIT-03: post-restart HybridDual -> OtsHash downgrade must fail with 401: {}",
+                r_down.body
+            );
+
+            // CRIT-03 (2): Re-installing burned slot_id=0 after reboot MUST fail!
+            let enroll_sig2 = tree
+                .sign_leaf_raw(&seed, 3, TxDomain::KeyRotate, Network::Testnet.chain_id(), &enroll_msg)
+                .unwrap();
+            let uss_reinstall = format!(
+                "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+                sender_addr.to_hex(),
+                hex_encode(&share_raw),
+                hex_encode(&tree.public_key().to_bytes()),
+                hex_encode(&enroll_sig2.to_bytes()),
+            );
+            let r_reinstall = TestnetServer::route_request(
+                &st_reborn,
+                &HttpRequest::post_json("/uss/share", uss_reinstall),
+            );
+            assert_eq!(
+                r_reinstall.status_code, 400,
+                "CRIT-03: burned USS slot must remain burned after reboot: {}",
+                r_reinstall.body
+            );
+
+            // HIGH-08: Hardened mode forbids unilateral POST /tx/signed Path A with 403!
+            {
+                let mut g = st_reborn.lock().unwrap();
+                let vk = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    0,
+                    [0xF1; 32],
+                    4,
+                );
+                g.set_validator_pubkeys(vec![vk.public_key()]).unwrap();
+                g.enable_hardened_mode().unwrap();
+            }
+            let r_hard = TestnetServer::route_request(
+                &st_reborn,
+                &HttpRequest::post_json(
+                    "/tx/signed",
+                    format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&down_tx.to_bytes())),
+                ),
+            );
+            assert_eq!(r_hard.status_code, 403, "HIGH-08: hardened /tx/signed Path A must return 403");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

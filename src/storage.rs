@@ -1721,6 +1721,9 @@ pub struct CrashSafeChainStore {
     key_path: PathBuf,
     snapshot_path: PathBuf,
     wal_path: PathBuf,
+    /// Exclusive OS-kernel crash-safe directory lock (`File::try_lock()`, HIGH-07).
+    /// Automatically released by the OS kernel upon `SIGKILL`, crash, or power loss.
+    _lock_file: File,
     key: StorageIntegrityKey,
     rotating_key: RotatingCwStorageKey,
     wal_file: File,
@@ -1735,23 +1738,51 @@ impl CrashSafeChainStore {
     /// Open or initialize a crash-safe chain store in `data_dir`.
     ///
     /// - Creates `data_dir` with `0700` permissions on Unix.
+    /// - Acquires an exclusive OS-kernel crash-safe `File::try_lock()` on `.store.lock` (HIGH-07).
     /// - Loads or atomically creates the `0600` `StorageIntegrityKey` and `0600` `mac_pads.tape`.
     /// - Verifies any existing snapshot (`chain.snap`) and companion WAL (`chain.wal`) against
     ///   their dedicated one-time CW-MAC additive pads.
     /// - Safely zeroes and truncates an incomplete torn trailing WAL record while rejecting
     ///   any mid-WAL corruption, bit-flip, or sequence reordering.
+    ///
+    /// Under `--features mainnet` or when `VRNM_REQUIRE_STORAGE_KEK` is set, fails closed if no
+    /// external KEK is supplied (use [`Self::open_with_kek`] in production, HIGH-07).
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        if cfg!(feature = "mainnet") || std::env::var_os("VRNM_REQUIRE_STORAGE_KEK").is_some() {
+            return Err(StorageError::CorruptFormat(
+                "HIGH-07: plaintext unencrypted integrity.key is forbidden when storage KEK is required; use CrashSafeChainStore::open_with_kek".into(),
+            ));
+        }
         Self::open_inner(data_dir, None)
     }
 
     /// Open or initialize a crash-safe chain store protected by an external 32-byte Key
-    /// Encryption Key (`kek`) (`MED-07`): encrypts and authenticates both `integrity.key` (v2,
-    /// zero self-signing) and `mac_pads.tape` under the external KEK.
+    /// Encryption Key (`kek`) (`MED-07`, `HIGH-07`): encrypts and authenticates both
+    /// `integrity.key` (v2, zero self-signing) and `mac_pads.tape` under the external KEK,
+    /// rejecting all-zero KEKs and plaintext v1 keyfiles.
     pub fn open_with_kek(
         data_dir: impl AsRef<Path>,
         kek: &[u8; 32],
     ) -> Result<Self, StorageError> {
+        if kek == &[0u8; 32] {
+            return Err(StorageError::CorruptFormat(
+                "HIGH-07: all-zero storage KEK is forbidden".into(),
+            ));
+        }
         Self::open_inner(data_dir, Some(kek))
+    }
+
+    /// Fail-closed wrapper requiring a non-zero external KEK (HIGH-07).
+    pub fn open_with_required_kek(
+        data_dir: impl AsRef<Path>,
+        kek: Option<&[u8; 32]>,
+    ) -> Result<Self, StorageError> {
+        let Some(k) = kek else {
+            return Err(StorageError::CorruptFormat(
+                "HIGH-07: external storage KEK is required; refusing plaintext integrity.key".into(),
+            ));
+        };
+        Self::open_with_kek(data_dir, k)
     }
 
     fn open_inner(
@@ -1760,6 +1791,26 @@ impl CrashSafeChainStore {
     ) -> Result<Self, StorageError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         ensure_secret_dir(&data_dir)?;
+
+        // HIGH-07: Acquire exclusive OS-kernel crash-safe lock (`File::try_lock()`) BEFORE
+        // opening `integrity.key`, `mac_pads.tape`, `chain.snap`, or `chain.wal`.
+        let lock_path = data_dir.join(".store.lock");
+        let lock_file = {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            opts.open(&lock_path)?
+        };
+        if let Err(lock_err) = lock_file.try_lock() {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "HIGH-07: CrashSafeChainStore directory {} is already exclusively locked: {lock_err}",
+                    data_dir.display()
+                ),
+            )));
+        }
 
         let key_path = data_dir.join(KEY_FILENAME);
         let snapshot_path = data_dir.join(SNAPSHOT_FILENAME);
@@ -1805,6 +1856,88 @@ impl CrashSafeChainStore {
             0
         };
 
+        // HIGH-07: Forward-heal any verified `AUX_BLOB_MAGIC_V2` files in `data_dir` whose
+        // atomic rename succeeded right before a crash prior to `commit_aux_hwm`, closing the
+        // aux-blob rollback window on recovery.
+        if let Ok(entries) = fs::read_dir(&data_dir) {
+            let max_aux_len =
+                (MAX_SNAPSHOT_BYTES + AUX_BLOB_HEADER_V2_LEN + MAC_TAG_BYTES) as u64;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if matches!(
+                    fname,
+                    KEY_FILENAME
+                        | SNAPSHOT_FILENAME
+                        | WAL_FILENAME
+                        | MAC_PADS_FILENAME
+                        | ".store.lock"
+                ) || fname.starts_with('.')
+                    || validate_aux_blob_filename(fname).is_err()
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.len() < (AUX_BLOB_HEADER_V2_LEN + MAC_TAG_BYTES) as u64
+                    || meta.len() > max_aux_len
+                {
+                    continue;
+                }
+                let Ok(raw) = fs::read(&path) else {
+                    continue;
+                };
+                if raw.len() < AUX_BLOB_HEADER_V2_LEN + MAC_TAG_BYTES
+                    || &raw[0..4] != AUX_BLOB_MAGIC_V2
+                {
+                    continue;
+                }
+                let seq = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+                let stored_file_id = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+                let expected_file_id = aux_blob_file_id(fname);
+                if stored_file_id != expected_file_id {
+                    continue;
+                }
+                let payload_len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
+                let Some(expected_total) = AUX_BLOB_HEADER_V2_LEN
+                    .checked_add(payload_len)
+                    .and_then(|v| v.checked_add(MAC_TAG_BYTES))
+                else {
+                    continue;
+                };
+                if raw.len() != expected_total {
+                    continue;
+                }
+                let payload = &raw[AUX_BLOB_HEADER_V2_LEN..AUX_BLOB_HEADER_V2_LEN + payload_len];
+                let mut tag = [0u8; MAC_TAG_BYTES];
+                tag.copy_from_slice(&raw[AUX_BLOB_HEADER_V2_LEN + payload_len..]);
+                let auth_input = build_aux_blob_auth_input(fname, payload);
+                if rotating_key.verify_mac(
+                    DOMAIN_AUX_BLOB,
+                    expected_file_id,
+                    seq,
+                    payload_len as u64,
+                    &auth_input,
+                    &tag,
+                ) {
+                    let needs_heal = match rotating_key.max_aux_seq(expected_file_id) {
+                        Some(hwm) => seq > hwm,
+                        None => true,
+                    };
+                    if needs_heal {
+                        rotating_key.commit_aux_hwm(expected_file_id, seq)?;
+                        rotating_key.prune_old_aux_pads(expected_file_id, seq);
+                    }
+                }
+            }
+        }
+
         // Recover or initialize companion WAL, rejecting rollback/deletion against
         // mac_pads.tape's committed WAL high-water mark (H-40).
         let committed_wal_hwm = rotating_key.committed_wal_hwm(snapshot_epoch);
@@ -1824,6 +1957,7 @@ impl CrashSafeChainStore {
             key_path,
             snapshot_path,
             wal_path,
+            _lock_file: lock_file,
             key,
             rotating_key,
             wal_file,
@@ -2079,10 +2213,15 @@ impl CrashSafeChainStore {
             return Err(err.into());
         }
 
+        // HIGH-07: Record `seq` is now durably synced inside `chain.wal` and its pad is consumed
+        // in `mac_pads.tape`. Increment `self.next_wal_seq` BEFORE `commit_wal_hwm` so a
+        // transient I/O error in `commit_wal_hwm` can never cause a subsequent `append_wal` call
+        // to reuse `seq` and corrupt `active_pads` / duplicate `seq`.
+        self.next_wal_seq += 1;
+
         // Phase 2 (H-40): Persist monotonic WAL high-water mark AFTER wal_file.sync_all() succeeds.
         self.rotating_key
             .commit_wal_hwm(self.snapshot_epoch, seq + 1)?;
-        self.next_wal_seq += 1;
         Ok(())
     }
 
@@ -3964,32 +4103,204 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
 }
 
 // =============================================================================
-// Live Production Wiring: Ring 2 Sealed DurableKernel Bridge (CRIT-01)
+// Live Production Wiring: Ring 2 Sealed DurableKernel Bridge (CRIT-01, CRIT-02, HIGH-06)
 // =============================================================================
 
+/// Filename of the per-data-directory `0600` OS-random node kernel secret key (CRIT-02).
+pub const NODE_KERNEL_KEY_FILENAME: &str = "kernel_manifest.key";
+
+/// Filename of the MAC-authenticated persisted `next_leaf_by_acct` table inside `nest_durable_kernel/` (HIGH-06).
+const KERNEL_LEAF_TABLE_FILENAME: &str = "next_leaf_by_acct.bin";
+
+/// Reject zero or historically hardcoded zero-entropy public node seeds (CRIT-02).
+fn validate_non_public_node_seed(node_seed: &[u8; 32]) -> Result<(), String> {
+    if node_seed == &[0u8; 32] {
+        return Err("CRIT-02: all-zero node_seed is forbidden; use OS-random 0600 keyfile".into());
+    }
+    if &node_seed[4..12] == b"VALDAEMN" || &node_seed[0..8] == b"TESTNETK" {
+        return Err(
+            "CRIT-02: hardcoded public zero-entropy node_seed (VALDAEMN/TESTNETK) is forbidden"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Atomically create (`create_new` + `0600` + `sync_all` + parent dir `sync_all`) or load a
+/// persistent 32-byte OS-random secret key inside `base_dir/kernel_manifest.key` (CRIT-02).
+pub fn load_or_create_node_kernel_seed(base_dir: impl AsRef<Path>) -> Result<[u8; 32], String> {
+    let base_dir = base_dir.as_ref();
+    ensure_secret_dir(base_dir).map_err(|e| format!("failed to prepare kernel key dir: {e}"))?;
+    let key_path = base_dir.join(NODE_KERNEL_KEY_FILENAME);
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+
+    match opts.open(&key_path) {
+        Ok(mut f) => {
+            #[cfg(unix)]
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to chmod 0600 {}: {e}", key_path.display()))?;
+            let mut seed = [0u8; 32];
+            fill_os_random(&mut seed);
+            if seed == [0u8; 32] {
+                return Err("OS CSPRNG returned all-zero node kernel seed".into());
+            }
+            if let Err(e) = f.write_all(&seed).and_then(|()| f.sync_all()) {
+                let _ = fs::remove_file(&key_path);
+                zeroize_slice(&mut seed);
+                return Err(format!("failed to write {}: {e}", key_path.display()));
+            }
+            sync_parent_dir(&key_path)
+                .map_err(|e| format!("failed to fsync parent dir of {}: {e}", key_path.display()))?;
+            Ok(seed)
+        }
+        Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&key_path)
+                    .map_err(|err| format!("failed to stat {}: {err}", key_path.display()))?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "CRIT-02: insecure permissions {:04o} on {} (must be 0600)",
+                        mode,
+                        key_path.display()
+                    ));
+                }
+            }
+            let raw = fs::read(&key_path)
+                .map_err(|err| format!("failed to read {}: {err}", key_path.display()))?;
+            if raw.len() != 32 {
+                return Err(format!(
+                    "CRIT-02: invalid {} length {} (expected 32 bytes)",
+                    key_path.display(),
+                    raw.len()
+                ));
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&raw);
+            validate_non_public_node_seed(&seed)?;
+            Ok(seed)
+        }
+        Err(e) => Err(format!("failed to create {}: {e}", key_path.display())),
+    }
+}
+
+fn leaf_table_mac(manifest_seed: &[u8; 32], chain_id: u64, body: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_KERNEL_LEAF_TABLE_MAC_V1");
+    h.update(manifest_seed);
+    h.update(&chain_id.to_le_bytes());
+    h.update(body);
+    h.finalize()
+}
+
+fn load_kernel_leaf_table(
+    kernel_dir: &Path,
+    manifest_seed: &[u8; 32],
+    chain_id: u64,
+) -> Result<HashMap<u32, u64>, String> {
+    let path = kernel_dir.join(KERNEL_LEAF_TABLE_FILENAME);
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = fs::read(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.len() < 40 || &raw[0..4] != b"VKL1" {
+        return Err(format!("corrupt kernel leaf table header in {}", path.display()));
+    }
+    let count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    let expected_len = 8usize
+        .checked_add(count.saturating_mul(12))
+        .and_then(|v| v.checked_add(32))
+        .ok_or_else(|| "kernel leaf table length overflow".to_string())?;
+    if raw.len() != expected_len {
+        return Err(format!("corrupt kernel leaf table length in {}", path.display()));
+    }
+    let body = &raw[..raw.len() - 32];
+    let mut stored_mac = [0u8; 32];
+    stored_mac.copy_from_slice(&raw[raw.len() - 32..]);
+    let expected_mac = leaf_table_mac(manifest_seed, chain_id, body);
+    if !ct_eq_32(&stored_mac, &expected_mac) {
+        return Err(format!("MAC verification failed on {}", path.display()));
+    }
+    let mut map = HashMap::with_capacity(count);
+    let mut pos = 8usize;
+    for _ in 0..count {
+        let acct = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let leaf = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
+        map.insert(acct, leaf);
+        pos += 12;
+    }
+    Ok(map)
+}
+
+fn save_kernel_leaf_table(
+    kernel_dir: &Path,
+    manifest_seed: &[u8; 32],
+    chain_id: u64,
+    table: &HashMap<u32, u64>,
+) -> Result<(), String> {
+    let mut entries: Vec<(u32, u64)> = table.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_by_key(|&(k, _)| k);
+    let mut buf = Vec::with_capacity(8 + entries.len() * 12 + 32);
+    buf.extend_from_slice(b"VKL1");
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (acct, leaf) in entries {
+        buf.extend_from_slice(&acct.to_le_bytes());
+        buf.extend_from_slice(&leaf.to_le_bytes());
+    }
+    let mac = leaf_table_mac(manifest_seed, chain_id, &buf);
+    buf.extend_from_slice(&mac);
+    let path = kernel_dir.join(KERNEL_LEAF_TABLE_FILENAME);
+    write_file_atomic_0600(&path, &buf)
+        .map_err(|e| format!("failed to persist {}: {e}", path.display()))
+}
+
+/// Consensus verification mode for [`LiveDurableKernelGuard`] (CRIT-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKernelConsensusMode {
+    /// Hardened / mainnet mode: uses real caller-supplied distinct committee keys, refuses to
+    /// self-mint local `BootStatusAck`s on restart, and refuses to self-mint local BFT QCs.
+    /// Commits require real verified peer `BootStatusAck`s (on reopen) and real verified
+    /// committee quorum votes via [`LiveDurableKernelGuard::commit_verified_wave_with_votes`].
+    HardenedCommittee,
+    /// Explicit single-node local devnet/test opt-in: allows local single-node committee signing
+    /// only for single-node dev/test instances backed by an OS-random `0600` manifest key.
+    LocalSingleNodeTestnet,
+}
+
 /// Authoritative Ring 2 [`vernam_persist::DurableKernel`] backing guard wired into live
-/// `P2pNode`, `TestnetState`, and `ValidatorDaemon` commit paths (`CRIT-01`).
+/// `P2pNode`, `TestnetState`, and `ValidatorDaemon` commit paths (`CRIT-01`, `CRIT-02`, `HIGH-06`).
 ///
 /// Guarantees that every committed block/tx enforces:
-/// - `SafetyFreezeState::Normal` (rejecting all state mutations once frozen),
-/// - Ring 0 `KernelStateHeader` supply/conservation/MST/epoch invariants via
-///   `preview_candidate_header` + `commit_wave`, and
+/// - `SafetyFreezeState::Active` (rejecting all state mutations once frozen),
+/// - Ring 0 `KernelStateHeader` supply/conservation/MST/epoch invariants (including smooth
+///   perpetual tail emission via `max_cumulative_supply_at_epoch(epoch)`),
+/// - Real verified committee QCs and peer `BootStatusAck`s in [`LiveKernelConsensusMode::HardenedCommittee`], and
 /// - Atomic `MANIFEST.current` + `delta_*.bin` + `hwm_*.bin` durability (`sync_all` + rename +
 ///   dir `sync_all` + read-back verification) in `<data_dir>/nest_durable_kernel/`.
 pub struct LiveDurableKernelGuard {
     kernel: vernam_persist::DurableKernel,
     chain_id: u64,
+    manifest_seed: [u8; 32],
+    boot_nonce: [u8; 32],
     committee_root: [u8; 32],
-    validator_keys: [[u8; 32]; 4],
+    committee_keys: Vec<[u8; 32]>,
+    mode: LiveKernelConsensusMode,
     next_leaf_by_acct: HashMap<u32, u64>,
     fee_recipient: vernam_persist::AccountId,
-    /// Tracked circulating supply floor enforced alongside Ring 0 `SupplyLedger`.
-    max_supply_cap: u64,
 }
 
 impl Drop for LiveDurableKernelGuard {
     fn drop(&mut self) {
-        for key in &mut self.validator_keys {
+        zeroize_slice(&mut self.manifest_seed);
+        for key in &mut self.committee_keys {
             zeroize_slice(key);
         }
     }
@@ -3999,6 +4310,8 @@ impl fmt::Debug for LiveDurableKernelGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveDurableKernelGuard")
             .field("chain_id", &self.chain_id)
+            .field("mode", &self.mode)
+            .field("committee_size", &self.committee_keys.len())
             .field("height", &self.kernel.header().height())
             .field("manifest_seq", &self.kernel.header().manifest_seq())
             .field("freeze_state", &self.kernel.header().freeze_state())
@@ -4009,7 +4322,110 @@ impl fmt::Debug for LiveDurableKernelGuard {
 
 impl LiveDurableKernelGuard {
     /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
-    /// fresh Genesis kernel with deterministic node-derived manifest/committee keys (`CRIT-01`).
+    /// fresh Genesis kernel in strict [`LiveKernelConsensusMode::HardenedCommittee`] mode (CRIT-01, CRIT-02).
+    ///
+    /// - Requires a real non-zero OS-random `manifest_secret_key` (never hardcoded).
+    /// - Requires `>= 4` distinct caller-supplied committee public/verification keys (never derived
+    ///   from `manifest_secret_key`).
+    /// - On reopen from an existing `MANIFEST.current`, does **NOT** self-mint fake `BootStatusAck`s:
+    ///   the Boot Catch-Up Barrier remains active until callers supply real verified peer acks via
+    ///   [`Self::complete_boot_sync_with_peer_acks`].
+    /// - Refuses self-minted local QCs: commits must call [`Self::commit_verified_wave_with_votes`].
+    pub fn open_or_genesis_hardened(
+        base_dir: impl AsRef<Path>,
+        chain_id: u64,
+        manifest_secret_key: [u8; 32],
+        mut committee_keys: Vec<[u8; 32]>,
+        genesis_accounts: &[([u8; 32], u64)],
+    ) -> Result<Self, String> {
+        use vernam_persist::{AccountId, DurableKernel};
+        use vernam_primitives::proof_tokens::{compute_committee_root, derive_signer_addr};
+
+        validate_non_public_node_seed(&manifest_secret_key)?;
+        if committee_keys.len() < 4 {
+            return Err(format!(
+                "CRIT-01: HardenedCommittee requires at least 4 distinct committee keys (got {})",
+                committee_keys.len()
+            ));
+        }
+        committee_keys.sort();
+        for w in committee_keys.windows(2) {
+            if w[0] == w[1] {
+                return Err("CRIT-01: duplicate committee key rejected in HardenedCommittee".into());
+            }
+        }
+        if committee_keys.iter().any(|k| k == &[0u8; 32]) {
+            return Err("CRIT-01: all-zero committee key rejected in HardenedCommittee".into());
+        }
+
+        let kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
+        let manifest_seed = {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_LIVE_MANIFEST_SEED_V2");
+            h.update(&chain_id.to_le_bytes());
+            h.update(&manifest_secret_key);
+            h.finalize()
+        };
+        let committee_root = compute_committee_root(&committee_keys);
+
+        let mut boot_nonce = [0u8; 32];
+        fill_os_random(&mut boot_nonce);
+
+        let default_genesis: Vec<([u8; 32], u64)>;
+        let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
+            let mut treasury_key = [0u8; 32];
+            treasury_key[0..8].copy_from_slice(b"TREASURY");
+            let treasury = derive_signer_addr(&treasury_key);
+            default_genesis = vec![(treasury, 1_000_000_000u64)];
+            &default_genesis
+        } else {
+            genesis_accounts
+        };
+
+        let kernel = DurableKernel::open_or_genesis(
+            &kernel_dir,
+            chain_id,
+            committee_root,
+            manifest_seed,
+            boot_nonce,
+            accts_slice,
+        )
+        .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
+
+        let next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+
+        Ok(Self {
+            kernel,
+            chain_id,
+            manifest_seed,
+            boot_nonce,
+            committee_root,
+            committee_keys,
+            mode: LiveKernelConsensusMode::HardenedCommittee,
+            next_leaf_by_acct,
+            fee_recipient: AccountId(0),
+        })
+    }
+
+    /// Convenience entrypoint for explicit local single-node devnet/testnet instances: atomically
+    /// creates or loads a persistent OS-random `0600` manifest key inside `base_dir` (eliminating
+    /// hardcoded public seeds, CRIT-02) and opens in [`LiveKernelConsensusMode::LocalSingleNodeTestnet`].
+    pub fn open_or_genesis_local_devnet(
+        base_dir: impl AsRef<Path>,
+        chain_id: u64,
+        genesis_accounts: &[([u8; 32], u64)],
+    ) -> Result<Self, String> {
+        let mut seed = load_or_create_node_kernel_seed(&base_dir)?;
+        let res = Self::open_or_genesis(base_dir, chain_id, seed, genesis_accounts);
+        zeroize_slice(&mut seed);
+        res
+    }
+
+    /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
+    /// fresh Genesis kernel in explicit [`LiveKernelConsensusMode::LocalSingleNodeTestnet`] mode.
+    ///
+    /// Strictly rejects all-zero and publicly hardcoded `node_seed` values (`VALDAEMN` / `TESTNETK`).
+    /// For multi-validator or hardened/mainnet nodes, use [`Self::open_or_genesis_hardened`].
     pub fn open_or_genesis(
         base_dir: impl AsRef<Path>,
         chain_id: u64,
@@ -4023,7 +4439,8 @@ impl LiveDurableKernelGuard {
             BootQuorumMode, BootStatusAck, compute_boot_ack_tag, compute_committee_root,
             derive_signer_addr,
         };
-        use vernam_primitives::supply::MAX_SUPPLY;
+
+        validate_non_public_node_seed(&node_seed)?;
 
         let kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
         let manifest_seed = {
@@ -4033,7 +4450,7 @@ impl LiveDurableKernelGuard {
             h.update(&node_seed);
             h.finalize()
         };
-        let mut validator_keys = [[0u8; 32]; 4];
+        let mut validator_keys = vec![[0u8; 32]; 4];
         for (i, slot) in validator_keys.iter_mut().enumerate() {
             let mut h = Sha3_256::new();
             h.update(b"VRNM_LIVE_VAL_KEY_V1");
@@ -4070,8 +4487,8 @@ impl LiveDurableKernelGuard {
         )
         .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
 
-        // If reopened from an existing MANIFEST.current, complete the Boot Catch-Up Barrier
-        // with verified fresh-nonce BootStatusAcks so live commits can proceed safely.
+        // Only in explicit LocalSingleNodeTestnet opt-in mode do we complete the local
+        // single-node catch-up barrier on restart. HardenedCommittee mode NEVER does this!
         if !kernel.boot_sync_gate().is_active() {
             let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
             let tip_h = kernel.header().height();
@@ -4106,15 +4523,61 @@ impl LiveDurableKernelGuard {
                 .map_err(|e| format!("DurableKernel boot sync failed: {e:?}"))?;
         }
 
+        let next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+
         Ok(Self {
             kernel,
             chain_id,
+            manifest_seed,
+            boot_nonce,
             committee_root,
-            validator_keys,
-            next_leaf_by_acct: HashMap::new(),
+            committee_keys: validator_keys,
+            mode: LiveKernelConsensusMode::LocalSingleNodeTestnet,
+            next_leaf_by_acct,
             fee_recipient: AccountId(0),
-            max_supply_cap: MAX_SUPPLY,
         })
+    }
+
+    /// Consensus mode active on this guard (`HardenedCommittee` vs `LocalSingleNodeTestnet`).
+    #[inline]
+    pub const fn consensus_mode(&self) -> LiveKernelConsensusMode {
+        self.mode
+    }
+
+    /// Fresh per-boot 32-byte nonce that peers must sign in `BootStatusAck` messages (CRIT-01).
+    #[inline]
+    pub const fn boot_nonce(&self) -> [u8; 32] {
+        self.boot_nonce
+    }
+
+    /// Canonical committee root bound into `MANIFEST.current` and QCs.
+    #[inline]
+    pub const fn committee_root(&self) -> [u8; 32] {
+        self.committee_root
+    }
+
+    /// Returns `true` when the kernel was reopened from disk and is still awaiting real peer
+    /// `BootStatusAck`s via [`Self::complete_boot_sync_with_peer_acks`] before commits may proceed.
+    #[inline]
+    pub fn is_boot_sync_pending(&self) -> bool {
+        !self.kernel.boot_sync_gate().is_active()
+    }
+
+    /// Satisfy the Ring 0 Boot Catch-Up Barrier using real externally verified peer
+    /// [`vernam_primitives::proof_tokens::BootStatusAck`]s (CRIT-01).
+    pub fn complete_boot_sync_with_peer_acks(
+        &mut self,
+        acks: &[vernam_primitives::proof_tokens::BootStatusAck],
+    ) -> Result<(), String> {
+        use vernam_primitives::bft_sm::compute_bft_params;
+        use vernam_primitives::proof_tokens::BootQuorumMode;
+
+        let params = compute_bft_params(self.committee_keys.len())
+            .map_err(|e| format!("bft params: {e:?}"))?;
+        self.kernel
+            .complete_boot_sync(acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
+            .map(|_| ())
+            .map_err(|e| format!("DurableKernel peer boot sync failed: {e:?}"))
     }
 
     /// Current Ring 0 [`vernam_persist::KernelStateHeader`].
@@ -4150,26 +4613,41 @@ impl LiveDurableKernelGuard {
         )
     }
 
-    /// Fail closed if Ring 0 is frozen or observed circulating supply violates conservation.
-    pub fn check_supply_and_freeze(&self, circulating_supply: u64) -> Result<(), String> {
+    /// Fail closed if Ring 0 is frozen or observed circulating supply exceeds the canonical
+    /// smooth-decay + perpetual tail-emission cap at `epoch` (`HIGH-06`).
+    pub fn check_supply_and_freeze_at_epoch(
+        &self,
+        circulating_supply: u64,
+        epoch: u64,
+    ) -> Result<(), String> {
+        use vernam_primitives::supply::max_cumulative_supply_at_epoch;
+
         if self.is_frozen() {
             return Err(format!(
                 "DurableKernel safety freeze active ({:?}): refusing state mutation",
                 self.kernel.header().freeze_state()
             ));
         }
-        if circulating_supply > self.max_supply_cap {
+        let effective_epoch = epoch.max(self.kernel.header().epoch());
+        let cap = max_cumulative_supply_at_epoch(effective_epoch);
+        if circulating_supply > cap {
             return Err(format!(
-                "supply cap violation: circulating_supply {circulating_supply} > MAX_SUPPLY {}",
-                self.max_supply_cap
+                "supply cap violation at epoch {effective_epoch}: circulating_supply {circulating_supply} > max_cumulative_supply_at_epoch {cap}"
             ));
         }
         Ok(())
     }
 
-    /// Commit a verified wave through [`vernam_persist::DurableKernel::commit_wave`], enforcing
-    /// Ring 0 freeze/supply/conservation/MST invariants and atomic `MANIFEST.current` durability.
-    pub fn commit_verified_wave(
+    /// Fail closed if Ring 0 is frozen or observed circulating supply violates conservation at the
+    /// kernel's current epoch (`HIGH-06`).
+    pub fn check_supply_and_freeze(&self, circulating_supply: u64) -> Result<(), String> {
+        self.check_supply_and_freeze_at_epoch(circulating_supply, self.kernel.header().epoch())
+    }
+
+    /// Preview the candidate Ring 0 header hash `(header_hash, new_height)` for a wave so
+    /// independent committee validators can sign real quorum votes before calling
+    /// [`Self::commit_verified_wave_with_votes`] (CRIT-01).
+    pub fn preview_wave_header_hash(
         &mut self,
         express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
         create_and_fund_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<
@@ -4177,16 +4655,72 @@ impl LiveDurableKernelGuard {
         >],
         mint_epoch: Option<(u64, vernam_persist::AccountId)>,
         new_view: u64,
+    ) -> Result<([u8; 32], u64), String> {
+        use vernam_persist::WaveProposal;
+
+        let new_height = self
+            .kernel
+            .header()
+            .height()
+            .checked_add(1)
+            .ok_or_else(|| "DurableKernel height overflow".to_string())?;
+        let proposal = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            new_height,
+            new_view,
+            slash_bond_amount: 0,
+            slashed_validators: &[],
+            unbond_amount: 0,
+            unbond_recipient: None,
+            bond_amount: 0,
+            bond_sender: None,
+            mint_epoch,
+            express_txs,
+            create_and_fund_txs,
+            fee_recipient: self.fee_recipient,
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+        let candidate = self
+            .kernel
+            .preview_candidate_header(&proposal)
+            .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
+        Ok((candidate.compute_header_hash(), new_height))
+    }
+
+    /// Commit a verified wave through [`vernam_persist::DurableKernel::commit_wave`] authenticated
+    /// strictly by caller-supplied external committee quorum `votes` (works in BOTH
+    /// `HardenedCommittee` and `LocalSingleNodeTestnet` modes, CRIT-01 & HIGH-06).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_verified_wave_with_votes(
+        &mut self,
+        express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
+        create_and_fund_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<
+            vernam_persist::CreateAndFundAccount,
+        >],
+        mint_epoch: Option<(u64, vernam_persist::AccountId)>,
+        new_view: u64,
+        epoch: u64,
         circulating_supply_check: u64,
+        votes: &[vernam_primitives::proof_tokens::QuorumVoteInput],
     ) -> Result<u64, String> {
         use vernam_persist::WaveProposal;
         use vernam_primitives::bft_sm::compute_bft_params;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
-        use vernam_primitives::proof_tokens::{
-            PhaseHeaderFinality, QuorumVoteInput, VerifiedQuorumCert, compute_qc_vote_tag,
-        };
+        use vernam_primitives::proof_tokens::{PhaseHeaderFinality, VerifiedQuorumCert};
 
-        self.check_supply_and_freeze(circulating_supply_check)?;
+        self.check_supply_and_freeze_at_epoch(circulating_supply_check, epoch)?;
+        if self.is_boot_sync_pending() {
+            return Err(
+                "CRIT-01: DurableKernel Boot Catch-Up Barrier is active; supply verified peer BootStatusAcks via complete_boot_sync_with_peer_acks first".into(),
+            );
+        }
 
         let new_height = self
             .kernel
@@ -4233,43 +4767,9 @@ impl LiveDurableKernelGuard {
         let digest = candidate.compute_header_hash();
         proposal.proposed_header_hash = digest;
 
-        let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
+        let params = compute_bft_params(self.committee_keys.len())
+            .map_err(|e| format!("bft params: {e:?}"))?;
         let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
-        let votes = [
-            QuorumVoteInput {
-                validator_id: 0,
-                tag: compute_qc_vote_tag(
-                    &self.validator_keys[0],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
-            },
-            QuorumVoteInput {
-                validator_id: 1,
-                tag: compute_qc_vote_tag(
-                    &self.validator_keys[1],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
-            },
-            QuorumVoteInput {
-                validator_id: 2,
-                tag: compute_qc_vote_tag(
-                    &self.validator_keys[2],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
-            },
-        ];
         let qc: VerifiedQuorumCert<PhaseHeaderFinality> = VerifiedQuorumCert::verify_and_mint(
             qc_ctx,
             new_height,
@@ -4277,8 +4777,8 @@ impl LiveDurableKernelGuard {
             digest,
             self.committee_root,
             params,
-            &self.validator_keys,
-            &votes,
+            &self.committee_keys,
+            votes,
         )
         .map_err(|e| format!("DurableKernel QC verify failed: {e:?}"))?;
 
@@ -4289,12 +4789,108 @@ impl LiveDurableKernelGuard {
         Ok(committed.height())
     }
 
-    /// Commit an express transfer or block checkpoint into `DurableKernel`: if both accounts
-    /// exist inside the kernel ledger with sufficient balance, `fee >= MIN_BASE_FEE_VERN`,
-    /// and `sender_signer_key` authenticates `sender_addr`, mints a proof-carrying
-    /// [`vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>`] and
-    /// executes it inside Ring 0; otherwise commits a verified checkpoint wave enforcing
-    /// freeze & supply invariants atomically on disk.
+    /// Commit a verified wave through [`vernam_persist::DurableKernel::commit_wave`] using local
+    /// single-node quorum signing.
+    ///
+    /// Strictly **forbidden** in [`LiveKernelConsensusMode::HardenedCommittee`] (CRIT-01): hardened
+    /// nodes must supply real external committee votes via [`Self::commit_verified_wave_with_votes`].
+    pub fn commit_verified_wave(
+        &mut self,
+        express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
+        create_and_fund_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<
+            vernam_persist::CreateAndFundAccount,
+        >],
+        mint_epoch: Option<(u64, vernam_persist::AccountId)>,
+        new_view: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        let epoch = mint_epoch
+            .map(|(ep, _)| ep)
+            .unwrap_or_else(|| self.kernel.header().epoch());
+        self.commit_verified_wave_at_epoch(
+            express_txs,
+            create_and_fund_txs,
+            mint_epoch,
+            new_view,
+            epoch,
+            circulating_supply_check,
+        )
+    }
+
+    /// Epoch-aware variant of [`Self::commit_verified_wave`] supporting smooth perpetual tail
+    /// emission past `MAX_SUPPLY` (`HIGH-06`). Forbidden in `HardenedCommittee` mode (`CRIT-01`).
+    pub fn commit_verified_wave_at_epoch(
+        &mut self,
+        express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
+        create_and_fund_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<
+            vernam_persist::CreateAndFundAccount,
+        >],
+        mint_epoch: Option<(u64, vernam_persist::AccountId)>,
+        new_view: u64,
+        epoch: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{QuorumVoteInput, compute_qc_vote_tag};
+
+        if self.mode != LiveKernelConsensusMode::LocalSingleNodeTestnet {
+            return Err(
+                "CRIT-01: HardenedCommittee mode forbids self-minting local QCs; call commit_verified_wave_with_votes with real committee votes".into(),
+            );
+        }
+        let (digest, new_height) =
+            self.preview_wave_header_hash(express_txs, create_and_fund_txs, mint_epoch, new_view)?;
+        let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+        let votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                tag: compute_qc_vote_tag(
+                    &self.committee_keys[0],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+            QuorumVoteInput {
+                validator_id: 1,
+                tag: compute_qc_vote_tag(
+                    &self.committee_keys[1],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+            QuorumVoteInput {
+                validator_id: 2,
+                tag: compute_qc_vote_tag(
+                    &self.committee_keys[2],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+        ];
+        self.commit_verified_wave_with_votes(
+            express_txs,
+            create_and_fund_txs,
+            mint_epoch,
+            new_view,
+            epoch,
+            circulating_supply_check,
+            &votes,
+        )
+    }
+
+    /// Commit an express transfer inside Ring 0 `DurableKernel`, failing closed on any invalid
+    /// amount, fee, signer mismatch, missing account, or insufficient balance (`HIGH-06`: never
+    /// silently drops transfers into an empty checkpoint, and durably persists `next_leaf_by_acct`
+    /// across restarts!).
     pub fn commit_express_or_checkpoint(
         &mut self,
         sender_addr: [u8; 32],
@@ -4311,56 +4907,102 @@ impl LiveDurableKernelGuard {
         };
         use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
-        let mut txs = Vec::new();
-        if amount > 0
-            && fee >= MIN_BASE_FEE_VERN
-            && derive_signer_addr(sender_signer_key) == sender_addr
-            && let (Some(s_id), Some(r_id)) = (
-                self.kernel.lookup_addr(&sender_addr),
-                self.kernel.lookup_addr(&recipient_addr),
-            )
-            && s_id != r_id
-            && let Some(s_bal) = self.kernel.balance_of(s_id)
-            && s_bal >= amount.saturating_add(fee)
-        {
-            let leaf = *self
-                .next_leaf_by_acct
-                .entry(s_id.0)
-                .and_modify(|v| *v = v.saturating_add(1))
-                .or_insert(1);
-            let tx = ExpressTx {
-                sender_id: s_id,
-                recipient_id: r_id,
-                amount,
-                fee,
-                ots_leaf: leaf,
-            };
-            let ctx = ReplayContext::new(self.chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
-            let digest = tx.canonical_payload_digest();
-            let tag = compute_keyed_auth_tag(sender_signer_key, &sender_addr, leaf, &ctx, &digest);
-            let verified = VerifiedAuth::verify_and_mint(
-                tx,
-                ctx,
-                DomainTag::ExpressTxAuth,
-                sender_addr,
-                sender_signer_key,
-                leaf,
-                &tag,
-            )
-            .map_err(|e| format!("DurableKernel express auth failed: {e:?}"))?;
-            txs.push(verified);
+        if amount == 0 {
+            return Err("HIGH-06: express transfer amount must be > 0".into());
         }
-        self.commit_verified_wave(&txs, &[], None, 0, circulating_supply_check)
+        if fee < MIN_BASE_FEE_VERN {
+            return Err(format!(
+                "HIGH-06: express transfer fee {fee} < MIN_BASE_FEE_VERN {MIN_BASE_FEE_VERN}"
+            ));
+        }
+        if derive_signer_addr(sender_signer_key) != sender_addr {
+            return Err("HIGH-06: sender_signer_key does not match sender_addr".into());
+        }
+        let s_id = self
+            .kernel
+            .lookup_addr(&sender_addr)
+            .ok_or_else(|| "HIGH-06: sender account not found in Ring 0 kernel".to_string())?;
+        let r_id = self
+            .kernel
+            .lookup_addr(&recipient_addr)
+            .ok_or_else(|| "HIGH-06: recipient account not found in Ring 0 kernel".to_string())?;
+        if s_id == r_id {
+            return Err("HIGH-06: self-transfer rejected in Ring 0 kernel".into());
+        }
+        let total = amount
+            .checked_add(fee)
+            .ok_or_else(|| "HIGH-06: amount + fee overflow".to_string())?;
+        let s_bal = self
+            .kernel
+            .balance_of(s_id)
+            .ok_or_else(|| "HIGH-06: sender balance missing in Ring 0 kernel".to_string())?;
+        if s_bal < total {
+            return Err(format!(
+                "HIGH-06: insufficient Ring 0 balance {s_bal} < required {total}"
+            ));
+        }
+
+        let next_leaf = self
+            .next_leaf_by_acct
+            .get(&s_id.0)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "HIGH-06: ots_leaf overflow".to_string())?;
+        let tx = ExpressTx {
+            sender_id: s_id,
+            recipient_id: r_id,
+            amount,
+            fee,
+            ots_leaf: next_leaf,
+        };
+        let ctx = ReplayContext::new(self.chain_id, 0, 0, next_leaf, DomainTag::ExpressTxAuth);
+        let digest = tx.canonical_payload_digest();
+        let tag = compute_keyed_auth_tag(sender_signer_key, &sender_addr, next_leaf, &ctx, &digest);
+        let verified = VerifiedAuth::verify_and_mint(
+            tx,
+            ctx,
+            DomainTag::ExpressTxAuth,
+            sender_addr,
+            sender_signer_key,
+            next_leaf,
+            &tag,
+        )
+        .map_err(|e| format!("DurableKernel express auth failed: {e:?}"))?;
+
+        let height = self.commit_verified_wave(&[verified], &[], None, 0, circulating_supply_check)?;
+        self.next_leaf_by_acct.insert(s_id.0, next_leaf);
+        save_kernel_leaf_table(
+            self.kernel.storage_dir(),
+            &self.manifest_seed,
+            self.chain_id,
+            &self.next_leaf_by_acct,
+        )?;
+        Ok(height)
     }
 
     /// Commit a verified block checkpoint through `DurableKernel::commit_wave` enforcing
     /// freeze, supply, and conservation invariants atomically on disk.
+    ///
+    /// Forbidden in `HardenedCommittee` mode (`CRIT-01`).
     pub fn commit_block_checkpoint(
         &mut self,
         view: u64,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
-        self.commit_verified_wave(&[], &[], None, view, circulating_supply_check)
+        let epoch = self.kernel.header().epoch();
+        self.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply_check)
+    }
+
+    /// Epoch-aware block checkpoint commit supporting perpetual tail emission (`HIGH-06`).
+    /// Forbidden in `HardenedCommittee` mode (`CRIT-01`).
+    pub fn commit_block_checkpoint_at_epoch(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        self.commit_verified_wave_at_epoch(&[], &[], None, view, epoch, circulating_supply_check)
     }
 }
 
@@ -4601,6 +5243,7 @@ mod tests {
         assert!(reopened.compact_if_needed(&updated_snap, 5).unwrap());
         assert_eq!(reopened.snapshot_epoch(), 2);
         assert_eq!(reopened.wal_record_count(), 0);
+        drop(reopened);
 
         // Reopen again after compaction: new snapshot present, WAL empty.
         let after_compact = CrashSafeChainStore::open(dir.path()).unwrap();
@@ -4922,6 +5565,7 @@ mod tests {
         frame.extend_from_slice(&tag);
 
         fs::write(&snap_path, &frame).unwrap();
+        drop(store);
 
         let err = CrashSafeChainStore::open(dir.path()).unwrap_err();
         assert!(
@@ -5708,5 +6352,107 @@ mod tests {
         assert!(report.reboot_verified);
         assert!(!report.filesystem_type.is_empty());
         assert!(report.format_summary().contains("VerifiedAuth"));
+    }
+
+    #[test]
+    fn test_r9_crit01_crit02_high06_high07_storage_and_kernel_regressions() {
+        use vernam_primitives::supply::{MAX_SUPPLY, SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR};
+
+        // CRIT-02: Reject hardcoded zero-entropy VALDAEMN / TESTNETK and all-zero node seeds!
+        let dir = TempDirGuard::new("r9_kernel_reg");
+        let mut val_seed = [0u8; 32];
+        val_seed[4..12].copy_from_slice(b"VALDAEMN");
+        assert!(LiveDurableKernelGuard::open_or_genesis(dir.path(), 2, val_seed, &[]).is_err());
+        let mut tn_seed = [0u8; 32];
+        tn_seed[0..8].copy_from_slice(b"TESTNETK");
+        assert!(LiveDurableKernelGuard::open_or_genesis(dir.path(), 2, tn_seed, &[]).is_err());
+        assert!(LiveDurableKernelGuard::open_or_genesis(dir.path(), 2, [0u8; 32], &[]).is_err());
+
+        // CRIT-02: load_or_create_node_kernel_seed persists stable OS-random 32-byte 0600 keyfile.
+        let s1 = load_or_create_node_kernel_seed(dir.path()).unwrap();
+        let s2 = load_or_create_node_kernel_seed(dir.path()).unwrap();
+        assert_eq!(s1, s2);
+        assert_ne!(s1, [0u8; 32]);
+
+        // CRIT-01: HardenedCommittee rejects self-minted local QCs, accepts real external committee
+        // votes via `commit_verified_wave_with_votes`, and leaves Boot Catch-Up Barrier pending on
+        // reopen (never self-minting fake BootStatusAcks)!
+        let dir_hard = TempDirGuard::new("r9_hard_kernel");
+        let manifest_k = load_or_create_node_kernel_seed(dir_hard.path()).unwrap();
+        let ckeys = vec![[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]];
+        {
+            use vernam_primitives::domains::{DomainTag, ReplayContext};
+            use vernam_primitives::proof_tokens::{QuorumVoteInput, compute_qc_vote_tag};
+
+            let mut dk = LiveDurableKernelGuard::open_or_genesis_hardened(
+                dir_hard.path(),
+                2,
+                manifest_k,
+                ckeys.clone(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(dk.consensus_mode(), LiveKernelConsensusMode::HardenedCommittee);
+            assert!(
+                dk.commit_block_checkpoint(0, 0).is_err(),
+                "CRIT-01: HardenedCommittee must forbid self-minted local QCs"
+            );
+            // Commit height 1 using real caller-supplied committee votes!
+            let (digest, new_h) = dk.preview_wave_header_hash(&[], &[], None, 1).unwrap();
+            let qc_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BftHeaderFinality);
+            let croot = dk.committee_root();
+            let votes: Vec<QuorumVoteInput> = (0..3u64)
+                .map(|vid| QuorumVoteInput {
+                    validator_id: vid,
+                    tag: compute_qc_vote_tag(&ckeys[vid as usize], &qc_ctx, new_h, 1, &digest, &croot),
+                })
+                .collect();
+            let committed_h = dk
+                .commit_verified_wave_with_votes(&[], &[], None, 1, 0, 0, &votes)
+                .expect("CRIT-01: real committee votes must commit cleanly in HardenedCommittee");
+            assert_eq!(committed_h, 1);
+        }
+        {
+            let dk_reopen = LiveDurableKernelGuard::open_or_genesis_hardened(
+                dir_hard.path(),
+                2,
+                manifest_k,
+                ckeys,
+                &[],
+            )
+            .unwrap();
+            assert!(
+                dk_reopen.is_boot_sync_pending(),
+                "CRIT-01: HardenedCommittee must NOT self-mint local BootStatusAcks on reopen"
+            );
+        }
+
+        // HIGH-06: Perpetual tail emission past MAX_SUPPLY at epoch >= SMOOTH_TAIL_REACHED_EPOCH succeeds!
+        let dir_tail = TempDirGuard::new("r9_tail_supply");
+        let mut dk_tail =
+            LiveDurableKernelGuard::open_or_genesis_local_devnet(dir_tail.path(), 2, &[]).unwrap();
+        let tail_supply = MAX_SUPPLY + TAIL_EMISSION_FLOOR * 10;
+        assert!(
+            dk_tail
+                .commit_block_checkpoint_at_epoch(0, SMOOTH_TAIL_REACHED_EPOCH + 10, tail_supply)
+                .is_ok(),
+            "HIGH-06: perpetual tail emission past MAX_SUPPLY must not halt commits"
+        );
+        // HIGH-06: Invalid express transfer fails closed instead of silently committing empty checkpoint!
+        assert!(
+            dk_tail
+                .commit_express_or_checkpoint([0xAA; 32], &[0xBB; 32], [0xCC; 32], 0, 0, 0)
+                .is_err()
+        );
+
+        // HIGH-07: Exclusive File::try_lock() blocks concurrent open + zero KEK rejected!
+        let dir_lock = TempDirGuard::new("r9_flock");
+        let _store1 = CrashSafeChainStore::open(dir_lock.path()).unwrap();
+        let err_lock = CrashSafeChainStore::open(dir_lock.path()).unwrap_err();
+        assert!(
+            matches!(err_lock, StorageError::Io(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+            "HIGH-07: concurrent CrashSafeChainStore::open must fail with WouldBlock, got {err_lock:?}"
+        );
+        assert!(CrashSafeChainStore::open_with_kek(dir_lock.path(), &[0u8; 32]).is_err());
     }
 }

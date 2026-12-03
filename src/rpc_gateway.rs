@@ -22,6 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
+use crate::ots_sig::SignedTx;
 use crate::p2p_node::{http_get, http_post_json, normalize_addr};
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, EquivocationProof, FraudAction, FraudProof,
@@ -46,6 +47,15 @@ const MAX_GATEWAY_HEADER_COUNT: usize = 64;
 
 /// Maximum HTTP request body size accepted by the gateway (256 KiB).
 const MAX_GATEWAY_BODY_BYTES: usize = 256 * 1024;
+
+/// Maximum query string length accepted on proxied read routes (HIGH-15).
+const MAX_GATEWAY_QUERY_BYTES: usize = 256;
+
+/// Maximum paginated header pages pulled per upstream node per sync cycle (HIGH-15).
+const MAX_HEADER_SYNC_PAGES_PER_NODE: usize = 64;
+
+/// Total wall-clock budget for multi-node upstream fanout per request (MED-03).
+const GATEWAY_FANOUT_DEADLINE: Duration = Duration::from_secs(4);
 
 fn is_http_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -626,16 +636,9 @@ impl StatelessRpcGateway {
         Self::bind(config, keys)
     }
 
-    /// Pull upstream `/p2p/headers` and verify headers/QCs into the embedded [`LightClient`] (H-24).
+    /// Pull upstream `/p2p/headers?from=<tip+1>` in paginated chunks until caught up (H-24, HIGH-15).
     pub fn sync_upstream_headers_once(&self) -> usize {
-        let upstreams = lock_recover(&self.state).upstream_nodes.clone();
-        let mut total = 0usize;
-        for node in &upstreams {
-            if let Ok((200, body)) = http_get(node, "/p2p/headers") {
-                total += lock_recover(&self.state).sync_headers_from_json(&body);
-            }
-        }
-        total
+        sync_upstream_headers_paginated(&self.state, None)
     }
 
     pub fn start(&self) -> io::Result<()> {
@@ -646,20 +649,13 @@ impl StatelessRpcGateway {
         let shutdown = Arc::clone(&self.shutdown);
         let rate_limiter = Arc::clone(&self.rate_limiter);
         let h = thread::spawn(move || {
-            // H-24: Spawn background LightClient header-sync loop against upstream `/p2p/headers`.
+            // H-24 & HIGH-15: Spawn background paginated LightClient header-sync loop against
+            // upstream `/p2p/headers?from=<tip+1>` so syncing never stalls past height 100.
             let sync_st = Arc::clone(&st);
             let sync_sd = Arc::clone(&shutdown);
             let sync_handle = thread::spawn(move || {
                 while !sync_sd.load(Ordering::Acquire) {
-                    let upstreams = lock_recover(&sync_st).upstream_nodes.clone();
-                    for node in &upstreams {
-                        if sync_sd.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Ok((200, body)) = http_get(node, "/p2p/headers") {
-                            lock_recover(&sync_st).sync_headers_from_json(&body);
-                        }
-                    }
+                    let _ = sync_upstream_headers_paginated(&sync_st, Some(&sync_sd));
                     for _ in 0..20 {
                         if sync_sd.load(Ordering::Acquire) {
                             break;
@@ -732,14 +728,54 @@ impl Drop for StatelessRpcGateway {
     }
 }
 
+/// HIGH-15: Paginate `/p2p/headers?from=<tip+1>` across each upstream node until caught up
+/// or no further headers advance `LightClient::tip_height()`.
+fn sync_upstream_headers_paginated(
+    state: &Arc<Mutex<StatelessGatewayState>>,
+    shutdown: Option<&AtomicBool>,
+) -> usize {
+    let upstreams = lock_recover(state).upstream_nodes.clone();
+    let mut total = 0usize;
+    for node in &upstreams {
+        for _ in 0..MAX_HEADER_SYNC_PAGES_PER_NODE {
+            if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                return total;
+            }
+            let tip_before = lock_recover(state).light_client.tip_height();
+            let path = format!("/p2p/headers?from={}", tip_before.saturating_add(1));
+            match http_get(node, &path) {
+                Ok((200, body)) => {
+                    let accepted = lock_recover(state).sync_headers_from_json(&body);
+                    total += accepted;
+                    let tip_after = lock_recover(state).light_client.tip_height();
+                    if accepted == 0 || tip_after <= tip_before {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    total
+}
+
 fn multi_broadcast_json_nodes(
     upstream_nodes: &[String],
     endpoint: &str,
     signed_json: &str,
 ) -> BroadcastReceipt {
+    let deadline = Instant::now() + GATEWAY_FANOUT_DEADLINE;
     let mut accepted = 0usize;
     let mut responses = Vec::with_capacity(upstream_nodes.len());
     for node in upstream_nodes {
+        if Instant::now() >= deadline {
+            responses.push((
+                node.clone(),
+                504,
+                "gateway fanout deadline exceeded".to_string(),
+            ));
+            continue;
+        }
         match http_post_json(node, endpoint, signed_json) {
             Ok((status, body)) => {
                 if (200..300).contains(&status) {
@@ -764,11 +800,20 @@ fn query_first_healthy_nodes(
     path: &str,
 ) -> Result<(u16, String), String> {
     let mut last_err = "no upstream P2P nodes configured".to_string();
+    let mut last_non_200: Option<(u16, String)> = None;
     for node in upstream_nodes {
         match http_get(node, path) {
-            Ok(res) => return Ok(res),
+            // MED-02: Only treat HTTP 200 as a healthy upstream response; fail over on 429/500/503/etc.
+            Ok((200, body)) => return Ok((200, body)),
+            Ok((status, body)) => {
+                last_err = format!("upstream {node} returned HTTP {status}");
+                last_non_200 = Some((status, body));
+            }
             Err(e) => last_err = e,
         }
+    }
+    if let Some((status, body)) = last_non_200 {
+        return Ok((status, body));
     }
     Err(last_err)
 }
@@ -787,9 +832,17 @@ fn write_gateway_response(
     let _ = stream.flush();
 }
 
+fn is_safe_gateway_query_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'=' | b'&' | b'_' | b'-' | b'.')
+}
+
 /// Bounded Slowloris-proof HTTP/1.1 request reader enforcing `GATEWAY_HTTP_READ_DEADLINE`,
 /// `MAX_GATEWAY_HEADER_BYTES` (16 KiB), and `MAX_GATEWAY_BODY_BYTES` (256 KiB).
-fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, String), (&'static str, &'static str)> {
+///
+/// Returns `(method, path, validated_query, body)`.
+fn read_gateway_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, Option<String>, String), (&'static str, &'static str)> {
     let deadline = Instant::now() + GATEWAY_HTTP_READ_DEADLINE;
     let mut raw = Vec::with_capacity(2048);
     let mut scratch = [0u8; 4096];
@@ -854,11 +907,23 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
     if !(http_ver == "HTTP/1.1" || http_ver == "HTTP/1.0") || parts.next().is_some() {
         return Err(("400 Bad Request", "malformed HTTP request line"));
     }
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let (path, validated_query) = match raw_target.split_once('?') {
+        Some((p, q)) => {
+            if q.len() > MAX_GATEWAY_QUERY_BYTES
+                || !q.bytes().all(is_safe_gateway_query_byte)
+                || q.contains("..")
+            {
+                return Err(("400 Bad Request", "invalid or oversized HTTP query string"));
+            }
+            let q_opt = if q.is_empty() {
+                None
+            } else {
+                Some(q.to_string())
+            };
+            (p.to_string(), q_opt)
+        }
+        None => (raw_target.to_string(), None),
+    };
 
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
@@ -985,11 +1050,11 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
             ));
         }
     }
-    Ok((method, path, body))
+    Ok((method, path, validated_query, body))
 }
 
 fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut TcpStream) {
-    let (method, path, body) = match read_gateway_http_request(stream) {
+    let (method, path, query, body) = match read_gateway_http_request(stream) {
         Ok(req) => req,
         Err((status, msg)) => {
             write_gateway_response(
@@ -1000,6 +1065,10 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             );
             return;
         }
+    };
+    let upstream_read_target = match query.as_deref() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.clone(),
     };
 
     let (status_line, content_type, resp_body) = match (method.as_str(), path.as_str()) {
@@ -1036,7 +1105,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         .to_string(),
                 )
             } else {
-                match query_first_healthy_nodes(&upstreams, &path) {
+                match query_first_healthy_nodes(&upstreams, &upstream_read_target) {
                     Ok((200, b)) => ("200 OK", "application/json", b),
                     Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
                     Err(e) => (
@@ -1064,7 +1133,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         .to_string(),
                 )
             } else {
-                match query_first_healthy_nodes(&upstreams, p) {
+                match query_first_healthy_nodes(&upstreams, &upstream_read_target) {
                     Ok((200, b)) => ("200 OK", "application/json", b),
                     Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
                     Err(e) => (
@@ -1226,6 +1295,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                             ),
                             Ok(relay_body) => {
                                 let mut local_ingested = false;
+                                let mut already_processed = false;
                                 let mut missing_key_err = false;
                                 let mut local_err: Option<String> = None;
                                 let upstreams = {
@@ -1246,6 +1316,12 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                             .light_client
                                             .apply_fraud_proof(fp, &st_mut.auth_registry)
                                         {
+                                            Ok(FraudAction::AlreadyProcessed) => {
+                                                // MED-03: Never re-broadcast already-processed fraud
+                                                // proofs to upstreams (prevents replay amplification).
+                                                already_processed = true;
+                                                local_ingested = true;
+                                            }
                                             Ok(_) => {
                                                 local_ingested = true;
                                             }
@@ -1272,6 +1348,13 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                             "{{\"error\":\"local light-client fraud verification failed: {}\"}}",
                                             json_escape(&err_msg)
                                         ),
+                                    )
+                                } else if already_processed {
+                                    (
+                                        "200 OK",
+                                        "application/json",
+                                        "{\"status\":\"already_processed\",\"local_light_client_verified\":true,\"attempted_nodes\":0,\"accepted_nodes\":0}"
+                                            .to_string(),
                                     )
                                 } else {
                                     let rcpt = multi_broadcast_json_nodes(&upstreams, target, &relay_body);
@@ -1320,24 +1403,45 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                             .to_string(),
                     )
                 } else {
-                    let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
-                    if rcpt.accepted_nodes > 0 {
-                        let mut guard = lock_recover(state);
-                        guard.broadcast_count = guard.broadcast_count.saturating_add(1);
-                    }
-                    let status = if rcpt.accepted_nodes > 0 {
-                        "200 OK"
+                    // MED-03: Parse and structurally validate `SignedTx` BEFORE fanning out to
+                    // upstream P2P nodes so invalid JSON/garbage payloads cannot pin worker slots.
+                    let validated_tx = parse_top_level_json_no_dups(trimmed).and_then(|obj| {
+                        let tx_hex = obj
+                            .strings
+                            .get("signed_tx_hex")
+                            .ok_or("POST /tx/signed requires JSON string field signed_tx_hex")?;
+                        let raw = decode_hex_strict_gateway(tx_hex)
+                            .ok_or("invalid hex in signed_tx_hex")?;
+                        SignedTx::from_bytes(&raw)
+                            .map_err(|_| "malformed SignedTx binary payload in signed_tx_hex")?;
+                        Ok(())
+                    });
+                    if let Err(err_msg) = validated_tx {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            format!("{{\"error\":\"{}\"}}", json_escape(err_msg)),
+                        )
                     } else {
-                        "502 Bad Gateway"
-                    };
-                    (
-                        status,
-                        "application/json",
-                        format!(
-                            "{{\"status\":\"relayed\",\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
-                            rcpt.attempted_nodes, rcpt.accepted_nodes
-                        ),
-                    )
+                        let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
+                        if rcpt.accepted_nodes > 0 {
+                            let mut guard = lock_recover(state);
+                            guard.broadcast_count = guard.broadcast_count.saturating_add(1);
+                        }
+                        let status = if rcpt.accepted_nodes > 0 {
+                            "200 OK"
+                        } else {
+                            "502 Bad Gateway"
+                        };
+                        (
+                            status,
+                            "application/json",
+                            format!(
+                                "{{\"status\":\"relayed\",\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
+                                rcpt.attempted_nodes, rcpt.accepted_nodes
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -2041,5 +2145,161 @@ mod tests {
         servers_running.store(false, Ordering::Relaxed);
         let _ = bad_handle.join();
         let _ = good_handle.join();
+    }
+
+    #[test]
+    fn test_r9_high15_paginated_headers_med02_failover_and_med03_validation() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let keys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x90 + vid as u8; 32], 8))
+            .collect();
+        let pks: Vec<HashOtsPublicKey> = keys.iter().map(|k| k.public_key()).collect();
+
+        // Build 105 chained certified headers (> 100!) served in pages of 50 via `?from=<h>`.
+        let mut hdr_entries: Vec<(u64, String)> = Vec::with_capacity(105);
+        let mut prev_hash = [0u8; 32];
+        for h in 1..=105u64 {
+            let hdr = BlockHeader {
+                shard_id: 0,
+                height: h,
+                view: 0,
+                epoch: 1,
+                proposer_id: 0,
+                timestamp_secs: 1_700_000_000 + h,
+                prev_header_hash: prev_hash,
+                state_root: [h as u8; 32],
+                tx_root: [0x11; 32],
+                nullifier_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+            };
+            let msg = hdr.vote_sign_bytes(VotePhase::HeaderFinality);
+            let qc = QuorumCertificate {
+                height: h,
+                view: 0,
+                phase: VotePhase::HeaderFinality,
+                header_hash: hdr.header_hash(),
+                signatures: (0..3).map(|i| keys[i].sign_message(&msg)).collect(),
+            };
+            prev_hash = hdr.header_hash();
+            hdr_entries.push((
+                h,
+                format!(
+                    "{{\"header_hex\":\"{}\",\"qc_hex\":\"{}\"}}",
+                    encode_hex_gateway(&hdr.to_bytes()),
+                    encode_hex_gateway(&qc.to_bytes())
+                ),
+            ));
+        }
+
+        let running = Arc::new(AtomicBool::new(true));
+        // Upstream #1 always returns HTTP 503 (tests MED-02 failover!).
+        let err503_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        err503_listener.set_nonblocking(true).unwrap();
+        let err503_addr = err503_listener.local_addr().unwrap().to_string();
+        let r1 = Arc::clone(&running);
+        let h1 = thread::spawn(move || {
+            while r1.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = err503_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let body = r#"{"error":"frozen"}"#;
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        // Upstream #2 serves paginated `/p2p/headers?from=<N>` (50 per page) and healthy `/balance/9`.
+        let good_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        good_listener.set_nonblocking(true).unwrap();
+        let good_addr = good_listener.local_addr().unwrap().to_string();
+        let r2 = Arc::clone(&running);
+        let h2 = thread::spawn(move || {
+            while r2.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = good_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req.split_whitespace().nth(1).unwrap_or("/");
+                    let body = if target.starts_with("/p2p/headers") {
+                        let from_h = target
+                            .split("from=")
+                            .nth(1)
+                            .and_then(|v| v.split('&').next())
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(1);
+                        let page: Vec<&str> = hdr_entries
+                            .iter()
+                            .filter(|(h, _)| *h >= from_h)
+                            .take(50)
+                            .map(|(_, j)| j.as_str())
+                            .collect();
+                        format!("[{}]", page.join(","))
+                    } else {
+                        r#"{"account_id":9,"balance":4242}"#.to_string()
+                    };
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![err503_addr, good_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            pks,
+        )
+        .unwrap();
+
+        // HIGH-15: Paginated header sync must advance past height 100 all the way to 105!
+        let synced = gw.sync_upstream_headers_once();
+        assert_eq!(synced, 105, "HIGH-15: paginated sync must sync all 105 headers");
+        assert_eq!(gw.state().lock().unwrap().light_client.tip_height(), 105);
+
+        gw.start().unwrap();
+        let gw_addr = gw.local_addr().to_string();
+
+        // MED-02: HTTP 503 on upstream #1 must fail over cleanly to healthy upstream #2!
+        let (st_bal, body_bal) = http_get(&gw_addr, "/balance/9").unwrap();
+        assert_eq!(st_bal, 200, "MED-02: 503 upstream must fail over to healthy #2: {body_bal}");
+        assert!(body_bal.contains("4242"));
+
+        // HIGH-15: Query parameter `?from=101` must be preserved when proxying `/p2p/headers`!
+        let (st_hdr, body_hdr) = http_get(&gw_addr, "/p2p/headers?from=101").unwrap();
+        assert_eq!(st_hdr, 200);
+        assert!(body_hdr.starts_with('[') && body_hdr.contains("header_hex"));
+
+        // MED-03: Garbage POST /tx/signed must return 400 BEFORE fanning out to upstreams!
+        let (st_bad_tx, _) = http_post_json(&gw_addr, "/tx/signed", r#"{"x":1}"#).unwrap();
+        assert_eq!(st_bad_tx, 400, "MED-03: invalid SignedTx must be rejected with 400");
+
+        gw.stop();
+        running.store(false, Ordering::Relaxed);
+        let _ = h1.join();
+        let _ = h2.join();
     }
 }
