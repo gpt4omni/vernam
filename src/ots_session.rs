@@ -954,6 +954,9 @@ fn persist_hot_sess_hwm(
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
     }
     let write_res = opts
         .open(&tmp_path)
@@ -967,6 +970,49 @@ fn persist_hot_sess_hwm(
         let _ = fs::remove_file(&tmp_path);
         return Err(SessionError::Ots(format!("hot WAL HWM persist failed: {e}")));
     }
+    #[cfg(unix)]
+    sync_parent_dir_session(hwm_path)
+        .map_err(|e| SessionError::Ots(format!("hot WAL HWM parent dir fsync failed: {e}")))?;
+    Ok(())
+}
+
+/// LOW-5: Atomically create the initial companion HWM anchor using `create_new(true)` +
+/// `O_NOFOLLOW` + `0o600` strictly under the already-acquired exclusive WAL lock so a pre-existing
+/// or racing HWM file can NEVER be overwritten!
+fn create_initial_hot_sess_hwm(
+    hwm_path: &Path,
+    next_leaf: u16,
+    next_seq: u64,
+    mac_key: &[u8; 32],
+) -> Result<(), SessionError> {
+    let mut buf = [0u8; HOT_SESS_HWM_LEN];
+    buf[0..8].copy_from_slice(HOT_SESS_HWM_MAGIC);
+    buf[8..10].copy_from_slice(&next_leaf.to_le_bytes());
+    buf[10..18].copy_from_slice(&next_seq.to_be_bytes());
+    let mac = hot_sess_hwm_mac(mac_key, next_leaf, next_seq);
+    buf[18..50].copy_from_slice(&mac);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let write_res = opts.open(hwm_path).and_then(|mut f| {
+        f.write_all(&buf)?;
+        f.sync_all()
+    });
+    zeroize_slice(&mut buf);
+    write_res.map_err(|e| {
+        SessionError::Ots(format!(
+            "LOW-5: create initial hot WAL HWM anchor {} failed (refusing overwrite): {e}",
+            hwm_path.display()
+        ))
+    })?;
     #[cfg(unix)]
     sync_parent_dir_session(hwm_path)
         .map_err(|e| SessionError::Ots(format!("hot WAL HWM parent dir fsync failed: {e}")))?;
@@ -1283,7 +1329,7 @@ impl HotSessionOtsTree {
         }
         let wal_path = wal_path.as_ref();
         let hwm_path = hot_sess_hwm_path(wal_path);
-        if hwm_path.exists() {
+        if fs::symlink_metadata(&hwm_path).is_ok() {
             return Err(SessionError::Ots(format!(
                 "hot WAL HWM anchor {} already exists (refusing to overwrite and risk leaf reuse)",
                 hwm_path.display()
@@ -1292,6 +1338,15 @@ impl HotSessionOtsTree {
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
         {
+            // LOW-5: Reject symlink parent directories before creating or opening WAL files!
+            if let Ok(pmeta) = fs::symlink_metadata(parent)
+                && pmeta.file_type().is_symlink()
+            {
+                return Err(SessionError::Ots(format!(
+                    "LOW-5: hot WAL parent directory {} must not be a symlink",
+                    parent.display()
+                )));
+            }
             // L-20 / LOW-05: Create new directories atomically with 0o700 (no 0755 -> 0700 race;
             // DirBuilder::recursive does not alter permissions of pre-existing parent dirs like /tmp).
             let mut db = fs::DirBuilder::new();
@@ -1377,8 +1432,12 @@ impl HotSessionOtsTree {
         sync_parent_dir_session(wal_path)
             .map_err(|e| SessionError::Ots(format!("hot WAL parent dir fsync failed: {e}")))?;
 
-        // HIGH-15: Persist companion MAC-authenticated HWM anchor atomically before returning!
-        persist_hot_sess_hwm(&hwm_path, 0, 0, &mac_key.0)?;
+        // HIGH-15 / LOW-5: Create companion MAC-authenticated HWM anchor with `create_new(true)`
+        // + `O_NOFOLLOW` strictly under the already-held exclusive WAL lock!
+        if let Err(e) = create_initial_hot_sess_hwm(&hwm_path, 0, 0, &mac_key.0) {
+            let _ = fs::remove_file(wal_path);
+            return Err(e);
+        }
 
         let mut tree = Self::from_seed_and_pub_seed(&seed.0, pub_seed);
         tree.wal = Some(HotSessionWal {
@@ -3280,8 +3339,12 @@ pub struct ModeAPadContext {
     pub start_page: u64,
 }
 
-/// Pairwise scalar `(r_{u,h}, s_{u,batch,h})` key share for verifier `h` in Mode A (`#46`/`#50`).
-#[derive(Clone)]
+/// Move-only one-time pairwise scalar `(r_{u,h}, s_{u,batch,h})` key share for verifier `h` in
+/// Mode A (`#46`/`#50`, `HIGH-11`).
+///
+/// Intentionally does NOT implement `Clone` or `Copy` and is consumed by value in
+/// [`mode_a_sign_sender_burst`] (then volatile-zeroized on `Drop`) so a single-use `s_batch`
+/// pad can NEVER be reused across two batches!
 pub struct ModeAPairwiseKey {
     pub verifier_idx: usize,
     pub r: u128,
@@ -3357,11 +3420,13 @@ pub fn mode_a_bursts_payload_digest(
 }
 
 /// Sign one sender's burst of `(w0, w1)` limbs for `N` verifiers using Mode A Stride-8 Poly-CW,
-/// enforcing `sender_idx` and `start_page` continuity on every limb (closing H-01).
+/// enforcing `sender_idx` and `start_page` continuity on every limb (closing H-01), consuming
+/// `verifier_keys` by value so single-use `s_batch` pads are zeroized on exit (`HIGH-11`), and
+/// rejecting degenerate/non-canonical `(r, s_batch)` or misordered `verifier_idx` (`MED-7`).
 pub fn mode_a_sign_sender_burst(
     ctx: ModeAPadContext,
     tx_limbs: &[(u128, u128)],
-    verifier_keys: &[ModeAPairwiseKey],
+    verifier_keys: Vec<ModeAPairwiseKey>,
 ) -> Result<ModeASenderBurstAuth, SessionError> {
     if verifier_keys.is_empty() || tx_limbs.is_empty() {
         return Err(SessionError::InvalidParameters(
@@ -3395,10 +3460,30 @@ pub fn mode_a_sign_sender_burst(
         flat.push(w0);
         flat.push(w1);
     }
+    // MED-7: Validate every verifier key BEFORE evaluating tags: contiguous unique
+    // `verifier_idx == idx`, non-zero canonical `0 < r < PRIME_P`, and canonical `s_batch < PRIME_P`.
+    for (idx, vk) in verifier_keys.iter().enumerate() {
+        if vk.verifier_idx != idx {
+            return Err(SessionError::InvalidParameters(
+                "MED-7: ModeAPairwiseKey verifier_idx must be contiguous 0..N without duplicates or reordering",
+            ));
+        }
+        if vk.r == 0 || vk.r >= PRIME_P {
+            return Err(SessionError::InvalidParameters(
+                "MED-7: ModeAPairwiseKey r must satisfy 0 < r < PRIME_P",
+            ));
+        }
+        if vk.s_batch >= PRIME_P {
+            return Err(SessionError::InvalidParameters(
+                "MED-7: ModeAPairwiseKey s_batch must satisfy s_batch < PRIME_P",
+            ));
+        }
+    }
     let mut verifier_tags = Vec::with_capacity(verifier_keys.len());
     for vk in verifier_keys {
         let poly = poly_cw_stride8_eval(&flat, vk.r);
         verifier_tags.push(add_mod(poly, vk.s_batch));
+        // `vk` drops immediately here, volatile-zeroizing `r` and `s_batch` (HIGH-11).
     }
     Ok(ModeASenderBurstAuth { ctx, verifier_tags })
 }
@@ -4542,7 +4627,7 @@ mod tests {
                     s_batch: s_pad,
                 });
             }
-            let auth = mode_a_sign_sender_burst(ctx, &s_limbs, &vkeys).unwrap();
+            let auth = mode_a_sign_sender_burst(ctx, &s_limbs, vkeys).unwrap();
             sender_bursts.push(auth);
             ordered_inputs.push((ctx, s_limbs));
         }
@@ -4769,13 +4854,13 @@ mod tests {
         let auth0 = mode_a_sign_sender_burst(
             ctx0,
             &[(w0_a, 1)],
-            &[ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s0 }],
+            vec![ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s0 }],
         )
         .unwrap();
         let auth1 = mode_a_sign_sender_burst(
             ctx1,
             &[(w0_b, 2)],
-            &[ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s1 }],
+            vec![ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s1 }],
         )
         .unwrap();
         let dup_inputs = vec![(ctx0, vec![(w0_a, 1)]), (ctx1, vec![(w0_b, 2)])];
@@ -6011,5 +6096,108 @@ mod tests {
         drop(hot);
         drop(ks);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r15_high11_med7_low5_ots_session_security() {
+        let ctx = ModeAPadContext {
+            chain_id: 1,
+            sender_idx: 9,
+            shard_id: 0,
+            epoch: 1,
+            batch_seq: 1,
+            start_page: 1,
+        };
+        let w0: u128 = 9u128 | (1u128 << 32) | (42u128 << 64);
+        let limbs = [(w0, 1u128)];
+
+        // MED-7: Reject r == 0, r >= PRIME_P, s_batch >= PRIME_P, and misordered/duplicate verifier_idx!
+        assert!(
+            mode_a_sign_sender_burst(
+                ctx,
+                &limbs,
+                vec![ModeAPairwiseKey { verifier_idx: 0, r: 0, s_batch: 7 }]
+            )
+            .is_err(),
+            "MED-7: r == 0 must be rejected"
+        );
+        assert!(
+            mode_a_sign_sender_burst(
+                ctx,
+                &limbs,
+                vec![ModeAPairwiseKey { verifier_idx: 0, r: PRIME_P, s_batch: 7 }]
+            )
+            .is_err(),
+            "MED-7: r >= PRIME_P must be rejected"
+        );
+        assert!(
+            mode_a_sign_sender_burst(
+                ctx,
+                &limbs,
+                vec![ModeAPairwiseKey { verifier_idx: 0, r: 5, s_batch: PRIME_P }]
+            )
+            .is_err(),
+            "MED-7: s_batch >= PRIME_P must be rejected"
+        );
+        assert!(
+            mode_a_sign_sender_burst(
+                ctx,
+                &limbs,
+                vec![
+                    ModeAPairwiseKey { verifier_idx: 0, r: 5, s_batch: 7 },
+                    ModeAPairwiseKey { verifier_idx: 0, r: 9, s_batch: 11 },
+                ]
+            )
+            .is_err(),
+            "MED-7: duplicate verifier_idx must be rejected"
+        );
+        assert!(
+            mode_a_sign_sender_burst(
+                ctx,
+                &limbs,
+                vec![
+                    ModeAPairwiseKey { verifier_idx: 1, r: 5, s_batch: 7 },
+                    ModeAPairwiseKey { verifier_idx: 0, r: 9, s_batch: 11 },
+                ]
+            )
+            .is_err(),
+            "MED-7: out-of-order verifier_idx must be rejected"
+        );
+
+        // HIGH-11: Valid move-only keys succeed and are consumed by value.
+        let auth = mode_a_sign_sender_burst(
+            ctx,
+            &limbs,
+            vec![
+                ModeAPairwiseKey { verifier_idx: 0, r: 5, s_batch: 7 },
+                ModeAPairwiseKey { verifier_idx: 1, r: 9, s_batch: 11 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(auth.verifier_tags.len(), 2);
+
+        // LOW-5: Reject symlinked parent directory when creating persistent HotSessionOtsTree.
+        #[cfg(unix)]
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!("vrnm_r15_low5_{ts}"));
+            let real_dir = base.join("real");
+            let sym_dir = base.join("sym");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            let res = HotSessionOtsTree::create_persistent_encrypted(
+                sym_dir.join("hot.wal"),
+                Some(b"r15-low5-pass"),
+            );
+            assert!(
+                res.is_err(),
+                "LOW-5: symlinked parent directory must be rejected"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

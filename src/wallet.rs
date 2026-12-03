@@ -918,17 +918,61 @@ impl WalletMetadata {
         Self::from_kv_str_with_mac(&content)
     }
 
-    /// Load and parse metadata from `<wallet_dir>/wallet.meta` (`L-12`: requires `meta_mac`!).
+    /// Load and parse metadata from `<wallet_dir>/wallet.meta` (`L-12`, `LOW-3`: requires valid
+    /// `meta_mac`, and rejects passphrase-protected metadata without passphrase authentication!).
     pub fn load(path: &Path) -> Result<Self, WalletError> {
+        Self::load_authenticated(path, None)
+    }
+
+    /// Load, authenticate `meta_mac`, and parse metadata from `<wallet_dir>/wallet.meta` (`LOW-3`).
+    ///
+    /// Passphrase-protected metadata (`pad_kek_salt.is_some() || pad_kdf_rounds.is_some()`) MUST
+    /// supply the wallet passphrase so `meta_mac` is cryptographically verified before returning!
+    pub fn load_authenticated(path: &Path, passphrase: Option<&[u8]>) -> Result<Self, WalletError> {
         let (meta, stored_mac) = Self::load_with_mac(path)?;
         let mac = stored_mac.ok_or_else(|| {
             WalletError::CorruptMetadata(
                 "L-12: wallet.meta missing required meta_mac integrity tag".into(),
             )
         })?;
-        // If unencrypted (no pad_kek_salt), verify devnet integrity MAC automatically.
-        // Passphrase-protected metadata is verified with the derived KEK by `open_with_passphrase`.
-        if meta.pad_kek_salt.is_none() {
+        let is_encrypted = meta.pad_kek_salt.is_some() || meta.pad_kdf_rounds.is_some();
+        if is_encrypted {
+            let pw = passphrase.ok_or_else(|| {
+                WalletError::CorruptMetadata(
+                    "LOW-3: WalletMetadata::load refuses unauthenticated passphrase-protected wallet.meta; call load_authenticated with passphrase".into(),
+                )
+            })?;
+            if pw.is_empty() {
+                return Err(WalletError::InvalidConfig(
+                    "passphrase must not be empty".into(),
+                ));
+            }
+            let salt = meta.pad_kek_salt.ok_or_else(|| {
+                WalletError::CorruptMetadata(
+                    "LOW-3: missing pad_kek_salt in encrypted wallet.meta".into(),
+                )
+            })?;
+            let rounds = meta.pad_kdf_rounds.ok_or_else(|| {
+                WalletError::CorruptMetadata(
+                    "LOW-3: missing pad_kdf_rounds in encrypted wallet.meta".into(),
+                )
+            })?;
+            if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds) {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "LOW-3: pad_kdf_rounds {rounds} outside [{MIN_KDF_ROUNDS}, {MAX_KDF_ROUNDS}]"
+                )));
+            }
+            let mut master_kek = derive_wallet_pad_master_kek(pw, &salt, rounds);
+            let mut mac_key = derive_wallet_meta_mac_key(&master_kek);
+            zeroize_slice(&mut master_kek);
+            let expected = meta.compute_meta_mac(Some(&mac_key));
+            zeroize_slice(&mut mac_key);
+            if !ct_eq_32(&mac, &expected) {
+                return Err(WalletError::CorruptMetadata(
+                    "LOW-3: encrypted wallet.meta authentication MAC verification failed".into(),
+                ));
+            }
+        } else {
             let expected = meta.compute_meta_mac(None);
             if !ct_eq_32(&mac, &expected) {
                 return Err(WalletError::CorruptMetadata(
@@ -1115,6 +1159,190 @@ fn auth_keys_mac(mac_key: &[u8; 32], header_and_ct: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+const AUTH_KEYS_HWM_MAGIC: &[u8; 8] = b"VRNMAHW1";
+const AUTH_KEYS_HWM_LEN: usize = 8 + 4 + 4 + 32 + 8 + 8 + 32 + 32;
+
+fn auth_keys_hwm_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".hwm");
+    PathBuf::from(os)
+}
+
+fn compute_burned_set_hash(burned_ids: &BTreeSet<u64>) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_AUTHKEYS_BURNED_SET_V1");
+    h.update(&(burned_ids.len() as u64).to_le_bytes());
+    for &bid in burned_ids {
+        h.update(&bid.to_le_bytes());
+    }
+    h.finalize()
+}
+
+fn auth_keys_hwm_mac(mac_key: &[u8; 32], body: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_AUTHKEYS_HWM_MAC_V1");
+    h.update(mac_key);
+    h.update(body);
+    h.finalize()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthKeysHwm {
+    burned_count: u64,
+    max_burned_plus_one: u64,
+    burned_set_hash: [u8; 32],
+}
+
+fn load_auth_keys_hwm(
+    auth_path: &Path,
+    passphrase: Option<&[u8]>,
+) -> Result<AuthKeysHwm, WalletError> {
+    let hwm_path = auth_keys_hwm_path(auth_path);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut file = match opts.open(&hwm_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WalletError::CorruptMetadata(
+                "MED-6: missing auth_keys.bin.hwm monotonic anchor (fail closed against auth_keys.bin rollback)".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: auth_keys.bin.hwm is not a regular file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(WalletError::CorruptMetadata(format!(
+                "MED-6: auth_keys.bin.hwm has insecure permissions {:04o} (must be 0600)",
+                mode & 0o777
+            )));
+        }
+    }
+    if meta.len() != AUTH_KEYS_HWM_LEN as u64 {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: auth_keys.bin.hwm has unexpected size".into(),
+        ));
+    }
+    let mut raw = [0u8; AUTH_KEYS_HWM_LEN];
+    file.read_exact(&mut raw)?;
+    if &raw[0..8] != AUTH_KEYS_HWM_MAGIC {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: invalid auth_keys.bin.hwm magic".into(),
+        ));
+    }
+    let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let kdf_rounds = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&raw[16..48]);
+    let is_enc = (flags & AUTH_KEYS_FLAG_ENCRYPTED) != 0;
+    if is_enc && passphrase.is_none() {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: encrypted auth_keys.bin.hwm requires passphrase".into(),
+        ));
+    }
+    if is_enc && !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&kdf_rounds) {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: auth_keys.bin.hwm kdf_rounds out of range".into(),
+        ));
+    }
+    let (raw_enc, raw_mac) = derive_keystore_keys(if is_enc { passphrase } else { None }, &salt, kdf_rounds);
+    let _enc_zero = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
+    let expected_mac = auth_keys_hwm_mac(mac_key.as_bytes(), &raw[0..96]);
+    drop(mac_key);
+    let stored_mac: [u8; 32] = raw[96..128].try_into().unwrap();
+    if !ct_eq_32(&expected_mac, &stored_mac) {
+        return Err(WalletError::CorruptMetadata(
+            "MED-6: auth_keys.bin.hwm MAC verification failed".into(),
+        ));
+    }
+    let burned_count = u64::from_le_bytes(raw[48..56].try_into().unwrap());
+    let max_burned_plus_one = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+    let mut burned_set_hash = [0u8; 32];
+    burned_set_hash.copy_from_slice(&raw[64..96]);
+    Ok(AuthKeysHwm {
+        burned_count,
+        max_burned_plus_one,
+        burned_set_hash,
+    })
+}
+
+fn save_auth_keys_hwm_atomic(
+    auth_path: &Path,
+    burned_ids: &BTreeSet<u64>,
+    passphrase: Option<&[u8]>,
+) -> Result<(), WalletError> {
+    let hwm_path = auth_keys_hwm_path(auth_path);
+    let burned_count = burned_ids.len() as u64;
+    let max_burned_plus_one = burned_ids
+        .iter()
+        .next_back()
+        .map_or(0, |&id| id.saturating_add(1));
+    let burned_set_hash = compute_burned_set_hash(burned_ids);
+
+    // MED-6: Enforce strictly monotonic non-decreasing HWM against any existing anchor on disk!
+    if fs::symlink_metadata(&hwm_path).is_ok() {
+        let prev = load_auth_keys_hwm(auth_path, passphrase)?;
+        if burned_count < prev.burned_count || max_burned_plus_one < prev.max_burned_plus_one {
+            return Err(WalletError::CorruptMetadata(format!(
+                "MED-6: refusing monotonic regression of auth_keys.bin.hwm (burned_count {burned_count} < {} or max+1 {max_burned_plus_one} < {})",
+                prev.burned_count, prev.max_burned_plus_one
+            )));
+        }
+    }
+
+    let mut salt = [0u8; 32];
+    fill_os_random(&mut salt);
+    let (flags, kdf_rounds) = if passphrase.is_some() {
+        (AUTH_KEYS_FLAG_ENCRYPTED, DEFAULT_KDF_ROUNDS)
+    } else {
+        (0u32, 1u32)
+    };
+    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, &salt, kdf_rounds);
+    let _enc_zero = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
+
+    let mut buf = [0u8; AUTH_KEYS_HWM_LEN];
+    buf[0..8].copy_from_slice(AUTH_KEYS_HWM_MAGIC);
+    buf[8..12].copy_from_slice(&flags.to_le_bytes());
+    buf[12..16].copy_from_slice(&kdf_rounds.to_le_bytes());
+    buf[16..48].copy_from_slice(&salt);
+    buf[48..56].copy_from_slice(&burned_count.to_le_bytes());
+    buf[56..64].copy_from_slice(&max_burned_plus_one.to_le_bytes());
+    buf[64..96].copy_from_slice(&burned_set_hash);
+    let mac = auth_keys_hwm_mac(mac_key.as_bytes(), &buf[0..96]);
+    drop(mac_key);
+    buf[96..128].copy_from_slice(&mac);
+
+    let tmp_path = temp_metadata_path(&hwm_path);
+    let write_res: io::Result<()> = (|| {
+        let mut f = open_owner_only_write(&tmp_path)?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &hwm_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WalletError::Io(err));
+    }
+    #[cfg(unix)]
+    sync_parent_dir(&hwm_path)?;
+    Ok(())
+}
+
 fn save_auth_keys_atomic(
     path: &Path,
     keys: &VecDeque<WalletAuthKey>,
@@ -1126,6 +1354,10 @@ fn save_auth_keys_atomic(
     {
         ensure_owner_dir_no_symlink(parent, false)?;
     }
+
+    // MED-6: Write-ahead persist the monotonic MAC-authenticated `auth_keys.bin.hwm` anchor
+    // BEFORE replacing `auth_keys.bin` so any snapshot rollback of `auth_keys.bin` fails closed!
+    save_auth_keys_hwm_atomic(path, burned_ids, passphrase)?;
 
     let count = u32::try_from(keys.len())
         .map_err(|_| WalletError::InvalidConfig("too many auth keys to persist".into()))?;
@@ -1461,6 +1693,32 @@ fn load_auth_keys(
                 }
                 keys.push_back(WalletAuthKey { pad_id, r, s });
             }
+            // MED-6: Verify `auth_keys.bin` burned pad_id set against companion MAC-authenticated
+            // monotonic anchor `auth_keys.bin.hwm` so rolling back `auth_keys.bin` to an older
+            // snapshot NEVER permits Carter-Wegman `(r, s)` two-time-pad reuse!
+            let hwm = load_auth_keys_hwm(path, passphrase)?;
+            let loaded_burned_count = burned.len() as u64;
+            let loaded_max_plus_one = burned
+                .iter()
+                .next_back()
+                .map_or(0, |&id| id.saturating_add(1));
+            if loaded_burned_count < hwm.burned_count
+                || loaded_max_plus_one < hwm.max_burned_plus_one
+            {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "MED-6: auth_keys.bin rollback detected against auth_keys.bin.hwm (burned_count {loaded_burned_count} < {} or max+1 {loaded_max_plus_one} < {})",
+                    hwm.burned_count, hwm.max_burned_plus_one
+                )));
+            }
+            if loaded_burned_count == hwm.burned_count {
+                let loaded_hash = compute_burned_set_hash(&burned);
+                if !ct_eq_32(&loaded_hash, &hwm.burned_set_hash) {
+                    return Err(WalletError::CorruptMetadata(
+                        "MED-6: auth_keys.bin burned pad_id set diverges from auth_keys.bin.hwm"
+                            .into(),
+                    ));
+                }
+            }
             Ok((keys, burned))
         })();
         zeroize_slice(&mut plain);
@@ -1687,7 +1945,10 @@ impl VernamWallet {
 
         // M-06: Fail closed if wallet.meta, auth_keys.bin, or any pad_v*.bin/.wal/.hwm already exists in dir
         // so recreating a wallet can NEVER overwrite existing pad books or mix stale auth keys.
-        if Self::metadata_path(dir).exists() || Self::auth_keys_path(dir).exists() {
+        if Self::metadata_path(dir).exists()
+            || Self::auth_keys_path(dir).exists()
+            || auth_keys_hwm_path(&Self::auth_keys_path(dir)).exists()
+        {
             return Err(WalletError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -5472,5 +5733,71 @@ mod tests {
             VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
                 .expect("0600 permissions must open cleanly");
         }
+    }
+
+    #[test]
+    fn test_r15_med6_low3_wallet_security() {
+        let tmp = TempWalletDir::new("r15_med6_low3");
+        let pw = b"r15-wallet-passphrase";
+        let mut w = VernamWallet::create_with_passphrase(
+            tmp.path(),
+            "r15w",
+            3,
+            4,
+            2,
+            DEFAULT_NODE_URL,
+            WalletConfig::default(),
+            Some(pw),
+        )
+        .expect("create encrypted wallet");
+        w.store_auth_keys(&[(10, 111, 222), (11, 333, 444)])
+            .expect("store auth keys");
+        drop(w);
+
+        // LOW-3: Unauthenticated `WalletMetadata::load` MUST reject passphrase-protected wallet.meta!
+        let meta_path = VernamWallet::metadata_path(tmp.path());
+        let err_low3 = WalletMetadata::load(&meta_path)
+            .expect_err("LOW-3: WalletMetadata::load must reject encrypted metadata without passphrase");
+        assert!(
+            err_low3.to_string().contains("LOW-3"),
+            "unexpected LOW-3 error: {err_low3}"
+        );
+        assert!(
+            WalletMetadata::load_authenticated(&meta_path, Some(b"wrong-pass")).is_err(),
+            "LOW-3: load_authenticated must reject wrong passphrase"
+        );
+        let auth_meta = WalletMetadata::load_authenticated(&meta_path, Some(pw))
+            .expect("LOW-3: load_authenticated with valid passphrase must succeed");
+        assert_eq!(auth_meta.account_id, 3);
+
+        // MED-6: Snapshot `auth_keys.bin` BEFORE burning pad_id=10, then burn pad_id=10, then
+        // roll back ONLY `auth_keys.bin` to the pre-burn snapshot -> MUST fail closed on reopen!
+        let ak_path = VernamWallet::auth_keys_path(tmp.path());
+        let ak_snapshot = fs::read(&ak_path).unwrap();
+        {
+            let mut w2 =
+                VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                    .unwrap();
+            let (used_id, _tag) = w2.sign_express_auth_bound(1, 7, 100, 1, 0, 100).unwrap();
+            assert_eq!(used_id, 10);
+        }
+        // Roll back `auth_keys.bin` to pre-burn snapshot while `auth_keys.bin.hwm` remains at burned=1!
+        fs::write(&ak_path, &ak_snapshot).unwrap();
+        let err_rb =
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .expect_err("MED-6: auth_keys.bin snapshot rollback must fail closed against .hwm!");
+        assert!(
+            err_rb.to_string().contains("MED-6"),
+            "expected MED-6 rollback error, got: {err_rb}"
+        );
+        // Deleting `auth_keys.bin.hwm` also fails closed!
+        fs::remove_file(auth_keys_hwm_path(&ak_path)).unwrap();
+        let err_no_hwm =
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .expect_err("MED-6: deleting auth_keys.bin.hwm must fail closed");
+        assert!(
+            err_no_hwm.to_string().contains("MED-6"),
+            "expected MED-6 missing hwm error, got: {err_no_hwm}"
+        );
     }
 }

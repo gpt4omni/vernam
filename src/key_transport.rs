@@ -2428,6 +2428,7 @@ pub struct TierKeyContribution {
 
 impl TierKeyContribution {
     /// Internal constructor (strictly private; external callers use typed provenance constructors).
+    #[cfg(any(test, not(feature = "mainnet")))]
     fn new(tier: KeyTransportTier, key_bytes: Vec<u8>) -> Self {
         Self {
             tier,
@@ -2479,7 +2480,8 @@ impl TierKeyContribution {
         Self::from_zeroized(KeyTransportTier::Tier4OfflineCourier, buf)
     }
 
-    /// Construct a `SimulatedDevnet` contribution (blocked on mainnet when `allow_simulated == false`).
+    /// Construct a `SimulatedDevnet` contribution (compiled out under `--features mainnet`, `MED-9`).
+    #[cfg(any(test, not(feature = "mainnet")))]
     pub fn from_simulated_devnet(key_bytes: Vec<u8>) -> Self {
         Self::new(KeyTransportTier::SimulatedDevnet, key_bytes)
     }
@@ -2490,7 +2492,21 @@ impl TierKeyContribution {
         self.tier
     }
 
-    /// Borrow the raw key contribution bytes.
+    /// Number of raw key bytes carried by this one-time contribution.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.key_bytes.len()
+    }
+
+    /// Returns `true` if this contribution carries zero bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.key_bytes.is_empty()
+    }
+
+    /// Test-only raw byte inspector (`HIGH-13`: raw one-time pads are sealed in production so
+    /// callers cannot copy/reuse consumed contributions outside `TieredKeyMesh`).
+    #[cfg(test)]
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.key_bytes.as_slice()
@@ -2524,10 +2540,10 @@ pub struct TieredReplenishReceipt {
 ///
 /// Because XOR preserves unconditional secrecy as long as ANY single independent tier remains
 /// secret from the adversary, combining multiple tiers strictly raises defense-in-depth while
-/// keeping `SimulatedDevnet` blocked on mainnet (`allow_simulated = false`).
+/// keeping `SimulatedDevnet` blocked on mainnet (`allow_simulated = false`, `MED-9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TieredKeyMesh {
-    pub allow_simulated: bool,
+    allow_simulated: bool,
 }
 
 impl TieredKeyMesh {
@@ -2538,17 +2554,27 @@ impl TieredKeyMesh {
         }
     }
 
-    /// Create a devnet key mesh permitting `KeyTransportTier::SimulatedDevnet` (still 0 mainnet bps).
+    /// Create a devnet key mesh permitting `KeyTransportTier::SimulatedDevnet` (compiled out
+    /// under `--features mainnet`, `MED-9`).
+    #[cfg(any(test, not(feature = "mainnet")))]
     pub const fn devnet() -> Self {
         Self {
             allow_simulated: true,
         }
     }
 
-    /// XOR-compose `out_len` bytes across all active tier contributions (`K_AB = K^(1) ^ K^(2) ^ ...`).
+    /// Whether this mesh allows `KeyTransportTier::SimulatedDevnet` (always `false` on mainnet).
+    #[inline]
+    pub const fn allow_simulated(&self) -> bool {
+        !cfg!(feature = "mainnet") && self.allow_simulated
+    }
+
+    /// XOR-compose `out_len` bytes across all active tier contributions (`K_AB = K^(1) ^ K^(2) ^ ...`),
+    /// CONSUMING `contributions` by value so every one-time tier buffer is volatile-zeroized on
+    /// both `Ok` and `Err` and can NEVER be reused across multiple books or sessions (`HIGH-13`).
     pub fn compose_bytes(
         &self,
-        contributions: &[TierKeyContribution],
+        contributions: Vec<TierKeyContribution>,
         out_len: usize,
     ) -> Result<(Vec<u8>, Vec<KeyTransportTier>, u32), KeyTransportError> {
         if contributions.is_empty() {
@@ -2566,8 +2592,10 @@ impl TieredKeyMesh {
         let mut effective_weight_bps = 0u32;
         let mut seen_contrib_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
 
-        for contrib in contributions {
-            if contrib.tier == KeyTransportTier::SimulatedDevnet && !self.allow_simulated {
+        for contrib in &contributions {
+            if contrib.tier == KeyTransportTier::SimulatedDevnet
+                && (cfg!(feature = "mainnet") || !self.allow_simulated)
+            {
                 return Err(KeyTransportError::SimulatedTierForbiddenOnMainnet);
             }
             if contrib.key_bytes.len() < out_len {
@@ -2626,6 +2654,7 @@ impl TieredKeyMesh {
         let mut composed = vec![0u8; out_len];
         for contrib in contributions {
             otp_xor_turbo_in_place(&mut composed, &contrib.key_bytes[..out_len]);
+            // `contrib` drops immediately here, volatile-zeroizing its `ZeroizeVec` (`HIGH-13`).
         }
 
         // Verify online entropy health before accepting composed OTP material, including < 32 B (H-08).
@@ -2659,22 +2688,23 @@ impl TieredKeyMesh {
         Ok((composed, active_tiers, effective_weight_bps))
     }
 
-    /// XOR-compose active tier outputs and append `num_pages` fresh [`PadPage`]s directly into
-    /// a crash-safe [`WalPadBook`].
+    /// XOR-compose active tier outputs (consuming them by value, `HIGH-13`) and append `num_pages`
+    /// fresh [`PadPage`]s directly into a crash-safe [`WalPadBook`].
     pub fn replenish_wal_book(
         &self,
         book: &mut WalPadBook,
-        contributions: &[TierKeyContribution],
+        contributions: Vec<TierKeyContribution>,
         num_pages: usize,
     ) -> Result<TieredReplenishReceipt, KeyTransportError> {
         self.replenish_pad_book(book, contributions, num_pages)
     }
 
-    /// XOR-compose active tier outputs and append `num_pages` fresh [`PadPage`]s into any [`PadBook`].
+    /// XOR-compose active tier outputs (consuming them by value, `HIGH-13`) and append `num_pages`
+    /// fresh [`PadPage`]s into any [`PadBook`].
     pub fn replenish_pad_book<B: PadBook>(
         &self,
         book: &mut B,
-        contributions: &[TierKeyContribution],
+        contributions: Vec<TierKeyContribution>,
         num_pages: usize,
     ) -> Result<TieredReplenishReceipt, KeyTransportError> {
         if num_pages == 0 {
@@ -3223,7 +3253,7 @@ mod tests {
         let sim_err = mesh_mainnet
             .replenish_wal_book(
                 &mut wal_a,
-                &[TierKeyContribution::new(
+                vec![TierKeyContribution::new(
                     KeyTransportTier::SimulatedDevnet,
                     t2_bytes.clone(),
                 )],
@@ -3236,7 +3266,7 @@ mod tests {
         let rcpt_a = mesh_mainnet
             .replenish_wal_book(
                 &mut wal_a,
-                &[
+                vec![
                     TierKeyContribution::new(
                         KeyTransportTier::Tier2MultiPathThreshold,
                         t2_bytes.clone(),
@@ -3252,7 +3282,7 @@ mod tests {
         let rcpt_b = mesh_mainnet
             .replenish_wal_book(
                 &mut wal_b,
-                &[
+                vec![
                     TierKeyContribution::new(KeyTransportTier::Tier2MultiPathThreshold, t2_bytes),
                     TierKeyContribution::new(KeyTransportTier::Tier3BsmExpanded, t3_bytes),
                 ],
@@ -3284,7 +3314,7 @@ mod tests {
         // M-13 regression: short (< 32 B) all-zero/constant outputs must be rejected.
         let zero_short = TierKeyContribution::new(KeyTransportTier::Tier2MultiPathThreshold, vec![0u8; 16]);
         assert!(matches!(
-            mesh_mainnet.compose_bytes(&[zero_short], 16),
+            mesh_mainnet.compose_bytes(vec![zero_short], 16),
             Err(KeyTransportError::EntropyHealthRejected(_))
         ));
     }
@@ -3320,7 +3350,7 @@ mod tests {
         fill_os_random(&mut rand_t4);
         assert!(matches!(
             mesh.compose_bytes(
-                &[
+                vec![
                     TierKeyContribution::new(KeyTransportTier::Tier1PhysicalQkd, vec![0u8; 64]),
                     TierKeyContribution::new(KeyTransportTier::Tier4OfflineCourier, rand_t4.clone()),
                 ],
@@ -3331,7 +3361,7 @@ mod tests {
         // Duplicate tier buffers MUST also be rejected!
         assert!(matches!(
             mesh.compose_bytes(
-                &[
+                vec![
                     TierKeyContribution::new(KeyTransportTier::Tier1PhysicalQkd, rand_t4.clone()),
                     TierKeyContribution::new(KeyTransportTier::Tier4OfflineCourier, rand_t4),
                 ],
@@ -3556,14 +3586,25 @@ mod tests {
         assert_eq!(rec.rejected_relays.len(), 1);
         assert_eq!(rec.rejected_relays[0].0, relays[0].validator_id);
 
-        // M-08 / M-26: Typed provenance constructors consume single-use outputs by value.
+        // M-08 / M-26 / HIGH-13 / MED-9: Typed provenance constructors consume single-use outputs
+        // by value, `compose_bytes` consumes `Vec<TierKeyContribution>` by value, and mainnet mesh
+        // keeps `allow_simulated == false` privately enforced!
         let c_t2 = TierKeyContribution::from_reconstructed_tier2(rec);
         assert_eq!(c_t2.tier(), KeyTransportTier::Tier2MultiPathThreshold);
+        assert_eq!(c_t2.len(), secret.len());
         assert_eq!(c_t2.as_bytes(), secret.as_slice());
+        assert!(!TieredKeyMesh::mainnet().allow_simulated());
+        let (composed_t2, tiers_t2, bps_t2) = TieredKeyMesh::mainnet()
+            .compose_bytes(vec![c_t2], 64)
+            .unwrap();
+        assert_eq!(composed_t2, secret);
+        assert_eq!(tiers_t2, vec![KeyTransportTier::Tier2MultiPathThreshold]);
+        assert_eq!(bps_t2, 7_500);
+
         let c_sim = TierKeyContribution::from_simulated_devnet(secret.clone());
         assert_eq!(c_sim.tier(), KeyTransportTier::SimulatedDevnet);
         assert_eq!(
-            TieredKeyMesh::mainnet().compose_bytes(&[c_sim], 64).unwrap_err(),
+            TieredKeyMesh::mainnet().compose_bytes(vec![c_sim], 64).unwrap_err(),
             KeyTransportError::SimulatedTierForbiddenOnMainnet
         );
 

@@ -39,6 +39,7 @@ use crate::p2p_mesh::{
     cached_or_literal_peer_ip, canonicalize_ip, derive_node_id, resolve_peer_ips_all,
 };
 use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof,
@@ -1562,6 +1563,12 @@ pub struct P2pNodeState {
     pub used_pages: BTreeSet<(u32, u64)>,
     /// Block tag deduplication set preventing gossip storms.
     pub seen_block_tags: HashSet<String>,
+    /// HIGH-3: Full 256-bit `BlockHeader::full_header_hash()` deduplication set (covers view,
+    /// proposer_id, and timestamp_secs) so same-view equivocations are NEVER dropped as duplicate!
+    seen_qc_full_hashes: HashSet<[u8; 32]>,
+    /// HIGH-2: Normalized peer addresses learned solely from unsolicited `POST /p2p/announce`
+    /// traffic (routed strictly into `AntiEclipsePeerTable::inbound`, NEVER stealing `outbound` slots).
+    unsolicited_inbound_peers: BTreeSet<String>,
     /// Proof-of-Pad validator participation score (incremented on finalized/synced blocks & QKD).
     pub pop_score: u64,
     /// Total settled transactions across all finalized blocks.
@@ -1569,7 +1576,8 @@ pub struct P2pNodeState {
     /// Most recently observed BB84 + Decoy-State QKD QBER (`0.0` when disabled in hardened mode).
     pub last_qber: f64,
     /// Optional software-simulated BB84 QKD channel (`None` in hardened mode unless hardware QKD
-    /// is attached, MED-05).
+    /// is attached, MED-05; compiled out on `--features mainnet`, HIGH-15).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub qkd_channel: Option<Bb84Channel<OsEntropySource>>,
     /// `true` when `last_qber` telemetry comes from the in-process devnet software BB84 simulator (MED-05).
     pub qkd_simulated: bool,
@@ -1669,6 +1677,10 @@ struct ValidatorTransportCert {
     advertise_addr: String,
     transport_pubkey: OtsPublicKey,
     validator_sig: Vec<u8>,
+    /// HIGH-1: Optional 2nd-level sub-tree delegation signed by `transport_pubkey` (root transport
+    /// tree), enabling 32,768+ certified handshakes from ONE consensus signature with zero
+    /// additional consensus WOTS+ leaves ever consumed!
+    sub_delegation: Option<(OtsPublicKey, OtsSignature)>,
 }
 
 impl ValidatorTransportCert {
@@ -1689,10 +1701,48 @@ impl ValidatorTransportCert {
         out
     }
 
+    fn sub_delegation_sign_bytes(
+        validator_id: u64,
+        responder_id: &[u8; 32],
+        advertise_addr: &str,
+        sub_pubkey: &OtsPublicKey,
+    ) -> Vec<u8> {
+        let adv = advertise_addr.as_bytes();
+        let mut out = Vec::with_capacity(32 + 8 + 32 + 4 + adv.len() + 66);
+        out.extend_from_slice(b"VRNM_P2P_SUB_TRANSPORT_CERT_V2");
+        out.extend_from_slice(&validator_id.to_le_bytes());
+        out.extend_from_slice(responder_id);
+        out.extend_from_slice(&(adv.len() as u32).to_le_bytes());
+        out.extend_from_slice(adv);
+        out.extend_from_slice(&sub_pubkey.to_bytes());
+        out
+    }
+
+    fn effective_transport_pubkey(&self) -> &OtsPublicKey {
+        match &self.sub_delegation {
+            Some((sub_pk, _)) => sub_pk,
+            None => &self.transport_pubkey,
+        }
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let adv = self.advertise_addr.as_bytes();
-        let mut out = Vec::with_capacity(4 + 8 + 32 + 4 + adv.len() + 66 + 4 + self.validator_sig.len());
-        out.extend_from_slice(b"VTC1");
+        let sub_raw = self
+            .sub_delegation
+            .as_ref()
+            .map(|(pk, sig)| (pk.to_bytes(), sig.to_bytes()));
+        let sub_extra = sub_raw
+            .as_ref()
+            .map(|(_, sb)| 66 + 4 + sb.len())
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(
+            4 + 8 + 32 + 4 + adv.len() + 66 + 4 + self.validator_sig.len() + sub_extra,
+        );
+        if sub_raw.is_some() {
+            out.extend_from_slice(b"VTC2");
+        } else {
+            out.extend_from_slice(b"VTC1");
+        }
         out.extend_from_slice(&self.validator_id.to_le_bytes());
         out.extend_from_slice(&self.responder_id);
         out.extend_from_slice(&(adv.len() as u32).to_le_bytes());
@@ -1700,13 +1750,21 @@ impl ValidatorTransportCert {
         out.extend_from_slice(&self.transport_pubkey.to_bytes());
         out.extend_from_slice(&(self.validator_sig.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.validator_sig);
+        if let Some((sub_pk_bytes, sub_sig_bytes)) = sub_raw {
+            out.extend_from_slice(&sub_pk_bytes);
+            out.extend_from_slice(&(sub_sig_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&sub_sig_bytes);
+        }
         out
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 4 + 8 + 32 + 4 + 66 + 4 || &bytes[0..4] != b"VTC1" {
+        if bytes.len() < 4 + 8 + 32 + 4 + 66 + 4
+            || (&bytes[0..4] != b"VTC1" && &bytes[0..4] != b"VTC2")
+        {
             return None;
         }
+        let is_v2 = &bytes[0..4] == b"VTC2";
         let mut off = 4usize;
         let validator_id = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
         off += 8;
@@ -1726,16 +1784,37 @@ impl ValidatorTransportCert {
         off += 66;
         let sig_len = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
         off += 4;
-        if sig_len == 0 || sig_len > 4096 || off + sig_len != bytes.len() {
+        if sig_len == 0 || sig_len > 4096 || off + sig_len > bytes.len() {
             return None;
         }
         let validator_sig = bytes[off..off + sig_len].to_vec();
+        off += sig_len;
+        let sub_delegation = if is_v2 {
+            if off + 66 + 4 > bytes.len() {
+                return None;
+            }
+            let sub_pk = OtsPublicKey::from_bytes(&bytes[off..off + 66]).ok()?;
+            off += 66;
+            let sub_sig_len = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if sub_sig_len == 0 || sub_sig_len > 8192 || off + sub_sig_len != bytes.len() {
+                return None;
+            }
+            let sub_sig = OtsSignature::from_bytes(&bytes[off..off + sub_sig_len]).ok()?;
+            Some((sub_pk, sub_sig))
+        } else {
+            if off != bytes.len() {
+                return None;
+            }
+            None
+        };
         Some(Self {
             validator_id,
             responder_id,
             advertise_addr,
             transport_pubkey,
             validator_sig,
+            sub_delegation,
         })
     }
 
@@ -1751,16 +1830,42 @@ impl ValidatorTransportCert {
             ots_sig_bytes: self.validator_sig.clone(),
             uss_tag: None,
         };
-        reg.verify_validator_vote_non_repudiable(self.validator_id, &sign_msg, &sig)
+        if !reg.verify_validator_vote_non_repudiable(self.validator_id, &sign_msg, &sig) {
+            return false;
+        }
+        if let Some((ref sub_pk, ref sub_sig)) = self.sub_delegation {
+            let sub_msg = Self::sub_delegation_sign_bytes(
+                self.validator_id,
+                &self.responder_id,
+                &self.advertise_addr,
+                sub_pk,
+            );
+            if verify_ots_signature(
+                &self.transport_pubkey,
+                TxDomain::P2pTx,
+                0,
+                &sub_msg,
+                sub_sig,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
-/// Dedicated non-consensus ephemeral WOTS+ identity used exclusively for `/p2p/handshake`
-/// challenge signing (isolated from `P2pNodeState` lock and never consuming consensus leaves).
+/// Dedicated non-consensus hierarchical WOTS+ identity used exclusively for `/p2p/handshake`
+/// challenge signing (isolated from `P2pNodeState` lock and never consuming consensus leaves
+/// beyond a single startup root certification, `CRIT-05`, `H-20`, `HIGH-1`).
 struct ValidatorTransportIdentity {
     seed: OtsSecretSeed,
     tree: OtsMerkleTree,
     next_leaf: u32,
+    root_seed: Option<OtsSecretSeed>,
+    root_tree: Option<OtsMerkleTree>,
+    root_next_leaf: u32,
     cert: Option<ValidatorTransportCert>,
 }
 
@@ -1776,6 +1881,9 @@ impl ValidatorTransportIdentity {
             seed,
             tree,
             next_leaf: 0,
+            root_seed: None,
+            root_tree: None,
+            root_next_leaf: 0,
             cert: None,
         })
     }
@@ -1785,43 +1893,88 @@ impl ValidatorTransportIdentity {
         responder_id: [u8; 32],
         advertise_addr: &str,
     ) -> Result<Self, String> {
-        // Height 7 = 128 non-consensus transport leaves (zero consensus leaves burned on HTTP!).
+        // HIGH-1: 2-level hierarchical transport WOTS+ identity:
+        // - Root tree (height 8 = 256 sub-tree delegations), certified ONCE by consensus `key`.
+        // - Active sub-tree (height 7 = 128 handshake leaves), auto-rotated on exhaustion
+        //   for 256 * 128 = 32,768 certified handshakes with ZERO extra consensus leaves burned!
+        let root_ident = Self::new_ephemeral(8)?;
         let mut ident = Self::new_ephemeral(7)?;
         if key.remaining_signatures() > 0 {
-            let tpk = ident.tree.public_key();
+            let root_pk = root_ident.tree.public_key();
             let sign_msg = ValidatorTransportCert::canonical_sign_bytes(
                 key.validator_id,
                 &responder_id,
                 advertise_addr,
-                &tpk,
+                &root_pk,
             );
             let vsig = key.sign_message(&sign_msg);
+            let sub_pk = ident.tree.public_key();
+            let sub_msg = ValidatorTransportCert::sub_delegation_sign_bytes(
+                key.validator_id,
+                &responder_id,
+                advertise_addr,
+                &sub_pk,
+            );
+            let sub_sig = root_ident
+                .tree
+                .sign_leaf_raw(&root_ident.seed, 0, TxDomain::P2pTx, 0, &sub_msg)
+                .map_err(|e| format!("failed to delegate transport sub-tree: {e}"))?;
+            ident.root_seed = Some(root_ident.seed);
+            ident.root_tree = Some(root_ident.tree);
+            ident.root_next_leaf = 1;
             ident.cert = Some(ValidatorTransportCert {
                 validator_id: key.validator_id,
                 responder_id,
                 advertise_addr: advertise_addr.to_string(),
-                transport_pubkey: tpk,
+                transport_pubkey: root_pk,
                 validator_sig: vsig.ots_sig_bytes,
+                sub_delegation: Some((sub_pk, sub_sig)),
             });
         }
         Ok(ident)
     }
 
     /// Sign a `/p2p/handshake` challenge using the next non-consensus transport leaf.
-    /// For uncertified non-validator nodes, transparently rotates the ephemeral RAM tree once
-    /// its leaves are exhausted; for certified validators, returns `None` on exhaustion without
-    /// ever touching consensus WOTS+ leaves (`CRIT-05`).
+    /// Automatically rotates the active sub-tree on exhaustion (for both uncertified nodes AND
+    /// certified validators via their root transport delegation tree, `HIGH-1`) without ever
+    /// touching consensus WOTS+ leaves (`CRIT-05`).
     fn sign_handshake_challenge(
         &mut self,
         chain_id: u64,
         msg: &[u8],
     ) -> (OtsPublicKey, Option<OtsSignature>, Option<Vec<u8>>) {
         let max_leaves = self.tree.public_key().max_signatures();
-        if self.next_leaf >= max_leaves && self.cert.is_none() {
-            if let Ok(fresh) = Self::new_ephemeral(5) {
-                self.seed = fresh.seed;
-                self.tree = fresh.tree;
-                self.next_leaf = 0;
+        if self.next_leaf >= max_leaves {
+            if self.cert.is_none() {
+                if let Ok(fresh) = Self::new_ephemeral(5) {
+                    self.seed = fresh.seed;
+                    self.tree = fresh.tree;
+                    self.next_leaf = 0;
+                }
+            } else if let (Some(rseed), Some(rtree), Some(cert)) = (
+                self.root_seed.as_ref(),
+                self.root_tree.as_ref(),
+                self.cert.as_mut(),
+            ) && self.root_next_leaf < rtree.public_key().max_signatures()
+                && let Ok(fresh_sub) = Self::new_ephemeral(7)
+            {
+                let sub_pk = fresh_sub.tree.public_key();
+                let sub_msg = ValidatorTransportCert::sub_delegation_sign_bytes(
+                    cert.validator_id,
+                    &cert.responder_id,
+                    &cert.advertise_addr,
+                    &sub_pk,
+                );
+                let rleaf = self.root_next_leaf;
+                if let Ok(sub_sig) =
+                    rtree.sign_leaf_raw(rseed, rleaf, TxDomain::P2pTx, 0, &sub_msg)
+                {
+                    self.root_next_leaf = self.root_next_leaf.saturating_add(1);
+                    self.seed = fresh_sub.seed;
+                    self.tree = fresh_sub.tree;
+                    self.next_leaf = 0;
+                    cert.sub_delegation = Some((sub_pk, sub_sig));
+                }
             }
         }
         let tpk = self.tree.public_key();
@@ -1969,6 +2122,7 @@ impl P2pNodeState {
             (BlockSealKey::generate(), false)
         };
 
+        #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
         let (qkd_channel, last_qber, qkd_simulated) = if hardened {
             // MED-05: Never run software BB84 simulator in hardened/production mode.
             (None, 0.0f64, false)
@@ -1984,6 +2138,8 @@ impl P2pNodeState {
             zeroize_slice(&mut init_qkd.bob_key);
             (Some(ch), qber, true)
         };
+        #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+        let (last_qber, qkd_simulated) = (0.0f64, false);
 
         let mut balances = BTreeMap::new();
         balances.insert(
@@ -2049,9 +2205,12 @@ impl P2pNodeState {
             total_faucet_minted: 0,
             used_pages: BTreeSet::new(),
             seen_block_tags,
+            seen_qc_full_hashes: HashSet::new(),
+            unsolicited_inbound_peers: BTreeSet::new(),
             pop_score: 100,
             tx_count: 0,
             last_qber,
+            #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
             qkd_channel,
             qkd_simulated,
             faucet_seq: 1,
@@ -2156,11 +2315,21 @@ impl P2pNodeState {
                 .map_err(|e| format!("failed to resize FinalityGuard committee: {e}"))?;
             new_guard.set_chain_id(self.chain_id);
             new_guard.set_active_committee(committee_ids);
-            // M-03: Replay verified `qc_headers` in ascending height order BEFORE restoring freeze
-            // state so `locked_headers`, `locked_qcs`, and `shard_id` are preserved across committee
-            // reloads (enforcing intra-epoch mint ceilings and automatic equivocation detection).
+            // M-03 & LOW-2: Replay verified `qc_headers` in ascending height order BEFORE restoring
+            // freeze state so `locked_headers`, `locked_qcs`, and `shard_id` are preserved across
+            // committee reloads. If a header was signed by the PREVIOUS committee before rotation
+            // and therefore cannot verify against the new `reg`, pin it as a verified checkpoint
+            // with its supply anchor so `height + 1` signed by the new committee links cleanly!
             for (hdr, qc) in self.qc_headers.values() {
-                let _ = new_guard.check_and_lock_header(hdr, qc, &reg);
+                if new_guard.check_and_lock_header(hdr, qc, &reg).is_err() {
+                    let cp = SubjectiveCheckpoint {
+                        height: hdr.height,
+                        header_hash: hdr.header_hash(),
+                        state_root: hdr.state_root,
+                        validator_set_root: hdr.validator_set_root,
+                    };
+                    let _ = new_guard.pin_checkpoint_with_supply(cp, hdr.epoch, hdr.total_minted);
+                }
             }
             for cp in old_checkpoints {
                 if new_guard.locked_header(cp.height).is_some() {
@@ -3484,6 +3653,9 @@ impl P2pNodeState {
         }
         if is_v5 {
             self.checkpoint_supply_anchors.extend(restored_supply_anchors.clone());
+            for (hdr, _) in restored_qc_headers.values() {
+                self.seen_qc_full_hashes.insert(hdr.full_header_hash());
+            }
             self.qc_headers.extend(restored_qc_headers);
         }
         if is_v3 || is_v4 || is_v5 {
@@ -3648,6 +3820,67 @@ impl P2pNodeState {
                     .to_string(),
             );
         }
+        // HIGH-3(1): Deduplicate QC blocks strictly on `full_header_hash()` (which binds `view`,
+        // `proposer_id`, and `timestamp_secs`), NEVER on truncated `header_hash()[0..16]`, so
+        // conflicting same-view headers with different metadata are NEVER dropped as duplicates!
+        let full_hdr_hash = header.full_header_hash();
+        let canonical_tag_hex = hex_encode(&header.header_hash()[0..16]);
+        if self.seen_qc_full_hashes.contains(&full_hdr_hash) {
+            return Ok(false);
+        }
+        let canonical_prev_hex = hex_encode(&header.prev_header_hash[0..16]);
+        block.block_tag_hex = canonical_tag_hex;
+        block.prev_tag_hex = canonical_prev_hex;
+
+        // H-19: Short-circuit BEFORE `check_and_lock_header` when this node is ALREADY frozen so
+        // Pass 3 catch-up sync NEVER misclassifies a local Emergency Safety Freeze as peer QC
+        // forgery and self-bans honest sync peers!
+        if self.is_safety_or_kernel_frozen() {
+            return Err("local safety freeze active: refusing QC block certification".to_string());
+        }
+
+        // C-2 & HIGH-3(2)/(3): Stage FinalityGuard verification BEFORE parent-link rejection so
+        // diverging-branch conflicting QCs at `H >= 2` ALWAYS hit FinalityGuard Step 3 equivocation
+        // extraction! Also, if a conflicting QC at an already-locked height fails quorum strictly
+        // because an already-slashed signer reduced unslashed count, still run
+        // `extract_equivocation_proofs` so remaining Byzantine co-signers are slashed and Emergency
+        // Safety Freeze latches!
+        let mut staged_fg = self.finality_guard.clone();
+        if let Err(e) =
+            staged_fg.check_and_lock_header(&header, &qc, &self.validator_auth_registry)
+        {
+            if let Some((locked_hdr, locked_qc)) = self.qc_headers.get(&header.height) {
+                let extra_proofs = crate::safety_finality::extract_equivocation_proofs(
+                    locked_hdr,
+                    locked_qc,
+                    &header,
+                    &qc,
+                    &self.validator_auth_registry,
+                );
+                for ep in extra_proofs {
+                    let _ = staged_fg.submit_fraud_proof(
+                        FraudProof::Equivocation(ep),
+                        &self.validator_auth_registry,
+                    );
+                }
+            }
+            if staged_fg.is_safety_frozen()
+                || staged_fg.slashed_equivocators().len()
+                    > self.finality_guard.slashed_equivocators().len()
+            {
+                self.finality_guard = staged_fg;
+                if self.finality_guard.is_safety_frozen()
+                    && let Some(ref mut dk) = self.durable_kernel
+                {
+                    let _ = dk.latch_safety_freeze("FinalityGuard Emergency Safety Freeze");
+                }
+                self.persist_address_state();
+            }
+            return Err(format!("QC finality verification failed: {e}"));
+        }
+
+        // M-24 parent-link & height-contiguity checks (deferred strictly AFTER FinalityGuard
+        // equivocation extraction so diverging conflicting QCs at locked heights are caught first!).
         if header.height == 1 {
             if !crate::safety_finality::ct_eq_32(&header.prev_header_hash, &[0u8; 32]) {
                 return Err(
@@ -3689,50 +3922,7 @@ impl P2pNodeState {
                 block.height, self.height
             ));
         }
-        // C-02: Derive canonical chain linkage and block tag STRICTLY from the QC-authenticated
-        // `BlockHeader::header_hash()` and `prev_header_hash` so untrusted caller-supplied
-        // `block.block_tag_hex` / `block.prev_tag_hex` malleability can NEVER poison `self.tip_tag`
-        // or halt/fork hardened nodes!
-        let canonical_tag_hex = hex_encode(&header.header_hash()[0..16]);
-        // M-04: Short-circuit duplicate QC block replays IMMEDIATELY BEFORE cloning
-        // `finality_guard`, verifying WOTS+ QC signatures, or calling `persist_address_state`
-        // (eliminating unauthenticated synchronous `fsync` + mutex CPU DoS on POST /p2p/block_qc!).
-        if self.seen_block_tags.contains(&canonical_tag_hex) {
-            return Ok(false);
-        }
-        let canonical_prev_hex = hex_encode(&header.prev_header_hash[0..16]);
-        block.block_tag_hex = canonical_tag_hex;
-        block.prev_tag_hex = canonical_prev_hex;
 
-        // H-19: Short-circuit BEFORE `check_and_lock_header` when this node is ALREADY frozen so
-        // Pass 3 catch-up sync NEVER misclassifies a local Emergency Safety Freeze as peer QC
-        // forgery and self-bans honest sync peers!
-        if self.is_safety_or_kernel_frozen() {
-            return Err("local safety freeze active: refusing QC block certification".to_string());
-        }
-
-        // C-2: Stage FinalityGuard verification on a clone BEFORE mutating live `self.finality_guard`
-        // so any subsequent failure in `apply_remote_block_inner` NEVER leaves `finality_guard`
-        // locked ahead of `self.height`! On conflict/equivocation errors, still persist the
-        // updated freeze/slashing state extracted by `check_and_lock_header`.
-        let mut staged_fg = self.finality_guard.clone();
-        if let Err(e) =
-            staged_fg.check_and_lock_header(&header, &qc, &self.validator_auth_registry)
-        {
-            if staged_fg.is_safety_frozen()
-                || staged_fg.slashed_equivocators().len()
-                    > self.finality_guard.slashed_equivocators().len()
-            {
-                self.finality_guard = staged_fg;
-                if self.finality_guard.is_safety_frozen()
-                    && let Some(ref mut dk) = self.durable_kernel
-                {
-                    let _ = dk.latch_safety_freeze("FinalityGuard Emergency Safety Freeze");
-                }
-                self.persist_address_state();
-            }
-            return Err(format!("QC finality verification failed: {e}"));
-        }
         // H-18: Stage `finality_guard`, `checkpoint_supply_anchors`, and `qc_headers` into `self`
         // BEFORE `apply_remote_block_inner` persists `blocks.json` and `address_state.bin` so the
         // checked `try_persist_address_state()` inside `apply_remote_block_inner` commits ALL QC
@@ -3748,7 +3938,10 @@ impl P2pNodeState {
             .apply_remote_block_inner(block, None, None, Some((&header, &qc, kernel_votes)))
             .map_err(TxReject::into_string);
         match apply_res {
-            Ok(ApplyBlockOutcome::Accepted) => Ok(true),
+            Ok(ApplyBlockOutcome::Accepted) => {
+                self.seen_qc_full_hashes.insert(full_hdr_hash);
+                Ok(true)
+            }
             Ok(_) => {
                 self.finality_guard = prev_fg;
                 match prev_anchor {
@@ -4219,11 +4412,27 @@ impl P2pNodeState {
         {
             self.peer_resolved_ips.remove(&evicted);
         }
-        if inserted && let Some(ip) = pinned_ip {
-            self.peer_resolved_ips.insert(norm_addr, ip);
+        if inserted {
+            self.unsolicited_inbound_peers.insert(norm_addr.clone());
+            if let Some(ip) = pinned_ip {
+                self.peer_resolved_ips.insert(norm_addr, ip);
+            }
         }
         if self.peer_resolved_ips.len() > MAX_PEERS * 6 {
             self.prune_peer_resolved_ips();
+        }
+        Ok(inserted)
+    }
+
+    /// Register a peer candidate actively discovered via Pass 2b PEX (`GET /p2p/peers`) from an
+    /// existing outbound peer: still routed through bounded `new_table` (anti-eclipse), but NOT
+    /// tagged as an unsolicited `/p2p/announce` inbound peer so transitive mesh discovery can
+    /// promote verified PEX peers to outbound (`HIGH-2`).
+    pub fn register_pex_candidate(&mut self, peer: PeerInfo) -> Result<bool, String> {
+        let norm_opt = normalize_addr(&peer.addr).ok();
+        let inserted = self.register_unverified_announce_candidate(peer, &[])?;
+        if let Some(norm) = norm_opt {
+            self.unsolicited_inbound_peers.remove(&norm);
         }
         Ok(inserted)
     }
@@ -4304,17 +4513,22 @@ impl P2pNodeState {
             self.peer_consecutive_failures.remove(&norm);
             self.verified_peer_validators.remove(&norm);
             self.verified_handshake_peers.remove(&norm);
-            self.mesh_peers.remove_unverified_addr(&norm);
+            self.unsolicited_inbound_peers.remove(&norm);
+            // HIGH-2: Evict dead peers from `outbound`, `inbound`, `new_table`, and `tried` so
+            // 12 dead addresses can NEVER permanently wedge all outbound slots and halt gossip!
+            self.mesh_peers.remove_unreachable(&norm);
         }
     }
 
     /// Mark an existing peer healthy or unhealthy after an outbound network attempt.
     ///
-    /// HIGH-11 & H-1: Promotion to `healthy = true` is strictly gated on:
+    /// HIGH-11, H-1 & HIGH-2: Promotion to `healthy = true` is strictly gated on:
     /// 1. In `hardened_mode`, a prior verified cryptographic `/p2p/handshake` record in
     ///    `self.verified_handshake_peers` (blocking unauthenticated `/p2p/announce` promotion!), and
-    /// 2. `AntiEclipsePeerTable::promote_verified_dialback(...)` succeeding so `/16` coarse and
-    ///    `/24` fine diversity and `TriedTable` slot isolation can never be bypassed!
+    /// 2. `AntiEclipsePeerTable::admit_inbound(...)` for unsolicited `/p2p/announce` peers (so
+    ///    unsolicited announces NEVER monopolize the 12 `outbound` slots!) OR
+    ///    `promote_verified_dialback(...)` + `connect_outbound(...)` for operator seeds/outbound
+    ///    peers (pinning operator seeds as anchors!).
     pub fn set_peer_health(&mut self, addr: &str, healthy: bool) {
         if let Ok(norm) = normalize_addr(addr) {
             let now = now_secs();
@@ -4338,19 +4552,46 @@ impl P2pNodeState {
             let Some(nid_num) = self.peers.get(&norm).map(|p| p.node_id) else {
                 return;
             };
+            let is_seed = self
+                .config
+                .seeds
+                .iter()
+                .any(|s| normalize_addr(s).ok().as_deref() == Some(norm.as_str()));
+            let is_unsolicited_inbound = !is_seed && self.unsolicited_inbound_peers.contains(&norm);
             let norm_copy = norm.clone();
+            let mesh_peer = MeshPeer {
+                node_id: derive_node_id(b"vernam-p2p-node", nid_num),
+                addr: norm,
+                resolved_ip,
+                validator_id: self.verified_peer_validators.get(&norm_copy).copied(),
+                verified_height: 0,
+                verified_tip_hash: [0u8; 32],
+                last_seen_secs: now,
+                dialback_verified: true,
+                is_anchor: is_seed,
+            };
+            if is_unsolicited_inbound {
+                // HIGH-2: Route unsolicited `/p2p/announce` peers STRICTLY into `inbound` slots so
+                // an attacker flooding 12 announcements can NEVER monopolize `outbound` slots!
+                let admit_res =
+                    self.mesh_peers
+                        .admit_inbound(mesh_peer, &self.ban_manager, now);
+                if admit_res.is_ok() {
+                    if let Some(p) = self.peers.get_mut(&norm_copy) {
+                        p.healthy = true;
+                        p.last_seen_secs = now;
+                    }
+                    self.peer_consecutive_failures.remove(&norm_copy);
+                } else if let Some(p) = self.peers.get_mut(&norm_copy) {
+                    p.healthy = false;
+                }
+                return;
+            }
+            if is_seed {
+                self.mesh_peers.pin_anchor(mesh_peer.clone());
+            }
             let promote_res = self.mesh_peers.promote_verified_dialback(
-                MeshPeer {
-                    node_id: derive_node_id(b"vernam-p2p-node", nid_num),
-                    addr: norm,
-                    resolved_ip,
-                    validator_id: self.verified_peer_validators.get(&norm_copy).copied(),
-                    verified_height: 0,
-                    verified_tip_hash: [0u8; 32],
-                    last_seen_secs: now,
-                    dialback_verified: true,
-                    is_anchor: false,
-                },
+                mesh_peer,
                 &self.ban_manager,
                 now,
             );
@@ -5637,7 +5878,10 @@ impl P2pNode {
         guard.ban_manager.set_allow_loopback_multi(enabled);
         if !enabled {
             // MED-05: Disable software BB84 QKD simulation in hardened mode.
-            guard.qkd_channel = None;
+            #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+            {
+                guard.qkd_channel = None;
+            }
             guard.qkd_simulated = false;
             guard.last_qber = 0.0;
         }
@@ -6561,13 +6805,14 @@ fn route_p2p_request(
             let Some(qc) = QuorumCertificate::from_bytes(&q_raw) else {
                 return HttpResponse::err_json(400, "Bad Request", "malformed QuorumCertificate");
             };
+            let full_hdr_hash = header.full_header_hash();
             let canonical_tag_hex = hex_encode(&header.header_hash()[0..16]);
-            // H-21: Pre-check duplicate/frozen/tx_root and snapshot public validator keys under a
-            // short lock, then run expensive untrusted WOTS+ QC signature verification COMPLETELY
-            // OUTSIDE the global `P2pNodeState` mutex!
+            // H-21 & HIGH-3: Deduplicate strictly on `full_header_hash()` (NOT truncated
+            // `header_hash()[0..16]`), snapshot public validator keys under a short lock, and run
+            // expensive untrusted WOTS+ QC signature verification OUTSIDE the global mutex!
             let precheck = {
                 let guard = lock_or_recover(state.as_ref());
-                if guard.seen_block_tags.contains(&canonical_tag_hex) {
+                if guard.seen_qc_full_hashes.contains(&full_hdr_hash) {
                     Ok(None)
                 } else if guard.is_safety_or_kernel_frozen() {
                     Err("local safety freeze active: refusing QC block certification".to_string())
@@ -6591,32 +6836,44 @@ fn route_p2p_request(
                         } else {
                             None
                         };
+                        let height_already_locked = guard.qc_headers.contains_key(&header.height)
+                            || guard.finality_guard.locked_header(header.height).is_some();
                         Ok(Some((
                             reg_snap,
                             guard.finality_guard.quorum(),
                             active_comm,
                             guard.finality_guard.slashed_equivocators().clone(),
+                            height_already_locked,
                         )))
                     }
                 }
             };
-            let Some((reg_snap, quorum, active_comm, slashed_snap)) = (match precheck {
-                Ok(v) => v,
-                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
-            }) else {
+            let Some((reg_snap, quorum, active_comm, slashed_snap, height_already_locked)) =
+                (match precheck {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+                })
+            else {
                 return HttpResponse::ok_json(format!(
                     "{{\"status\":\"duplicate\",\"height\":{},\"block_tag\":\"{canonical_tag_hex}\"}}",
                     block.height
                 ));
             };
             // Verify untrusted WOTS+ QC signatures outside the global mutex (H-21).
-            // Valid conflicting QCs pass this signature check and proceed to `certify_and_accept_qc_block`
-            // so `FinalityGuard` still extracts `EquivocationProof`s and latches Emergency Safety Freeze!
+            // HIGH-3(3): When `height_already_locked` is true, do NOT let already-slashed signers
+            // pre-reject a conflicting QC before `certify_and_accept_qc_block` can extract
+            // equivocation proofs against the remaining Byzantine co-signers and latch Freeze!
+            let empty_excluded = BTreeSet::new();
+            let pre_excluded = if height_already_locked {
+                &empty_excluded
+            } else {
+                &slashed_snap
+            };
             if let Err(e) = qc.verify(
                 &header,
                 quorum,
                 active_comm.as_ref(),
-                &slashed_snap,
+                pre_excluded,
                 &reg_snap,
             ) {
                 return HttpResponse::err_json(
@@ -7346,17 +7603,23 @@ fn route_p2p_request(
             guard.push_event(format!(
                 "FRAUD PROOF (equivocation) VERIFIED for V{offender_vid} at height {height}"
             ));
-            // M-25: Ban a peer address on /p2p/fraud ONLY when its cryptographically verified
-            // handshake `validator_id` (authenticated via HandshakeChallenge/HandshakeResponse
-            // during dial-back) matches `offender_vid`! Never trust unauthenticated `p.node_id`!
-            if let Some(addr) = offender_addr {
-                let matches_verified_offender = normalize_addr(&addr)
-                    .ok()
-                    .and_then(|norm| guard.verified_peer_validators.get(&norm).copied())
-                    .is_some_and(|vid| vid == offender_vid);
-                if matches_verified_offender {
-                    guard.record_peer_offense(&addr, BanReason::Equivocation);
-                }
+            // M-25 & LOW-1: Auto-ban ALL peer addresses whose cryptographically verified handshake
+            // `validator_id` matches `offender_vid` (even when optional `"peer_addr"` is omitted so
+            // an equivocator can NEVER evade banning by front-running `/p2p/fraud` without `peer_addr`!).
+            let mut matched_addrs: Vec<String> = guard
+                .verified_peer_validators
+                .iter()
+                .filter_map(|(a, &vid)| if vid == offender_vid { Some(a.clone()) } else { None })
+                .collect();
+            if let Some(addr) = offender_addr
+                && let Ok(norm) = normalize_addr(&addr)
+                && guard.verified_peer_validators.get(&norm).copied() == Some(offender_vid)
+                && !matched_addrs.contains(&norm)
+            {
+                matched_addrs.push(norm);
+            }
+            for ban_addr in matched_addrs {
+                guard.record_peer_offense(&ban_addr, BanReason::Equivocation);
             }
             // H-28: Atomically persist updated FinalityGuard freeze state, slashed equivocators,
             // fraud proof log, and peer bans so restarts NEVER unfreeze or forget slashed peers!
@@ -8421,7 +8684,7 @@ fn run_announce_and_sync(
                     let inserted = if is_direct_target {
                         guard.upsert_peer_from_direct(peer)
                     } else {
-                        guard.register_unverified_announce_candidate(peer, &[])
+                        guard.register_pex_candidate(peer)
                     };
                     if let Ok(true) = inserted {
                         report.peers_discovered += 1;
@@ -8516,7 +8779,7 @@ fn run_announce_and_sync(
                         let inserted = if is_direct_target {
                             guard.upsert_peer_from_direct(peer)
                         } else {
-                            guard.register_unverified_announce_candidate(peer, &[])
+                            guard.register_pex_candidate(peer)
                         };
                         if let Ok(true) = inserted {
                             report.peers_discovered += 1;
@@ -8615,7 +8878,7 @@ fn run_announce_and_sync(
                 let inserted = if is_direct_source {
                     guard.upsert_peer_from_direct(peer)
                 } else {
-                    guard.register_unverified_announce_candidate(peer, &[])
+                    guard.register_pex_candidate(peer)
                 };
                 if let Ok(true) = inserted {
                     report.peers_discovered += 1;
@@ -8734,21 +8997,26 @@ fn run_announce_and_sync(
                         } else {
                             None
                         };
+                        let locked_heights: BTreeSet<u64> =
+                            guard.qc_headers.keys().copied().collect();
                         Some((
                             reg_snap,
                             guard.finality_guard.quorum(),
                             active_comm,
                             guard.finality_guard.slashed_equivocators().clone(),
+                            locked_heights,
                         ))
                     }
                 };
-                let Some((reg_snap, quorum, active_comm, slashed_snap)) = snap_opt else {
+                let Some((reg_snap, quorum, active_comm, slashed_snap, locked_heights)) = snap_opt
+                else {
                     break;
                 };
                 // Parse and verify WOTS+ QC signatures COMPLETELY OUTSIDE the global mutex (H-21)!
                 let mut verified_items: Vec<(P2pBlock, BlockHeader, QuorumCertificate)> =
                     Vec::with_capacity(items.len());
                 let mut crypto_forgery_detected = false;
+                let empty_excluded = BTreeSet::new();
                 for item in &items {
                     let Some(blk_val) = item.get("block") else {
                         break;
@@ -8769,13 +9037,18 @@ fn run_announce_and_sync(
                         break;
                     };
                     let expected_tx_root = blk.compute_tx_root();
+                    let pre_excluded = if locked_heights.contains(&hdr.height) {
+                        &empty_excluded
+                    } else {
+                        &slashed_snap
+                    };
                     if !crate::safety_finality::ct_eq_32(&hdr.tx_root, &expected_tx_root)
                         || qc
                             .verify(
                                 &hdr,
                                 quorum,
                                 active_comm.as_ref(),
-                                &slashed_snap,
+                                pre_excluded,
                                 &reg_snap,
                             )
                             .is_err()
@@ -9011,7 +9284,7 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
                             .zip(normalize_addr(addr).ok())
                             .is_some_and(|(a, b)| a == b);
                         let cert_bound = cert_addr_ok
-                            && cert.transport_pubkey == *tpk
+                            && *cert.effective_transport_pubkey() == *tpk
                             && crate::safety_finality::ct_eq_32(&cert.responder_id, &resp.responder_id)
                             && resp.validator_id == Some(cert.validator_id)
                             && reg_snap.has_validator(cert.validator_id)
@@ -14770,5 +15043,264 @@ mod tests {
 
         peer_node.stop();
         dialer.stop();
+    }
+
+    #[test]
+    fn test_r15_high1_high2_high3_low1_low2_p2p_security() {
+        use crate::safety_finality::{
+            BlockHeader, HashOtsValidatorKey, QuorumCertificate, ValidatorAuthRegistry, VotePhase,
+        };
+
+        // 1. HIGH-1: Certified ValidatorTransportIdentity MUST survive > 128 handshakes (auto-rotating
+        //    sub-tree from root delegation tree) while burning ZERO additional consensus leaves!
+        let mut vk = HashOtsValidatorKey::from_seed_with_height(0, [0xC1u8; 32], 5);
+        let mut reg = ValidatorAuthRegistry::new();
+        reg.register_public_key(vk.public_key());
+        let rem_before = vk.remaining_signatures();
+        let rid = derive_node_id(b"vernam-p2p-node", 0);
+        let mut ident =
+            ValidatorTransportIdentity::new_certified(&mut vk, rid, "127.0.0.1:9001").unwrap();
+        assert_eq!(
+            vk.remaining_signatures(),
+            rem_before - 1,
+            "HIGH-1: exactly 1 consensus leaf burned once at startup"
+        );
+        for i in 0..200u64 {
+            let msg = format!("challenge-{i}");
+            let (tpk, sig_opt, cert_bytes_opt) = ident.sign_handshake_challenge(2, msg.as_bytes());
+            let sig = sig_opt.expect("HIGH-1: certified transport identity must NOT exhaust at 128");
+            let cert_bytes = cert_bytes_opt.expect("cert must be present");
+            let cert = ValidatorTransportCert::from_bytes(&cert_bytes).expect("VTC2 decode");
+            assert_eq!(*cert.effective_transport_pubkey(), tpk);
+            assert!(cert.verify(&reg), "VTC2 cert chain must verify at req {i}");
+            let domain_msg = transport_handshake_sign_bytes(msg.as_bytes());
+            verify_ots_signature(&tpk, TxDomain::P2pTx, 2, &domain_msg, &sig)
+                .expect("handshake signature must verify past leaf 128");
+        }
+        assert_eq!(
+            vk.remaining_signatures(),
+            rem_before - 1,
+            "HIGH-1: 200 handshakes must consume ZERO additional consensus leaves"
+        );
+
+        // 2. HIGH-2: Unsolicited `/p2p/announce` peers MUST route to `inbound` (never monopolizing
+        //    the 12 `outbound` slots) and dead peers MUST be evicted from `outbound` on 3 failures!
+        let mut cfg = P2pNodeConfig::default();
+        cfg.node_id = 50;
+        cfg.advertise_addr = "127.0.0.1:19050".into();
+        cfg.seeds = vec!["127.0.0.1:19051".into()];
+        let mut st = P2pNodeState::new(cfg, "127.0.0.1:19050".parse().unwrap()).unwrap();
+        // Register 14 unsolicited /p2p/announce peers and verify they go to inbound, NOT outbound!
+        for i in 0..14u16 {
+            let addr = format!("127.0.0.1:{}", 20000 + i);
+            let pinfo = PeerInfo {
+                node_id: 1000 + i as u64,
+                addr: addr.clone(),
+                height: 1,
+                pop_score: 0,
+                qber: 0.0,
+                last_seen_secs: now_secs(),
+                healthy: false,
+            };
+            st.register_unverified_announce_candidate(pinfo.clone(), &[])
+                .unwrap();
+            let _ = st.upsert_peer(pinfo);
+            st.set_peer_health(&addr, true);
+        }
+        assert_eq!(
+            st.mesh_peers.outbound_count(),
+            0,
+            "HIGH-2: unsolicited /p2p/announce flood must NOT occupy any outbound slots"
+        );
+        // Add an explicit outbound peer, then trigger 3 unreachable failures -> must free outbound slot!
+        let dead_addr = "127.0.0.1:21000";
+        let _ = st.upsert_peer(PeerInfo {
+            node_id: 2000,
+            addr: dead_addr.into(),
+            height: 1,
+            pop_score: 0,
+            qber: 0.0,
+            last_seen_secs: now_secs(),
+            healthy: false,
+        });
+        st.set_peer_health(dead_addr, true);
+        assert_eq!(st.mesh_peers.outbound_count(), 1);
+        for _ in 0..3 {
+            st.record_peer_unreachable(dead_addr);
+        }
+        assert_eq!(
+            st.mesh_peers.outbound_count(),
+            0,
+            "HIGH-2: dead evicted peer must be removed from mesh_peers.outbound"
+        );
+
+        // 3. HIGH-3 (same-view equivocation + diverging-branch fork QC) + LOW-2 (live committee rotation):
+        let vkeys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0xD0 + id as u8; 32], 6))
+            .collect();
+        let seal_k = BlockSealKey::generate();
+        let mut cfg_h3 = P2pNodeConfig::default();
+        cfg_h3.node_id = 60;
+        cfg_h3.advertise_addr = "127.0.0.1:19060".into();
+        cfg_h3.cluster_seal_key = Some(seal_k.clone());
+        let mut st_h3 = P2pNodeState::new(cfg_h3, "127.0.0.1:19060".parse().unwrap()).unwrap();
+        st_h3
+            .set_validator_pubkeys(vkeys.iter().map(|k| k.public_key()).collect())
+            .unwrap();
+        let sender_seed = OtsSecretSeed::generate_offline();
+        let sender_tree = OtsMerkleTree::from_seed(&sender_seed, [0x77; 32], 4).unwrap();
+        let sender_addr = sender_tree.public_key().address();
+        let recip_addr = VernamAddress::from_bytes([0x88; 32]);
+        st_h3.address_balances.insert(sender_addr, 100_000);
+
+        let make_signed_tx_hex = |leaf: u32, nonce: u64, chain_id: u64| {
+            let utx = crate::ots_sig::UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                100,
+                10_000,
+                nonce,
+                1_000,
+            );
+            let sig = sender_tree
+                .sign_leaf_raw(
+                    &sender_seed,
+                    leaf,
+                    TxDomain::Express,
+                    chain_id,
+                    &utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash),
+                )
+                .unwrap();
+            let stx = SignedTx {
+                tx: utx,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: sender_tree.public_key(),
+                    sig,
+                },
+            };
+            hex_encode(&stx.to_bytes())
+        };
+        let tx1_hex = make_signed_tx_hex(0, 0, st_h3.chain_id);
+
+        let make_blk = |height: u64,
+                        prev_tag: [u8; 16],
+                        prev_hdr: [u8; 32],
+                        proposer: u64,
+                        view: u64,
+                        ts: u64,
+                        stx_hex: String| {
+            let blk = P2pBlock::seal_with_signed_txs(
+                height,
+                proposer,
+                &prev_tag,
+                ts,
+                Vec::new(),
+                vec![stx_hex],
+                &seal_k,
+            );
+            let hdr = BlockHeader {
+                shard_id: 0,
+                height,
+                epoch: 0,
+                view,
+                proposer_id: proposer,
+                prev_header_hash: prev_hdr,
+                tx_root: blk.compute_tx_root(),
+                state_root: [height as u8; 32],
+                validator_set_root: [0x11; 32],
+                nullifier_root: [0u8; 32],
+                total_minted: 1_000_000,
+                total_burned: 0,
+                circulating_supply: 1_000_000,
+                timestamp_secs: ts,
+            };
+            let msg = hdr.vote_sign_bytes(VotePhase::Commit);
+            let qc = QuorumCertificate {
+                height,
+                view,
+                header_hash: hdr.header_hash(),
+                phase: VotePhase::Commit,
+                signatures: vkeys[0..3].iter().map(|k| k.sign_message(&msg)).collect(),
+            };
+            (blk, hdr, qc)
+        };
+
+        let (blk1, hdr1, qc1) = make_blk(1, [0u8; 16], [0u8; 32], 0, 1, 1_700_000_001, tx1_hex.clone());
+        assert!(st_h3.certify_and_accept_qc_block(blk1, hdr1.clone(), qc1).unwrap());
+
+        // HIGH-3(1): Same-view conflicting header with IDENTICAL `header_hash()` (same content,
+        // different `proposer_id` & `timestamp_secs`!) MUST NOT be dropped as duplicate; it MUST
+        // slash equivocators and latch Emergency Safety Freeze!
+        let (blk1_eq, hdr1_eq, qc1_eq) =
+            make_blk(1, [0u8; 16], [0u8; 32], 1, 1, 1_700_000_999, tx1_hex.clone());
+        assert_eq!(hdr1.header_hash(), hdr1_eq.header_hash());
+        assert_ne!(hdr1.full_header_hash(), hdr1_eq.full_header_hash());
+        assert!(
+            st_h3.certify_and_accept_qc_block(blk1_eq, hdr1_eq, qc1_eq).is_err(),
+            "HIGH-3(1): same-view conflicting QC must be rejected and trigger equivocation slashing"
+        );
+        assert!(
+            st_h3.finality_guard.is_safety_frozen(),
+            "HIGH-3(1): same-view equivocation must latch Emergency Safety Freeze"
+        );
+
+        // LOW-2: Live committee rotation via `set_validator_pubkeys` MUST preserve height-1 lock
+        // as a checkpoint so height-2 signed by the NEW committee links without `BrokenParentLink`!
+        let mut cfg_rot = P2pNodeConfig::default();
+        cfg_rot.node_id = 61;
+        cfg_rot.advertise_addr = "127.0.0.1:19061".into();
+        cfg_rot.cluster_seal_key = Some(seal_k.clone());
+        let mut st_rot = P2pNodeState::new(cfg_rot, "127.0.0.1:19061".parse().unwrap()).unwrap();
+        st_rot
+            .set_validator_pubkeys(vkeys.iter().map(|k| k.public_key()).collect())
+            .unwrap();
+        st_rot.address_balances.insert(sender_addr, 100_000);
+        let (blk1_r, hdr1_r, qc1_r) = make_blk(1, [0u8; 16], [0u8; 32], 0, 1, 1_700_000_001, tx1_hex);
+        assert!(st_rot.certify_and_accept_qc_block(blk1_r, hdr1_r.clone(), qc1_r).unwrap());
+        let new_vkeys: Vec<HashOtsValidatorKey> = (10..14u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0xE0 + id as u8; 32], 6))
+            .collect();
+        st_rot
+            .set_validator_pubkeys(new_vkeys.iter().map(|k| k.public_key()).collect())
+            .unwrap();
+        let tx2_hex = make_signed_tx_hex(1, 1, st_rot.chain_id);
+        let blk2 = P2pBlock::seal_with_signed_txs(
+            2,
+            10,
+            &st_rot.tip_tag,
+            1_700_000_002,
+            Vec::new(),
+            vec![tx2_hex],
+            &seal_k,
+        );
+        let hdr2 = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            epoch: 0,
+            view: 2,
+            proposer_id: 10,
+            prev_header_hash: hdr1_r.header_hash(),
+            tx_root: blk2.compute_tx_root(),
+            state_root: [2u8; 32],
+            validator_set_root: [0x22; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 1_000_000,
+            total_burned: 0,
+            circulating_supply: 1_000_000,
+            timestamp_secs: 1_700_000_002,
+        };
+        let msg2 = hdr2.vote_sign_bytes(VotePhase::Commit);
+        let qc2 = QuorumCertificate {
+            height: 2,
+            view: 2,
+            header_hash: hdr2.header_hash(),
+            phase: VotePhase::Commit,
+            signatures: new_vkeys[0..3].iter().map(|k| k.sign_message(&msg2)).collect(),
+        };
+        assert!(
+            st_rot.certify_and_accept_qc_block(blk2, hdr2, qc2).unwrap(),
+            "LOW-2: height-2 signed by rotated committee must link cleanly to preserved height-1 lock"
+        );
     }
 }

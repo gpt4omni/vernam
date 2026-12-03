@@ -325,6 +325,9 @@ pub struct StatelessGatewayState {
     /// M-01: Monotonic state version incremented on every mutation to `light_client` or
     /// `auth_registry`, preventing TOCTOU clobbering during lock-free header sync.
     state_version: u64,
+    /// MED-1: Per-upstream verified height cursor so locking height `H` from `node_A` NEVER skips
+    /// inspecting `node_B`'s header/QC at height `H` (preserving 1-of-N conflicting-QC detection!).
+    upstream_heights: BTreeMap<String, u64>,
     /// M-10: Configured network / chain_id pinned into `light_client` (strictly Mainnet under
     /// `--features mainnet`).
     network: Network,
@@ -376,6 +379,7 @@ impl StatelessGatewayState {
             relayed_fraud_ids: BTreeSet::new(),
             relayed_slashed_validators: BTreeSet::new(),
             state_version: 0,
+            upstream_heights: BTreeMap::new(),
             network,
             chain_id,
         })
@@ -985,6 +989,7 @@ fn sync_upstream_headers_paginated(
             let (
                 version_before,
                 tip_before,
+                cursor_before,
                 fraud_len_before,
                 checkpoints_before,
                 frozen_before,
@@ -1000,6 +1005,7 @@ fn sync_upstream_headers_paginated(
                 (
                     guard.state_version,
                     guard.light_client.tip_height(),
+                    guard.upstream_heights.get(node).copied().unwrap_or(0),
                     guard.light_client.guard().fraud_log().len(),
                     guard.light_client.guard().checkpoints().len(),
                     guard.light_client.is_safety_frozen(),
@@ -1008,7 +1014,10 @@ fn sync_upstream_headers_paginated(
                     reg,
                 )
             };
-            let path = format!("/p2p/headers?from={}", tip_before.saturating_add(1));
+            // MED-1: Query each upstream from ITS OWN verified cursor so locking height `H` from
+            // `node_A` NEVER blinds the 1-of-N `LightClient` to a conflicting double-signed QC at
+            // height `H` on secondary upstream `node_B`!
+            let path = format!("/p2p/headers?from={}", cursor_before.saturating_add(1));
             match http_get(node, &path) {
                 Ok((200, body)) => {
                     // M-14 & C-08: Parse and verify completely outside the global mutex, AND
@@ -1017,8 +1026,10 @@ fn sync_upstream_headers_paginated(
                     let candidates =
                         parse_headers_from_json_bounded(&body, MAX_HEADERS_PER_SYNC_PAGE);
                     let mut accepted_count = 0usize;
+                    let mut max_inspected_h = cursor_before;
                     let mut replay_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
                     for (hdr, qc) in candidates {
+                        let hdr_h = hdr.height;
                         let step_frozen_before = staged_lc.is_safety_frozen();
                         let step_slashed_before =
                             staged_lc.guard().slashed_equivocators().len();
@@ -1031,21 +1042,34 @@ fn sync_upstream_headers_paginated(
                             || staged_lc.guard().fraud_log().len() != step_fraud_before;
                         if res.is_ok() {
                             accepted_count += 1;
+                            max_inspected_h = max_inspected_h.max(hdr_h);
                             replay_batch.push((hdr, qc));
                         } else if step_safety_changed {
                             // C-08: Retain the conflicting `(hdr, qc)` so fallback replay on
                             // concurrent `state_version` bumps ALSO latches freeze & fraud proofs!
+                            max_inspected_h = max_inspected_h.max(hdr_h);
                             replay_batch.push((hdr, qc));
+                        } else if staged_lc
+                            .guard()
+                            .locked_header(hdr_h)
+                            .is_some_and(|locked| locked.header_hash() == hdr.header_hash())
+                        {
+                            // Secondary upstream served the exact same already-locked header.
+                            max_inspected_h = max_inspected_h.max(hdr_h);
                         }
                     }
                     let safety_changed = staged_lc.is_safety_frozen() != frozen_before
                         || staged_lc.guard().slashed_equivocators().len() != slashed_before
                         || staged_lc.guard().fraud_log().len() != fraud_len_before;
-                    if accepted_count == 0 && !safety_changed {
+                    if accepted_count == 0 && !safety_changed && max_inspected_h <= cursor_before {
                         break;
                     }
-                    let (accepted, tip_after, now_frozen) = {
+                    let (accepted, now_frozen) = {
                         let mut guard = lock_recover(state);
+                        if max_inspected_h > cursor_before {
+                            let entry = guard.upstream_heights.entry(node.clone()).or_insert(0);
+                            *entry = (*entry).max(max_inspected_h);
+                        }
                         // M-01 / C-08: Commit `staged_lc` whenever version and pre-I/O invariants
                         // match, including freeze-only / equivocation-only transitions!
                         if guard.state_version == version_before
@@ -1056,13 +1080,11 @@ fn sync_upstream_headers_paginated(
                             && guard.light_client.guard().slashed_equivocators().len()
                                 == slashed_before
                         {
-                            guard.light_client = staged_lc;
-                            guard.state_version = guard.state_version.wrapping_add(1);
-                            (
-                                accepted_count,
-                                guard.light_client.tip_height(),
-                                guard.light_client.is_safety_frozen(),
-                            )
+                            if accepted_count > 0 || safety_changed {
+                                guard.light_client = staged_lc;
+                                guard.state_version = guard.state_version.wrapping_add(1);
+                            }
+                            (accepted_count, guard.light_client.is_safety_frozen())
                         } else {
                             let fb = guard.light_client.is_safety_frozen();
                             let sb = guard.light_client.guard().slashed_equivocators().len();
@@ -1085,15 +1107,11 @@ fn sync_upstream_headers_paginated(
                             if n > 0 || fallback_safety_changed {
                                 st_mut.state_version = st_mut.state_version.wrapping_add(1);
                             }
-                            (
-                                n,
-                                st_mut.light_client.tip_height(),
-                                st_mut.light_client.is_safety_frozen(),
-                            )
+                            (n, st_mut.light_client.is_safety_frozen())
                         }
                     };
                     total += accepted;
-                    if now_frozen || accepted == 0 || tip_after <= tip_before {
+                    if now_frozen || max_inspected_h <= cursor_before {
                         break;
                     }
                 }

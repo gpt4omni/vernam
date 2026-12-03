@@ -17,13 +17,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+use std::thread::JoinHandle;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, reduce, zeroize_slice, zeroize_u128,
-};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+use crate::field::{add_mod, ct_eq_16, mul_mod, reduce, zeroize_u128};
+use crate::field::{PRIME_P, fill_os_random, zeroize_slice};
 
 #[cfg(all(
     target_os = "linux",
@@ -105,6 +108,7 @@ pub const BB84_QBER_ABORT_THRESHOLD: f64 = 0.11;
 /// Default privacy amplification block size in output bytes (256 bytes = 2048 bits).
 /// Chunking large exchanges into independent Toeplitz blocks keeps L1 cache hot and
 /// scales linearly O(N) while maintaining <= 2^-100 trace distance per block.
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 const PA_OUTPUT_BLOCK_BYTES: usize = 256;
 
 /// Errors returned by QKD, entropy, privacy amplification, and key pool operations.
@@ -476,6 +480,40 @@ pub struct HardwareQrngAdapter {
     allow_regular_file_for_test: bool,
 }
 
+/// LOW-6: Detect OS pseudo-random or degenerate virtual character devices (`/dev/urandom`,
+/// `/dev/random`, `/dev/zero`, `/dev/null`, `/dev/full`, and Linux `st_rdev` major 1 minor 3/5/7/8/9)
+/// so `VRNM_QRNG_DEVICE` can NEVER falsely certify `/dev/urandom` as an independent hardware QRNG.
+pub(crate) fn is_os_prng_or_virtual_char_device(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if let Some(s) = path.to_str() {
+        let trimmed = s.trim();
+        if matches!(
+            trimmed,
+            "/dev/urandom"
+                | "/dev/random"
+                | "/dev/srandom"
+                | "/dev/arandom"
+                | "/dev/zero"
+                | "/dev/null"
+                | "/dev/full"
+        ) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let rdev = meta.rdev();
+        let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+        let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+        // Linux mem char devices (major 1): 3=null, 5=zero, 7=full, 8=random, 9=urandom.
+        if major == 1 && matches!(minor, 3 | 5 | 7 | 8 | 9) {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
 impl HardwareQrngAdapter {
     /// Default Linux hardware RNG device path (`/dev/hwrng`).
     pub const DEFAULT_DEVICE_PATH: &'static str = "/dev/hwrng";
@@ -589,6 +627,12 @@ impl HardwareQrngAdapter {
                     if !meta.file_type().is_char_device() {
                         return Err(QkdError::EntropyFailure(format!(
                             "M-27: QRNG device path '{}' is not a Unix character device",
+                            self.device_path.display()
+                        )));
+                    }
+                    if is_os_prng_or_virtual_char_device(&self.device_path, &meta) {
+                        return Err(QkdError::EntropyFailure(format!(
+                            "LOW-6: QRNG device path '{}' is an OS PRNG/virtual device (/dev/urandom, /dev/random, etc.) and cannot serve as an independent hardware QRNG",
                             self.device_path.display()
                         )));
                     }
@@ -737,6 +781,7 @@ impl EntropySource for HardwareQrngAdapter {
 }
 
 /// Internal buffered reader over any `EntropySource` to avoid tiny syscalls during photon simulation.
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 struct EntropyStream<'a, E: EntropySource> {
     source: &'a mut E,
     buf: [u8; 4096],
@@ -744,6 +789,7 @@ struct EntropyStream<'a, E: EntropySource> {
     valid: usize,
 }
 
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 impl<'a, E: EntropySource> EntropyStream<'a, E> {
     fn new(source: &'a mut E) -> Self {
         Self {
@@ -814,6 +860,7 @@ impl<'a, E: EntropySource> EntropyStream<'a, E> {
     }
 }
 
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 impl<E: EntropySource> Drop for EntropyStream<'_, E> {
     fn drop(&mut self) {
         zeroize_slice(&mut self.buf);
@@ -1046,8 +1093,12 @@ pub fn binary_entropy(p: f64) -> f64 {
 }
 
 // ============================================================================
-// 4. High-Speed Simulated BB84 + Decoy-State QKD Channel
+// 4. High-Speed Simulated BB84 + Decoy-State QKD Channel (HIGH-15: non-mainnet only)
 // ============================================================================
+
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+mod sim_qkd {
+    use super::*;
 
 /// Simulated quantum-channel adversary models for testing eavesdropper and PNS detection.
 #[derive(Debug, Clone, PartialEq)]
@@ -1937,7 +1988,7 @@ impl<E: EntropySource> Bb84Channel<E> {
 }
 
 /// 128-bit universal Carter-Wegman confirmation tag over `u64` sifted key words in `F_(2^127 - 1)`.
-fn cw_confirm_tag_u64(words: &[u64], r: u128, s: u128) -> [u8; 16] {
+pub(super) fn cw_confirm_tag_u64(words: &[u64], r: u128, s: u128) -> [u8; 16] {
     let r = reduce(r);
     let s = reduce(s);
     let mut acc = mul_mod(reduce(words.len() as u128), r);
@@ -2065,7 +2116,7 @@ fn flip_bit(words: &mut [u64], idx: usize) {
 }
 
 #[inline]
-fn strided_index(t: usize, stride: usize, total_bits: usize) -> usize {
+pub(super) fn strided_index(t: usize, stride: usize, total_bits: usize) -> usize {
     if stride == 1 {
         t
     } else {
@@ -2265,6 +2316,14 @@ struct SharedPool {
 pub struct BufferedQkdPool {
     shared: Arc<SharedPool>,
     workers: Vec<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl BufferedQkdPool {
+    pub(super) fn set_test_last_error(&self, err: QkdError) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.last_error = Some(err);
+    }
 }
 
 impl BufferedQkdPool {
@@ -2602,6 +2661,13 @@ impl Drop for BufferedQkdPool {
     }
 }
 
+} // mod sim_qkd
+
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+pub use sim_qkd::{
+    AttackProfile, Bb84Channel, Bb84Config, Bb84ExchangeResult, BufferedQkdPool, PoolConfig,
+};
+
 // ============================================================================
 // 6. Comprehensive Unit Tests
 // ============================================================================
@@ -2609,6 +2675,7 @@ impl Drop for BufferedQkdPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sim_qkd::{cw_confirm_tag_u64, strided_index};
     use std::io::Write;
     use std::time::Instant;
 
@@ -2821,8 +2888,28 @@ mod tests {
 
     #[test]
     fn test_hardware_qrng_adapter_health_checks() {
-        // Healthy stream via pluggable device path (/dev/urandom).
-        let mut healthy = HardwareQrngAdapter::with_path("/dev/urandom");
+        // LOW-6: /dev/urandom MUST be rejected as a hardware QRNG device!
+        #[cfg(unix)]
+        {
+            let mut os_prng = HardwareQrngAdapter::with_path("/dev/urandom");
+            assert!(
+                os_prng.run_health_check(256).is_err(),
+                "LOW-6: /dev/urandom must be rejected by HardwareQrngAdapter"
+            );
+        }
+
+        // Healthy stream via test regular-file mock containing OS-random bytes.
+        let good_path = std::env::temp_dir().join(format!(
+            "vernam_qrng_healthy_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut raw = vec![0u8; 4096];
+            fill_os_random(&mut raw);
+            let mut f = File::create(&good_path).unwrap();
+            f.write_all(&raw).unwrap();
+        }
+        let mut healthy = HardwareQrngAdapter::with_regular_file_for_test(&good_path);
         let stats = healthy.run_health_check(256).unwrap();
         assert_eq!(stats.total_bits, 2048);
         assert!(stats.z_score < 6.0);
@@ -2830,6 +2917,7 @@ mod tests {
         let mut buf = [0u8; 64];
         healthy.fill_random(&mut buf).unwrap();
         assert!(buf.iter().any(|&b| b != 0));
+        let _ = std::fs::remove_file(&good_path);
 
         // Stuck-at-zero regular file: rejected by char-device guard on Unix, and fails health
         // check when explicitly opened in test regular-file mode.
@@ -2990,13 +3078,10 @@ mod tests {
         })
         .unwrap();
         assert!(pool.available_bytes() > 0);
-        {
-            let mut st = pool.shared.state.lock().unwrap();
-            st.last_error = Some(QkdError::EavesdropperDetected {
-                qber: 0.25,
-                threshold: 0.11,
-            });
-        }
+        pool.set_test_last_error(QkdError::EavesdropperDetected {
+            qber: 0.25,
+            threshold: 0.11,
+        });
         let mut dst = [0xFFu8; 32];
         assert!(matches!(
             pool.allocate_into(&mut dst),
@@ -3153,6 +3238,20 @@ mod tests {
                 "M-27: symlink QRNG path must be rejected via O_NOFOLLOW"
             );
             let _ = std::fs::remove_file(&sym);
+        }
+
+        // LOW-6: Direct /dev/urandom and /dev/random MUST be rejected as independent hardware QRNGs!
+        #[cfg(unix)]
+        for dev in ["/dev/urandom", "/dev/random"] {
+            if Path::new(dev).exists() {
+                let mut dev_adapter = HardwareQrngAdapter::with_path(dev);
+                let mut out = [0u8; 64];
+                let err = dev_adapter.fill_random(&mut out).unwrap_err();
+                assert!(
+                    matches!(err, QkdError::EntropyFailure(ref msg) if msg.contains("LOW-6")),
+                    "LOW-6: {dev} must be rejected as hardware QRNG, got: {err:?}"
+                );
+            }
         }
     }
 }

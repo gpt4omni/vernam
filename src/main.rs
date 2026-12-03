@@ -100,7 +100,7 @@ use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
     bridge_state_fraud_to_safety_fraud,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::qkd::{
     AttackProfile, Bb84Channel, BufferedQkdPool, PoolConfig, QkdKeyProvider,
 };
@@ -646,22 +646,36 @@ fn read_seq_u64(seq_path: &Path) -> Result<u64, String> {
 /// Maximum automatic RPC `onchain_next_nonce` jump accepted without explicit `--nonce` (M-15).
 const MAX_AUTO_RPC_NONCE_JUMP: u64 = 16;
 
-/// Live Wallet Repeat-Send Nonce UX Fix (`M-15`, `M-30`, `H-19`):
+/// MED-5: RAII exclusive `.seq.lock` guard held continuously from read (`compute_auto_nonce` /
+/// `resolve_prepare_tx_min_*`) across signing/preparation through atomic persist (`persist_*`),
+/// eliminating the TOCTOU window between read and write across concurrent CLI invocations!
+struct HeldSeqLock {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl HeldSeqLock {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Live Wallet Repeat-Send Nonce UX Fix (`M-15`, `M-30`, `H-19`, `MED-5`):
 /// Compute a strictly monotonically increasing unique `nonce` WITHOUT persisting yet, capping
 /// untrusted RPC `onchain_next_nonce` jumps to `local_next + MAX_AUTO_RPC_NONCE_JUMP` and
-/// rejecting `u64::MAX` unless explicit `--nonce` is supplied. Call [`persist_auto_nonce`]
-/// strictly AFTER signing or transaction preparation succeeds!
+/// rejecting `u64::MAX` unless explicit `--nonce` is supplied. Returns [`HeldSeqLock`] which
+/// MUST be passed into [`persist_auto_nonce`] strictly AFTER signing or preparation succeeds!
 fn compute_auto_nonce(
     wallet_dir_opt: Option<&Path>,
     addr: &VernamAddress,
     onchain_next_nonce: Option<u64>,
     explicit_nonce: Option<u64>,
-) -> Result<(u64, PathBuf, u64), String> {
+) -> Result<(u64, HeldSeqLock, u64), String> {
     let seq_path = match wallet_dir_opt {
         Some(d) => d.join("tx_nonce.seq"),
         None => wallet_base_dir().join(format!("nonce_{}.seq", &addr.to_hex()[..16])),
     };
-    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let lock = acquire_seq_file_lock(&seq_path)?;
     let local_next: u64 = read_seq_u64(&seq_path)?;
     let chosen = match explicit_nonce {
         Some(n) => n,
@@ -696,17 +710,29 @@ fn compute_auto_nonce(
     } else {
         chosen.saturating_add(1).max(local_next)
     };
-    Ok((chosen, seq_path, next_to_store))
+    Ok((
+        chosen,
+        HeldSeqLock {
+            path: seq_path,
+            _lock: lock,
+        },
+        next_to_store,
+    ))
 }
 
 /// Durably persist the monotonic `tx_nonce.seq` high-water mark atomically (`0600` + `sync_all` +
-/// atomic rename + parent-dir `fsync`, M-15 / M-30 / H-19) after signing or preparation succeeds.
-fn persist_auto_nonce(seq_path: &Path, next_to_store: u64) -> Result<(), String> {
-    let _lock = acquire_seq_file_lock(seq_path)?;
+/// atomic rename + parent-dir `fsync`, M-15 / M-30 / H-19 / MED-5) while holding the original
+/// exclusive [`HeldSeqLock`] from [`compute_auto_nonce`].
+fn persist_auto_nonce(held: HeldSeqLock, next_to_store: u64) -> Result<(), String> {
+    let seq_path = held.path();
     let cur = read_seq_u64(seq_path)?;
     let final_next = next_to_store.max(cur);
-    write_file_atomic_0600(seq_path, format!("{final_next}\n").as_bytes())
-        .map_err(|e| format!("M-30: failed to durably persist auto-nonce '{}': {e}", seq_path.display()))
+    write_file_atomic_0600(seq_path, format!("{final_next}\n").as_bytes()).map_err(|e| {
+        format!(
+            "M-30: failed to durably persist auto-nonce '{}': {e}",
+            seq_path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -716,9 +742,9 @@ fn resolve_auto_nonce(
     onchain_next_nonce: Option<u64>,
     explicit_nonce: Option<u64>,
 ) -> Result<u64, String> {
-    let (chosen, seq_path, next_to_store) =
+    let (chosen, held, next_to_store) =
         compute_auto_nonce(wallet_dir_opt, addr, onchain_next_nonce, explicit_nonce)?;
-    persist_auto_nonce(&seq_path, next_to_store)?;
+    persist_auto_nonce(held, next_to_store)?;
     Ok(chosen)
 }
 
@@ -769,43 +795,56 @@ fn resolve_prepare_tx_min_leaf(
     watch_dir_opt: Option<&Path>,
     addr: &VernamAddress,
     acct_json: Option<&str>,
-) -> Result<(u32, PathBuf), String> {
+) -> Result<(u32, HeldSeqLock), String> {
     let seq_path = match watch_dir_opt {
         Some(d) => d.join("watch_min_leaf.seq"),
         None => wallet_base_dir().join(format!("watch_leaf_{}.seq", &addr.to_hex()[..16])),
     };
-    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let lock = acquire_seq_file_lock(&seq_path)?;
     let local_next_u64 = read_seq_u64(&seq_path)?;
     let local_next_leaf = u32::try_from(local_next_u64)
         .map_err(|_| format!("H-19: watch_min_leaf.seq overflow in '{}'", seq_path.display()))?;
     let resolved = resolve_safe_min_leaf(args, local_next_leaf, acct_json)?
         .unwrap_or(local_next_leaf);
-    Ok((resolved, seq_path))
+    Ok((
+        resolved,
+        HeldSeqLock {
+            path: seq_path,
+            _lock: lock,
+        },
+    ))
 }
 
-/// M-25: Track a separate local watch-only USS slot floor in `<watch_dir>/watch_min_uss.seq`
-/// (or `~/.vernam/wallets/watch_uss_<addr16>.seq`) independently from `watch_min_leaf.seq` so
-/// untrusted RPC fast-forwards cannot compound across leaf + USS floors or misalign hybrid wallets.
+/// M-25 / MED-5: Track a separate local watch-only USS slot floor in `<watch_dir>/watch_min_uss.seq`
+/// (or `~/.vernam/wallets/watch_uss_<addr16>.seq`) independently from `watch_min_leaf.seq`, holding
+/// the exclusive lock across prepare-tx through atomic persist.
 fn resolve_prepare_tx_min_uss_slot(
     args: &[String],
     watch_dir_opt: Option<&Path>,
     addr: &VernamAddress,
     acct_json: Option<&str>,
-) -> Result<(u64, PathBuf), String> {
+) -> Result<(u64, HeldSeqLock), String> {
     let seq_path = match watch_dir_opt {
         Some(d) => d.join("watch_min_uss.seq"),
         None => wallet_base_dir().join(format!("watch_uss_{}.seq", &addr.to_hex()[..16])),
     };
-    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let lock = acquire_seq_file_lock(&seq_path)?;
     let local_next_uss = read_seq_u64(&seq_path)?;
     let resolved = resolve_safe_min_uss_slot(args, local_next_uss, acct_json)?
         .unwrap_or(local_next_uss);
-    Ok((resolved, seq_path))
+    Ok((
+        resolved,
+        HeldSeqLock {
+            path: seq_path,
+            _lock: lock,
+        },
+    ))
 }
 
-/// Durably persist the watch-only USS slot floor with exclusive lock + `0600` atomic write (`M-25`, `H-19`).
-fn persist_prepare_tx_uss_floor(seq_path: &Path, used_or_min_uss: u64) -> Result<(), String> {
-    let _lock = acquire_seq_file_lock(seq_path)?;
+/// Durably persist the watch-only USS slot floor while holding the exclusive [`HeldSeqLock`]
+/// from [`resolve_prepare_tx_min_uss_slot`] (`M-25`, `H-19`, `MED-5`).
+fn persist_prepare_tx_uss_floor(held: HeldSeqLock, used_or_min_uss: u64) -> Result<(), String> {
+    let seq_path = held.path();
     let cur = read_seq_u64(seq_path)?;
     let next = used_or_min_uss.max(cur).saturating_add(1);
     write_file_atomic_0600(seq_path, format!("{next}\n").as_bytes()).map_err(|e| {
@@ -860,10 +899,10 @@ fn require_uss_book_for_hybrid(wallet_dir: &Path) -> Result<PathBuf, String> {
     Ok(uss_path)
 }
 
-/// Durably persist the watch-only leaf floor with exclusive lock + `0600` atomic write + `fsync`,
-/// propagating I/O errors fail-closed (`M-30`, `H-19`).
-fn persist_prepare_tx_leaf_floor(seq_path: &Path, used_or_min_leaf: u32) -> Result<(), String> {
-    let _lock = acquire_seq_file_lock(seq_path)?;
+/// Durably persist the watch-only leaf floor while holding the exclusive [`HeldSeqLock`] from
+/// [`resolve_prepare_tx_min_leaf`] (`M-30`, `H-19`, `MED-5`).
+fn persist_prepare_tx_leaf_floor(held: HeldSeqLock, used_or_min_leaf: u32) -> Result<(), String> {
+    let seq_path = held.path();
     let cur = u32::try_from(read_seq_u64(seq_path)?)
         .map_err(|_| format!("H-19: watch_min_leaf.seq overflow in '{}'", seq_path.display()))?;
     let next = used_or_min_leaf.max(cur).saturating_add(1);
@@ -2176,6 +2215,15 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    // HIGH-10: Hardened / mainnet `vrnm node` MUST require an explicit persistent `--data-dir`
+    // (or `VRNM_DATA_DIR`) so Ring 2 DurableKernel, Emergency Safety Freeze latch, and P2P
+    // finality state are NEVER silently lost in RAM-only mode across crashes or restarts!
+    if (hardened || cfg!(feature = "mainnet")) && data_dir.is_none() {
+        return Err(
+            "HIGH-10: hardened/mainnet vrnm node requires explicit --data-dir <path> (or VRNM_DATA_DIR) so Ring 2 DurableKernel and Emergency Safety Freeze state persist across restarts"
+                .to_string(),
+        );
+    }
     let gossip_interval_ms: u64 = match get_flag(args, "--gossip-ms") {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --gossip-ms")?,
         None => 2_000,
@@ -2300,15 +2348,15 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("P2P node server error: {e}"))
 }
 
-#[cfg(feature = "mainnet")]
+#[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
 fn cmd_pop_mine(_args: &[String]) -> Result<(), String> {
     Err(
-        "HIGH-17: local software-simulated BB84 `vrnm pop-mine` is disabled in mainnet builds; use hardware ETSI GS QKD 014 transport"
+        "HIGH-15 / HIGH-17: local software-simulated BB84 `vrnm pop-mine` is compiled out without `--features bench-sim` or under `--features mainnet`; use hardware ETSI GS QKD 014 transport"
             .to_string(),
     )
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 fn cmd_pop_mine(args: &[String]) -> Result<(), String> {
     if !has_flag(args, "--dev-simulate") {
         return Err(
@@ -3624,9 +3672,20 @@ fn submit_remote_pop_round(
             ));
         }
         PopMinerTransport::DevSimulatedBb84 => {
-            let b = PopMiner::mine_pad_batch(validator_id, pages, triples)
-                .map_err(|e| format!("local simulated BB84 PoP mine failed: {e}"))?;
-            (b, PopTransportProvenance::SimulatedDevnet)
+            #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+            {
+                let b = PopMiner::mine_pad_batch(validator_id, pages, triples)
+                    .map_err(|e| format!("local simulated BB84 PoP mine failed: {e}"))?;
+                (b, PopTransportProvenance::SimulatedDevnet)
+            }
+            #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+            {
+                let _ = (validator_id, pages, triples);
+                return Err(
+                    "HIGH-15: software-simulated BB84 PoP mining is compiled out under --features mainnet; supply hardware ETSI-014/QRNG pads"
+                        .to_string(),
+                );
+            }
         }
     };
     let qber = batch.qkd_telemetry.qber;
@@ -4532,24 +4591,25 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let rpc = WalletRpcClient::new(&node_url)
                 .map_err(|e| format!("L-25: invalid --node URL '{node_url}': {e}"))?;
             let account_json = rpc.get_account_state(&watch.address, watch.network).ok();
-            // H-06: Enforce MAX_AUTO_RPC_LEAF_FAST_FORWARD (<= 16) unless --min-leaf is explicitly passed!
-            let (min_unused_leaf, leaf_seq_path) = resolve_prepare_tx_min_leaf(
+            // H-06 / MED-5: Enforce MAX_AUTO_RPC_LEAF_FAST_FORWARD (<= 16) and hold exclusive
+            // `.seq.lock` guards continuously through atomic persist!
+            let (min_unused_leaf, leaf_seq_lock) = resolve_prepare_tx_min_leaf(
                 rest,
                 watch_dir.as_deref(),
                 &watch.address,
                 account_json.as_deref(),
             )?;
-            // H-08 / M-25: Track a separate local `watch_min_uss.seq` floor for HybridDual wallets
+            // H-08 / M-25 / MED-5: Track a separate local `watch_min_uss.seq` floor for HybridDual wallets
             // (never reusing the already-RPC-fast-forwarded `min_unused_leaf` as `local_next_uss`!).
-            let (min_unused_uss_slot, uss_seq_path_opt) =
+            let (min_unused_uss_slot, uss_seq_lock_opt) =
                 if watch.auth_tier == vernam_rs::ots_sig::AuthTier::HybridDual {
-                    let (min_uss, uss_path) = resolve_prepare_tx_min_uss_slot(
+                    let (min_uss, uss_lock) = resolve_prepare_tx_min_uss_slot(
                         rest,
                         watch_dir.as_deref(),
                         &watch.address,
                         account_json.as_deref(),
                     )?;
-                    (Some(min_uss), Some(uss_path))
+                    (Some(min_uss), Some(uss_lock))
                 } else {
                     (None, None)
                 };
@@ -4558,7 +4618,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     .or_else(|| parse_json_u64(json, "spent_leaves"))
                     .or_else(|| parse_json_u64(json, "min_unused_leaf"))
             });
-            let (nonce, nonce_seq_path, next_nonce_to_store) = compute_auto_nonce(
+            let (nonce, nonce_seq_lock, next_nonce_to_store) = compute_auto_nonce(
                 watch_dir.as_deref(),
                 &watch.address,
                 onchain_next_nonce,
@@ -4579,11 +4639,11 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &out_path,
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
-            // M-15: Persist local auto-nonce only AFTER transaction preparation succeeds!
-            persist_auto_nonce(&nonce_seq_path, next_nonce_to_store)?;
-            persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf)?;
-            if let (Some(uss_path), Some(min_uss)) = (uss_seq_path_opt, min_unused_uss_slot) {
-                persist_prepare_tx_uss_floor(&uss_path, min_uss)?;
+            // M-15 / MED-5: Persist while still holding the original exclusive `.seq.lock` guards!
+            persist_auto_nonce(nonce_seq_lock, next_nonce_to_store)?;
+            persist_prepare_tx_leaf_floor(leaf_seq_lock, min_unused_leaf)?;
+            if let (Some(uss_lock), Some(min_uss)) = (uss_seq_lock_opt, min_unused_uss_slot) {
+                persist_prepare_tx_uss_floor(uss_lock, min_uss)?;
             }
             println!("{}", env.human_summary());
             println!("Saved unsigned transaction envelope to {out_path} (nonce={nonce})");
@@ -4958,7 +5018,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                         .or_else(|| parse_json_u64(j, "spent_leaves"))
                         .or_else(|| parse_json_u64(j, "min_unused_leaf"))
                 });
-                let (nonce, nonce_seq_path, next_nonce_to_store) = compute_auto_nonce(
+                let (nonce, nonce_seq_lock, next_nonce_to_store) = compute_auto_nonce(
                     Some(&dir),
                     &ks.address(),
                     onchain_next_nonce,
@@ -4998,8 +5058,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     ks.sign_tx_crash_safe(&unsigned, min_leaf)
                         .map_err(|e| format!("sign OTS tx: {e}"))?
                 };
-                // M-15: Persist local auto-nonce only AFTER signing succeeds!
-                persist_auto_nonce(&nonce_seq_path, next_nonce_to_store)?;
+                // M-15 / MED-5: Persist local auto-nonce while still holding the exclusive lock!
+                persist_auto_nonce(nonce_seq_lock, next_nonce_to_store)?;
                 let resp = rpc
                     .submit_signed_tx(&signed)
                     .map_err(|e| format!("submit signed express tx failed: {e}"))?;
@@ -5918,33 +5978,40 @@ fn cmd_demo() {
 
     // 4. QKD
     println!("[4/6] Quantum Key Distribution (BB84 + Decoy-State + BufferedQkdPool)");
-    let mut clean_qkd = Bb84Channel::default_channel();
-    let ex = clean_qkd.exchange_key(256).expect("clean BB84");
-    assert_eq!(ex.alice_key, ex.bob_key);
-    println!(
-        "  Clean BB84 + Decoy     : 256B purified key OK (QBER={:.2}%, decoy_ratio={:.3})",
-        ex.qber * 100.0,
-        ex.decoy_yield_ratio
-    );
-    let mut eve_qkd = Bb84Channel::with_attack(AttackProfile::InterceptResend {
-        intercept_rate: 1.0,
-    });
-    println!("  Intercept-Resend Eve   : BLOCKED ({:?})", eve_qkd.exchange_key(64).unwrap_err());
-    let mut pns_qkd = Bb84Channel::with_attack(AttackProfile::PhotonNumberSplitting {
-        single_photon_block_rate: 0.9,
-        multiphoton_transmittance: 1.0,
-    });
-    println!("  Decoy-State PNS attack : BLOCKED ({:?})", pns_qkd.exchange_key(64).unwrap_err());
-    let mut qkd_pool = BufferedQkdPool::new(PoolConfig {
-        capacity_bytes: 16_384,
-        low_watermark_bytes: 8_192,
-        refill_chunk_bytes: 2_048,
-        num_channels: 2,
-        ..PoolConfig::default()
-    })
-    .unwrap();
-    let burst_key = qkd_pool.get_key("V1", 1024).unwrap();
-    println!("  BufferedQkdPool burst  : served {}B instantly from multi-threaded ring buffer\n", burst_key.len());
+    #[cfg(feature = "bench-sim")]
+    {
+        let mut clean_qkd = Bb84Channel::default_channel();
+        let ex = clean_qkd.exchange_key(256).expect("clean BB84");
+        assert_eq!(ex.alice_key, ex.bob_key);
+        println!(
+            "  Clean BB84 + Decoy     : 256B purified key OK (QBER={:.2}%, decoy_ratio={:.3})",
+            ex.qber * 100.0,
+            ex.decoy_yield_ratio
+        );
+        let mut eve_qkd = Bb84Channel::with_attack(AttackProfile::InterceptResend {
+            intercept_rate: 1.0,
+        });
+        println!("  Intercept-Resend Eve   : BLOCKED ({:?})", eve_qkd.exchange_key(64).unwrap_err());
+        let mut pns_qkd = Bb84Channel::with_attack(AttackProfile::PhotonNumberSplitting {
+            single_photon_block_rate: 0.9,
+            multiphoton_transmittance: 1.0,
+        });
+        println!("  Decoy-State PNS attack : BLOCKED ({:?})", pns_qkd.exchange_key(64).unwrap_err());
+        let mut qkd_pool = BufferedQkdPool::new(PoolConfig {
+            capacity_bytes: 16_384,
+            low_watermark_bytes: 8_192,
+            refill_chunk_bytes: 2_048,
+            num_channels: 2,
+            ..PoolConfig::default()
+        })
+        .unwrap();
+        let burst_key = qkd_pool.get_key("V1", 1024).unwrap();
+        println!("  BufferedQkdPool burst  : served {}B instantly from multi-threaded ring buffer\n", burst_key.len());
+    }
+    #[cfg(not(feature = "bench-sim"))]
+    {
+        println!("  [skipped: software BB84 simulator disabled without --features bench-sim]\n");
+    }
 
     // 5. Tokenomics
     println!("[5/6] Proof-of-Pad Tokenomics (21M Cap, 80/20 Pad-Burn Fees, Slashing)");
@@ -6989,7 +7056,7 @@ mod cli_tests {
                 .is_err(),
             "H-06: prepare-tx must reject untrusted RPC min_unused_leaf jump > 16"
         );
-        let (leaf_ok, seq_p) = resolve_prepare_tx_min_leaf(
+        let (leaf_ok, seq_lock) = resolve_prepare_tx_min_leaf(
             &[],
             Some(&watch_dir),
             &watch_addr,
@@ -6997,7 +7064,7 @@ mod cli_tests {
         )
         .unwrap();
         assert_eq!(leaf_ok, 12);
-        persist_prepare_tx_leaf_floor(&seq_p, leaf_ok).unwrap();
+        persist_prepare_tx_leaf_floor(seq_lock, leaf_ok).unwrap();
         // Now local floor is 13, so 13 + 16 = 29 is allowed while 30 is rejected!
         assert_eq!(
             resolve_prepare_tx_min_leaf(&[], Some(&watch_dir), &watch_addr, Some("{\"min_unused_leaf\":29}"))
@@ -7107,8 +7174,12 @@ mod cli_tests {
         // Attempting to write leaf floor onto a directory path must propagate Err!
         let bad_seq_dir = dir.join("not_a_file_dir");
         fs::create_dir_all(&bad_seq_dir).unwrap();
+        let bad_lock = HeldSeqLock {
+            path: bad_seq_dir.clone(),
+            _lock: acquire_seq_file_lock(&bad_seq_dir).unwrap(),
+        };
         assert!(
-            persist_prepare_tx_leaf_floor(&bad_seq_dir, 5).is_err(),
+            persist_prepare_tx_leaf_floor(bad_lock, 5).is_err(),
             "M-30: persist_prepare_tx_leaf_floor must propagate I/O errors fail-closed"
         );
 
@@ -7436,8 +7507,9 @@ mod cli_tests {
         );
 
         // compute_auto_nonce alone MUST NOT persist to disk until persist_auto_nonce is called!
-        let (chosen, seq_path, next_store) =
+        let (chosen, seq_lock, next_store) =
             compute_auto_nonce(Some(&dir), &addr, Some(5), None).unwrap();
+        let seq_path = seq_lock.path().to_path_buf();
         assert_eq!(chosen, 5);
         assert_eq!(next_store, 6);
         assert_eq!(
@@ -7445,7 +7517,7 @@ mod cli_tests {
             0,
             "M-15: compute_auto_nonce must not persist before signing/preparation succeeds"
         );
-        persist_auto_nonce(&seq_path, next_store).unwrap();
+        persist_auto_nonce(seq_lock, next_store).unwrap();
         assert_eq!(read_seq_u64(&seq_path).unwrap(), 6);
 
         // Explicit --nonce override still works even for large jumps (e.g., manual recovery).
@@ -7453,6 +7525,70 @@ mod cli_tests {
             compute_auto_nonce(Some(&dir), &addr, Some(u64::MAX), Some(100)).unwrap();
         assert_eq!(explicit_n, 100);
         assert_eq!(explicit_next, 101);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r15_high10_med5_cli_security() {
+        // HIGH-10: Hardened `vrnm node` without `--data-dir` (or `VRNM_DATA_DIR`) MUST fail closed!
+        let err = cmd_node(&[
+            "--hardened".to_string(),
+            "--bind".to_string(),
+            "127.0.0.1:0".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("HIGH-10"),
+            "HIGH-10: hardened vrnm node without --data-dir must fail closed, got: {err}"
+        );
+
+        // MED-5: Exclusive `.seq.lock` guard MUST remain held across compute -> persist so
+        // concurrent invocations cannot race on the same nonce, leaf floor, or USS floor!
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r15_med5_locks_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        create_dir_all_0700(&dir).unwrap();
+        let addr = VernamAddress::from_bytes([0x55u8; 32]);
+
+        let (n1, n_lock, n_next) = compute_auto_nonce(Some(&dir), &addr, Some(2), None).unwrap();
+        assert_eq!(n1, 2);
+        let race_nonce = compute_auto_nonce(Some(&dir), &addr, Some(2), None);
+        assert!(
+            race_nonce.is_err(),
+            "MED-5: concurrent compute_auto_nonce while lock is held must fail"
+        );
+        persist_auto_nonce(n_lock, n_next).unwrap();
+        let (n2, n_lock2, n_next2) = compute_auto_nonce(Some(&dir), &addr, None, None).unwrap();
+        assert_eq!(n2, 3);
+        persist_auto_nonce(n_lock2, n_next2).unwrap();
+
+        let (leaf1, leaf_lock) =
+            resolve_prepare_tx_min_leaf(&[], Some(&dir), &addr, Some("{\"min_unused_leaf\":4}"))
+                .unwrap();
+        assert_eq!(leaf1, 4);
+        assert!(
+            resolve_prepare_tx_min_leaf(&[], Some(&dir), &addr, None).is_err(),
+            "MED-5: concurrent resolve_prepare_tx_min_leaf while lock is held must fail"
+        );
+        persist_prepare_tx_leaf_floor(leaf_lock, leaf1).unwrap();
+
+        let (uss1, uss_lock) = resolve_prepare_tx_min_uss_slot(
+            &[],
+            Some(&dir),
+            &addr,
+            Some("{\"min_unused_uss_slot\":7}"),
+        )
+        .unwrap();
+        assert_eq!(uss1, 7);
+        assert!(
+            resolve_prepare_tx_min_uss_slot(&[], Some(&dir), &addr, None).is_err(),
+            "MED-5: concurrent resolve_prepare_tx_min_uss_slot while lock is held must fail"
+        );
+        persist_prepare_tx_uss_floor(uss_lock, uss1).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
