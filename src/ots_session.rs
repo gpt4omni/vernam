@@ -513,10 +513,11 @@ impl SessionDelegationCert {
         Ok(())
     }
 
-    /// Stateful verification and replay-burning helper (`M-22`):
+    /// Stateful verification and replay-burning helper (`M-22`, `H-28`):
     /// - Enforces [`Self::verify_offline`].
-    /// - Enforces verifier-side `AuthTier::HybridDual` / `AuthTier::ItUss` tier pins on
-    ///   `SpentLeafRegistry` (rejecting OTS-only delegation certs for hybrid/USS accounts).
+    /// - Enforces verifier-side `AuthTier::HybridDual` / `AuthTier::ItUss` tier pins on BOTH
+    ///   `SpentLeafRegistry` AND `UssVerifierKeyStore` (blocking pre-first-spend `HybridDual -> OtsHash`
+    ///   delegation downgrades when an account is enrolled in USS before its first OTS spend!).
     /// - Rejects duplicate `cert_id`s in `seen_certs`.
     /// - Atomically burns `(owner_address, owner_sig.leaf_index, cert_id)` in `leaf_registry`
     ///   so replaying a delegation cert into a fresh `SessionCapTracker` cannot reset its spend cap.
@@ -525,6 +526,7 @@ impl SessionDelegationCert {
         expected_chain_id: u64,
         current_epoch: u64,
         leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        uss_store: Option<&crate::uss_it::UssVerifierKeyStore>,
         seen_certs: &mut BTreeSet<[u8; 32]>,
     ) -> Result<(), SessionError> {
         self.verify_offline(expected_chain_id, current_epoch)?;
@@ -535,6 +537,24 @@ impl SessionDelegationCert {
                 "M-22: owner account pins {pinned_tier:?}; OTS-only session delegation rejected"
             )));
         }
+        // H-28: Also consult `UssVerifierKeyStore` so a provisioned `HybridDual` / `ItUss` account
+        // CANNOT be downgraded to OTS-only session delegation before its first on-chain spend.
+        if let Some(store) = uss_store {
+            let owner_raw = *self.header.owner_address.as_bytes();
+            if let Some(req_u8) = store.required_auth_tier_u8(owner_raw)
+                && crate::ots_sig::AuthTier::from_u8(req_u8) != Some(crate::ots_sig::AuthTier::OtsHash)
+            {
+                return Err(SessionError::Ots(format!(
+                    "H-28: owner account pins AuthTier({req_u8}) in UssVerifierKeyStore; OTS-only session delegation rejected"
+                )));
+            }
+            if store.has_enrolled_account(owner_raw) {
+                return Err(SessionError::Ots(
+                    "H-28: owner account has enrolled Pure-IT USS shares; OTS-only session delegation rejected"
+                        .into(),
+                ));
+            }
+        }
         let cid = self.cert_id();
         if seen_certs.contains(&cid) {
             return Err(SessionError::Ots(
@@ -544,6 +564,25 @@ impl SessionDelegationCert {
         leaf_registry.mark_spent(self.header.owner_address, self.owner_sig.leaf_index, cid)?;
         seen_certs.insert(cid);
         Ok(())
+    }
+
+    /// Validator-path strict stateful verification requiring a mandatory [`UssVerifierKeyStore`]
+    /// (`H-28`) so callers can never accidentally omit the USS pre-first-spend downgrade guard.
+    pub fn verify_and_burn_stateful_validator(
+        &self,
+        expected_chain_id: u64,
+        current_epoch: u64,
+        leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        uss_store: &crate::uss_it::UssVerifierKeyStore,
+        seen_certs: &mut BTreeSet<[u8; 32]>,
+    ) -> Result<(), SessionError> {
+        self.verify_and_burn_stateful(
+            expected_chain_id,
+            current_epoch,
+            leaf_registry,
+            Some(uss_store),
+            seen_certs,
+        )
     }
 
     #[inline]
@@ -635,9 +674,11 @@ fn hot_sess_chain_step(
     pre[34] = chain_idx;
     pre[35] = step;
     pre[36..52].copy_from_slice(val);
-    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_F_V2", &pre);
+    let mut d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_F_V2", &pre);
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[0..16]);
+    zeroize_slice(&mut pre);
+    zeroize_slice(&mut d);
     out
 }
 
@@ -648,10 +689,11 @@ fn hot_sess_sk_elem(seed: &[u8; 32], pub_seed: &[u8; 32], leaf_idx: u16, chain_i
     pre[32..64].copy_from_slice(pub_seed);
     pre[64..66].copy_from_slice(&leaf_idx.to_le_bytes());
     pre[66] = chain_idx;
-    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK_V2", &pre);
+    let mut d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK_V2", &pre);
     zeroize_slice(&mut pre);
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[0..16]);
+    zeroize_slice(&mut d);
     out
 }
 
@@ -843,12 +885,18 @@ impl Drop for ZeroizeKey32 {
 
 #[cfg(unix)]
 fn sync_parent_dir_session(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let dir = File::open(parent)?;
-        dir.sync_all()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
     }
+    let dir = opts.open(target)?;
+    dir.sync_all()?;
     Ok(())
 }
 
@@ -2489,16 +2537,43 @@ impl SessionCapTracker {
         }
     }
 
-    /// Stateful constructor (`M-22`): verifies `cert`, enforces `SpentLeafRegistry` tier pins,
-    /// deduplicates `cert_id`, and burns the owner's OTS leaf before creating the tracker.
+    /// Stateful constructor (`M-22`, `H-28`): verifies `cert`, enforces `SpentLeafRegistry` AND
+    /// `UssVerifierKeyStore` tier pins, deduplicates `cert_id`, and burns the owner's OTS leaf
+    /// before creating the tracker.
     pub fn from_verified_cert_stateful(
         cert: &SessionDelegationCert,
         expected_chain_id: u64,
         current_epoch: u64,
         leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        uss_store: Option<&crate::uss_it::UssVerifierKeyStore>,
         seen_certs: &mut BTreeSet<[u8; 32]>,
     ) -> Result<Self, SessionError> {
-        cert.verify_and_burn_stateful(expected_chain_id, current_epoch, leaf_registry, seen_certs)?;
+        cert.verify_and_burn_stateful(
+            expected_chain_id,
+            current_epoch,
+            leaf_registry,
+            uss_store,
+            seen_certs,
+        )?;
+        Ok(Self::from_verified_cert(cert))
+    }
+
+    /// Validator-path strict stateful constructor requiring a mandatory [`UssVerifierKeyStore`] (`H-28`).
+    pub fn from_verified_cert_stateful_validator(
+        cert: &SessionDelegationCert,
+        expected_chain_id: u64,
+        current_epoch: u64,
+        leaf_registry: &mut crate::ots_sig::SpentLeafRegistry,
+        uss_store: &crate::uss_it::UssVerifierKeyStore,
+        seen_certs: &mut BTreeSet<[u8; 32]>,
+    ) -> Result<Self, SessionError> {
+        cert.verify_and_burn_stateful_validator(
+            expected_chain_id,
+            current_epoch,
+            leaf_registry,
+            uss_store,
+            seen_certs,
+        )?;
         Ok(Self::from_verified_cert(cert))
     }
 
@@ -2706,9 +2781,10 @@ impl SessionCapTracker {
         }
         if self.revoked {
             // H-11: Only emit a slashable SessionRevoked breach proof when the signed spend epoch
-            // is strictly greater than `revocation_epoch`! Pre-revocation withheld spends fail
-            // closed non-slashably unless `amount > max_spend_cap` (which falls through to
-            // `parse_and_validate_session_tx` to emit a verifiable stateless breach, L-22 / H-04).
+            // is strictly greater than `revocation_epoch`! Otherwise fall through to
+            // `parse_and_validate_session_tx` and all stateless breach checks FIRST (M-19) so
+            // illegal payloads (malformed bytes, wrong chain_id/sender/seq, disallowed domain,
+            // fee overflow, or amount+fee > max_spend_cap) CANNOT evade slashing on revoked sessions.
             if let Some(rev_ep) = self.revocation_epoch
                 && current_epoch > rev_ep
             {
@@ -2720,17 +2796,9 @@ impl SessionCapTracker {
                     self.last_seq,
                 ));
             }
-            if amount <= self.header.max_spend_cap {
-                return Err(SessionSpendError::PreRevocationSpend {
-                    spend_epoch: current_epoch,
-                    revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
-                });
-            }
         }
-        // C-10 / C-11 / H-04: Parse and validate `tx_bytes` and cross-check `effective_spend` / `seq`
-        // BEFORE checking `effective_spend > max_spend_cap` so malformed payloads or
-        // amount-mismatching spends emit verifiable `TxAmountMismatch` proofs instead of unverifiable
-        // `SpendCapExceeded`, and stateless single-tx cap breaches emit `prior_cumulative_spent = 0`!
+        // C-10 / C-11 / H-04 / M-19: Parse and validate `tx_bytes` and cross-check `effective_spend` / `seq`
+        // BEFORE checking `effective_spend > max_spend_cap` OR returning non-slashable `PreRevocationSpend`!
         let (decoded_effective_spend, decoded_seq) =
             match parse_and_validate_session_tx(&self.header, tx_bytes) {
                 ParsedSessionTx::Valid {
@@ -2833,6 +2901,14 @@ impl SessionCapTracker {
                 0,
                 self.last_seq,
             ));
+        }
+        // M-19: Only return non-slashable PreRevocationSpend AFTER all stateless payload breach
+        // checks have passed on a revoked session!
+        if self.revoked {
+            return Err(SessionSpendError::PreRevocationSpend {
+                spend_epoch: current_epoch,
+                revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+            });
         }
         // H-11: Enforce strict contiguous delivery (`seq == last_seq + 1`), rejecting out-of-order
         // or delayed transactions non-slashably without emitting a SeqLimitExceeded breach proof.
@@ -4381,13 +4457,15 @@ mod tests {
         amt_proof.verify().unwrap();
 
         // H-11 revocation check: revoke_at_epoch(14) rejects pre-revocation (epoch <= 14)
-        // non-slashably and emits slashable SessionRevoked ONLY when epoch > 14!
+        // non-slashably (for an otherwise honest payload!) and emits slashable SessionRevoked ONLY when epoch > 14!
         tracker.revoke_at_epoch(14);
+        let tx_pre_rev = CompactFastTx::new(1, 2, tx1.amount, 2, 0).unwrap();
+        let tx_pre_rev_bytes = tx_pre_rev.to_bytes();
         let pre_rev_sig = hot_signer
-            .sign_spend(&cert_id, SessionLane::Express, 7, 14, tx1.amount, 2, &tx1_bytes)
+            .sign_spend(&cert_id, SessionLane::Express, 7, 14, tx_pre_rev.amount, 2, &tx_pre_rev_bytes)
             .unwrap();
         assert_eq!(
-            tracker.check_and_record_spend(7, 14, tx1.amount, 2, &tx1_bytes, &pre_rev_sig),
+            tracker.check_and_record_spend(7, 14, tx_pre_rev.amount, 2, &tx_pre_rev_bytes, &pre_rev_sig),
             Err(SessionSpendError::PreRevocationSpend {
                 spend_epoch: 14,
                 revocation_epoch: 14,
@@ -5516,7 +5594,8 @@ mod tests {
         bad_seq.header.max_seq = 0;
         assert!(bad_seq.verify_offline(chain_id, 15).is_err());
 
-        // M-22: Stateful cert activation burns owner leaf + cert_id (rejecting replay) and enforces HybridDual pins!
+        // M-22 / H-28: Stateful cert activation burns owner leaf + cert_id (rejecting replay) and
+        // enforces HybridDual pins across BOTH SpentLeafRegistry and UssVerifierKeyStore!
         let mut leaf_reg = crate::ots_sig::SpentLeafRegistry::default();
         let mut seen_certs = BTreeSet::new();
         let mut tracker = SessionCapTracker::from_verified_cert_stateful(
@@ -5524,6 +5603,7 @@ mod tests {
             chain_id,
             15,
             &mut leaf_reg,
+            None,
             &mut seen_certs,
         )
         .expect("first stateful activation succeeds");
@@ -5533,6 +5613,7 @@ mod tests {
                 chain_id,
                 15,
                 &mut leaf_reg,
+                None,
                 &mut seen_certs,
             )
             .is_err(),
@@ -5544,7 +5625,7 @@ mod tests {
             .unwrap();
         let mut seen2 = BTreeSet::new();
         assert!(
-            cert.verify_and_burn_stateful(chain_id, 15, &mut pinned_reg, &mut seen2)
+            cert.verify_and_burn_stateful(chain_id, 15, &mut pinned_reg, None, &mut seen2)
                 .is_err(),
             "M-22: HybridDual-pinned account must reject OTS-only delegation cert"
         );
@@ -5789,6 +5870,143 @@ mod tests {
         let _ = soa.derive_post_commit_gamma();
         assert!(soa.try_ordered_payload_digest().is_err());
         assert!(soa.derive_implicit_limbs(&BTreeMap::new()).is_err());
+
+        drop(hot);
+        drop(ks);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r14_h28_m18_m19_session_downgrade_fsync_and_revoked_breach_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r14_h28_m18_m19_{}_{:016x}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let chain_id = Network::Testnet.chain_id();
+        let mut ks =
+            OtsKeystoreWal::create_offline(&dir, Network::Testnet, 4, Some(b"r14-pw")).unwrap();
+        let mut hot =
+            HotSessionOtsTree::create_persistent_encrypted(dir.join("hot.wal"), Some(b"hot-pw"))
+                .unwrap();
+        let header = SessionDelegationHeader::new(
+            chain_id,
+            0,
+            10,
+            20,
+            100_000,
+            10,
+            SessionLane::Express,
+            ks.address(),
+            hot.session_key_root(),
+        )
+        .unwrap()
+        .with_owner_account_idx(1);
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None).unwrap();
+
+        // H-28: Pre-first-spend HybridDual account enrolled in UssVerifierKeyStore (while
+        // SpentLeafRegistry has required_auth_tier == None) MUST be rejected by
+        // verify_and_burn_stateful / from_verified_cert_stateful!
+        let mut uss_store = crate::uss_it::UssVerifierKeyStore::new(1).unwrap();
+        let params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+        let hybrid_share = crate::uss_it::UssVerifierShare::from_raw_with_tier(
+            0,
+            1,
+            params,
+            [1u128; crate::uss_it::USS_NUM_POLYS],
+            crate::ots_sig::AuthTier::HybridDual.to_u8(),
+        )
+        .unwrap();
+        uss_store
+            .install_share(*cert.header.owner_address.as_bytes(), hybrid_share)
+            .unwrap();
+
+        let mut fresh_leaf_reg = crate::ots_sig::SpentLeafRegistry::default();
+        assert_eq!(
+            fresh_leaf_reg.required_auth_tier(&cert.header.owner_address),
+            None
+        );
+        let mut seen = BTreeSet::new();
+        assert!(
+            SessionCapTracker::from_verified_cert_stateful_validator(
+                &cert,
+                chain_id,
+                15,
+                &mut fresh_leaf_reg,
+                &uss_store,
+                &mut seen,
+            )
+            .is_err(),
+            "H-28: pre-first-spend HybridDual account in UssVerifierKeyStore must reject OTS-only delegation"
+        );
+        assert!(
+            seen.is_empty(),
+            "H-28: rejected delegation cert must not be inserted into seen_certs"
+        );
+
+        // M-18: Bare relative path (whose .parent() is empty "") must still sync "." cleanly on Unix.
+        #[cfg(unix)]
+        {
+            sync_parent_dir_session(Path::new("bare_relative_hot_session.wal"))
+                .expect("M-18: bare relative path must fsync current directory '.'");
+        }
+
+        // M-19: On a revoked session, a dishonest hot signer submitting a malformed payload or
+        // mismatched inner tx amount with outer claimed amount <= max_spend_cap MUST STILL emit
+        // a slashable DelegationCapBreachProof (NOT non-slashable PreRevocationSpend)!
+        let mut tracker = SessionCapTracker::from_verified_cert(&cert);
+        tracker.revoke_at_epoch(15);
+        let bad_payload = b"not-a-valid-canonical-express-tx";
+        let bad_sig = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 0, 15, 50, 1, bad_payload)
+            .unwrap();
+        let err = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                0,
+                15,
+                50,
+                1,
+                bad_payload,
+                &bad_sig,
+            )
+            .expect_err("M-19: malformed payload on revoked session must fail");
+        let breach = err
+            .into_breach()
+            .expect("M-19: malformed payload on revoked session MUST emit slashable breach proof");
+        assert_eq!(breach.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        breach
+            .verify()
+            .expect("M-19: emitted stateless breach proof must verify");
+
+        // Also test valid pre-revocation spend still returns non-slashable PreRevocationSpend!
+        let valid_tx = CompactFastTx {
+            sender_idx: 1,
+            recipient_idx: 2,
+            amount: 50,
+            nonce: 2,
+            flags: 0,
+        }
+        .to_bytes();
+        let valid_sig = hot
+            .sign_spend(&cert.cert_id(), SessionLane::Express, 0, 15, 50, 2, &valid_tx)
+            .unwrap();
+        let pre_rev = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Express,
+                0,
+                15,
+                50,
+                2,
+                &valid_tx,
+                &valid_sig,
+            )
+            .expect_err("valid spend on revoked session must be rejected");
+        assert!(
+            matches!(pre_rev, SessionSpendError::PreRevocationSpend { .. }),
+            "valid pre-revocation spend must remain non-slashable, got {pre_rev:?}"
+        );
 
         drop(hot);
         drop(ks);

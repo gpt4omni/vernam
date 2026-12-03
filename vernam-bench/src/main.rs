@@ -15,7 +15,9 @@ use vernam_bench::localnet_harness::{
 use vernam_rs::address::Network;
 use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader};
 use vernam_rs::field::random_nonzero_field_elem;
-use vernam_rs::it_stream_channel::{ItStreamChannel, benchmark_l2_stream_ticks_per_sec};
+use vernam_rs::it_stream_channel::{
+    ItStreamChannel, STREAM_CHECKPOINT_INTERVAL, benchmark_l2_stream_ticks_per_sec_detailed,
+};
 use vernam_rs::spdz_mpc::{ItCwCommitmentScheme, SpdzCommitteeConfig, SpdzProtocolEngine};
 use vernam_rs::spdz_simd_batch::{SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend};
 use vernam_rs::storage::run_prod_l1_durable_kernel_bench;
@@ -52,15 +54,19 @@ fn cmd_hyper() -> Result<(), String> {
     let auth_vals: Vec<_> = (0..batch_n)
         .map(|i| spdz_eng.deal_secret((i as u128) + 1).unwrap())
         .collect();
+    let t_pack = Instant::now();
     let soa_batch = SoaSpdzBatch::from_auth_values(&auth_vals)
         .map_err(|e| format!("pack SoaSpdzBatch: {e}"))?;
+    let spdz_pack_secs = t_pack.elapsed().as_secs_f64().max(1e-9);
     let verifier = SpdzSimdBatchVerifier::from_engine(&spdz_eng);
     let gamma = random_nonzero_field_elem();
     let t_spdz = Instant::now();
     verifier
         .verify_soa_batch(9001, &soa_batch, gamma, &commit)
         .map_err(|e| format!("SPDZ SIMD batch verify: {e:?}"))?;
-    let spdz_simd_cps = (batch_n as f64) / t_spdz.elapsed().as_secs_f64().max(1e-9);
+    let spdz_verify_secs = t_spdz.elapsed().as_secs_f64().max(1e-9);
+    let spdz_simd_cps = (batch_n as f64) / spdz_verify_secs;
+    let spdz_pack_and_verify_cps = (batch_n as f64) / (spdz_pack_secs + spdz_verify_secs);
 
     let deleg = SessionDelegationHeader {
         chain_id: Network::Mainnet.chain_id(),
@@ -91,13 +97,17 @@ fn cmd_hyper() -> Result<(), String> {
     }
     let tick_ns = t_tick.elapsed().as_nanos() as f64 / 10_000.0;
     let full_tick_tps = 1e9 / tick_ns.max(1.0);
-    let l2_stream_4t_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
+    // B-05: Execute 65,536 real ticks/thread (262,144 total ticks across 4 threads), genuinely
+    // crossing the 32,768 WOTS+ checkpoint cadence without any silent 20,000 clamp!
+    let l2_stream_4t = benchmark_l2_stream_ticks_per_sec_detailed(4, 65_536);
 
-    println!("[F] AVX-512IFMA SPDZ SIMD Batch & Pure-IT L2 Streaming Payment Channels:");
+    println!("[F] AVX-512IFMA SPDZ SIMD Batch & Pure-IT L2 Streaming Payment Channels (In-Memory, 0 Network RTTs):");
     println!(
-        "    SPDZ SIMD Batch ({:<18}): {:>12.2}M checks/s (1-core real MAC+commit verify)",
+        "    SPDZ SIMD Batch ({:<18}): {:>12.2}M checks/s verify-only | {:>8.2}M checks/s pack+verify (1-core in-memory, 0 RTT; SoA pack {:.3} ms)",
         active_simd_backend(),
-        spdz_simd_cps / 1e6
+        spdz_simd_cps / 1e6,
+        spdz_pack_and_verify_cps / 1e6,
+        spdz_pack_secs * 1e3
     );
     println!(
         "    ItStreamChannel Setup (10k ticks)    : {:>12.1} us (one-time channel open + pad allocation)",
@@ -109,8 +119,13 @@ fn cmd_hyper() -> Result<(), String> {
         full_tick_tps / 1e6
     );
     println!(
-        "    ItStreamChannel 4T Full Emit+Accept  : {:>12.2}M ticks/s (real 4T emit+accept; 1 WOTS+ checkpoint amortized per 32,768 linear ticks)",
-        l2_stream_4t_tps / 1e6
+        "    ItStreamChannel 4T Full Emit+Accept  : {:>12.2}M ticks/s ({} ticks x {}T = {} total ticks; {} WOTS+ checkpoints/thread at {}-tick cadence)",
+        l2_stream_4t.tps / 1e6,
+        l2_stream_4t.ticks_per_thread,
+        l2_stream_4t.num_threads,
+        l2_stream_4t.total_ticks,
+        l2_stream_4t.checkpoints_per_thread,
+        STREAM_CHECKPOINT_INTERVAL
     );
 
     let prod_l1 = run_prod_l1_durable_kernel_bench(20, 500)?;
@@ -128,17 +143,20 @@ fn cmd_wan_sol() -> Result<(), String> {
     println!("========================================================================\n");
 
     let dag_wan = run_wan_sol_tcp_proof()?;
-    println!("[1/2] Emulated Loopback Delay-Queue Pipelined TCP DAG Microbench (Fresh Per-Wave CW Keys + RAM Execution; 0 ms vs 100 ms):");
+    println!("[1/2] Emulated Loopback Delay-Queue Star-Relay 2-Phase TCP DAG Microbench (UNSIGNED 16 B/tx Folded Payloads + Per-Validator WOTS+ Headers/Votes; 0 ms vs 100 ms):");
     println!(
-        "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx full wire | avg wave={:.3} ms",
+        "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx per-link ({:.2} B/tx total 4-link fanout incl. inbound votes/ACKs; unsigned 16B payload) | avg wave={:.3} ms",
         dag_wan.local_0ms_bench.real_tcp_tps,
         dag_wan.local_0ms_bench.bytes_per_tx_wire,
+        (dag_wan.local_0ms_bench.total_wire_bytes as f64)
+            / (dag_wan.local_0ms_bench.total_txs.max(1) as f64),
         dag_wan.local_0ms_bench.avg_wave_latency_ms
     );
     println!(
-        "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx full wire | analytical 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard 3x+RS(8,12), {:.2} Mbps 176B beacon)",
+        "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx per-link ({:.2} B/tx total 4-link fanout; unsigned 16B payload) | analytical 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard 3x+RS(8,12), {:.2} Mbps 176B beacon)",
         dag_wan.wan_100ms_bench.real_tcp_tps,
-        dag_wan.wan_100ms_bench.bytes_per_tx_wire,
+        dag_wan.per_link_bytes_per_tx,
+        dag_wan.total_fanout_bytes_per_tx,
         dag_wan.projected_1024_shard_wan_tps / 1e9,
         dag_wan.per_shard_1m_tps_raw_mbps,
         dag_wan.global_1024_shard_beacon_mbps
@@ -146,7 +164,7 @@ fn cmd_wan_sol() -> Result<(), String> {
     println!("  Scope                 : {}\n", dag_wan.scope_disclaimer);
 
     let (lb, wan) = run_wan_sol_benchmark();
-    println!("[2/2] 4-Thread Single-Process 1-Hop Pipelined TCP Replication (Online Framing+MAC; NOT 2-Phase BFT):");
+    println!("[2/2] 4-Validator (13-Thread) Single-Process Multi-Socket 2-Phase BFT Pipelined TCP (32 B/tx Per-Sender Symmetric PRF Auth, No Disk/fsync):");
     println!(
         "  Loopback (0 ms RTT)   : {:>12.0} TPS | p50={:.3} ms | {:.2} B/tx 3x fanout ({:.2} B/tx link) | {:.1} Mbps agg",
         lb.wall_tps, lb.p50_finality_ms, lb.wire_bytes_per_tx, lb.per_link_bytes_per_tx, lb.wire_mbps
@@ -194,15 +212,20 @@ fn cmd_localnet_chaos() -> Result<(), String> {
     println!("[2/2] Deterministic Adversarial Parser Fuzz Suite (2,000 Iterations)");
     let fuzz = run_adversarial_parser_fuzz_suite(2_000);
     println!(
-        "  Total Malformed Inputs     : {} | Panics: {} | Wire Rejected: {} | DAG Rejected: {} | Fraud Rejected: {} | JSON Bombs Survived: {}\n",
+        "  Total Malformed Inputs     : {} | Panics: {} | Forged/Trunc Accepted: {} | Wire Rejected: {} | DAG Rejected: {} | Fraud Rejected: {} | JSON Bombs Survived: {}\n",
         fuzz.iterations,
         fuzz.panics,
+        fuzz.forged_or_truncated_accepted,
         fuzz.wire_frames_rejected,
         fuzz.dag_batches_rejected + fuzz.dag_headers_rejected,
         fuzz.fraud_certs_rejected,
         fuzz.json_bombs_survived
     );
-    if fuzz.panics != 0 || chaos.coins_lost_or_inflated != 0 || !chaos.recovery_fork_choice_won {
+    if fuzz.panics != 0
+        || fuzz.forged_or_truncated_accepted != 0
+        || chaos.coins_lost_or_inflated != 0
+        || !chaos.recovery_fork_choice_won
+    {
         return Err("localnet-chaos invariant failed!".to_string());
     }
     println!("========================================================================");

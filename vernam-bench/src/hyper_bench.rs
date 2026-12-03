@@ -41,7 +41,8 @@ use vernam_rs::hyper_engine::{
     compute_batch_poly_words_scalar, compute_per_owner_object_tag, compute_per_sender_tx_tag,
 };
 use vernam_rs::hyperscale_das::{
-    DAS_2R, DAS_CELL_ELEMS, DAS_MATRIX_RAW_BYTES, DAS_R, TwoDimRsDas,
+    DAS_2R, DAS_CELL_ELEMS, DAS_CELL_SAMPLE_WIRE_BYTES, DAS_MATRIX_RAW_BYTES, DAS_R,
+    ORTHOGONAL_STRIPE_CELLS, TwoDimRsDas,
 };
 use vernam_rs::pipelined_tcp_cluster::{
     PipelinedTcpConfig, PipelinedTcpReport, run_pipelined_tcp_consensus,
@@ -65,8 +66,16 @@ pub struct ShardWanScalingBudget {
     pub projected_global_wan_tps: f64,
     pub is_calculated_linear_scaling: bool,
     pub per_validator_shard_mbps: f64,
+    /// Itemized client-to-validator mempool ingress bandwidth (`>= 1x` single-link tx ingress, B-03).
+    pub client_ingress_mbps: f64,
+    /// Itemized P2P gossip, TCP/IP framing, and cross-shard teleport overhead (B-03).
+    pub p2p_framing_and_cross_shard_mbps: f64,
+    /// Sum of itemized client ingress + P2P/TCP framing/cross-shard overhead (`B-03`).
     pub bft_fanout_and_tcp_overhead_mbps: f64,
     pub global_beacon_mbps_at_10hz: f64,
+    /// Exact 2D-RS-DAS cells sampled per shard per checkpoint (`ORTHOGONAL_STRIPE_CELLS = 63`, B-02).
+    pub das_samples_per_shard: usize,
+    /// Full 63-cell orthogonal stripe 2D-RS-DAS sampling bandwidth across all shards at 10 Hz (`B-02`).
     pub das_sampling_mbps: f64,
     pub total_validator_nic_mbps: f64,
     pub fits_1gbps_commodity_vps: bool,
@@ -74,14 +83,38 @@ pub struct ShardWanScalingBudget {
 }
 
 impl ShardWanScalingBudget {
-    pub fn evaluate(num_shards: usize, measured_shard_tps: f64, wire_bytes_per_tx: f64) -> Self {
+    /// Evaluate honest per-validator NIC bandwidth across `num_shards` shards using explicit
+    /// single-link client ingress (`>= 1x` `per_link_bytes_per_tx`), itemized TCP/IP framing +
+    /// cross-shard teleport overhead, 10 Hz global beacon headers, and full 63-cell orthogonal
+    /// stripe `2D-RS(16x16->32x32)` DAS sampling (`B-02`, `B-03`).
+    pub fn evaluate_detailed(
+        num_shards: usize,
+        measured_shard_tps: f64,
+        total_fanout_wire_bytes_per_tx: f64,
+        per_link_bytes_per_tx: f64,
+    ) -> Self {
         let projected_global_wan_tps = (num_shards as f64) * measured_shard_tps;
-        let per_validator_shard_mbps = (measured_shard_tps * wire_bytes_per_tx * 8.0) / 1e6;
-        let bft_fanout_and_tcp_overhead_mbps = per_validator_shard_mbps * 0.25;
+        let per_validator_shard_mbps =
+            (measured_shard_tps * total_fanout_wire_bytes_per_tx * 8.0) / 1e6;
+        // B-03: Client-to-validator mempool ingress adds at least 1x single-link tx bandwidth!
+        let single_link_mbps = (measured_shard_tps * per_link_bytes_per_tx * 8.0) / 1e6;
+        let client_ingress_mbps = single_link_mbps;
+        // B-03: Explicitly itemize TCP/IP framing (~10% of shard+ingress) + cross-shard teleport/P2P (~10%).
+        let p2p_framing_and_cross_shard_mbps =
+            (per_validator_shard_mbps + client_ingress_mbps) * 0.20;
+        let bft_fanout_and_tcp_overhead_mbps =
+            client_ingress_mbps + p2p_framing_and_cross_shard_mbps;
         let global_beacon_mbps_at_10hz =
             ((num_shards * SHARD_CHECKPOINT_HEADER_LEN) as f64 * 10.0 * 8.0) / 1e6;
-        // 2D-RS-DAS orthogonal stripe / random cell sampling budget across shards at 10 Hz.
-        let das_sampling_mbps = ((num_shards as f64) * 1_904.0 * 10.0 * 8.0) / 1e6;
+        // B-02: Full 63-cell orthogonal stripe (`ORTHOGONAL_STRIPE_CELLS = 63`, 1,904 B/cell)
+        // across all `num_shards` at 10 Hz (never a 1-cell sample!).
+        let das_samples_per_shard = ORTHOGONAL_STRIPE_CELLS;
+        let das_sampling_mbps = ((num_shards as f64)
+            * (das_samples_per_shard as f64)
+            * (DAS_CELL_SAMPLE_WIRE_BYTES as f64)
+            * 10.0
+            * 8.0)
+            / 1e6;
         let total_validator_nic_mbps = per_validator_shard_mbps
             + bft_fanout_and_tcp_overhead_mbps
             + global_beacon_mbps_at_10hz
@@ -92,13 +125,23 @@ impl ShardWanScalingBudget {
             projected_global_wan_tps,
             is_calculated_linear_scaling: true,
             per_validator_shard_mbps,
+            client_ingress_mbps,
+            p2p_framing_and_cross_shard_mbps,
             bft_fanout_and_tcp_overhead_mbps,
             global_beacon_mbps_at_10hz,
+            das_samples_per_shard,
             das_sampling_mbps,
             total_validator_nic_mbps,
             fits_1gbps_commodity_vps: total_validator_nic_mbps <= 1_000.0,
             fits_10gbps_datacenter_nic: total_validator_nic_mbps <= 10_000.0,
         }
+    }
+
+    pub fn evaluate(num_shards: usize, measured_shard_tps: f64, wire_bytes_per_tx: f64) -> Self {
+        // Conservatively treat `wire_bytes_per_tx / 3.0` as single-link ingress when total 3x fanout
+        // bytes/tx is passed, with a floor of 32 B/tx single-link ingress.
+        let per_link = (wire_bytes_per_tx / 3.0).max(32.0);
+        Self::evaluate_detailed(num_shards, measured_shard_tps, wire_bytes_per_tx, per_link)
     }
 }
 
@@ -179,12 +222,12 @@ impl HyperBenchmarkReport {
              \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 finality: {:.2} ms (full 2-phase + follower ACK) | {:.2} B/tx total wire | {:.1} Mbps agg\n\
              [D]  Parallel Owned-Object Fast Path (Single-Node In-Memory RAM, Non-Consensus, 8 x 1-Shard Clusters, Multi-Round Zero-Sum Transfers; Symmetric Owner Tags, NOT WOTS+/USS):\n\
              \x20    Fast-Path TPS   : {:>15.0} TPS exec | {:>12.0} TPS pre-sign+exec | avg/round exec: {:.1} us (avg/round pre-sign: {:.1} us; 0 consensus/network/disk/fsync)\n\
-             [E]  Fractal Geo-Shard Mesh (Synthetic Hotspot 1,024-Acct Netting + RS(8,12) Merkle DA + Analytical NIC Budget Calculator):\n\
+             [E]  Fractal Geo-Shard Mesh (Synthetic Hotspot 1,024-Acct Netting + 2D-RS(16x16->32x32) DAS + Analytical NIC Budget Calculator):\n\
              \x20    Homomorphic Net : {:.1}x wire compression (synthetic hotspot: 16,384 txs over 1,024 accts; 176B header + exact 20B/delta)\n\
-             \x20    RS(8,12) DA     : encode {:.1} MB/s | verified decode+re-encode {:.1} MB/s\n\
+             \x20    2D-RS(16x16->32x32) DAS : encode {:.1} MB/s | verified decode+re-encode {:.1} MB/s (warmed multi-iter avg)\n\
              \x20    ANALYTICAL Linear Scaling Budget (NOT MEASURED WAN TPS; {} shards x {:.0} single-shard loopback-delay 2-phase TCP TPS):\n\
              \x20      Linear Calc   : {:>15.0} TPS (analytical product only; real multi-shard WAN requires multi-host/tc netem)\n\
-             \x20      Validator NIC : {:.1} Mbps total (3x fanout shard {:.1} + ingress/BFT {:.1} + 10Hz beacon {:.2} + {}-shard full-shred RS-DA DAS {:.1}) [1Gbps VPS: {}, 10Gbps NIC: {}]",
+             \x20      Validator NIC : {:.1} Mbps total (3x fanout shard {:.1} + 1x client ingress {:.1} + P2P/TCP/cross-shard {:.1} + 10Hz beacon {:.2} + {}-shard K={} orthogonal-stripe 2D-RS-DAS {:.1}) [1Gbps VPS: {}, 10Gbps NIC: {}]",
             self.simd_backend,
             self.host_threads,
             self.l1_per_sender_shards,
@@ -234,9 +277,11 @@ impl HyperBenchmarkReport {
             self.fractal_1024_wan_budget.projected_global_wan_tps,
             self.fractal_1024_wan_budget.total_validator_nic_mbps,
             self.fractal_1024_wan_budget.per_validator_shard_mbps,
-            self.fractal_1024_wan_budget.bft_fanout_and_tcp_overhead_mbps,
+            self.fractal_1024_wan_budget.client_ingress_mbps,
+            self.fractal_1024_wan_budget.p2p_framing_and_cross_shard_mbps,
             self.fractal_1024_wan_budget.global_beacon_mbps_at_10hz,
             self.fractal_1024_wan_budget.num_shards,
+            self.fractal_1024_wan_budget.das_samples_per_shard,
             self.fractal_1024_wan_budget.das_sampling_mbps,
             self.fractal_1024_wan_budget.fits_1gbps_commodity_vps,
             self.fractal_1024_wan_budget.fits_10gbps_datacenter_nic,
@@ -744,12 +789,24 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
             }
         }
     }
+    // B-03: Warm up + average multiple timed iterations with std::hint::black_box!
+    const DAS_BENCH_ITERS: usize = 5;
+    let extended = std::hint::black_box(
+        das.encode_square(0, 1, 0, std::hint::black_box(&data_cells))
+            .unwrap(),
+    );
     let t_da_enc = Instant::now();
-    let extended = das.encode_square(0, 1, 0, &data_cells).unwrap();
+    for iter in 0..DAS_BENCH_ITERS {
+        let ext = das
+            .encode_square(0, 1, iter as u8, std::hint::black_box(&data_cells))
+            .unwrap();
+        let _ = std::hint::black_box(ext.commitment.da_root);
+    }
     let da_enc_secs = t_da_enc.elapsed().as_secs_f64().max(1e-9);
-    let rs_da_encode_mb_per_sec = (DAS_MATRIX_RAW_BYTES as f64) / (da_enc_secs * 1e6);
+    let rs_da_encode_mb_per_sec =
+        ((DAS_MATRIX_RAW_BYTES * DAS_BENCH_ITERS) as f64) / (da_enc_secs * 1e6);
 
-    // Keep 16 of 32 rows x 16 of 32 columns (even coordinates) and time full 2D-RS-DAS reconstruction!
+    // Keep 16 of 32 rows x 16 of 32 columns (even coordinates) and time warmed multi-iter 2D-RS-DAS reconstruction!
     let mut partial_full: Vec<Vec<Option<[PublicField; DAS_CELL_ELEMS]>>> =
         vec![vec![None; DAS_2R]; DAS_2R];
     for (r, prow) in partial_full.iter_mut().enumerate() {
@@ -761,15 +818,31 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
             }
         }
     }
+    let warmup_rec = das
+        .reconstruct_square(0, 1, 0, std::hint::black_box(&partial_full))
+        .unwrap();
+    assert_eq!(warmup_rec.commitment.da_root, extended.commitment.da_root);
     let t_da_dec = Instant::now();
-    let recovered = das.reconstruct_square(0, 1, 0, &partial_full).unwrap();
+    for _ in 0..DAS_BENCH_ITERS {
+        let recovered = das
+            .reconstruct_square(0, 1, 0, std::hint::black_box(&partial_full))
+            .unwrap();
+        assert_eq!(
+            std::hint::black_box(recovered.commitment.da_root),
+            extended.commitment.da_root
+        );
+    }
     let da_dec_secs = t_da_dec.elapsed().as_secs_f64().max(1e-9);
-    assert_eq!(recovered.commitment.da_root, extended.commitment.da_root);
-    let rs_da_decode_verify_mb_per_sec = (DAS_MATRIX_RAW_BYTES as f64) / (da_dec_secs * 1e6);
+    let rs_da_decode_verify_mb_per_sec =
+        ((DAS_MATRIX_RAW_BYTES * DAS_BENCH_ITERS) as f64) / (da_dec_secs * 1e6);
 
     let measured_shard_tps = tcp_wan_100ms.wall_tps;
-    let fractal_1024_wan_budget =
-        ShardWanScalingBudget::evaluate(1_024, measured_shard_tps, tcp_wan_100ms.wire_bytes_per_tx);
+    let fractal_1024_wan_budget = ShardWanScalingBudget::evaluate_detailed(
+        1_024,
+        measured_shard_tps,
+        tcp_wan_100ms.wire_bytes_per_tx,
+        tcp_wan_100ms.per_link_bytes_per_tx,
+    );
 
     HyperBenchmarkReport {
         simd_backend: active_field_simd_backend(),
@@ -819,6 +892,31 @@ mod tests {
         assert!((rep.tcp_wan_100ms.steady_state_tps - rep.tcp_wan_100ms.wall_tps).abs() < 1e-6);
         assert!(rep.rs_da_decode_verify_mb_per_sec > 0.0);
         assert!(rep.fractal_1024_wan_budget.is_calculated_linear_scaling);
+        // B-02 / B-03 honesty assertions: full 63-cell orthogonal stripe across 1,024 shards @ 10 Hz
+        // requires ~9.83 Gbps for DAS alone (NEVER fits a 1 Gbps commodity VPS or 10 Gbps NIC!).
+        assert_eq!(
+            rep.fractal_1024_wan_budget.das_samples_per_shard,
+            ORTHOGONAL_STRIPE_CELLS
+        );
+        assert!(
+            rep.fractal_1024_wan_budget.das_sampling_mbps > 9_800.0,
+            "B-02: 1,024-shard 63-cell orthogonal stripe DAS must be ~9,826.7 Mbps, got {:.2}",
+            rep.fractal_1024_wan_budget.das_sampling_mbps
+        );
+        assert!(
+            !rep.fractal_1024_wan_budget.fits_1gbps_commodity_vps,
+            "B-02: 1,024-shard full orthogonal stripe DAS cannot fit 1 Gbps VPS"
+        );
+        assert!(
+            !rep.fractal_1024_wan_budget.fits_10gbps_datacenter_nic,
+            "B-02: 1,024-shard shard+ingress+DAS budget exceeds 10 Gbps NIC"
+        );
+        assert!(
+            rep.fractal_1024_wan_budget.client_ingress_mbps > 0.0,
+            "B-03: client ingress must be itemized separately"
+        );
+        assert!(summary.contains("2D-RS(16x16->32x32) DAS"));
+        assert!(summary.contains("K=63 orthogonal-stripe"));
         assert!(summary.contains("v5.1 (The Vernam Nest)"));
         assert!(summary.contains("4-Validator (13-Thread)"));
         assert!(summary.contains("ANALYTICAL Linear Scaling Budget (NOT MEASURED WAN TPS"));

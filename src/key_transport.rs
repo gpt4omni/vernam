@@ -1678,9 +1678,9 @@ impl MultiPathPadTransport {
 
 /// Result returned by [`BsmStreamExpander::finalize_and_burn`].
 ///
-/// Automatically volatile-zeroizes `extracted_bytes` on `Drop`.
+/// Automatically volatile-zeroizes `extracted_bytes` (including spare capacity) on `Drop`.
 pub struct BsmExtractionResult {
-    extracted_bytes: Vec<u8>,
+    extracted_bytes: crate::ct_hardening::ZeroizeBytes,
     pub epochs_sampled: usize,
     pub total_blocks_observed: usize,
     pub seed_burned: bool,
@@ -1690,12 +1690,12 @@ impl BsmExtractionResult {
     /// Borrow the extracted high-entropy OTP key bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.extracted_bytes
+        self.extracted_bytes.as_slice()
     }
 
-    /// Take ownership of the extracted OTP key bytes.
-    pub fn into_bytes(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.extracted_bytes)
+    /// Take ownership of the extracted OTP key bytes (zeroizing the source buffer).
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.extracted_bytes.as_slice().to_vec()
     }
 }
 
@@ -1708,12 +1708,6 @@ impl fmt::Debug for BsmExtractionResult {
             .field("total_blocks_observed", &self.total_blocks_observed)
             .field("seed_burned", &self.seed_burned)
             .finish()
-    }
-}
-
-impl Drop for BsmExtractionResult {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.extracted_bytes);
     }
 }
 
@@ -1736,7 +1730,8 @@ pub struct BsmStreamExpander {
     sampled_epochs: BTreeSet<u64>,
     seen_block_digests: BTreeSet<[u8; 32]>,
     total_blocks_observed: usize,
-    extracted_output: Vec<u8>,
+    /// L-24: Use `ZeroizeBytes` so heap growth scrubs old allocations before freeing secret OTP bytes.
+    extracted_output: crate::ct_hardening::ZeroizeBytes,
     /// Fail-closed latch set by [`Self::burn_seeds`] (H-13: forbids post-burn extraction under
     /// all-zero public seeds!).
     seeds_burned: bool,
@@ -1785,7 +1780,9 @@ impl BsmStreamExpander {
             sampled_epochs: BTreeSet::new(),
             seen_block_digests: BTreeSet::new(),
             total_blocks_observed: 0,
-            extracted_output: Vec::new(),
+            extracted_output: crate::ct_hardening::ZeroizeBytes::with_capacity(
+                BSM_EXTRACT_BLOCK_BYTES,
+            ),
             seeds_burned: false,
         })
     }
@@ -2017,7 +2014,7 @@ impl fmt::Debug for BsmStreamExpander {
 impl Drop for BsmStreamExpander {
     fn drop(&mut self) {
         self.burn_seeds();
-        zeroize_slice(&mut self.extracted_output);
+        zeroize_slice(self.extracted_output.as_mut_slice());
     }
 }
 
@@ -2426,47 +2423,60 @@ impl SplitCourierVault {
 /// Redacted in `Debug` and volatile-zeroized on `Drop`.
 pub struct TierKeyContribution {
     tier: KeyTransportTier,
-    key_bytes: Vec<u8>,
+    key_bytes: crate::ct_hardening::ZeroizeBytes,
 }
 
 impl TierKeyContribution {
     /// Internal constructor (strictly private; external callers use typed provenance constructors).
     fn new(tier: KeyTransportTier, key_bytes: Vec<u8>) -> Self {
+        Self {
+            tier,
+            key_bytes: crate::ct_hardening::ZeroizeBytes::new(key_bytes),
+        }
+    }
+
+    fn from_zeroized(tier: KeyTransportTier, key_bytes: crate::ct_hardening::ZeroizeBytes) -> Self {
         Self { tier, key_bytes }
     }
 
-    /// Construct a Tier-1 Physical QKD contribution strictly from a health-gated
-    /// [`crate::hw_entropy::Etsi014Key`] (`M-08`).
-    pub fn from_etsi014_key(key: &crate::hw_entropy::Etsi014Key) -> Self {
-        Self::new(KeyTransportTier::Tier1PhysicalQkd, key.as_bytes().to_vec())
+    /// Construct a Tier-1 Physical QKD contribution by CONSUMING a health-gated
+    /// [`crate::hw_entropy::Etsi014Key`] by value so single-use QKD bytes cannot be accidentally
+    /// re-fed into multiple replenishments (`M-08`, `M-26`).
+    pub fn from_etsi014_key(key: crate::hw_entropy::Etsi014Key) -> Self {
+        let mut buf = crate::ct_hardening::ZeroizeBytes::with_capacity(key.as_bytes().len());
+        buf.extend_from_slice(key.as_bytes());
+        drop(key);
+        Self::from_zeroized(KeyTransportTier::Tier1PhysicalQkd, buf)
     }
 
-    /// Construct a Tier-2 Multi-Path Threshold contribution strictly from a verified
-    /// [`ReconstructedPadChunk`] (`M-08`).
-    pub fn from_reconstructed_tier2(chunk: &ReconstructedPadChunk) -> Self {
-        Self::new(
+    /// Construct a Tier-2 Multi-Path Threshold contribution by CONSUMING a verified
+    /// [`ReconstructedPadChunk`] by value (`M-08`, `M-26`).
+    pub fn from_reconstructed_tier2(mut chunk: ReconstructedPadChunk) -> Self {
+        let owned = std::mem::take(&mut chunk.pad_bytes);
+        drop(chunk);
+        Self::from_zeroized(
             KeyTransportTier::Tier2MultiPathThreshold,
-            chunk.pad_bytes.clone(),
+            crate::ct_hardening::ZeroizeBytes::new(owned),
         )
     }
 
-    /// Construct a Tier-3 Bounded-Storage-Model contribution strictly from a verified
-    /// [`BsmExtractionResult`] (`M-08`).
-    pub fn from_bsm(result: &BsmExtractionResult) -> Self {
-        Self::new(
-            KeyTransportTier::Tier3BsmExpanded,
-            result.as_bytes().to_vec(),
-        )
+    /// Construct a Tier-3 Bounded-Storage-Model contribution by CONSUMING a verified
+    /// [`BsmExtractionResult`] by value (`M-08`, `M-26`).
+    pub fn from_bsm(result: BsmExtractionResult) -> Self {
+        let buf = result.extracted_bytes;
+        Self::from_zeroized(KeyTransportTier::Tier3BsmExpanded, buf)
     }
 
-    /// Construct a Tier-4 Offline Courier Vault contribution strictly from a sealed
-    /// [`VerifiedCourierVault`] produced by [`SplitCourierVault::merge_verified`] (M-07 / M-08).
-    pub fn from_courier_vault(vault: &VerifiedCourierVault) -> Self {
-        let mut buf = Vec::new();
+    /// Construct a Tier-4 Offline Courier Vault contribution by CONSUMING a sealed
+    /// [`VerifiedCourierVault`] by value with exact pre-allocation (`M-07`, `M-08`, `M-26`, `L-24`).
+    pub fn from_courier_vault(vault: VerifiedCourierVault) -> Self {
+        let total_len: usize = vault.pages().iter().map(|p| p.enc_key().len()).sum();
+        let mut buf = crate::ct_hardening::ZeroizeBytes::with_capacity(total_len);
         for p in vault.pages() {
             buf.extend_from_slice(p.enc_key());
         }
-        Self::new(KeyTransportTier::Tier4OfflineCourier, buf)
+        drop(vault);
+        Self::from_zeroized(KeyTransportTier::Tier4OfflineCourier, buf)
     }
 
     /// Construct a `SimulatedDevnet` contribution (blocked on mainnet when `allow_simulated == false`).
@@ -2483,7 +2493,7 @@ impl TierKeyContribution {
     /// Borrow the raw key contribution bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.key_bytes
+        self.key_bytes.as_slice()
     }
 }
 
@@ -2494,12 +2504,6 @@ impl fmt::Debug for TierKeyContribution {
             .field("len", &self.key_bytes.len())
             .field("key_bytes", &"[REDACTED]")
             .finish()
-    }
-}
-
-impl Drop for TierKeyContribution {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.key_bytes);
     }
 }
 
@@ -3073,9 +3077,6 @@ mod tests {
         let vault_a = SplitCourierVault::merge_verified(&shares, manifest_key).unwrap();
         let vault_b = SplitCourierVault::merge_verified(&shuffled, make_mk()).unwrap();
         assert!(format!("{vault_a:?}").contains("[REDACTED]"));
-        // M-07: Sealed VerifiedCourierVault constructs a Tier4OfflineCourier contribution.
-        let courier_contrib = TierKeyContribution::from_courier_vault(&vault_a);
-        assert_eq!(courier_contrib.tier(), KeyTransportTier::Tier4OfflineCourier);
         let pages_a = vault_a.pages();
         let pages_b = vault_b.pages();
         assert_eq!(pages_a.len(), num_pages);
@@ -3086,6 +3087,11 @@ mod tests {
             assert_eq!(pa.mac_s(), pb.mac_s());
             check_entropy_health(pa.enc_key(), 6.0).unwrap();
         }
+        // M-07 / M-26: Sealed VerifiedCourierVault is CONSUMED by value into Tier4OfflineCourier!
+        let expected_len: usize = vault_a.pages().iter().map(|p| p.enc_key().len()).sum();
+        let courier_contrib = TierKeyContribution::from_courier_vault(vault_a);
+        assert_eq!(courier_contrib.tier(), KeyTransportTier::Tier4OfflineCourier);
+        assert_eq!(courier_contrib.as_bytes().len(), expected_len);
 
         // Single bit flip in ANY courier share -> constant-time CW-MAC manifest rejection!
         let mut tampered = shares.clone();
@@ -3550,9 +3556,10 @@ mod tests {
         assert_eq!(rec.rejected_relays.len(), 1);
         assert_eq!(rec.rejected_relays[0].0, relays[0].validator_id);
 
-        // M-08: Typed provenance constructors bind exact KeyTransportTier values.
-        let c_t2 = TierKeyContribution::from_reconstructed_tier2(&rec);
+        // M-08 / M-26: Typed provenance constructors consume single-use outputs by value.
+        let c_t2 = TierKeyContribution::from_reconstructed_tier2(rec);
         assert_eq!(c_t2.tier(), KeyTransportTier::Tier2MultiPathThreshold);
+        assert_eq!(c_t2.as_bytes(), secret.as_slice());
         let c_sim = TierKeyContribution::from_simulated_devnet(secret.clone());
         assert_eq!(c_sim.tier(), KeyTransportTier::SimulatedDevnet);
         assert_eq!(

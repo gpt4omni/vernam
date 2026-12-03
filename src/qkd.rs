@@ -13,17 +13,91 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, reduce, zeroize_slice, zeroize_u128,
 };
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
+
+/// Maximum chunk size gated per continuous health-monitor call in [`HardwareQrngAdapter`] (`M-27`).
+const QRNG_MAX_CHUNK_BYTES: usize = 4_096;
+/// Wall-clock timeout for reading from a hardware QRNG character device (`M-27`).
+const QRNG_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shor-Preskill unconditional security QBER threshold for BB84 (11%).
 pub const BB84_QBER_ABORT_THRESHOLD: f64 = 0.11;
@@ -250,18 +324,44 @@ pub fn check_entropy_health(
                 ),
             });
         }
-        // Adaptive proportion / max byte frequency ceiling for samples >= 64 bytes.
+        // M-27: NIST SP 800-90B Adaptive Proportion Test (APT): enforce fixed 512-byte windows
+        // with cutoff 24 (never scale freq_limit to 25% of large buffers!).
         if data.len() >= 64 {
-            let max_freq = counts.iter().copied().max().unwrap_or(0);
-            let freq_limit = (data.len() / 4).max(12);
-            if max_freq > freq_limit {
-                return Err(QkdError::EntropyHealthCheckFailed {
-                    ones,
-                    total_bits,
-                    reason: format!(
-                        "NIST SP 800-90B APT failed: max byte frequency {max_freq} > {freq_limit}"
-                    ),
-                });
+            if data.len() < 512 {
+                let max_freq = counts.iter().copied().max().unwrap_or(0);
+                let freq_limit = 16usize;
+                if max_freq > freq_limit {
+                    return Err(QkdError::EntropyHealthCheckFailed {
+                        ones,
+                        total_bits,
+                        reason: format!(
+                            "NIST SP 800-90B APT failed: max byte frequency {max_freq} > {freq_limit} in {} B",
+                            data.len()
+                        ),
+                    });
+                }
+            } else {
+                for win in data.chunks(512) {
+                    if win.len() < 64 {
+                        continue;
+                    }
+                    let mut wcounts = [0usize; 256];
+                    for &b in win {
+                        wcounts[b as usize] += 1;
+                    }
+                    let wmax = wcounts.iter().copied().max().unwrap_or(0);
+                    let wlimit = if win.len() >= 256 { 24usize } else { 16usize };
+                    if wmax > wlimit {
+                        return Err(QkdError::EntropyHealthCheckFailed {
+                            ones,
+                            total_bits,
+                            reason: format!(
+                                "NIST SP 800-90B APT failed (M-27): window max byte frequency {wmax} > {wlimit} in {}-byte window",
+                                win.len()
+                            ),
+                        });
+                    }
+                }
             }
         }
         // Pearson chi-square uniformity check over 256 byte bins for samples >= 512 bytes.
@@ -361,15 +461,19 @@ pub fn check_entropy_health(
 }
 
 /// Hardware Quantum Random Number Generator (QRNG) adapter reading `/dev/hwrng` or a
-/// pluggable character device path with online NIST SP 800-90B health checks and stateful
-/// fail-closed fault latching (H-08).
+/// pluggable character device path with continuous cross-call NIST SP 800-90B health gating
+/// (`ContinuousHealthMonitor`), `O_NOFOLLOW` + `is_char_device()` enforcement, chunked `<= 4096 B`
+/// reads, and stateful fail-closed fault latching (`H-08`, `M-27`).
 #[derive(Debug)]
 pub struct HardwareQrngAdapter {
     device_path: PathBuf,
     file: Option<File>,
     max_z_score: f64,
     health_window_bytes: usize,
+    monitor: crate::hw_entropy::ContinuousHealthMonitor,
     fault_latched: Option<String>,
+    #[cfg(test)]
+    allow_regular_file_for_test: bool,
 }
 
 impl HardwareQrngAdapter {
@@ -388,14 +492,24 @@ impl HardwareQrngAdapter {
             file: None,
             max_z_score: 6.0,
             health_window_bytes: 64,
+            monitor: crate::hw_entropy::ContinuousHealthMonitor::new(),
             fault_latched: None,
+            #[cfg(test)]
+            allow_regular_file_for_test: false,
         }
+    }
+
+    #[cfg(test)]
+    fn with_regular_file_for_test<P: AsRef<Path>>(path: P) -> Self {
+        let mut a = Self::with_path(path);
+        a.allow_regular_file_for_test = true;
+        a
     }
 
     /// Returns `true` if a hardware entropy health fault has been permanently latched (H-08).
     #[inline]
     pub fn is_fault_latched(&self) -> bool {
-        self.fault_latched.is_some()
+        self.fault_latched.is_some() || !self.monitor.is_healthy()
     }
 
     fn check_not_faulted(&self) -> Result<(), QkdError> {
@@ -405,6 +519,9 @@ impl HardwareQrngAdapter {
                 total_bits: 0,
                 reason: format!("QRNG adapter permanently fault-latched: {reason}"),
             });
+        }
+        if let Some(fault) = self.monitor.last_fault() {
+            return Err(QkdError::from(fault.clone()));
         }
         Ok(())
     }
@@ -417,6 +534,10 @@ impl HardwareQrngAdapter {
             ));
         }
         self.max_z_score = max_z_score;
+        let mut cfg = crate::hw_entropy::HealthMonitorConfig::default();
+        cfg.max_monobit_z = max_z_score;
+        cfg.max_runs_z = max_z_score;
+        self.monitor = crate::hw_entropy::ContinuousHealthMonitor::with_config(cfg);
         Ok(self)
     }
 
@@ -425,33 +546,105 @@ impl HardwareQrngAdapter {
         &self.device_path
     }
 
-    /// Open the underlying QRNG device if not already open.
+    /// Open the underlying QRNG character device with `O_NOFOLLOW | O_NONBLOCK` and Unix
+    /// `is_char_device()` enforcement (`M-27`).
     fn ensure_open(&mut self) -> Result<&mut File, QkdError> {
         if self.file.is_none() {
-            let f = File::open(&self.device_path).map_err(|e| {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+                if flags != 0 {
+                    opts.custom_flags(flags);
+                }
+            }
+            let f = opts.open(&self.device_path).map_err(|e| {
                 QkdError::EntropyFailure(format!(
                     "failed to open QRNG device '{}': {e}",
                     self.device_path.display()
                 ))
             })?;
+            #[cfg(unix)]
+            {
+                let allow_reg = {
+                    #[cfg(test)]
+                    {
+                        self.allow_regular_file_for_test
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                if !allow_reg {
+                    use std::os::unix::fs::FileTypeExt;
+                    let meta = f.metadata().map_err(|e| {
+                        QkdError::EntropyFailure(format!(
+                            "failed to stat QRNG device '{}': {e}",
+                            self.device_path.display()
+                        ))
+                    })?;
+                    if !meta.file_type().is_char_device() {
+                        return Err(QkdError::EntropyFailure(format!(
+                            "M-27: QRNG device path '{}' is not a Unix character device",
+                            self.device_path.display()
+                        )));
+                    }
+                }
+            }
             self.file = Some(f);
         }
         Ok(self.file.as_mut().expect("file initialized above"))
     }
 
-    /// Explicitly sample `sample_bytes` from the hardware device, verify health, and wipe sample.
+    fn read_exact_bounded(&mut self, buf: &mut [u8]) -> Result<(), QkdError> {
+        let path_display = self.device_path.display().to_string();
+        let file = self.ensure_open()?;
+        let deadline = Instant::now() + QRNG_READ_TIMEOUT;
+        let mut off = 0usize;
+        while off < buf.len() {
+            match file.read(&mut buf[off..]) {
+                Ok(0) => {
+                    return Err(QkdError::EntropyFailure(format!(
+                        "unexpected EOF reading {} bytes from '{path_display}'",
+                        buf.len()
+                    )));
+                }
+                Ok(n) => off += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(QkdError::EntropyFailure(format!(
+                            "timed out reading {} bytes from '{path_display}' (M-27)",
+                            buf.len()
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => {
+                    return Err(QkdError::EntropyFailure(format!(
+                        "failed reading {} bytes from '{path_display}': {e}",
+                        buf.len()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicitly sample `sample_bytes` from the hardware device, gate through the continuous
+    /// NIST SP 800-90B health monitor (`M-27`), and wipe sample.
     pub fn run_health_check(&mut self, sample_bytes: usize) -> Result<EntropyHealthStats, QkdError> {
         self.check_not_faulted()?;
-        let len = sample_bytes.max(32);
+        let len = sample_bytes.max(64);
         let mut sample = vec![0u8; len];
         let res = (|| {
-            let file = self.ensure_open()?;
-            file.read_exact(&mut sample).map_err(|e| {
-                QkdError::EntropyFailure(format!(
-                    "failed reading {len} bytes from '{}': {e}",
-                    self.device_path.display()
-                ))
-            })?;
+            self.read_exact_bounded(&mut sample)?;
+            for chunk in sample.chunks_mut(QRNG_MAX_CHUNK_BYTES) {
+                self.monitor.gate(chunk).map_err(QkdError::from)?;
+            }
             check_entropy_health(&sample, self.max_z_score)
         })();
         zeroize_slice(&mut sample);
@@ -479,55 +672,58 @@ impl EntropySource for HardwareQrngAdapter {
         }
 
         let max_z = self.max_z_score;
-        let window = self.health_window_bytes;
+        let window = self.health_window_bytes.max(64);
 
-        if buf.len() >= 32 {
-            let path_display = self.device_path.display().to_string();
-            let file = match self.ensure_open() {
-                Ok(f) => f,
-                Err(err) => {
+        if buf.len() >= 64 {
+            // M-27: Stream in <= 4,096 B chunks gated continuously through `self.monitor` (catching
+            // localized APT bias AND cross-call stuck-byte runs!).
+            let mut offset = 0usize;
+            while offset < buf.len() {
+                let remaining = buf.len() - offset;
+                let chunk_len = if remaining > QRNG_MAX_CHUNK_BYTES
+                    && remaining - QRNG_MAX_CHUNK_BYTES < 64
+                {
+                    remaining - 64
+                } else {
+                    remaining.min(QRNG_MAX_CHUNK_BYTES)
+                };
+                let chunk = &mut buf[offset..offset + chunk_len];
+                if let Err(err) = self.read_exact_bounded(chunk) {
+                    self.fault_latched = Some(err.to_string());
                     zeroize_slice(buf);
                     return Err(err);
                 }
-            };
-            if let Err(e) = file.read_exact(buf) {
-                let err = QkdError::EntropyFailure(format!(
-                    "failed reading {} bytes from '{path_display}': {e}",
-                    buf.len()
-                ));
-                self.fault_latched = Some(err.to_string());
-                zeroize_slice(buf);
-                return Err(err);
-            }
-            if let Err(err) = check_entropy_health(buf, max_z) {
-                self.fault_latched = Some(err.to_string());
-                zeroize_slice(buf);
-                return Err(err);
+                if let Err(err) = self.monitor.gate(chunk).map_err(QkdError::from) {
+                    self.fault_latched = Some(err.to_string());
+                    zeroize_slice(buf);
+                    return Err(err);
+                }
+                if let Err(err) = check_entropy_health(chunk, max_z) {
+                    self.fault_latched = Some(err.to_string());
+                    zeroize_slice(buf);
+                    return Err(err);
+                }
+                offset += chunk_len;
             }
             return Ok(());
         }
 
-        // For small reads (< 32 bytes), read a full health-checked window and copy prefix.
+        // For small reads (< 64 bytes), read a full health-checked window through the continuous
+        // monitor so stuck-byte runs spanning consecutive small reads are caught (M-27)!
         let mut staging = vec![0u8; window.max(buf.len())];
-        let path_display = self.device_path.display().to_string();
-        let read_res = match self.ensure_open() {
-            Ok(file) => file.read_exact(&mut staging).map_err(|e| {
-                QkdError::EntropyFailure(format!(
-                    "failed reading {} bytes from '{path_display}': {e}",
-                    staging.len()
-                ))
-            }),
-            Err(err) => Err(err),
-        };
-        if let Err(err) = read_res {
+        if let Err(err) = self.read_exact_bounded(&mut staging) {
             self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
             zeroize_slice(buf);
             return Err(err);
         }
-
-        let health_res = check_entropy_health(&staging, max_z);
-        if let Err(err) = health_res {
+        if let Err(err) = self.monitor.gate(&mut staging).map_err(QkdError::from) {
+            self.fault_latched = Some(err.to_string());
+            zeroize_slice(&mut staging);
+            zeroize_slice(buf);
+            return Err(err);
+        }
+        if let Err(err) = check_entropy_health(&staging, max_z) {
             self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
             zeroize_slice(buf);
@@ -2635,7 +2831,8 @@ mod tests {
         healthy.fill_random(&mut buf).unwrap();
         assert!(buf.iter().any(|&b| b != 0));
 
-        // Stuck-at-zero file must fail health check immediately.
+        // Stuck-at-zero regular file: rejected by char-device guard on Unix, and fails health
+        // check when explicitly opened in test regular-file mode.
         let bad_path = std::env::temp_dir().join(format!(
             "vernam_qrng_stuck_{}.bin",
             std::process::id()
@@ -2644,7 +2841,15 @@ mod tests {
             let mut f = File::create(&bad_path).unwrap();
             f.write_all(&[0u8; 512]).unwrap();
         }
-        let mut broken = HardwareQrngAdapter::with_path(&bad_path);
+        #[cfg(unix)]
+        {
+            let mut reg_reject = HardwareQrngAdapter::with_path(&bad_path);
+            let err = reg_reject
+                .fill_random(&mut buf)
+                .expect_err("M-27: regular file must be rejected by char-device check");
+            assert!(matches!(err, QkdError::EntropyFailure(_)));
+        }
+        let mut broken = HardwareQrngAdapter::with_regular_file_for_test(&bad_path);
         let err = broken
             .fill_random(&mut buf)
             .expect_err("stuck QRNG output must fail health check");
@@ -2881,5 +3086,73 @@ mod tests {
             "M-08: finite-size Y_1^L ({}) must include statistical confidence margin",
             ex.single_photon_yield_lower_bound
         );
+    }
+
+    #[test]
+    fn test_r14_m27_qrng_continuous_rct_apt_large_buffer_and_symlink_rejection() {
+        // M-27(a): Large buffer with localized APT bias (32 occurrences of 0x42 inside one 512 B
+        // window of an 8 KiB random buffer) MUST fail check_entropy_health (previously bypassed
+        // because freq_limit scaled to 25% = 2,048!).
+        let mut biased = vec![0u8; 8_192];
+        fill_os_random(&mut biased);
+        for i in 0..32 {
+            biased[512 + i * 10] = 0x42;
+        }
+        assert!(
+            matches!(
+                check_entropy_health(&biased, 6.0),
+                Err(QkdError::EntropyHealthCheckFailed { .. })
+            ),
+            "M-27: localized 512-byte APT bias in 8 KiB buffer must be rejected"
+        );
+
+        // M-27(b): Cross-call stuck-byte run spanning consecutive 64-byte calls MUST be caught by
+        // HardwareQrngAdapter's embedded ContinuousHealthMonitor!
+        let cross_path = std::env::temp_dir().join(format!(
+            "vernam_r14_m27_cross_call_{}.bin",
+            std::process::id()
+        ));
+        let mut stream_data = vec![0u8; 128];
+        fill_os_random(&mut stream_data);
+        // End call 1 with 4 bytes of 0x77, start call 2 with 4 bytes of 0x77 (total 8 consecutive
+        // identical bytes >= RCT cutoff 6, while each call individually has <= 4 consecutive!).
+        for b in &mut stream_data[60..68] {
+            *b = 0x77;
+        }
+        std::fs::write(&cross_path, &stream_data).unwrap();
+        let mut adapter = HardwareQrngAdapter::with_regular_file_for_test(&cross_path);
+        let mut c1 = [0u8; 64];
+        let mut c2 = [0u8; 64];
+        adapter.fill_random(&mut c1).expect("first 64 B chunk healthy");
+        assert!(
+            matches!(
+                adapter.fill_random(&mut c2),
+                Err(QkdError::EntropyHealthCheckFailed { .. })
+            ),
+            "M-27: cross-call stuck-byte run spanning call boundary must trip continuous RCT"
+        );
+        assert!(c2.iter().all(|&b| b == 0), "failed buffer must be zeroized");
+        let _ = std::fs::remove_file(&cross_path);
+
+        // M-27(c): Symlink to /dev/urandom MUST be rejected on Unix via O_NOFOLLOW!
+        #[cfg(unix)]
+        if Path::new("/dev/urandom").exists() {
+            let sym = std::env::temp_dir().join(format!(
+                "vernam_r14_m27_sym_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sym);
+            std::os::unix::fs::symlink("/dev/urandom", &sym).unwrap();
+            let mut sym_adapter = HardwareQrngAdapter::with_path(&sym);
+            let mut out = [0u8; 64];
+            assert!(
+                matches!(
+                    sym_adapter.fill_random(&mut out),
+                    Err(QkdError::EntropyFailure(_))
+                ),
+                "M-27: symlink QRNG path must be rejected via O_NOFOLLOW"
+            );
+            let _ = std::fs::remove_file(&sym);
+        }
     }
 }

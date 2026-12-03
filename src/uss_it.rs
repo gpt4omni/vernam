@@ -408,7 +408,7 @@ impl UssVerifierShare {
         evals: [u128; USS_NUM_POLYS],
         required_auth_tier_u8: u8,
     ) -> Result<Self, UssError> {
-        if verifier_x == 0 || (verifier_x as usize) > params.num_verifiers {
+        if verifier_x == 0 || verifier_x > params.num_verifiers as u64 {
             return Err(UssError::InvalidVerifierPoint {
                 verifier_x,
                 max: params.num_verifiers,
@@ -768,7 +768,7 @@ pub struct UssVerifierKeyStore {
 impl UssVerifierKeyStore {
     /// Create a new single-verifier key store for evaluation coordinate `verifier_x >= 1`.
     pub fn new(verifier_x: u64) -> Result<Self, UssError> {
-        if verifier_x == 0 || (verifier_x as usize) > USS_MAX_VERIFIERS {
+        if verifier_x == 0 || verifier_x > USS_MAX_VERIFIERS as u64 {
             return Err(UssError::InvalidVerifierPoint {
                 verifier_x,
                 max: USS_MAX_VERIFIERS,
@@ -1970,7 +1970,10 @@ impl UssWalBook {
         }
         let rec_bytes = Self::record_bytes_for(self.params);
         let mac_off = rec_bytes - 32;
-        let mut buf = crate::ct_hardening::ZeroizeBytes::zeroed(rec_bytes * new_slots.len());
+        let total_bytes = rec_bytes
+            .checked_mul(new_slots.len())
+            .ok_or_else(|| UssError::InvalidEncoding("L-26: append_slots byte size overflow".into()))?;
+        let mut buf = crate::ct_hardening::ZeroizeBytes::zeroed(total_bytes);
         for (i, slot) in new_slots.iter().enumerate() {
             let base = i * rec_bytes;
             let rec_slice = &mut buf.as_mut_slice()[base..base + rec_bytes];
@@ -2789,5 +2792,20 @@ mod tests {
 
         cleanup_book(&path);
         cleanup_book(&path_empty);
+    }
+
+    #[test]
+    fn test_r14_l25_verifier_x_u64_bounds_no_truncation() {
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        // Value with low 32 bits == 1 and upper 32 bits != 0 would truncate to 1 on 32-bit `as usize`.
+        let high_x = (1u64 << 32) | 1u64;
+        assert!(matches!(
+            UssVerifierShare::from_raw_with_tier(0, high_x, params, [0u128; USS_NUM_POLYS], 1),
+            Err(UssError::InvalidVerifierPoint { .. })
+        ));
+        assert!(matches!(
+            UssVerifierKeyStore::new(high_x),
+            Err(UssError::InvalidVerifierPoint { .. })
+        ));
     }
 }
