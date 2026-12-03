@@ -1018,9 +1018,48 @@ impl Bb84Config {
                 "min_vacuum_pulses must be at least 100".into(),
             ));
         }
+        // M-07: Enforce minimum 64-bit Leftover Hash Lemma privacy-amplification margin and an
+        // explicit upper bound (4,096 bits) to prevent zero-margin bypasses and usize overflow.
+        if self.pa_security_margin_bits < 64 || self.pa_security_margin_bits > 4_096 {
+            return Err(QkdError::InvalidParameter(
+                "pa_security_margin_bits must be in [64, 4096]".into(),
+            ));
+        }
         self.attack.validate()?;
         Ok(())
     }
+}
+
+/// One-sided Wilson upper confidence bound for empirical proportion `k / n` (`eps <= 1e-6`, M-08).
+#[inline]
+fn wilson_upper_1e6(k: usize, n: usize) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let z = 4.7534243088f64; // Phi^{-1}(1 - 1e-6)
+    let z2 = z * z;
+    let nf = n as f64;
+    let kf = (k.min(n)) as f64;
+    let p = kf / nf;
+    ((kf + 0.5 * z2 + z * (kf * (1.0 - p) + 0.25 * z2).sqrt()) / (nf + z2))
+        .max(p)
+        .min(1.0)
+}
+
+/// One-sided Wilson lower confidence bound for empirical proportion `k / n` (`eps <= 1e-6`, M-08).
+#[inline]
+fn wilson_lower_1e6(k: usize, n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let z = 4.7534243088f64; // Phi^{-1}(1 - 1e-6)
+    let z2 = z * z;
+    let nf = n as f64;
+    let kf = (k.min(n)) as f64;
+    let p = kf / nf;
+    ((kf + 0.5 * z2 - z * (kf * (1.0 - p) + 0.25 * z2).sqrt()) / (nf + z2))
+        .min(p)
+        .max(0.0)
 }
 
 /// Detailed outcome of a BB84 + Decoy-State QKD key exchange.
@@ -1208,7 +1247,7 @@ impl<E: EntropySource> Bb84Channel<E> {
         config: &Bb84Config,
         stream: &mut EntropyStream<'_, E>,
         signal_pulses: usize,
-    ) -> Result<(f64, f64, f64, f64, f64), QkdError> {
+    ) -> Result<(f64, f64, f64, f64, f64, f64), QkdError> {
         let mu = config.signal_intensity;
         let nu = config.decoy_intensity;
         let eta = config.transmittance;
@@ -1248,11 +1287,17 @@ impl<E: EntropySource> Bb84Channel<E> {
         let honest_nu = 1.0 - (-eta * nu).exp();
         let honest_ratio = (honest_mu / mu) / (honest_nu / nu);
 
-        // Ma-Lo-Chen (2005) Weak+Vacuum decoy-state lower bound on single-photon yield Y_1^L.
-        let y1_lower = (mu / (mu * nu - nu * nu))
-            * (q_nu * nu.exp()
-                - q_mu * mu.exp() * (nu * nu) / (mu * mu)
-                - ((mu * mu - nu * nu) / (mu * mu)) * y_0);
+        // M-08: Apply one-sided eps <= 1e-6 Wilson finite-size confidence bounds
+        // (q_nu_lower, q_mu_upper, y_0_upper) to the Ma-Lo-Chen (2005) Weak+Vacuum decoy-state
+        // lower bound on single-photon yield Y_1^L and clamp to [0.0, 1.0].
+        let q_mu_upper = wilson_upper_1e6(sig_hits, n_sig);
+        let q_nu_lower = wilson_lower_1e6(dec_hits, n_dec);
+        let y_0_upper = wilson_upper_1e6(vac_hits, n_vac);
+        let y1_lower = ((mu / (mu * nu - nu * nu))
+            * (q_nu_lower * nu.exp()
+                - q_mu_upper * mu.exp() * (nu * nu) / (mu * mu)
+                - ((mu * mu - nu * nu) / (mu * mu)) * y_0_upper))
+            .clamp(0.0, 1.0);
 
         // Upper bound (> 1.08 violates beam-splitter concavity -> classic PNS attack).
         // Lower bound (< 0.72 * R_honest -> selective signal attenuation vs decoy yield).
@@ -1270,7 +1315,7 @@ impl<E: EntropySource> Bb84Channel<E> {
             });
         }
 
-        Ok((q_mu, q_nu, y_0, ratio, y1_lower))
+        Ok((q_mu, q_mu_upper, q_nu, y_0, ratio, y1_lower))
     }
 
     /// Execute a full BB84 + Decoy-State QKD exchange and distill `num_bytes` of purified
@@ -1291,21 +1336,44 @@ impl<E: EntropySource> Bb84Channel<E> {
             .ok_or_else(|| QkdError::InvalidParameter("num_bytes bit-length overflow".into()))?;
         let num_blocks = num_bytes.div_ceil(PA_OUTPUT_BLOCK_BYTES);
 
-        // Plan per-block raw sifted bits accounting for GLLP single-photon fraction Delta_1,
-        // finite-size QBER upper bound, per-block confirmation tag leakage (128 bits), and
-        // privacy-amplification security margin (closing H-14 / M-14).
+        // Plan per-block raw sifted bits accounting for finite-size GLLP single-photon fraction
+        // Delta_1, finite-size QBER upper bound, per-block confirmation tag leakage (128 bits),
+        // and privacy-amplification security margin (closing H-14 / M-14 / M-07 / M-08).
         let margin = self.config.pa_security_margin_bits;
         let mu = self.config.signal_intensity;
+        let nu = self.config.decoy_intensity;
         let eta = self.config.transmittance;
-        let expected_q_mu = (1.0 - (-eta * mu).exp()).max(1e-9);
-        let expected_delta_1 = ((mu * (-mu).exp() * eta) / expected_q_mu).clamp(0.20, 1.0);
+        let est_n_dec = self.config.min_decoy_pulses;
+        let est_n_vac = self.config.min_vacuum_pulses;
+        let est_p_sig = Self::pulse_detection_prob(&self.config, mu, true);
+        let est_p_dec = Self::pulse_detection_prob(&self.config, nu, false);
+        let est_p_vac = Self::pulse_detection_prob(&self.config, 0.0, false);
+        let est_q_mu_upper = wilson_upper_1e6(
+            ((est_p_sig * est_n_dec as f64).round() as usize).min(est_n_dec),
+            est_n_dec,
+        )
+        .max(1e-9);
+        let est_q_nu_lower = wilson_lower_1e6(
+            ((est_p_dec * est_n_dec as f64).round() as usize).min(est_n_dec),
+            est_n_dec,
+        );
+        let est_y0_upper = wilson_upper_1e6(
+            ((est_p_vac * est_n_vac as f64).round() as usize).min(est_n_vac),
+            est_n_vac,
+        );
+        let est_y1_lower = ((mu / (mu * nu - nu * nu))
+            * (est_q_nu_lower * nu.exp()
+                - est_q_mu_upper * mu.exp() * (nu * nu) / (mu * mu)
+                - ((mu * mu - nu * nu) / (mu * mu)) * est_y0_upper))
+            .clamp(0.0, 1.0);
+        let expected_delta_1 = ((mu * (-mu).exp() * est_y1_lower) / est_q_mu_upper).clamp(0.08, 1.0);
         // Include conservative finite-size QBER slack (+0.025) when sizing raw sifted blocks so
         // honest noisy channels satisfy the strict GLLP + finite-size min-entropy bound.
         let expected_qber_upper = (self.config.intrinsic_error_rate + 0.025).min(0.45);
         let expected_e1 = (expected_qber_upper / expected_delta_1).min(0.45);
         let expected_net_rate = (expected_delta_1 * (1.0 - binary_entropy(expected_e1))
             - 1.35 * binary_entropy(self.config.intrinsic_error_rate.max(0.005)))
-        .clamp(0.10, 0.60);
+        .clamp(0.04, 0.60);
 
         let mut block_out_bits = Vec::with_capacity(num_blocks);
         let mut block_raw_bits = Vec::with_capacity(num_blocks);
@@ -1315,22 +1383,38 @@ impl<E: EntropySource> Bb84Channel<E> {
         for _block_idx in 0..num_blocks {
             let chunk_bytes = remaining_bytes.min(PA_OUTPUT_BLOCK_BYTES);
             remaining_bytes -= chunk_bytes;
-            let ob = chunk_bytes * 8;
-            // Account for 128-bit confirmation tag margin + security margin on EVERY PA block.
-            let target_out_with_margins = ob + margin + 128;
+            let ob = chunk_bytes
+                .checked_mul(8)
+                .ok_or_else(|| QkdError::InvalidParameter("PA block output bit overflow".into()))?;
+            // M-07: Use checked arithmetic for 128-bit confirmation tag + PA security margin.
+            let target_out_with_margins = ob
+                .checked_add(margin)
+                .and_then(|v| v.checked_add(128))
+                .ok_or_else(|| {
+                    QkdError::InvalidParameter("PA block target_out_with_margins overflow".into())
+                })?;
             let planned = ((target_out_with_margins as f64) / (expected_net_rate * 0.65)).ceil() as usize;
-            let rb = planned.max(1024).div_ceil(64) * 64;
+            let rb = planned
+                .max(1024)
+                .div_ceil(64)
+                .checked_mul(64)
+                .ok_or_else(|| QkdError::InvalidParameter("PA raw block bit overflow".into()))?;
             block_out_bits.push(ob);
             block_raw_bits.push(rb);
-            total_pa_raw_bits += rb;
+            total_pa_raw_bits = total_pa_raw_bits
+                .checked_add(rb)
+                .ok_or_else(|| QkdError::InvalidParameter("total_pa_raw_bits overflow".into()))?;
         }
 
         let frac = self.config.qber_sample_fraction;
         let sample_bits = (((total_pa_raw_bits as f64) * frac / (1.0 - frac)).ceil() as usize)
             .max(1024)
             .div_ceil(64)
-            * 64;
-        let total_sifted_bits = total_pa_raw_bits + sample_bits;
+            .checked_mul(64)
+            .ok_or_else(|| QkdError::InvalidParameter("sample_bits overflow".into()))?;
+        let total_sifted_bits = total_pa_raw_bits
+            .checked_add(sample_bits)
+            .ok_or_else(|| QkdError::InvalidParameter("total_sifted_bits overflow".into()))?;
         let total_sifted_words = total_sifted_bits / 64;
 
         let eve_intercept_rate = match self.config.attack {
@@ -1356,8 +1440,12 @@ impl<E: EntropySource> Bb84Channel<E> {
         let mut stream = EntropyStream::new(&mut self.entropy);
 
         // Step 1: Decoy-state yield analysis (catches PNS & selective attenuation attacks).
-        let (signal_yield, decoy_yield, vacuum_yield, decoy_yield_ratio, y1_lower) =
-            Self::verify_decoy_states(&self.config, &mut stream, total_sifted_bits * 2)?;
+        let (signal_yield, signal_yield_upper, decoy_yield, vacuum_yield, decoy_yield_ratio, y1_lower) =
+            Self::verify_decoy_states(
+                &self.config,
+                &mut stream,
+                total_sifted_bits.saturating_mul(2),
+            )?;
 
         // Drop-zeroizing guard ensures `alice_sifted` and `bob_sifted` are ALWAYS wiped on any
         // early `?` error path mid-sifting or reconciliation (closing L-01).
@@ -1502,21 +1590,17 @@ impl<E: EntropySource> Bb84Channel<E> {
         }
 
         // Step 4c: GLLP multi-photon tagging (Delta_1) and finite-size single-photon phase error
-        // rate e_1 privacy-amplification min-entropy verification (closing H-14 / M-14).
+        // rate e_1 privacy-amplification min-entropy verification (closing H-14 / M-14 / M-07 / M-08).
         //
-        // Delta_1 = (mu * exp(-mu) * Y_1^L) / Q_mu (fraction of sifted bits from single-photon
-        // emissions; all n >= 2 multi-photon pulses are assumed fully leaked to a PNS adversary).
-        let delta_1 = if signal_yield > 0.0 && y1_lower > 0.0 {
-            ((mu * (-mu).exp() * y1_lower) / signal_yield).clamp(0.0, 1.0)
+        // M-08: Use finite-size lower bound Y_1^L and finite-size upper bound Q_mu^U:
+        // Delta_1^L = (mu * exp(-mu) * Y_1^L) / Q_mu^U.
+        let delta_1 = if signal_yield_upper > 0.0 && y1_lower > 0.0 {
+            ((mu * (-mu).exp() * y1_lower) / signal_yield_upper).clamp(0.0, 1.0)
         } else {
             0.0
         };
         // One-sided finite-size QBER upper confidence bound (Wilson/Chernoff, eps_pe <= 1e-6).
-        let z = 4.7534243088f64; // Phi^{-1}(1 - 1e-6)
-        let z2 = z * z;
-        let m = sample_bits as f64;
-        let k = errors as f64;
-        let qber_upper = ((k + 0.5 * z2 + z * (k * (1.0 - k / m) + 0.25 * z2).sqrt()) / (m + z2))
+        let qber_upper = wilson_upper_1e6(errors, sample_bits)
             .max(qber)
             .max(intrinsic_err)
             .min(0.5);
@@ -1531,23 +1615,39 @@ impl<E: EntropySource> Bb84Channel<E> {
             0.0
         };
 
-        // Verify per-block min-entropy (including 128-bit confirmation margin on EVERY block) AND
-        // aggregate min-entropy before releasing any Toeplitz PA output (closing H-14 / M-14).
+        // M-07: Verify per-block min-entropy (including 128-bit confirmation margin on EVERY block)
+        // AND aggregate min-entropy with checked_add / checked_mul before releasing any Toeplitz PA output.
         let mut total_secure_capacity = 0usize;
         for idx in 0..num_blocks {
             let rb = block_raw_bits[idx];
             let ob = block_out_bits[idx];
             let block_cap = ((rb as f64) * gllp_rate).floor() as usize;
-            let block_needed = ob + block_reconcil_leak[idx] + 128 + margin;
+            let block_needed = ob
+                .checked_add(block_reconcil_leak[idx])
+                .and_then(|v| v.checked_add(128))
+                .and_then(|v| v.checked_add(margin))
+                .ok_or_else(|| QkdError::InvalidParameter("PA block_needed overflow".into()))?;
             if block_cap < block_needed {
                 return Err(QkdError::InsufficientSiftedBits {
                     needed: block_needed,
                     obtained: block_cap,
                 });
             }
-            total_secure_capacity += block_cap;
+            total_secure_capacity = total_secure_capacity.checked_add(block_cap).ok_or_else(|| {
+                QkdError::InvalidParameter("PA total_secure_capacity overflow".into())
+            })?;
         }
-        let needed_capacity = out_bits_total + total_reconcil_leak + 128 * num_blocks + margin * num_blocks;
+        let confirm_overhead = 128usize
+            .checked_mul(num_blocks)
+            .ok_or_else(|| QkdError::InvalidParameter("PA confirm_overhead overflow".into()))?;
+        let margin_overhead = margin
+            .checked_mul(num_blocks)
+            .ok_or_else(|| QkdError::InvalidParameter("PA margin_overhead overflow".into()))?;
+        let needed_capacity = out_bits_total
+            .checked_add(total_reconcil_leak)
+            .and_then(|v| v.checked_add(confirm_overhead))
+            .and_then(|v| v.checked_add(margin_overhead))
+            .ok_or_else(|| QkdError::InvalidParameter("PA needed_capacity overflow".into()))?;
         if total_secure_capacity < needed_capacity {
             return Err(QkdError::InsufficientSiftedBits {
                 needed: needed_capacity,
@@ -2726,6 +2826,49 @@ mod tests {
                 Err(QkdError::EntropyHealthCheckFailed { .. })
             ),
             "L-01: 7.6-sigma runs deviation must fail the 6.0-sigma runs gate"
+        );
+    }
+
+    #[test]
+    fn test_r11_m07_m08_qkd_pa_margin_bounds_and_finite_size_decoy_y1_lower() {
+        // M-07: pa_security_margin_bits < 64 (including 0) and > 4096 (including usize::MAX)
+        // MUST fail validation cleanly!
+        for bad_margin in [0usize, 32, 63, 4097, usize::MAX] {
+            let cfg = Bb84Config {
+                pa_security_margin_bits: bad_margin,
+                ..Bb84Config::default()
+            };
+            assert!(
+                matches!(cfg.validate(), Err(QkdError::InvalidParameter(_))),
+                "M-07: pa_security_margin_bits={bad_margin} must be rejected"
+            );
+        }
+
+        // M-08: Verify finite-size Wilson bounds strictly tighten Y_1^L below the raw point
+        // estimate and stay clamped in [0.0, 1.0], while honest default & p2p_node configs succeed.
+        let mut p2p_ch = Bb84Channel::new(
+            Bb84Config {
+                min_decoy_pulses: 2_000,
+                min_vacuum_pulses: 500,
+                ..Bb84Config::default()
+            },
+            OsEntropySource::new(),
+        )
+        .unwrap();
+        let ex = p2p_ch.exchange_key(32).unwrap();
+        assert_eq!(ex.alice_key, ex.bob_key);
+        assert_eq!(ex.alice_key.len(), 32);
+        assert!(
+            (0.0..=1.0).contains(&ex.single_photon_yield_lower_bound),
+            "M-08: Y_1^L must be clamped in [0, 1], got {}",
+            ex.single_photon_yield_lower_bound
+        );
+        // Raw empirical estimate at (mu=0.6, nu=0.2, eta=0.85) is ~0.85; finite-size lower bound
+        // at n_dec=2000, n_vac=500 must be strictly more conservative than naive empirical yield!
+        assert!(
+            ex.single_photon_yield_lower_bound < 0.70,
+            "M-08: finite-size Y_1^L ({}) must include statistical confidence margin",
+            ex.single_photon_yield_lower_bound
         );
     }
 }

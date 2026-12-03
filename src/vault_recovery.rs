@@ -519,9 +519,14 @@ impl SingleShareVault {
                 ..
             } = ev
             {
-                // M-07 / M-13: Enforce monotonic PSS epoch per bucket_id so delayed older-epoch
-                // batches can never overwrite a bucket AND unrelated buckets keep their true epoch!
-                let cur_bucket_epoch = bucket_pss_epochs.get(&ev_bucket).copied().unwrap_or(0);
+                // M-07 / M-13 / M-09: Enforce monotonic PSS epoch per bucket_id so delayed
+                // older-epoch batches can never overwrite a bucket AND empty-bucket vaults
+                // reopened at `pss_epoch` can never regress below `pss_epoch`.
+                let cur_bucket_epoch = match bucket_pss_epochs.get(&ev_bucket).copied() {
+                    Some(ep) => ep,
+                    None if bucket_pss_epochs.is_empty() => pss_epoch,
+                    None => 0,
+                };
                 if ev_epoch < cur_bucket_epoch {
                     return Err(VaultRecoveryError::InvalidParameters(format!(
                         "stale WAL pss_epoch {ev_epoch} < current bucket {ev_bucket} pss_epoch {cur_bucket_epoch}"
@@ -533,6 +538,12 @@ impl SingleShareVault {
                 }
                 for persisted in ev_slots {
                     let single = extract_strict_single_share(&persisted)?;
+                    if single.bucket_id != ev_bucket {
+                        return Err(VaultRecoveryError::SingleShareInvariantViolation(format!(
+                            "WAL slot bucket_id {} does not match event bucket_id {ev_bucket}",
+                            single.bucket_id
+                        )));
+                    }
                     if let Some(old) = slots_guard
                         .0
                         .insert((single.bucket_id, single.slot_id), single.share_i)
@@ -603,13 +614,11 @@ impl SingleShareVault {
             .unwrap_or(self.pss_epoch)
     }
 
-    /// Returns `true` iff all populated buckets share a single uniform PSS epoch (M-13).
+    /// Returns `true` iff every populated bucket shares `self.pss_epoch` (M-13 / M-09).
     pub fn has_uniform_pss_epoch(&self) -> bool {
-        let mut iter = self.bucket_pss_epochs.values().copied();
-        let Some(first) = iter.next() else {
-            return true;
-        };
-        iter.all(|ep| ep == first)
+        self.bucket_pss_epochs
+            .values()
+            .all(|&ep| ep == self.pss_epoch)
     }
 
     /// This validator's 4D diversity profile.
@@ -695,7 +704,11 @@ impl SingleShareVault {
         pss_epoch: u64,
         slots: &[PersistedSingleShareSlot],
     ) -> Result<(), VaultRecoveryError> {
-        let cur_bucket_epoch = self.bucket_pss_epochs.get(&bucket_id).copied().unwrap_or(0);
+        let cur_bucket_epoch = match self.bucket_pss_epochs.get(&bucket_id).copied() {
+            Some(ep) => ep,
+            None if self.bucket_pss_epochs.is_empty() => self.pss_epoch,
+            None => 0,
+        };
         if pss_epoch < cur_bucket_epoch {
             return Err(VaultRecoveryError::InvalidParameters(format!(
                 "stale pss_epoch {pss_epoch} < current bucket {bucket_id} pss_epoch {cur_bucket_epoch}"
@@ -1682,10 +1695,70 @@ pub fn emit_blinding_complaints(
     Ok(complaints)
 }
 
+/// Maximum number of public complaint resolution rows a dealer may broadcast without leaking
+/// its univariate blinding polynomial `delta_k(Y) = B_k(0, Y)` (C-04).
+///
+/// Since `delta_k(Y)` has degree `<= threshold - 1` and a publicly known root at `Y = target_x`,
+/// it has only `threshold - 1` remaining degrees of freedom. Publicly revealing `threshold - 1`
+/// rows would completely determine `delta_k(Y)` and let the recovering node alone reconstruct
+/// `P(0)`. Capping public complaint broadcasts strictly at `min(f_max, threshold - 2)` guarantees
+/// at least one full field element of uniform secrecy even against `threshold - 1` complainants.
+#[inline]
+pub fn max_public_blinding_complaints(helper_count: usize, threshold: usize) -> usize {
+    let f_max = helper_count.saturating_sub(threshold) / 2;
+    f_max.min(threshold.saturating_sub(2))
+}
+
+/// Sealed witness produced by [`resolve_distributed_blinding_round_verified`] proving that every
+/// qualified row for `own_x` was authenticated (either via pairwise channel MAC or via a
+/// non-repudiably WOTS+-signed [`BlindingResolution`]) and passed Byzantine-tolerant symmetry
+/// verification (H-09). Private fields prevent forging unverified rows into
+/// [`compute_blinded_helper_share_from_resolved`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBlindingRound {
+    own_x: u64,
+    target_x: u64,
+    round_id: u64,
+    threshold: usize,
+    qualified_rows: Vec<BivariateBlindingRow>,
+    disqualified_dealers: Vec<u64>,
+}
+
+impl ResolvedBlindingRound {
+    #[inline]
+    pub fn own_x(&self) -> u64 {
+        self.own_x
+    }
+
+    #[inline]
+    pub fn target_x(&self) -> u64 {
+        self.target_x
+    }
+
+    #[inline]
+    pub fn round_id(&self) -> u64 {
+        self.round_id
+    }
+
+    #[inline]
+    pub fn threshold(&self) -> usize {
+        self.threshold
+    }
+
+    #[inline]
+    pub fn qualified_rows(&self) -> &[BivariateBlindingRow] {
+        &self.qualified_rows
+    }
+
+    #[inline]
+    pub fn disqualified_dealers(&self) -> &[u64] {
+        &self.disqualified_dealers
+    }
+}
+
 /// Answer non-repudiably signed broadcast [`BlindingComplaint`]s directed at `dealer_x` by
-/// broadcasting the complainant's row signed with `dealer_signer` (bounded by
-/// `f_max = (m - threshold) / 2 < threshold`, preserving zero-reconstruction secrecy of
-/// `F_{dealer_x}(X, Y)`) (C-03 / H-04).
+/// broadcasting the complainant's row signed with `dealer_signer` (strictly capped at
+/// `min(f_max, threshold - 2)` rows so `delta_k(Y) = B_k(0, Y)` never leaks, closing C-04).
 ///
 /// Verifies complaints strictly against public verification keys via `verifier` so NO helper
 /// ever possesses another helper's signing key!
@@ -1700,7 +1773,7 @@ pub fn answer_blinding_complaints(
     verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     dealer_signer: &crate::safety_finality::HashOtsValidatorKey,
 ) -> Result<Vec<BlindingResolution>, VaultRecoveryError> {
-    let f_max = helper_xs.len().saturating_sub(threshold) / 2;
+    let max_public = max_public_blinding_complaints(helper_xs.len(), threshold);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
     let mut complainants = BTreeSet::new();
     for c in complaints {
@@ -1714,8 +1787,9 @@ pub fn answer_blinding_complaints(
             complainants.insert(c.accuser_x);
         }
     }
-    // Never reveal > f_max rows (if > f_max helpers complain, dealer is already disqualified).
-    if complainants.len() > f_max {
+    // C-04: Never publicly reveal > min(f_max, threshold - 2) rows. If more helpers complain,
+    // broadcasting would leak `delta_k(Y)` completely (or the dealer is already disqualified).
+    if complainants.len() > max_public {
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(complainants.len());
@@ -1736,15 +1810,11 @@ pub fn answer_blinding_complaints(
     Ok(out)
 }
 
-/// Deterministic BGW/Herzberg distributed blinding round resolution (C-03 / H-04):
-///
-/// Authenticates point-to-point `incoming_rows` and `peer_cross_evals` against strictly pairwise
-/// isolated keys `pairwise_peer_keys` (unknown to third parties), authenticates broadcast
-/// `complaints` and `resolutions` against public verification keys via `verifier` (non-repudiable
-/// WOTS+), quarantines non-canonical/spoofed messages without aborting honest dealers, and
-/// computes the **exact same** qualified dealer set across all honest helpers.
+/// Deterministic BGW/Herzberg distributed blinding round resolution returning a sealed
+/// [`ResolvedBlindingRound`] witness consumable directly on mainnet by
+/// [`compute_blinded_helper_share_from_resolved`] (C-03 / C-04 / H-04 / H-09).
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_distributed_blinding_round(
+pub fn resolve_distributed_blinding_round_verified(
     own_x: u64,
     target_x: u64,
     round_id: u64,
@@ -1756,7 +1826,7 @@ pub fn resolve_distributed_blinding_round(
     resolutions: &[BlindingResolution],
     pairwise_peer_keys: &BTreeMap<u64, [u8; 32]>,
     verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
-) -> Result<(Vec<BivariateBlindingRow>, Vec<u64>), VaultRecoveryError> {
+) -> Result<ResolvedBlindingRound, VaultRecoveryError> {
     validate_recovery_coordinates(target_x, helper_xs, threshold)?;
     if own_x == 0 || own_x == target_x || !helper_xs.contains(&own_x) {
         return Err(VaultRecoveryError::InvalidParameters(
@@ -1765,6 +1835,7 @@ pub fn resolve_distributed_blinding_round(
     }
     let m = helper_xs.len();
     let f_max = (m - threshold) / 2;
+    let max_public = max_public_blinding_complaints(m, threshold);
     let required_peer_matches = (m - 1).saturating_sub(f_max);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
     let xr = target_x as u128;
@@ -1793,8 +1864,10 @@ pub fn resolve_distributed_blinding_round(
         }
     }
 
-    // C-03: Collect non-repudiably signed dealer resolutions; detect dealer equivocation.
+    // C-03 / C-04: Collect non-repudiably signed dealer resolutions; detect dealer equivocation
+    // and track distinct resolved targets per dealer to disqualify any over-broadcasting dealer.
     let mut dealer_resolutions: BTreeMap<(u64, u64), Option<BivariateBlindingRow>> = BTreeMap::new();
+    let mut dealer_resolved_targets: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut equivocated_dealers: BTreeSet<u64> = BTreeSet::new();
     for res in resolutions {
         if res.round_id != round_id
@@ -1806,6 +1879,10 @@ pub fn resolve_distributed_blinding_round(
         if !res.verify_auth(verifier) {
             continue;
         }
+        dealer_resolved_targets
+            .entry(res.dealer_x)
+            .or_default()
+            .insert(res.target_helper_x);
         let row = &res.resolved_row;
         let valid_row = row.dealer_x == res.dealer_x
             && row.recipient_x == res.target_helper_x
@@ -1850,7 +1927,13 @@ pub fn resolve_distributed_blinding_round(
         }
         let complainants = dealer_complainants.get(&dx);
         let num_complaints = complainants.map(BTreeSet::len).unwrap_or(0);
-        if num_complaints > f_max {
+        let num_resolved_targets = dealer_resolved_targets
+            .get(&dx)
+            .map(BTreeSet::len)
+            .unwrap_or(0);
+        // C-04: Disqualify dealers with > max_public complaints OR > max_public publicly broadcast
+        // resolution rows so no leaked `delta_k(Y)` polynomial can ever enter `qualified`.
+        if num_complaints > max_public || num_resolved_targets > max_public {
             disqualified.push(dx);
             continue;
         }
@@ -1953,7 +2036,76 @@ pub fn resolve_distributed_blinding_round(
             threshold,
         });
     }
-    Ok((qualified, disqualified))
+    Ok(ResolvedBlindingRound {
+        own_x,
+        target_x,
+        round_id,
+        threshold,
+        qualified_rows: qualified,
+        disqualified_dealers: disqualified,
+    })
+}
+
+/// Deterministic BGW/Herzberg distributed blinding round resolution (C-03 / C-04 / H-04):
+///
+/// Authenticates point-to-point `incoming_rows` and `peer_cross_evals` against strictly pairwise
+/// isolated keys `pairwise_peer_keys` (unknown to third parties), authenticates broadcast
+/// `complaints` and `resolutions` against public verification keys via `verifier` (non-repudiable
+/// WOTS+), quarantines non-canonical/spoofed messages without aborting honest dealers, and
+/// computes the **exact same** qualified dealer set across all honest helpers.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_distributed_blinding_round(
+    own_x: u64,
+    target_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
+    complaints: &[BlindingComplaint],
+    resolutions: &[BlindingResolution],
+    pairwise_peer_keys: &BTreeMap<u64, [u8; 32]>,
+    verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+) -> Result<(Vec<BivariateBlindingRow>, Vec<u64>), VaultRecoveryError> {
+    let resolved = resolve_distributed_blinding_round_verified(
+        own_x,
+        target_x,
+        round_id,
+        helper_xs,
+        threshold,
+        incoming_rows,
+        peer_cross_evals,
+        complaints,
+        resolutions,
+        pairwise_peer_keys,
+        verifier,
+    )?;
+    Ok((resolved.qualified_rows, resolved.disqualified_dealers))
+}
+
+/// Combine helper `own_x`'s Shamir share `P(own_x)` with a sealed [`ResolvedBlindingRound`]
+/// witness from [`resolve_distributed_blinding_round_verified`] (H-09).
+///
+/// Safe on mainnet: handles both pairwise-MAC rows and WOTS+-signed broadcast-resolved rows as
+/// well as resolution-backed peer symmetry matches without rejecting `auth_tag == [0u8; 32]`.
+pub fn compute_blinded_helper_share_from_resolved(
+    own_share: u128,
+    resolved: &ResolvedBlindingRound,
+) -> Result<u128, VaultRecoveryError> {
+    if own_share >= PRIME_P {
+        return Err(VaultRecoveryError::NonCanonicalFieldElement);
+    }
+    if resolved.qualified_rows.len() < resolved.threshold {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "compute_blinded_helper_share_from_resolved requires >= threshold qualified rows"
+                .into(),
+        ));
+    }
+    let mut acc = own_share;
+    for row in &resolved.qualified_rows {
+        acc = add_mod(acc, row.blind_at_zero());
+    }
+    Ok(acc)
 }
 
 /// Distributed per-helper dealer qualification (`H-03`, `H-04`, `H-06`): filters
@@ -2052,7 +2204,9 @@ pub fn filter_verified_helper_rows(
 /// `P(own_x)` with pairwise-symmetry-verified bivariate blinding rows (`H-03`, `H-04`, `C-03`).
 ///
 /// Strictly authenticates EVERY `incoming_row` AND `peer_cross_eval` under `pairwise_peer_keys`
-/// and `round_id` (zero unauthenticated bypass!).
+/// and `round_id` (zero unauthenticated bypass!). For rounds involving broadcast complaint
+/// resolutions (`auth_tag == [0u8; 32]`), use [`compute_blinded_helper_share_from_resolved`] or
+/// [`compute_blinded_helper_share_authenticated_with_resolutions`] (`H-09`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_blinded_helper_share_authenticated(
     own_x: u64,
@@ -2075,6 +2229,40 @@ pub fn compute_blinded_helper_share_authenticated(
         peer_cross_evals,
         Some((round_id, pairwise_peer_keys)),
     )
+}
+
+/// Resolution-aware mainnet-safe entry point combining helper `own_x`'s Shamir share `P(own_x)`
+/// with verified blinding rows, accepting both pairwise-MAC rows and WOTS+-signed broadcast
+/// [`BlindingResolution`] rows as well as resolution-backed peer symmetry matches (`H-09`, `C-04`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_blinded_helper_share_authenticated_with_resolutions(
+    own_x: u64,
+    own_share: u128,
+    target_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
+    complaints: &[BlindingComplaint],
+    resolutions: &[BlindingResolution],
+    pairwise_peer_keys: &BTreeMap<u64, [u8; 32]>,
+    verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+) -> Result<u128, VaultRecoveryError> {
+    let resolved = resolve_distributed_blinding_round_verified(
+        own_x,
+        target_x,
+        round_id,
+        helper_xs,
+        threshold,
+        incoming_rows,
+        peer_cross_evals,
+        complaints,
+        resolutions,
+        pairwise_peer_keys,
+        verifier,
+    )?;
+    compute_blinded_helper_share_from_resolved(own_share, &resolved)
 }
 
 /// Simulation/devnet-only legacy helper for combining `P(own_x)` with blinding rows.
@@ -3799,5 +3987,325 @@ mod tests {
             .expect("H-04: distributed Herzberg recovery must succeed under f=1 Byzantine helper");
         assert_eq!(rec.recovered_share, expected_target);
         assert_eq!(rec.byzantine_helper_xs, vec![6]);
+    }
+
+    #[test]
+    fn test_r11_c04_h09_m09_bivariate_complaint_cap_mainnet_resolution_and_vault_epoch() {
+        // 1. C-04: When m >= 3*threshold - 2 (e.g., t=3, m=7, f_max=2 == t-1), publicly
+        // broadcasting t-1=2 rows would leak delta_k(Y) = B_k(0, Y) completely because
+        // delta_k(target_x) == 0 is publicly known. Honest dealers MUST refuse to broadcast
+        // > min(f_max, t - 2) = 1 row, and resolve_distributed_blinding_round MUST disqualify
+        // any dealer with > 1 complaint or > 1 broadcast resolution.
+        {
+            let target_x = 1u64;
+            let helper_xs = [2u64, 3, 4, 5, 6, 7, 8];
+            let threshold = 3usize;
+            let round_id = 91u64;
+            assert_eq!(max_public_blinding_complaints(helper_xs.len(), threshold), 1);
+            assert_eq!(max_public_blinding_complaints(4, 2), 0);
+
+            let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+            let mut signers: BTreeMap<u64, crate::safety_finality::HashOtsValidatorKey> =
+                BTreeMap::new();
+            let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+            for &hx in &helper_xs {
+                let mut m = BTreeMap::new();
+                for &peer in &helper_xs {
+                    let lo = hx.min(peer);
+                    let hi = hx.max(peer);
+                    let mut pre = [0u8; 16];
+                    pre[0..8].copy_from_slice(&lo.to_le_bytes());
+                    pre[8..16].copy_from_slice(&hi.to_le_bytes());
+                    m.insert(peer, sha3_256_domain(b"TEST_VR_C04", &pre));
+                }
+                pairwise_maps.insert(hx, m);
+                let signer = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    hx,
+                    [0x50u8 + hx as u8; 32],
+                    5,
+                );
+                verifier.register_public_key(signer.public_key());
+                signers.insert(hx, signer);
+            }
+
+            let d2_rows = prepare_authenticated_recovery_blinding(
+                2,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &pairwise_maps[&2],
+            )
+            .unwrap();
+            // Two Byzantine complainants (7, 8) complain against honest dealer 2 (2 == t - 1).
+            let complaints = vec![
+                BlindingComplaint::new_signed(round_id, 2, 7, None, &signers[&7]),
+                BlindingComplaint::new_signed(round_id, 2, 8, None, &signers[&8]),
+            ];
+            let answered = answer_blinding_complaints(
+                2,
+                round_id,
+                &helper_xs,
+                threshold,
+                &d2_rows,
+                &complaints,
+                &verifier,
+                &signers[&2],
+            )
+            .unwrap();
+            assert!(
+                answered.is_empty(),
+                "C-04: honest dealer must NEVER broadcast t-1=2 rows that leak delta_k(Y)"
+            );
+        }
+
+        // 2. H-09: Mainnet-safe complaint-resolved blinding recovery when Byzantine dealer B5
+        // withholds H4's row (resolved via signed BlindingResolution with auth_tag == [0;32])
+        // and omits B5's cross-eval to H1!
+        {
+            let target_x = 1u64;
+            let helper_xs = [2u64, 3, 4, 5, 6]; // m=5, t=3, f_max=1, max_public=1
+            let threshold = 3usize;
+            let round_id = 92u64;
+            let secret = 0xDEAD_C0DE_1122_3344u128;
+            let shares = shamir_split(secret, &[1, 2, 3, 4, 5, 6], threshold);
+            let expected_target = shares[0].1;
+
+            let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+            let mut signers: BTreeMap<u64, crate::safety_finality::HashOtsValidatorKey> =
+                BTreeMap::new();
+            let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+            for &hx in &helper_xs {
+                let mut m = BTreeMap::new();
+                for &peer in &helper_xs {
+                    let lo = hx.min(peer);
+                    let hi = hx.max(peer);
+                    let mut pre = [0u8; 16];
+                    pre[0..8].copy_from_slice(&lo.to_le_bytes());
+                    pre[8..16].copy_from_slice(&hi.to_le_bytes());
+                    m.insert(peer, sha3_256_domain(b"TEST_VR_H09", &pre));
+                }
+                pairwise_maps.insert(hx, m);
+                let signer = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    hx,
+                    [0x60u8 + hx as u8; 32],
+                    5,
+                );
+                verifier.register_public_key(signer.public_key());
+                signers.insert(hx, signer);
+            }
+
+            let mut dealer_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for &dx in &helper_xs {
+                dealer_rows.insert(
+                    dx,
+                    prepare_authenticated_recovery_blinding(
+                        dx,
+                        target_x,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &pairwise_maps[&dx],
+                    )
+                    .unwrap(),
+                );
+            }
+
+            // Byzantine dealer 6 withholds helper 5's row (idx 3) in point-to-point delivery.
+            let mut per_helper_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for (idx, &hx) in helper_xs.iter().enumerate() {
+                let mut rows = Vec::new();
+                for &dx in &helper_xs {
+                    if dx == 6 && hx == 5 {
+                        continue;
+                    }
+                    rows.push(dealer_rows[&dx][idx].clone());
+                }
+                per_helper_rows.insert(hx, rows);
+            }
+
+            // All helpers emit cross-evals. Helper 5 had dealer 6's row withheld, so helper 5
+            // emits no cross-eval for dealer 6 (helpers 2, 3, 4 each still have 3 == required
+            // cross-evals for dealer 6, so ONLY helper 5 complains: 1 <= max_public(5, 3) == 1).
+            // Separately, Byzantine helper 6 also omits its cross-eval to helper 2 for honest
+            // dealer 2 AND files a complaint against dealer 2 so we exercise both `auth_tag == 0`
+            // resolved rows AND `matched_by_res` peer symmetry!
+            let mut all_cross = Vec::new();
+            for &hx in &[2u64, 3, 4, 5] {
+                all_cross.extend(
+                    emit_authenticated_peer_cross_evaluations(
+                        hx,
+                        round_id,
+                        &helper_xs,
+                        &per_helper_rows[&hx],
+                        &pairwise_maps[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            for ev in emit_authenticated_peer_cross_evaluations(
+                6,
+                round_id,
+                &helper_xs,
+                &per_helper_rows[&6],
+                &pairwise_maps[&6],
+            )
+            .unwrap()
+            {
+                if ev.to_helper_x == 2 && ev.dealer_x == 2 {
+                    continue; // Byzantine 6 omits cross-eval to H1 (x=2) for honest dealer 2
+                }
+                all_cross.push(ev);
+            }
+
+            // Helper 5 complains against dealer 6; Byzantine 6 falsely complains against dealer 2.
+            let mut complaints = Vec::new();
+            for &hx in &[2u64, 3, 4, 5] {
+                complaints.extend(
+                    emit_blinding_complaints(
+                        hx,
+                        target_x,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &per_helper_rows[&hx],
+                        &all_cross,
+                        &pairwise_maps[&hx],
+                        &signers[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            complaints.push(BlindingComplaint::new_signed(
+                round_id,
+                2,
+                6,
+                None,
+                &signers[&6],
+            ));
+            let mut resolutions = answer_blinding_complaints(
+                6,
+                round_id,
+                &helper_xs,
+                threshold,
+                &dealer_rows[&6],
+                &complaints,
+                &verifier,
+                &signers[&6],
+            )
+            .unwrap();
+            assert_eq!(resolutions.len(), 1);
+            assert_eq!(resolutions[0].resolved_row.auth_tag, [0u8; 32]);
+            let res_d2 = answer_blinding_complaints(
+                2,
+                round_id,
+                &helper_xs,
+                threshold,
+                &dealer_rows[&2],
+                &complaints,
+                &verifier,
+                &signers[&2],
+            )
+            .unwrap();
+            assert_eq!(res_d2.len(), 1);
+            resolutions.extend(res_d2);
+
+            // All 4 honest helpers (including H4=5 with auth_tag==0 row AND H1=2 with omitted
+            // cross-eval from B5=6) MUST succeed via both mainnet-safe resolution APIs!
+            let mut blinded_shares = Vec::new();
+            for (idx, &hx) in [2u64, 3, 4, 5].iter().enumerate() {
+                let own_share = shares[idx + 1].1;
+                let resolved = resolve_distributed_blinding_round_verified(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &complaints,
+                    &resolutions,
+                    &pairwise_maps[&hx],
+                    &verifier,
+                )
+                .unwrap();
+                let b1 = compute_blinded_helper_share_from_resolved(own_share, &resolved).unwrap();
+                let b2 = compute_blinded_helper_share_authenticated_with_resolutions(
+                    hx,
+                    own_share,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &complaints,
+                    &resolutions,
+                    &pairwise_maps[&hx],
+                    &verifier,
+                )
+                .unwrap();
+                assert_eq!(b1, b2);
+                blinded_shares.push((hx, b1));
+            }
+            assert_eq!(
+                recover_single_share_at_x(target_x, &blinded_shares, threshold).unwrap(),
+                expected_target
+            );
+        }
+
+        // 3. M-09: SingleShareVault must NOT mislabel lower-epoch bucket shares as self.pss_epoch!
+        {
+            let dir = TempVaultDir::new("r11_m09_epoch_uniformity");
+            let div = DiversityProfile::new(
+                OsKernelFamily::Linux,
+                CpuArchFamily::X86_64,
+                CompilerLineage::RustcLlvm,
+                "CH-ZRH",
+            );
+            {
+                let mut v = SingleShareVault::open_or_create(
+                    dir.path(),
+                    1,
+                    4,
+                    DEFAULT_RECOVERY_PAD_KEY_BYTES,
+                    div.clone(),
+                )
+                .unwrap();
+                // Advance pss_epoch to 5 via empty-slot batch on bucket 0, then checkpoint.
+                v.put_slots_batch(0, 5, &[]).unwrap();
+                v.checkpoint().unwrap();
+            }
+            // Reopen: pss_epoch = 5, bucket_pss_epochs is empty because no slots were stored.
+            let mut v = SingleShareVault::open_or_create(
+                dir.path(),
+                1,
+                4,
+                DEFAULT_RECOVERY_PAD_KEY_BYTES,
+                div,
+            )
+            .unwrap();
+            assert_eq!(v.pss_epoch(), 5);
+            // Attempting to write an epoch-2 share into bucket 1 on an empty-bucket epoch-5 vault
+            // MUST be rejected (cannot regress below self.pss_epoch)!
+            assert!(
+                v.put_slots_batch(1, 2, &[PersistedSingleShareSlot::new(1, 0, 42).unwrap()])
+                    .is_err(),
+                "M-09: must reject epoch regression below vault pss_epoch when bucket_pss_epochs is empty"
+            );
+            // Writing epoch-5 to bucket 0 and epoch-2 to bucket 1 makes has_uniform_pss_epoch false
+            // and blocks checkpointing!
+            v.put_slots_batch(0, 5, &[PersistedSingleShareSlot::new(0, 0, 10).unwrap()])
+                .unwrap();
+            v.put_slots_batch(1, 2, &[PersistedSingleShareSlot::new(1, 0, 20).unwrap()])
+                .unwrap();
+            assert!(!v.has_uniform_pss_epoch());
+            assert!(v.checkpoint().is_err());
+            // Catching bucket 1 up to epoch 5 restores uniformity and allows checkpointing.
+            v.put_slots_batch(1, 5, &[PersistedSingleShareSlot::new(1, 0, 21).unwrap()])
+                .unwrap();
+            assert!(v.has_uniform_pss_epoch());
+            v.checkpoint().unwrap();
+        }
     }
 }

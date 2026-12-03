@@ -51,6 +51,9 @@ pub enum EscrowState {
     /// consumed (distinguished from provider/committee abort so malicious buyers cannot grief
     /// providers and claim immediate penalty-free refunds).
     AbortedBuyerInputTamper,
+    /// H-11: Provider's `committed_weights` or `committed_bias` failed blinded SPDZ MAC
+    /// verification. Never slashes the buyer; buyer immediately reclaims 100% of `payment_amount`.
+    AbortedProviderModelTamper,
     RefundedMacTamper,
 }
 
@@ -79,13 +82,22 @@ pub enum BlindEscrowError {
     /// `verify_locked_inputs` or `execute_and_settle`. Aborts penalty-free (100% buyer refund,
     /// zero tainting of the new SPDZ engine).
     SpdzEpochMismatch,
-    /// H-21: Buyer-supplied inputs or model commitment failed SPDZ MAC verification AFTER buyer
+    /// H-21: Buyer-supplied `buyer_inputs` failed SPDZ MAC verification AFTER buyer
     /// funds were locked on-chain, transitioning the escrow to `AbortedBuyerInputTamper` and
     /// slashing `penalty_slashed` (`BUYER_TAMPER_PENALTY_BPS` of `payment_amount`).
     BuyerInputTamperSlashed {
         escrow_id: u64,
         penalty_slashed: u64,
         buyer_refund_after_deadline: u64,
+        blame: BlameCertificate,
+    },
+    /// H-11: Provider-supplied model commitment (`committed_weights` or `committed_bias`) failed
+    /// SPDZ MAC verification. Transitions the escrow to `AbortedProviderModelTamper` with 100%
+    /// buyer refund and ZERO provider payout (prevents malicious providers from stealing 20%
+    /// buyer tamper bonds via poisoned model commitments).
+    ProviderModelTamperAborted {
+        escrow_id: u64,
+        buyer_refund: u64,
         blame: BlameCertificate,
     },
 }
@@ -237,6 +249,24 @@ impl BlindComputeEscrow {
         Ok(())
     }
 
+    /// Validate share count, sequential `party_id`, and canonical `< PRIME_P` bounds for a single
+    /// [`AuthValue`] (L-13).
+    fn validate_auth_value_structure(
+        expected_parties: usize,
+        val: &AuthValue,
+        err_msg: &'static str,
+    ) -> Result<(), BlindEscrowError> {
+        if expected_parties == 0 || val.len() != expected_parties {
+            return Err(BlindEscrowError::InvalidParameters(err_msg));
+        }
+        for (i, s) in val.shares().iter().enumerate() {
+            if s.party_id as usize != i || s.value >= PRIME_P || s.mac >= PRIME_P {
+                return Err(BlindEscrowError::InvalidParameters(err_msg));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate structural share-count and canonical `< PRIME_P` bounds for `buyer_inputs` (M-13).
     fn validate_buyer_inputs_structure(
         expected_parties: usize,
@@ -370,12 +400,10 @@ impl BlindComputeEscrow {
         let mut step: u32 = 0;
         let base_sid =
             session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ SID_PHASE_LOCK;
-        for target in self
-            .buyer_inputs
-            .iter()
-            .chain(cw.iter())
-            .chain(std::iter::once(cb))
-        {
+        // H-11: Verify `buyer_inputs` and provider model commitments (`cw`, `cb`) in SEPARATE
+        // loops so a poisoned provider model commitment can NEVER be misattributed to
+        // `AbortedBuyerInputTamper` to steal 20% of the honest buyer's escrowed funds!
+        for target in &self.buyer_inputs {
             let sid = crate::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
             step = step.wrapping_add(1);
             let mut r_mask = random_field_elem();
@@ -399,6 +427,32 @@ impl BlindComputeEscrow {
                     escrow_id: self.escrow_id,
                     penalty_slashed: penalty,
                     buyer_refund_after_deadline: self.payment_amount - penalty,
+                    blame: cert,
+                });
+            }
+        }
+        for target in cw.iter().chain(std::iter::once(cb)) {
+            let sid = crate::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
+            step = step.wrapping_add(1);
+            let mut r_mask = random_field_elem();
+            let r_auth = engine.deal_secret(r_mask)?;
+            zeroize_u128(&mut r_mask);
+            let masked = target.add(&r_auth)?;
+            if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
+                let is_validator_equivocation = matches!(
+                    cert.reason,
+                    crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                        | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                        | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                );
+                if is_validator_equivocation {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+                self.state = EscrowState::AbortedProviderModelTamper;
+                return Err(BlindEscrowError::ProviderModelTamperAborted {
+                    escrow_id: self.escrow_id,
+                    buyer_refund: self.payment_amount,
                     blame: cert,
                 });
             }
@@ -617,6 +671,26 @@ impl BlindComputeEscrow {
                 "provider_weights dimension mismatch",
             ));
         }
+        // L-13: Strictly validate party count, sequential party_id, and canonical `< PRIME_P`
+        // bounds on `claimed_output`, `provider_bias`, and `provider_weights` BEFORE running any
+        // SPDZ MAC check or popping any Beaver triples so unreduced shares can never settle!
+        Self::validate_auth_value_structure(
+            engine.num_parties(),
+            &claimed_output,
+            "claimed_output contains invalid party_id or non-canonical share",
+        )?;
+        Self::validate_auth_value_structure(
+            engine.num_parties(),
+            provider_bias,
+            "provider_bias contains invalid party_id or non-canonical share",
+        )?;
+        for w in provider_weights {
+            Self::validate_auth_value_structure(
+                engine.num_parties(),
+                w,
+                "provider_weights contains invalid party_id or non-canonical share",
+            )?;
+        }
         // H-18: Strictly require a pre-committed model (`committed_weights` + `committed_bias`)
         // before executing so a provider can NEVER substitute identity weights `[1, 0, ...]` +
         // echoed input to steal escrowed funds!
@@ -670,10 +744,16 @@ impl BlindComputeEscrow {
                     );
                     if self.model_commitment_verified_at_lock || is_validator_equivocation {
                         self.state = EscrowState::AbortedMacTamper;
+                        return Err(BlindEscrowError::Blame(cert));
                     } else {
-                        self.state = EscrowState::AbortedBuyerInputTamper;
+                        // H-11: Provider model commitment tamper must NEVER slash the buyer!
+                        self.state = EscrowState::AbortedProviderModelTamper;
+                        return Err(BlindEscrowError::ProviderModelTamperAborted {
+                            escrow_id: self.escrow_id,
+                            buyer_refund: self.payment_amount,
+                            blame: cert,
+                        });
                     }
-                    return Err(BlindEscrowError::Blame(cert));
                 }
                 sid = sid.wrapping_add(4);
             }
@@ -887,9 +967,9 @@ impl BlindComputeEscrow {
         }
     }
 
-    /// H-22 / H-20: Authenticated 100% buyer refund after `EscrowState::AbortedMacTamper` so a
-    /// malicious provider or corrupt validator cannot permanently burn buyer funds, while third
-    /// parties cannot invoke unauthorized state transitions.
+    /// H-22 / H-20 / H-11: Authenticated 100% buyer refund after `EscrowState::AbortedMacTamper`
+    /// or `EscrowState::AbortedProviderModelTamper` so a malicious provider or corrupt validator
+    /// cannot steal or permanently burn buyer funds.
     pub fn refund_after_abort(
         &mut self,
         caller_addr: &[u8; 32],
@@ -897,7 +977,9 @@ impl BlindComputeEscrow {
         if !crate::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
-        if self.state != EscrowState::AbortedMacTamper {
+        if self.state != EscrowState::AbortedMacTamper
+            && self.state != EscrowState::AbortedProviderModelTamper
+        {
             return Err(BlindEscrowError::AlreadySettled(self.state));
         }
         self.state = EscrowState::RefundedMacTamper;
@@ -912,8 +994,9 @@ impl BlindComputeEscrow {
 
     /// Deterministic L1 timeout refund: if `current_epoch > deadline_epoch` (for `Locked` OR
     /// `AbortedBuyerInputTamper`, closing H-17 permanent fund lockup!) or immediately if the escrow
-    /// previously aborted due to committee/provider MAC tampering (`AbortedMacTamper`; H-22),
-    /// authenticated `buyer_addr` reclaims 100% of locked escrow funds (H-20).
+    /// previously aborted due to committee/provider MAC tampering (`AbortedMacTamper` or
+    /// `AbortedProviderModelTamper`; H-22 / H-11), authenticated `buyer_addr` reclaims 100% of
+    /// locked escrow funds (H-20).
     pub fn claim_timeout_refund(
         &mut self,
         caller_addr: &[u8; 32],
@@ -922,7 +1005,9 @@ impl BlindComputeEscrow {
         if !crate::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
-        if self.state == EscrowState::AbortedMacTamper {
+        if self.state == EscrowState::AbortedMacTamper
+            || self.state == EscrowState::AbortedProviderModelTamper
+        {
             return self.refund_after_abort(caller_addr);
         }
         if self.state != EscrowState::Locked && self.state != EscrowState::AbortedBuyerInputTamper {
@@ -1518,7 +1603,8 @@ mod tests {
         bad_committed_b.shares_mut()[0].mac =
             crate::field::add_mod(bad_committed_b.shares()[0].mac, 777);
 
-        // H-16 / H-21: `lock_verified` MUST reject a tampered buyer `committed_bias` with bond slash!
+        // H-16 / H-11: `lock_verified` MUST reject a tampered provider `committed_bias` with
+        // ProviderModelTamperAborted (100% buyer refund, ZERO buyer bond slash!).
         assert!(matches!(
             BlindComputeEscrow::lock_verified(
                 30,
@@ -1533,37 +1619,37 @@ mod tests {
                 &engine,
                 &commit,
             ),
-            Err(BlindEscrowError::BuyerInputTamperSlashed {
+            Err(BlindEscrowError::ProviderModelTamperAborted {
                 escrow_id: 30,
-                penalty_slashed: 2_000,
-                buyer_refund_after_deadline: 8_000,
+                buyer_refund: 10_000,
                 ..
             })
         ));
 
         // H-21: Two-phase public `lock_bonded` -> `verify_locked_inputs` -> `slash_buyer_tamper_bond`
-        // keeps buyer funds locked on-chain BEFORE SPDZ MAC verification and slashes 20% bond!
+        // keeps buyer funds locked on-chain BEFORE SPDZ MAC verification and slashes 20% bond when
+        // BUYER tampers `buyer_inputs`!
         let engine_h21 = SpdzProtocolEngine::new(cfg.clone()).unwrap();
-        let enc_x_h21 = vec![
+        let mut bad_x_h21 = vec![
             engine_h21.deal_secret(4).unwrap(),
             engine_h21.deal_secret(9).unwrap(),
         ];
+        bad_x_h21[0].shares_mut()[0].mac =
+            crate::field::add_mod(bad_x_h21[0].shares()[0].mac, 555);
         let good_w_h21 = vec![
             engine_h21.deal_secret(3).unwrap(),
             engine_h21.deal_secret(5).unwrap(),
         ];
-        let mut bad_b_h21 = engine_h21.deal_secret(2).unwrap();
-        bad_b_h21.shares_mut()[0].mac =
-            crate::field::add_mod(bad_b_h21.shares()[0].mac, 555);
+        let good_b_h21 = engine_h21.deal_secret(2).unwrap();
         let mut bonded = BlindComputeEscrow::lock_bonded(
             32,
             buyer,
             provider,
             10_000,
             50,
-            enc_x_h21,
+            bad_x_h21,
             good_w_h21,
-            bad_b_h21,
+            good_b_h21,
             &engine_h21,
         )
         .unwrap();
@@ -1581,10 +1667,10 @@ mod tests {
         assert_eq!(slashed.provider_payout, 2_000);
         assert_eq!(slashed.buyer_refund, 8_000);
 
-        // H-16 #2: Even when bypassing `lock_verified` via `lock_with_model_commitment`,
+        // H-16 #2 / H-11: Even when bypassing `lock_verified` via `lock_with_model_commitment`,
         // `execute_and_settle` MUST catch the tampered `committed_bias` BEFORE popping ANY
-        // provider Beaver triples (passing `vec![]` triples still triggers buyer-blamed abort!),
-        // and MUST transition to `AbortedBuyerInputTamper` (blocking pre-deadline `refund_after_abort`).
+        // provider Beaver triples, and MUST transition to `AbortedProviderModelTamper` (refunding
+        // 100% to buyer and blocking `slash_buyer_tamper_bond`).
         let engine2 = SpdzProtocolEngine::new(cfg).unwrap();
         let enc_x2 = vec![engine2.deal_secret(4).unwrap(), engine2.deal_secret(9).unwrap()];
         let good_w2 = vec![engine2.deal_secret(3).unwrap(), engine2.deal_secret(5).unwrap()];
@@ -1617,13 +1703,26 @@ mod tests {
                 vec![], // ZERO triples required because Step 0-pre catches tampered model commitment first!
                 &commit,
             )
-            .expect_err("tampered buyer model commitment MUST abort before triple consumption");
-        assert!(matches!(err, BlindEscrowError::Blame(_)));
-        assert_eq!(esc.state, EscrowState::AbortedBuyerInputTamper);
+            .expect_err("tampered provider model commitment MUST abort before triple consumption");
         assert!(matches!(
-            esc.refund_after_abort(&buyer),
-            Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedBuyerInputTamper))
+            err,
+            BlindEscrowError::ProviderModelTamperAborted {
+                escrow_id: 31,
+                buyer_refund: 10_000,
+                ..
+            }
         ));
+        assert_eq!(esc.state, EscrowState::AbortedProviderModelTamper);
+        assert!(
+            matches!(
+                esc.slash_buyer_tamper_bond(&provider),
+                Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedProviderModelTamper))
+            ),
+            "H-11: malicious provider must NEVER slash buyer bond on poisoned model commitment"
+        );
+        let full_refund = esc.refund_after_abort(&buyer).unwrap();
+        assert_eq!(full_refund.buyer_refund, 10_000);
+        assert_eq!(full_refund.provider_payout, 0);
     }
 
     #[test]
@@ -1777,5 +1876,134 @@ mod tests {
         assert_eq!(bonded2.state, EscrowState::AbortedMacTamper);
         let refund2 = bonded2.refund_after_abort(&buyer).unwrap();
         assert_eq!(refund2.buyer_refund, 10_000);
+    }
+
+    #[test]
+    fn test_r11_h11_l13_poisoned_model_zero_buyer_theft_and_noncanonical_output_rejected() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let buyer = [0x11u8; 32];
+        let provider = [0x22u8; 32];
+
+        // 1. H-11: Malicious provider supplies poisoned committed_weights -> lock_bonded succeeds,
+        // verify_locked_inputs detects provider tamper -> AbortedProviderModelTamper!
+        // Provider CANNOT slash 20% via slash_buyer_tamper_bond, and buyer gets 100% refund
+        // immediately via either refund_after_abort or claim_timeout_refund!
+        let engine_h11 = SpdzProtocolEngine::new(cfg.clone()).unwrap();
+        let enc_x = vec![
+            engine_h11.deal_secret(7).unwrap(),
+            engine_h11.deal_secret(11).unwrap(),
+        ];
+        let mut poisoned_w = vec![
+            engine_h11.deal_secret(3).unwrap(),
+            engine_h11.deal_secret(5).unwrap(),
+        ];
+        poisoned_w[1].shares_mut()[2].mac =
+            crate::field::add_mod(poisoned_w[1].shares()[2].mac, 1);
+        let bias = engine_h11.deal_secret(2).unwrap();
+
+        let mut esc_h11 = BlindComputeEscrow::lock_bonded(
+            201,
+            buyer,
+            provider,
+            50_000,
+            100,
+            enc_x,
+            poisoned_w,
+            bias,
+            &engine_h11,
+        )
+        .unwrap();
+        assert!(matches!(
+            esc_h11.verify_locked_inputs(20_100, &engine_h11, &commit),
+            Err(BlindEscrowError::ProviderModelTamperAborted {
+                escrow_id: 201,
+                buyer_refund: 50_000,
+                ..
+            })
+        ));
+        assert_eq!(esc_h11.state, EscrowState::AbortedProviderModelTamper);
+        assert!(
+            matches!(
+                esc_h11.slash_buyer_tamper_bond(&provider),
+                Err(BlindEscrowError::AlreadySettled(
+                    EscrowState::AbortedProviderModelTamper
+                ))
+            ),
+            "H-11: provider must NEVER collect 20% tamper bond after poisoning model commitment"
+        );
+        let refund = esc_h11.claim_timeout_refund(&buyer, 10).unwrap();
+        assert_eq!(refund.buyer_refund, 50_000);
+        assert_eq!(refund.provider_payout, 0);
+
+        // 2. L-13: Non-canonical claimed_output (>= PRIME_P) or non-sequential party_id MUST be
+        // rejected BEFORE running SPDZ MAC checks or consuming triples (engine stays untainted!).
+        let engine_l13 = SpdzProtocolEngine::new(cfg).unwrap();
+        let x2 = vec![
+            engine_l13.deal_secret(7).unwrap(),
+            engine_l13.deal_secret(11).unwrap(),
+        ];
+        let w2 = vec![
+            engine_l13.deal_secret(3).unwrap(),
+            engine_l13.deal_secret(5).unwrap(),
+        ];
+        let b2 = engine_l13.deal_secret(2).unwrap();
+        let mut esc_l13 = BlindComputeEscrow::lock_verified(
+            202,
+            20_200,
+            buyer,
+            provider,
+            10_000,
+            100,
+            x2,
+            w2.clone(),
+            b2.clone(),
+            &engine_l13,
+            &commit,
+        )
+        .unwrap();
+        let mut noncanon_y = engine_l13.deal_secret(7 * 3 + 11 * 5 + 2).unwrap();
+        noncanon_y.shares_mut()[0].value += PRIME_P; // congruent mod P, but non-canonical!
+        assert!(
+            matches!(
+                esc_l13.execute_and_settle(
+                    &provider,
+                    20_300,
+                    10,
+                    &engine_l13,
+                    &w2,
+                    &b2,
+                    noncanon_y,
+                    vec![], // rejected before checking triples
+                    &commit,
+                ),
+                Err(BlindEscrowError::InvalidParameters(_))
+            ),
+            "L-13: non-canonical claimed_output must be rejected before settlement"
+        );
+        assert!(!engine_l13.is_tainted(), "L-13: structural rejection must not taint engine");
+        assert_eq!(esc_l13.state, EscrowState::Locked);
+
+        // Canonical claimed_output still settles cleanly!
+        let canon_y = engine_l13.deal_secret(7 * 3 + 11 * 5 + 2).unwrap();
+        let settled = esc_l13
+            .execute_and_settle(
+                &provider,
+                20_400,
+                10,
+                &engine_l13,
+                &w2,
+                &b2,
+                canon_y,
+                make_triples(&engine_l13, 5, &commit),
+                &commit,
+            )
+            .unwrap();
+        assert_eq!(settled.state, EscrowState::ReleasedToProvider);
+        assert_eq!(settled.provider_payout, 10_000);
+        let opened = engine_l13
+            .open_and_mac_check(20_500, settled.verified_output_shares.as_ref().unwrap(), &commit)
+            .unwrap();
+        assert_eq!(opened, 7 * 3 + 11 * 5 + 2);
     }
 }
