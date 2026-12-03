@@ -109,6 +109,15 @@ pub const PUBLIC_MINING_MIN_DIFF_DEVNET: u64 = 16;
 /// Minimum LWMA-1 SHA3-256 public mining difficulty on hardened public nodes.
 pub const PUBLIC_MINING_MIN_DIFF_HARDENED: u64 = 256;
 
+/// Sliding window size (in recent accepted public mining blocks) for ASI anti-cartel accounting.
+pub const PUBLIC_MINING_ANTI_CARTEL_WINDOW: usize = 16;
+
+/// Maximum blocks a single payout address may hold inside the recent 16-block window (<= 50%).
+pub const PUBLIC_MINING_ANTI_CARTEL_MAX_WINS: usize = 8;
+
+/// Minimum per-address cooldown in seconds between consecutive `POST /mine/submit` wins in hardened mode.
+pub const PUBLIC_MINING_ANTI_CARTEL_COOLDOWN_SECS: u64 = 2;
+
 /// Compute the canonical domain-separated public mining challenge:
 /// `SHA3-256("VRNM-PUB-MINE-CHAL-V1" || chain_id_le || height_le || prev_work_hash)`.
 pub fn compute_public_mining_challenge(
@@ -814,6 +823,10 @@ pub struct TestnetConfig {
     pub max_accounts: usize,
     /// Optional crash-safe on-disk persistence directory (defaults to `VRNM_DATA_DIR` if set).
     pub data_dir: Option<PathBuf>,
+    /// Explicitly enable ASI compute-cartel anti-monopolization guards on `POST /mine/submit`
+    /// (automatically active whenever `hardened_mode == true`; defaults to `false` on local devnet
+    /// so a solo desktop miner is never throttled).
+    pub enforce_mining_anti_cartel: bool,
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -830,6 +843,7 @@ impl Default for TestnetConfig {
             num_buckets: 4,
             max_accounts: 64,
             data_dir,
+            enforce_mining_anti_cartel: false,
         }
     }
 }
@@ -1811,6 +1825,7 @@ struct TestnetRollbackCheckpoint {
     bft_spent_nullifiers: BTreeSet<Digest32>,
     bft_heights: Vec<u64>,
     bft_treasury_balance: u64,
+    recent_public_miners: VecDeque<(String, u64)>,
 }
 
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
@@ -1932,6 +1947,9 @@ pub struct TestnetState {
     pub public_mining_height: u64,
     /// Work digest of the previous accepted public mined block (`[0u8; 32]` at genesis, persisted in `VTNAUX10`).
     pub prev_work_hash: [u8; 32],
+    /// Bounded sliding window (`<= 16` recent blocks) of `(payout_address, timestamp_secs)` for
+    /// public mining anti-cartel enforcement and `vernam_public_mining_unique_miners_window`.
+    pub recent_public_miners: VecDeque<(String, u64)>,
     /// Monotonic node startup instant used for `vernam_uptime_seconds` in `GET /metrics`.
     started_at: Instant,
     /// Peer misbehavior & backoff tracker respected by the background peer health probe loop.
@@ -2533,6 +2551,7 @@ impl TestnetState {
             used_pop_submit_digests: restored_used_submit_digests,
             public_mining_height: restored_public_mining_height,
             prev_work_hash: restored_prev_work_hash,
+            recent_public_miners: VecDeque::with_capacity(PUBLIC_MINING_ANTI_CARTEL_WINDOW),
             started_at: Instant::now(),
             peer_ban_manager: PeerBanManager::new(
                 DEFAULT_BAN_THRESHOLD,
@@ -2870,6 +2889,7 @@ impl TestnetState {
             bft_spent_nullifiers: self.bft_spent_nullifiers.clone(),
             bft_heights,
             bft_treasury_balance,
+            recent_public_miners: self.recent_public_miners.clone(),
         })
     }
 
@@ -3007,6 +3027,7 @@ impl TestnetState {
         self.staged_epoch_pop_submissions = cp.staged_epoch_pop_submissions;
         self.cosigned_pop_sessions = cp.cosigned_pop_sessions;
         self.bft_spent_nullifiers = cp.bft_spent_nullifiers;
+        self.recent_public_miners = cp.recent_public_miners;
     }
 
     /// Persist the current node state crash-atomically across `chain.snap`, `aux_state.bin`,
@@ -4134,6 +4155,30 @@ impl TestnetState {
         )
     }
 
+    /// Whether ASI compute-cartel anti-monopolization guards are enforced on `POST /mine/submit`.
+    #[inline]
+    pub fn mining_anti_cartel_enforced(&self) -> bool {
+        self.hardened_mode || self.config.enforce_mining_anti_cartel
+    }
+
+    /// Record an accepted public mining block winner into the bounded 16-block sliding window.
+    pub fn record_recent_public_miner(&mut self, payout_address: String, timestamp_secs: u64) {
+        if self.recent_public_miners.len() >= PUBLIC_MINING_ANTI_CARTEL_WINDOW {
+            self.recent_public_miners.pop_front();
+        }
+        self.recent_public_miners
+            .push_back((payout_address, timestamp_secs));
+    }
+
+    /// Count distinct payout addresses present in the recent 16-block public mining window.
+    pub fn unique_public_miners_in_window(&self) -> usize {
+        let mut unique: BTreeSet<&str> = BTreeSet::new();
+        for (addr, _) in &self.recent_public_miners {
+            unique.insert(addr.as_str());
+        }
+        unique.len()
+    }
+
     /// Render Prometheus 0.0.4 text exposition metrics for `GET /metrics`.
     pub fn prometheus_metrics(&self) -> String {
         let verified_peers = self
@@ -4147,6 +4192,7 @@ impl TestnetState {
         let hardened = u8::from(self.hardened_mode);
         let uptime_secs = self.started_at.elapsed().as_secs();
         let net_diff = self.public_mining_required_difficulty();
+        let unique_miners_window = self.unique_public_miners_in_window();
         format!(
             concat!(
                 "# HELP vernam_block_height Total finalized blocks on this Vernam node.\n",
@@ -4155,6 +4201,9 @@ impl TestnetState {
                 "# HELP vernam_public_mining_height Current permissionless LWMA-1 public mining height.\n",
                 "# TYPE vernam_public_mining_height counter\n",
                 "vernam_public_mining_height {}\n",
+                "# HELP vernam_public_mining_unique_miners_window Distinct payout addresses in the recent 16-block public mining window.\n",
+                "# TYPE vernam_public_mining_unique_miners_window gauge\n",
+                "vernam_public_mining_unique_miners_window {}\n",
                 "# HELP vernam_safety_frozen 1 if Emergency Safety Freeze is active, else 0.\n",
                 "# TYPE vernam_safety_frozen gauge\n",
                 "vernam_safety_frozen {}\n",
@@ -4188,6 +4237,7 @@ impl TestnetState {
             ),
             self.blocks_finalized,
             self.public_mining_height,
+            unique_miners_window,
             safety_frozen,
             verified_peers,
             announced_peers,
@@ -6891,6 +6941,50 @@ impl TestnetServer {
                         );
                     }
 
+                    let solve_ts = now_unix_secs();
+                    let canonical_payout = payout_str.to_ascii_lowercase();
+                    if guard.mining_anti_cartel_enforced() {
+                        // 1. Sliding-window dominance cap: reject if accepting this block would give
+                        //    `payout_address` > 8 of the last 16 blocks (> 50%).
+                        let existing_wins = guard
+                            .recent_public_miners
+                            .iter()
+                            .filter(|(addr, _)| addr == &canonical_payout)
+                            .count();
+                        let evicted_is_same =
+                            guard.recent_public_miners.len() >= PUBLIC_MINING_ANTI_CARTEL_WINDOW
+                                && guard
+                                    .recent_public_miners
+                                    .front()
+                                    .is_some_and(|(addr, _)| addr == &canonical_payout);
+                        let projected_wins = existing_wins
+                            .saturating_sub(usize::from(evicted_is_same))
+                            .saturating_add(1);
+                        if projected_wins > PUBLIC_MINING_ANTI_CARTEL_MAX_WINS {
+                            return HttpResponse::err_json(
+                                429,
+                                "Too Many Requests",
+                                "anti-cartel guard: payout address exceeded 50% share of recent 16-block mining window",
+                            );
+                        }
+                        // 2. Per-address minimum solve cooldown (>= 2s) to prevent sub-second
+                        //    LWMA-1 difficulty-oscillation bursts from a single cluster.
+                        if let Some((_, last_ts)) = guard
+                            .recent_public_miners
+                            .iter()
+                            .rev()
+                            .find(|(addr, _)| addr == &canonical_payout)
+                            && solve_ts.saturating_sub(*last_ts)
+                                < PUBLIC_MINING_ANTI_CARTEL_COOLDOWN_SECS
+                        {
+                            return HttpResponse::err_json(
+                                429,
+                                "Too Many Requests",
+                                "anti-cartel guard: per-address mining cooldown active (minimum 2s between solves)",
+                            );
+                        }
+                    }
+
                     let rollback_cp = guard.capture_rollback_checkpoint();
                     let cur_epoch = guard.tokenomics.current_epoch();
                     let rem_epoch_budget = smooth_epoch_reward(cur_epoch)
@@ -6928,11 +7022,11 @@ impl TestnetServer {
                     if guard.tokenomics.minted_in_current_epoch() >= smooth_epoch_reward(active_ep) {
                         let _ = guard.tokenomics.settle_epoch();
                     }
-                    let solve_ts = now_unix_secs();
                     let next_diff_raw = guard.difficulty_controller.record_solve(solve_ts);
                     guard.public_mining_height = guard.public_mining_height.saturating_add(1);
                     guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
                     guard.prev_work_hash = digest;
+                    guard.record_recent_public_miner(canonical_payout, solve_ts);
                     let next_diff = guard.public_mining_required_difficulty().max(next_diff_raw);
                     guard.push_event(format!(
                         "PUBLIC MINE: height #{height} mined by {payout_str} (+{reward_vern} vern, diff={required_diff})"
@@ -7136,6 +7230,9 @@ impl TestnetServer {
                 guard.public_mining_height = guard.public_mining_height.saturating_add(1);
                 guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
                 guard.prev_work_hash = digest;
+                // Record gossiped winner for metrics/window accuracy without ever rejecting valid
+                // cross-node gossip blocks (anti-cartel guard applies ONLY to POST /mine/submit).
+                guard.record_recent_public_miner(payout_str.to_ascii_lowercase(), bounded_ts);
                 guard.push_event(format!(
                     "P2P MINED BLOCK: height #{height} synced for {payout_str} (+{reward_vern} vern, diff={verify_diff})"
                 ));
@@ -11537,6 +11634,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let server = TestnetServer::bind(config).expect("bind TestnetServer on ephemeral port");
         let addr = server.local_addr().expect("local_addr");
@@ -11807,6 +11905,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let mut state = TestnetState::new(config).expect("init TestnetState");
 
@@ -11862,6 +11961,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let server = TestnetServer::bind(config).expect("bind server");
         let addr = server.local_addr().expect("local_addr");
@@ -11883,6 +11983,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
 
@@ -11941,6 +12042,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
 
@@ -12112,6 +12214,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
 
@@ -12202,6 +12305,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
         let k0 = devnet_genesis_validator_key(0);
@@ -12417,6 +12521,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let mut state = TestnetState::new(config).expect("init state");
 
@@ -12499,6 +12604,7 @@ mod tests {
             num_buckets: 2,
             max_accounts: 32,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let server = TestnetServer::bind(config).expect("bind server");
         let addr = server.local_addr().expect("local_addr");
@@ -12636,6 +12742,7 @@ mod tests {
             num_buckets: 2,
             max_accounts: 32,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let server = TestnetServer::bind(config).expect("bind server");
         server.set_rate_limit(2);
@@ -12658,6 +12765,7 @@ mod tests {
             num_buckets: 2,
             max_accounts: 32,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
 
@@ -12741,6 +12849,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: Some(dir.clone()),
+            enforce_mining_anti_cartel: false,
         };
 
         let (v0_share_before, v1_share_before) = {
@@ -12803,6 +12912,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: Some(dir.clone()),
+            enforce_mining_anti_cartel: false,
         };
 
         let mut st = TestnetState::new(cfg.clone()).expect("init hardened testnet");
@@ -13204,6 +13314,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: None,
+                enforce_mining_anti_cartel: false,
             })
             .expect("init state"),
         ));
@@ -13249,6 +13360,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: Some(dir.clone()),
+            enforce_mining_anti_cartel: false,
         };
 
         let seed = OtsSecretSeed::from_master_seed(&[0x31u8; 32]);
@@ -13654,6 +13766,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: Some(dir.clone()),
+            enforce_mining_anti_cartel: false,
         };
 
         // 1. Hardened mode MUST block explicit (pad_id, r, s) registration AND legacy CW-MAC routes!
@@ -13815,6 +13928,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         })
         .expect("bind server");
         let addr = server.local_addr().expect("local_addr");
@@ -14195,6 +14309,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: None,
+                enforce_mining_anti_cartel: false,
             })
             .expect("init state"),
         ));
@@ -14554,6 +14669,7 @@ mod tests {
                 num_buckets: 4,
                 max_accounts: 64,
                 data_dir: Some(dir.clone()),
+                enforce_mining_anti_cartel: false,
             };
             let op_keys: Vec<HashOtsValidatorKey> = (0..4u64)
                 .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x70 + vid as u8; 32], 4))
@@ -15052,6 +15168,7 @@ mod tests {
             num_buckets: 2,
             max_accounts: 32,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         })
         .unwrap();
 
@@ -15195,6 +15312,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: None,
+                enforce_mining_anti_cartel: false,
             })
             .expect("bind TestnetServer");
             let addr = server.local_addr().unwrap();
@@ -15407,6 +15525,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: Some(dir.clone()),
+                enforce_mining_anti_cartel: false,
             };
             let path_b_null = [0xABu8; 32];
             {
@@ -15517,6 +15636,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: Some(dir.clone()),
+                enforce_mining_anti_cartel: false,
             };
             let mut st = TestnetState::new(cfg).unwrap();
             assert!(st.bft.validators[0].ledger.balance_of(TREASURY_ACCOUNT_ID) > 0);
@@ -15548,6 +15668,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: Some(dir.clone()),
+                enforce_mining_anti_cartel: false,
             };
             let bal_after_35;
             {
@@ -15601,6 +15722,7 @@ mod tests {
                 num_buckets: 2,
                 max_accounts: 32,
                 data_dir: Some(dir.clone()),
+                enforce_mining_anti_cartel: false,
             };
             let payout_addr = VernamAddress::from_bytes([0x99u8; 32]);
             let payout_str = payout_addr.to_bech32m(Network::Testnet);
@@ -16198,6 +16320,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: Some(dir.clone()),
+            enforce_mining_anti_cartel: false,
         };
         let payout_addr = VernamAddress::from_bytes([0x42; 32]);
         let payout_bech32 = payout_addr.to_bech32m(Network::Testnet);
@@ -16339,6 +16462,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         })
         .expect("bind node A");
         let server_b = TestnetServer::bind(TestnetConfig {
@@ -16346,6 +16470,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         })
         .expect("bind node B");
         let addr_b = server_b.local_addr().unwrap().to_string();
@@ -16447,6 +16572,7 @@ mod tests {
             num_buckets: 4,
             max_accounts: 64,
             data_dir: None,
+            enforce_mining_anti_cartel: false,
         })
         .expect("bind server");
         let state = server.state();
@@ -16526,6 +16652,7 @@ mod tests {
         for name in [
             "vernam_block_height",
             "vernam_public_mining_height",
+            "vernam_public_mining_unique_miners_window",
             "vernam_safety_frozen",
             "vernam_peers_verified",
             "vernam_peers_announced",
@@ -16648,5 +16775,225 @@ mod tests {
             &HttpRequest::post_json("/pop/submit", full_valid),
         );
         assert_eq!(r_ok.status_code, 200, "H-15: genuine signed tier1_etsi_qkd must succeed: {}", r_ok.body);
+    }
+
+    fn mine_single_public_block_via_http(
+        state: &Arc<Mutex<TestnetState>>,
+        payout_bech32: &str,
+    ) -> HttpResponse {
+        let work = TestnetServer::route_request(state, &HttpRequest::get("/mine/work"));
+        assert_eq!(work.status_code, 200, "GET /mine/work failed: {}", work.body);
+        let height = parse_json_u64(&work.body, "height").unwrap();
+        let chal_hex = parse_json_str(&work.body, "challenge_hex").unwrap();
+        let chal = parse_hex_32(&chal_hex).unwrap();
+        let diff = parse_json_u64(&work.body, "network_difficulty").unwrap();
+        let mut winning_nonce = None;
+        for n in 0..2_000_000u64 {
+            let d = compute_public_mining_pow_digest(&chal, payout_bech32, n);
+            if NetworkDifficultyController::meets_target(&d, diff) {
+                winning_nonce = Some(n);
+                break;
+            }
+        }
+        let nonce = winning_nonce.expect("must find valid PoW nonce for test difficulty");
+        TestnetServer::route_request(
+            state,
+            &HttpRequest::post_json(
+                "/mine/submit",
+                format!(
+                    "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{nonce}}}"
+                ),
+            ),
+        )
+    }
+
+    #[test]
+    fn test_v62_asi_devnet_solo_miner_unthrottled() {
+        // Local non-hardened devnet (hardened_mode == false, enforce_mining_anti_cartel == false):
+        // a single desktop user mining alone must be able to mine > 10 consecutive blocks cleanly.
+        let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+        let solo_addr = VernamAddress::from_bytes([0x11; 32]).to_bech32m(Network::Testnet);
+
+        for expected_h in 0..12u64 {
+            let resp = mine_single_public_block_via_http(&state, &solo_addr);
+            assert_eq!(
+                resp.status_code, 200,
+                "solo devnet miner must not be throttled on block {expected_h}: {}",
+                resp.body
+            );
+            assert_eq!(parse_json_u64(&resp.body, "height"), Some(expected_h));
+        }
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.public_mining_height, 12);
+        assert_eq!(g.recent_public_miners.len(), 12);
+        assert_eq!(g.unique_public_miners_in_window(), 1);
+        assert!(g.tokenomics.check_invariants().is_ok());
+        let metrics = g.prometheus_metrics();
+        assert!(
+            metrics.contains("vernam_public_mining_unique_miners_window 1"),
+            "metrics must report 1 unique miner in window: {metrics}"
+        );
+    }
+
+    #[test]
+    fn test_v62_asi_anti_cartel_dominance_cap_cooldown_and_gossip_sync() {
+        // 1. Verify hardened_mode automatically enables anti-cartel enforcement.
+        {
+            let mut st_hard = TestnetState::new(TestnetConfig::default()).unwrap();
+            assert!(!st_hard.mining_anti_cartel_enforced());
+            let mut custom_keys = Vec::new();
+            for vid in 0..4u64 {
+                let k = HashOtsValidatorKey::from_seed(vid, [0xA0u8.wrapping_add(vid as u8); 32]);
+                custom_keys.push(k.public_key());
+            }
+            st_hard.set_validator_pubkeys(custom_keys).unwrap();
+            st_hard.enable_hardened_mode().unwrap();
+            assert!(st_hard.mining_anti_cartel_enforced());
+        }
+
+        // 2. Test explicit anti-cartel enforcement at fast devnet difficulty.
+        let mut cfg = TestnetConfig::default();
+        cfg.enforce_mining_anti_cartel = true;
+        let state = Arc::new(Mutex::new(TestnetState::new(cfg).unwrap()));
+
+        let miner_a = VernamAddress::from_bytes([0xAA; 32]).to_bech32m(Network::Testnet);
+        let miner_b = VernamAddress::from_bytes([0xBB; 32]).to_bech32m(Network::Testnet);
+
+        // Block 0: Miner A succeeds.
+        let r0 = mine_single_public_block_via_http(&state, &miner_a);
+        assert_eq!(r0.status_code, 200, "Miner A block 0 must succeed: {}", r0.body);
+
+        // Immediate second solve by Miner A (< 2s cooldown) MUST be rejected with 429!
+        let r_cool = mine_single_public_block_via_http(&state, &miner_a);
+        assert_eq!(
+            r_cool.status_code, 429,
+            "Miner A rapid burst within 2s cooldown must return 429: {}",
+            r_cool.body
+        );
+        assert!(
+            r_cool.body.contains("cooldown"),
+            "cooldown rejection must mention cooldown: {}",
+            r_cool.body
+        );
+
+        // Distinct honest Miner B can mine block 1 immediately (0s later)!
+        let r1 = mine_single_public_block_via_http(&state, &miner_b);
+        assert_eq!(
+            r1.status_code, 200,
+            "distinct honest Miner B must be allowed immediately: {}",
+            r1.body
+        );
+        let metrics_2 = TestnetServer::route_request(&state, &HttpRequest::get("/metrics"));
+        assert_eq!(metrics_2.status_code, 200);
+        assert!(
+            metrics_2
+                .body
+                .contains("vernam_public_mining_unique_miners_window 2"),
+            "metrics must report 2 unique miners in window: {}",
+            metrics_2.body
+        );
+
+        // Advance Miner A to 8 total wins inside the 16-block window (backdating timestamps past
+        // the 2s cooldown after each win so only the 50% sliding-window dominance cap triggers).
+        for _ in 0..7 {
+            {
+                let mut g = state.lock().unwrap();
+                for (_, ts) in g.recent_public_miners.iter_mut() {
+                    *ts = ts.saturating_sub(10);
+                }
+            }
+            let r = mine_single_public_block_via_http(&state, &miner_a);
+            assert_eq!(r.status_code, 200, "Miner A win up to 8/16 must succeed: {}", r.body);
+        }
+
+        // Backdate timestamps again so cooldown is completely elapsed; Miner A now holds 8 wins in
+        // the 16-block window (9 total blocks mined: 8 by A, 1 by B).
+        {
+            let mut g = state.lock().unwrap();
+            for (_, ts) in g.recent_public_miners.iter_mut() {
+                *ts = ts.saturating_sub(10);
+            }
+            let a_wins = g
+                .recent_public_miners
+                .iter()
+                .filter(|(addr, _)| addr == &miner_a)
+                .count();
+            assert_eq!(a_wins, PUBLIC_MINING_ANTI_CARTEL_MAX_WINS);
+        }
+
+        // 9th win attempt by Miner A MUST be rejected with 429 dominance cap!
+        let r_cap = mine_single_public_block_via_http(&state, &miner_a);
+        assert_eq!(
+            r_cap.status_code, 429,
+            "Miner A exceeding 8/16 (50%) window cap must return 429: {}",
+            r_cap.body
+        );
+        assert!(
+            r_cap.body.contains(
+                "anti-cartel guard: payout address exceeded 50% share of recent 16-block mining window"
+            ),
+            "unexpected 429 error body: {}",
+            r_cap.body
+        );
+
+        // Uppercase Bech32m variant of Miner A MUST NOT bypass the 50% cap!
+        let miner_a_upper = miner_a.to_ascii_uppercase();
+        let r_upper = mine_single_public_block_via_http(&state, &miner_a_upper);
+        assert_eq!(
+            r_upper.status_code, 429,
+            "uppercase Bech32m alias must not bypass 50% cap: {}",
+            r_upper.body
+        );
+
+        // Distinct honest Miner B MUST still be allowed immediately at the exact same height!
+        {
+            let mut g = state.lock().unwrap();
+            for (_, ts) in g.recent_public_miners.iter_mut() {
+                *ts = ts.saturating_sub(10);
+            }
+        }
+        let r_b_ok = mine_single_public_block_via_http(&state, &miner_b);
+        assert_eq!(
+            r_b_ok.status_code, 200,
+            "distinct honest Miner B must succeed while Miner A is capped: {}",
+            r_b_ok.body
+        );
+
+        // Cross-node gossip (POST /p2p/mined_block) MUST STILL accept a valid block from Miner A
+        // even when Miner A is at 8/16 in the window so nodes never diverge out of sync!
+        let (h_gossip, prev_gossip, chal_gossip, diff_gossip) = {
+            let g = state.lock().unwrap();
+            let h = g.public_mining_height;
+            let prev = g.prev_work_hash;
+            let chal = compute_public_mining_challenge(g.chain_id, h, &prev);
+            let diff = g.public_mining_required_difficulty();
+            (h, prev, chal, diff)
+        };
+        let mut gossip_nonce = 0u64;
+        for n in 0..2_000_000u64 {
+            let d = compute_public_mining_pow_digest(&chal_gossip, &miner_a, n);
+            if NetworkDifficultyController::meets_target(&d, diff_gossip) {
+                gossip_nonce = n;
+                break;
+            }
+        }
+        let r_gossip = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":{h_gossip},\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{miner_a}\",\"nonce\":{gossip_nonce},\"required_diff\":{diff_gossip}}}",
+                    hex_encode(&chal_gossip),
+                    hex_encode(&prev_gossip),
+                ),
+            ),
+        );
+        assert_eq!(
+            r_gossip.status_code, 200,
+            "POST /p2p/mined_block must NEVER reject valid gossip blocks for anti-cartel: {}",
+            r_gossip.body
+        );
+        assert!(state.lock().unwrap().tokenomics.check_invariants().is_ok());
     }
 }
