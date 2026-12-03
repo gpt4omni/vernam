@@ -46,6 +46,9 @@ pub const INITIAL_EPOCH_REWARD: u64 = vernam_primitives::supply::INITIAL_EPOCH_R
 /// automatically balanced (or turned net deflationary) by permanent 20% fee burn.
 pub const TAIL_EMISSION_FLOOR: u64 = vernam_primitives::supply::TAIL_EMISSION_FLOOR;
 
+/// Canonical alias for [`TAIL_EMISSION_FLOOR`] (`0.5 VRNM = 50_000_000 vern` per epoch).
+pub const TAIL_EMISSION_PER_EPOCH: u64 = TAIL_EMISSION_FLOOR;
+
 /// Integer fixed-point per-epoch smooth decay shift (`r_{e+1} = r_e * (1 - 2^-14)`).
 pub const SMOOTH_DECAY_SHIFT: u32 = vernam_primitives::supply::SMOOTH_DECAY_SHIFT;
 
@@ -523,6 +526,38 @@ pub struct EpochSettlement {
     pub total_burned: u64,
     pub total_minted: u64,
     pub payouts: Vec<ValidatorPayout>,
+}
+
+/// Deterministic supply and emission audit snapshot returned by
+/// [`TokenomicsEngine::audit_emission_invariants`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmissionAuditSummary {
+    /// Current tokenomics epoch counter.
+    pub current_epoch: u64,
+    /// Cumulative minted supply in `vern`.
+    pub total_minted: u64,
+    /// Cumulative permanently burned supply in `vern` (fee burns + slashing burns).
+    pub total_burned: u64,
+    /// Current circulating supply in `vern` (`total_minted - total_burned`).
+    pub circulating_supply: u64,
+    /// Immediately spendable liquid supply in `vern`.
+    pub liquid_supply: u64,
+    /// Total locked validator bonds in `vern`.
+    pub total_bonded: u64,
+    /// Pending fee rewards and integer-division dust awaiting next settlement in `vern`.
+    pub pending_fee_rewards: u64,
+    /// Unwithdrawn validator PoP rewards held in vaults in `vern`.
+    pub total_validator_rewards: u64,
+    /// Upper cumulative supply bound `max_cumulative_supply_at_epoch(current_epoch)`.
+    pub max_cumulative_supply_cap: u64,
+    /// Canonical smooth-decay reward `smooth_epoch_reward(current_epoch)`.
+    pub current_epoch_reward: u64,
+    /// Perpetual tail emission floor (`TAIL_EMISSION_PER_EPOCH = 50_000_000 vern`).
+    pub tail_emission_per_epoch: u64,
+    /// Configured fee burn ratio in basis points (verified == `DEFAULT_FEE_BURN_BPS` = 2000).
+    pub fee_burn_bps: u16,
+    /// True once `current_epoch >= SMOOTH_TAIL_REACHED_EPOCH` (perpetual tail regime).
+    pub in_tail_emission: bool,
 }
 
 /// One-time information-theoretic authentication key over F_(2^127 - 1) for audit receipts.
@@ -1662,6 +1697,98 @@ impl TokenomicsEngine {
             ));
         }
         Ok(())
+    }
+
+    /// Perform a full deterministic emission, fee-burn, and tail-supply invariant audit.
+    ///
+    /// Verifies:
+    /// 1. Exact supply conservation: `circulating_supply + total_burned == total_minted`.
+    /// 2. Cumulative emission ceiling: `total_minted <= max_cumulative_supply_at_epoch(current_epoch)`.
+    /// 3. Exact sub-ledger accounting: `liquid_supply + total_bonded + pending_fee_rewards + total_validator_rewards == circulating_supply`
+    ///    (collapsing to `liquid_supply + total_bonded == circulating_supply` when no rewards are pending/unclaimed).
+    /// 4. Canonical fee burn policy: `fee_burn_bps == DEFAULT_FEE_BURN_BPS` (`2_000` bps = 20%).
+    /// 5. Monotonic smooth-decay schedule floor: `smooth_epoch_reward(epoch) >= TAIL_EMISSION_PER_EPOCH`
+    ///    from genesis (`epoch = 0`) through perpetual tail emission (`SMOOTH_TAIL_REACHED_EPOCH..=u64::MAX`).
+    pub fn audit_emission_invariants(&self) -> Result<EmissionAuditSummary, TokenomicsError> {
+        self.check_invariants()?;
+
+        if self.config.fee_schedule.burn_bps != DEFAULT_FEE_BURN_BPS {
+            return Err(TokenomicsError::InvariantViolation(
+                "fee_burn_bps differs from canonical default 2000 bps",
+            ));
+        }
+
+        let max_cumulative_supply_cap = max_cumulative_supply_at_epoch(self.current_epoch);
+        if self.total_minted > max_cumulative_supply_cap {
+            return Err(TokenomicsError::InvariantViolation(
+                "total_minted exceeds max_cumulative_supply_at_epoch",
+            ));
+        }
+
+        let current_epoch_reward = smooth_epoch_reward(self.current_epoch);
+        if current_epoch_reward < TAIL_EMISSION_PER_EPOCH {
+            return Err(TokenomicsError::InvariantViolation(
+                "smooth_epoch_reward(current_epoch) fell below TAIL_EMISSION_PER_EPOCH",
+            ));
+        }
+
+        // Verify schedule floor and monotonicity across genesis through perpetual tail emission.
+        let schedule_checkpoints = [
+            0u64,
+            1,
+            1_000,
+            EPOCHS_PER_HALVING,
+            SMOOTH_TAIL_REACHED_EPOCH.saturating_sub(1),
+            SMOOTH_TAIL_REACHED_EPOCH,
+            SMOOTH_TAIL_REACHED_EPOCH.saturating_add(1_000),
+            u64::MAX,
+        ];
+        let mut prev_reward = u64::MAX;
+        for ep in schedule_checkpoints {
+            let r = smooth_epoch_reward(ep);
+            if r < TAIL_EMISSION_PER_EPOCH {
+                return Err(TokenomicsError::InvariantViolation(
+                    "smooth_epoch_reward fell below TAIL_EMISSION_PER_EPOCH",
+                ));
+            }
+            if r > prev_reward {
+                return Err(TokenomicsError::InvariantViolation(
+                    "smooth_epoch_reward violated monotonic non-increasing decay",
+                ));
+            }
+            if ep >= SMOOTH_TAIL_REACHED_EPOCH && r != TAIL_EMISSION_PER_EPOCH {
+                return Err(TokenomicsError::InvariantViolation(
+                    "tail epoch reward differs from TAIL_EMISSION_PER_EPOCH",
+                ));
+            }
+            prev_reward = r;
+        }
+
+        if self.pending_fee_rewards == 0
+            && self.total_validator_rewards == 0
+            && (self.liquid_supply as u128) + (self.total_bonded as u128)
+                != (self.circulating_supply as u128)
+        {
+            return Err(TokenomicsError::InvariantViolation(
+                "liquid_supply + total_bonded != circulating_supply",
+            ));
+        }
+
+        Ok(EmissionAuditSummary {
+            current_epoch: self.current_epoch,
+            total_minted: self.total_minted,
+            total_burned: self.total_burned,
+            circulating_supply: self.circulating_supply,
+            liquid_supply: self.liquid_supply,
+            total_bonded: self.total_bonded,
+            pending_fee_rewards: self.pending_fee_rewards,
+            total_validator_rewards: self.total_validator_rewards,
+            max_cumulative_supply_cap,
+            current_epoch_reward,
+            tail_emission_per_epoch: TAIL_EMISSION_PER_EPOCH,
+            fee_burn_bps: self.config.fee_schedule.burn_bps,
+            in_tail_emission: self.current_epoch >= SMOOTH_TAIL_REACHED_EPOCH,
+        })
     }
 
     // --- Read-only accessors ---
@@ -3602,5 +3729,146 @@ mod tests {
         let roundtrip = TokenomicsEngine::from_bytes(&eng.to_bytes())
             .expect("R12 M-04: snapshot must still deserialize cleanly after overflow guard");
         roundtrip.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn test_v62_emission_audit_helper_zero_drift_1000_epochs() {
+        let mut eng = TokenomicsEngine::with_defaults();
+        let genesis_liquid = 100_000 * VERN_PER_VRNM;
+        eng.mint_genesis_supply(genesis_liquid).unwrap();
+
+        // Register 4 active validators with equal flat bonds (40,000 VRNM bonded, 60,000 VRNM liquid).
+        for vid in 0..4u64 {
+            eng.register_validator(vid, DEFAULT_REQUIRED_BOND).unwrap();
+        }
+
+        // Before any fees or pending rewards, liquid + bonded == circulating holds strictly.
+        let init_audit = eng.audit_emission_invariants().unwrap();
+        assert_eq!(
+            init_audit.liquid_supply + init_audit.total_bonded,
+            init_audit.circulating_supply
+        );
+        assert_eq!(init_audit.circulating_supply + init_audit.total_burned, init_audit.total_minted);
+        assert_eq!(init_audit.fee_burn_bps, DEFAULT_FEE_BURN_BPS);
+        assert_eq!(init_audit.tail_emission_per_epoch, TAIL_EMISSION_PER_EPOCH);
+        assert!(!init_audit.in_tail_emission);
+
+        let mut expected_minted: u64 = genesis_liquid;
+        let mut expected_burned: u64 = 0;
+
+        // Simulate 1,000 full epochs of Express/Shielded fee burns + PoP settlement + withdrawals.
+        for ep in 0..1_000u64 {
+            assert_eq!(eng.current_epoch(), ep);
+            let scheduled = smooth_epoch_reward(ep);
+            assert!(scheduled >= TAIL_EMISSION_PER_EPOCH);
+
+            // Collect 2 Express + 1 Shielded fee every epoch (20% permanently burned).
+            let b1 = eng.collect_fee(FeeLane::Express).unwrap();
+            let b2 = eng.collect_fee(FeeLane::Express).unwrap();
+            let b3 = eng.collect_fee(FeeLane::Shielded).unwrap();
+            expected_burned += b1.burn_share + b2.burn_share + b3.burn_share;
+
+            // Record honest PoP contributions for all 4 active validators.
+            for vid in 0..4u64 {
+                eng.record_contribution(
+                    vid,
+                    EpochContribution {
+                        pad_pages_supplied: 4 + vid,
+                        beaver_triples_contributed: 16,
+                        blocks_finalized: 1,
+                        pss_refreshes_completed: 1,
+                    },
+                )
+                .unwrap();
+            }
+
+            let settlement = eng.settle_epoch();
+            assert_eq!(settlement.subsidy_minted, scheduled);
+            expected_minted += settlement.subsidy_minted;
+
+            // Audit immediately after settlement (while validator rewards are still unwithdrawn).
+            let mid_audit = eng.audit_emission_invariants().unwrap();
+            assert_eq!(mid_audit.total_minted, expected_minted);
+            assert_eq!(mid_audit.total_burned, expected_burned);
+            assert_eq!(
+                mid_audit.circulating_supply + mid_audit.total_burned,
+                mid_audit.total_minted
+            );
+            assert!(mid_audit.total_minted <= mid_audit.max_cumulative_supply_cap);
+            assert_eq!(
+                mid_audit.liquid_supply
+                    + mid_audit.total_bonded
+                    + mid_audit.pending_fee_rewards
+                    + mid_audit.total_validator_rewards,
+                mid_audit.circulating_supply
+            );
+
+            // Withdraw all validator rewards back to liquid supply and re-audit.
+            for vid in 0..4u64 {
+                eng.withdraw_validator_rewards(vid).unwrap();
+            }
+            let post_audit = eng.audit_emission_invariants().unwrap();
+            assert_eq!(post_audit.total_validator_rewards, 0);
+            assert_eq!(post_audit.total_minted, expected_minted);
+            assert_eq!(post_audit.total_burned, expected_burned);
+            assert_eq!(post_audit.fee_burn_bps, 2_000);
+        }
+
+        // Verify pure liquid + bonded == circulating conservation on a zero-dust mining engine.
+        let mut mining_eng = TokenomicsEngine::with_defaults();
+        mining_eng.mint_genesis_supply(50_000 * VERN_PER_VRNM).unwrap();
+        mining_eng.register_validator(0, DEFAULT_REQUIRED_BOND).unwrap();
+        mining_eng.mint_pop_mining_payout(1_000_000_000).unwrap();
+        let mining_audit = mining_eng.audit_emission_invariants().unwrap();
+        assert_eq!(mining_audit.pending_fee_rewards, 0);
+        assert_eq!(mining_audit.total_validator_rewards, 0);
+        assert_eq!(
+            mining_audit.liquid_supply + mining_audit.total_bonded,
+            mining_audit.circulating_supply
+        );
+
+        // Verify tail-emission regime convergence and 0-drift audit.
+        let mut tail_eng = TokenomicsEngine::with_defaults();
+        tail_eng.mint_genesis_supply(50_000 * VERN_PER_VRNM).unwrap();
+        tail_eng.register_validator(0, DEFAULT_REQUIRED_BOND).unwrap();
+        tail_eng.current_epoch = SMOOTH_TAIL_REACHED_EPOCH;
+        for _ in 0..25 {
+            tail_eng
+                .record_contribution(
+                    0,
+                    EpochContribution {
+                        pad_pages_supplied: 2,
+                        beaver_triples_contributed: 4,
+                        blocks_finalized: 1,
+                        pss_refreshes_completed: 1,
+                    },
+                )
+                .unwrap();
+            let s = tail_eng.settle_epoch();
+            assert_eq!(s.subsidy_minted, TAIL_EMISSION_PER_EPOCH);
+            tail_eng.withdraw_validator_rewards(0).unwrap();
+            let a = tail_eng.audit_emission_invariants().unwrap();
+            assert!(a.in_tail_emission);
+            assert_eq!(a.current_epoch_reward, TAIL_EMISSION_PER_EPOCH);
+            assert_eq!(a.liquid_supply + a.total_bonded, a.circulating_supply);
+        }
+
+        // Negative test 1: non-default fee_burn_bps must fail audit_emission_invariants.
+        let mut custom_cfg = TokenomicsConfig::default();
+        custom_cfg.fee_schedule.burn_bps = 1_500;
+        let bad_burn_eng = TokenomicsEngine::new(custom_cfg).unwrap();
+        assert!(matches!(
+            bad_burn_eng.audit_emission_invariants(),
+            Err(TokenomicsError::InvariantViolation(_))
+        ));
+
+        // Negative test 2: conservation drift must fail audit_emission_invariants.
+        let mut drifted = TokenomicsEngine::with_defaults();
+        drifted.mint_genesis_supply(10_000 * VERN_PER_VRNM).unwrap();
+        drifted.circulating_supply += 1;
+        assert!(matches!(
+            drifted.audit_emission_invariants(),
+            Err(TokenomicsError::InvariantViolation(_))
+        ));
     }
 }
