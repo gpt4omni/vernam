@@ -18,7 +18,7 @@
 //!    epoch)` immediately produces a `<= 4 KB` [`UniversalFraudCert`] ready for priority lane `0x05`.
 //! 3. **Sui-Beating Per-Shard [`OwnedFastPathEngine`] (`0x0D = OwnedFastCert`)**:
 //!    Transactions touching ONLY `OwnedObject`s, `AgentCapability` sub-wallets, or `ItStreamChannel`
-//!    settlements skip global DAG ordering completely — settling in a single `1-RTT` quorum round
+//!    settlements skip global DAG ordering completely - settling in a single `1-RTT` quorum round
 //!    with monotonic `version == expected_version + 1` anti-equivocation locking.
 //! 4. **1-Hop Cross-Shard [`ShardTeleportVerifier`] (`0x0C = ShardTeleport`)**:
 //!    Verifies quorum-certified cross-shard coin / `OwnedObject` teleports with replay-proof
@@ -57,6 +57,16 @@ pub const MAX_DAG_BATCH_TXS: usize = 16_384;
 
 /// Maximum parents embedded in a [`DagBatchHeader`].
 pub const MAX_DAG_PARENTS: usize = 256;
+
+/// Maximum serialized WOTS+ signature length accepted inside a [`DagBatchHeader`] so two compact
+/// equivocation headers ALWAYS fit well below `MAX_COMPACT_EVIDENCE_BYTES` (15,360 B) (H-12).
+pub const MAX_DAG_SIG_BYTES: usize = 7_000;
+
+/// Maximum equivocating sibling vertices admitted per `(author, round)` (M-17).
+pub const MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND: usize = 4;
+
+/// Maximum retained DAG equivocation fraud certificates before FIFO eviction (M-17).
+const MAX_RETAINED_FRAUD_CERTS: usize = 1_024;
 
 /// `auth_mode = 0`: explicit 24B/tx SoA (`senders[u32], recipients[u32], amounts[u64], page_ids[u64]`).
 pub const AUTH_MODE_EXPLICIT_24B: u8 = 0;
@@ -555,10 +565,23 @@ impl DagBatchHeader {
         hdr
     }
 
-    /// Canonical domain-separated bytes signed by `self.author` (excludes `author_sig`).
+    /// Cryptographic SHA3-256 commitment over `(parents.len(), parents[..])` (H-12).
+    pub fn parents_root(&self) -> Digest32 {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_DAG_PARENTS_V1");
+        h.update(&(self.parents.len() as u16).to_le_bytes());
+        for p in &self.parents {
+            h.update(p);
+        }
+        h.finalize()
+    }
+
+    /// Canonical fixed-size domain-separated bytes signed by `self.author` (excludes `author_sig`,
+    /// commits to `parents` via `parents_root()` so equivocation evidence is O(1) size, H-12).
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(80 + self.parents.len() * 32);
-        out.extend_from_slice(b"VRNM_DAG_HDR_SIG_V2");
+        let parents_root = self.parents_root();
+        let mut out = Vec::with_capacity(115);
+        out.extend_from_slice(b"VRNM_DAG_HDR_SIG_V3");
         out.extend_from_slice(&self.shard_id.to_le_bytes());
         out.extend_from_slice(&self.author.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
@@ -566,10 +589,23 @@ impl DagBatchHeader {
         out.extend_from_slice(&self.batch_digest);
         out.extend_from_slice(&self.tx_count.to_le_bytes());
         out.extend_from_slice(&(self.parents.len() as u16).to_le_bytes());
-        for p in &self.parents {
-            out.extend_from_slice(p);
-        }
+        out.extend_from_slice(&parents_root);
         out
+    }
+
+    /// Extract the compact O(1)-size [`CompactDagEquivHeader`] used inside `DGE2` fraud certs (H-12).
+    pub fn to_compact_equiv_header(&self) -> CompactDagEquivHeader {
+        CompactDagEquivHeader {
+            shard_id: self.shard_id,
+            author: self.author,
+            round: self.round,
+            epoch: self.epoch,
+            batch_digest: self.batch_digest,
+            tx_count: self.tx_count,
+            parent_count: self.parents.len() as u16,
+            parents_root: self.parents_root(),
+            author_sig: self.author_sig.clone(),
+        }
     }
 
     /// Deterministic SHA3-256 digest uniquely identifying this DAG vertex (content-bound).
@@ -659,6 +695,115 @@ impl DagBatchHeader {
     }
 }
 
+/// Fixed-size compact DAG equivocation header embedding `parents_root` instead of the full
+/// `parents` list so `DGE2` equivocation evidence ALWAYS fits well inside `15,360 B` even when
+/// both conflicting vertices cite `MAX_DAG_PARENTS` (`256`) parents (H-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactDagEquivHeader {
+    pub shard_id: u16,
+    pub author: ValidatorId,
+    pub round: u64,
+    pub epoch: u64,
+    pub batch_digest: Digest32,
+    pub tx_count: u32,
+    pub parent_count: u16,
+    pub parents_root: Digest32,
+    pub author_sig: ValidatorVoteSig,
+}
+
+impl CompactDagEquivHeader {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(115);
+        out.extend_from_slice(b"VRNM_DAG_HDR_SIG_V3");
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.author.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.batch_digest);
+        out.extend_from_slice(&self.tx_count.to_le_bytes());
+        out.extend_from_slice(&self.parent_count.to_le_bytes());
+        out.extend_from_slice(&self.parents_root);
+        out
+    }
+
+    pub fn vertex_digest(&self) -> Digest32 {
+        let raw = self.signing_bytes();
+        domain_digest_256(b"VRNM_DAG_VERTEX_V1", &[&raw])
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DagError> {
+        if (self.parent_count as usize) > MAX_DAG_PARENTS {
+            return Err(DagError::InvalidEncoding("too many DAG parents"));
+        }
+        if self.author_sig.ots_sig_bytes.len() > MAX_DAG_SIG_BYTES {
+            return Err(DagError::InvalidEncoding("DAG author_sig exceeds MAX_DAG_SIG_BYTES"));
+        }
+        let sig_len = u16::try_from(self.author_sig.ots_sig_bytes.len())
+            .map_err(|_| DagError::InvalidEncoding("DAG author_sig too large"))?;
+        let mut out = Vec::with_capacity(98 + self.author_sig.ots_sig_bytes.len());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.author.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.batch_digest);
+        out.extend_from_slice(&self.tx_count.to_le_bytes());
+        out.extend_from_slice(&self.parent_count.to_le_bytes());
+        out.extend_from_slice(&self.parents_root);
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.author_sig.ots_sig_bytes);
+        Ok(out)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DagError> {
+        const FIXED_LEN: usize = 2 + 8 + 8 + 8 + 32 + 4 + 2 + 32;
+        if bytes.len() < FIXED_LEN + 2 {
+            return Err(DagError::InvalidEncoding("CompactDagEquivHeader truncated"));
+        }
+        let shard_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let author = u64::from_le_bytes([
+            bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        ]);
+        let round = u64::from_le_bytes([
+            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17],
+        ]);
+        let epoch = u64::from_le_bytes([
+            bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25],
+        ]);
+        let mut batch_digest = [0u8; 32];
+        batch_digest.copy_from_slice(&bytes[26..58]);
+        let tx_count = u32::from_le_bytes([bytes[58], bytes[59], bytes[60], bytes[61]]);
+        let parent_count = u16::from_le_bytes([bytes[62], bytes[63]]);
+        if (parent_count as usize) > MAX_DAG_PARENTS {
+            return Err(DagError::InvalidEncoding("parent_count exceeds MAX_DAG_PARENTS"));
+        }
+        let mut parents_root = [0u8; 32];
+        parents_root.copy_from_slice(&bytes[64..96]);
+        let sig_len = u16::from_le_bytes([bytes[96], bytes[97]]) as usize;
+        if sig_len > MAX_DAG_SIG_BYTES {
+            return Err(DagError::InvalidEncoding("CompactDagEquivHeader sig exceeds cap"));
+        }
+        if bytes.len() != FIXED_LEN + 2 + sig_len {
+            return Err(DagError::InvalidEncoding("CompactDagEquivHeader byte length mismatch"));
+        }
+        let sig_bytes = bytes[98..98 + sig_len].to_vec();
+        Ok(Self {
+            shard_id,
+            author,
+            round,
+            epoch,
+            batch_digest,
+            tx_count,
+            parent_count,
+            parents_root,
+            author_sig: ValidatorVoteSig {
+                validator_id: author,
+                ots_sig_bytes: sig_bytes,
+                uss_tag: None,
+            },
+        })
+    }
+}
+
 /// Committed wave produced deterministically by the 3-round Mysticeti causal commit rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedDagWave {
@@ -712,6 +857,8 @@ pub struct MysticetiDagEngine {
     pending_by_author_round: BTreeMap<(ValidatorId, u64), Digest32>,
     /// `(author, round)` pairs known to have equivocated: disqualified as anchors and counted at most once (C-20).
     equivocated_author_rounds: BTreeSet<(ValidatorId, u64)>,
+    /// Bounded count of admitted equivocating sibling vertices per `(author, round)` (M-17).
+    equiv_sibling_counts: BTreeMap<(ValidatorId, u64), usize>,
     /// Deduplication set for emitted equivocation fraud certs per `(author, round)` (M-18).
     emitted_fraud_keys: BTreeSet<(ValidatorId, u64)>,
     emitted_fraud_certs: Vec<UniversalFraudCert>,
@@ -748,6 +895,7 @@ impl MysticetiDagEngine {
             pending_headers: BTreeMap::new(),
             pending_by_author_round: BTreeMap::new(),
             equivocated_author_rounds: BTreeSet::new(),
+            equiv_sibling_counts: BTreeMap::new(),
             emitted_fraud_keys: BTreeSet::new(),
             emitted_fraud_certs: Vec::new(),
         })
@@ -812,8 +960,50 @@ impl MysticetiDagEngine {
         &self.emitted_fraud_certs
     }
 
+    /// Return sorted, deduplicated missing parent digests referenced by currently buffered
+    /// `pending_headers` so state-sync peers can serve boundary or delayed ancestors (C-11).
+    pub fn missing_parent_digests(&self) -> Vec<Digest32> {
+        let mut missing = BTreeSet::new();
+        for hdr in self.pending_headers.values() {
+            for &p in &hdr.parents {
+                if !self.vertices_by_digest.contains_key(&p) {
+                    missing.insert(p);
+                }
+            }
+        }
+        missing.into_iter().collect()
+    }
+
+    /// Return `true` if `start` is uncommitted and has any uncommitted causal ancestor at a round
+    /// strictly below `self.min_accepted_round` (C-11).
+    fn has_uncommitted_below_gc(&self, start: Digest32) -> bool {
+        if self.min_accepted_round == 0 || self.committed_digests.contains(&start) {
+            return false;
+        }
+        let mut stack = vec![start];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if self.committed_digests.contains(&cur) || !visited.insert(cur) {
+                continue;
+            }
+            let Some(hdr) = self.vertices_by_digest.get(&cur) else {
+                return true;
+            };
+            if hdr.round < self.min_accepted_round {
+                return true;
+            }
+            for &p in &hdr.parents {
+                if !self.committed_digests.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    }
+
     /// Return strictly at most one canonical vertex digest per author at `round` (used as parents
-    /// for `round + 1`), preventing honest nodes from citing conflicting equivocating siblings (C-04).
+    /// for `round + 1`), preventing honest nodes from citing conflicting equivocating siblings (C-04)
+    /// or stale uncommitted chains whose ancestry crosses below `min_accepted_round` (C-11).
     pub fn round_digests(&self, round: u64) -> Vec<Digest32> {
         let Some(digests) = self.by_round.get(&round) else {
             return Vec::new();
@@ -824,7 +1014,7 @@ impl MysticetiDagEngine {
             .filter(|d| {
                 self.vertices_by_digest.get(d).is_some_and(|h| {
                     self.author_round_digest.get(&(h.author, round)) == Some(d)
-                })
+                }) && !self.has_uncommitted_below_gc(*d)
             })
             .collect()
     }
@@ -854,8 +1044,13 @@ impl MysticetiDagEngine {
         if !self.committee_set.contains(&header.author) {
             return Err(DagError::UnknownAuthor(header.author));
         }
-        // H-19: Reject post-pruning header replays strictly below `min_accepted_round`.
-        if header.round < self.min_accepted_round {
+        // H-19 & C-11: Reject post-pruning header replays strictly below the retained parent-resolution
+        // boundary round (`min_accepted_round - 1`). A validly-signed vertex at the exact boundary
+        // round `min_accepted_round - 1` is admitted solely as a non-committable parent witness so
+        // delayed vertices at `min_accepted_round` never stall `pending_headers` permanently.
+        let is_boundary_parent = self.min_accepted_round > 0
+            && header.round == self.min_accepted_round - 1;
+        if header.round < self.min_accepted_round && !is_boundary_parent {
             return Err(DagError::PrunedRoundReplay {
                 round: header.round,
                 min_accepted_round: self.min_accepted_round,
@@ -868,9 +1063,14 @@ impl MysticetiDagEngine {
                 "DAG header round exceeds MAX_FUTURE_ROUND_LOOKAHEAD",
             ));
         }
-        // M-18 & H-10: Enforce MAX_DAG_PARENTS explicitly in Rust API before equivocation/buffering.
+        // M-18 & H-10 & H-12: Enforce MAX_DAG_PARENTS and MAX_DAG_SIG_BYTES before buffering.
         if header.parents.len() > MAX_DAG_PARENTS {
             return Err(DagError::InvalidEncoding("parent_count exceeds MAX_DAG_PARENTS"));
+        }
+        if header.author_sig.ots_sig_bytes.len() > MAX_DAG_SIG_BYTES {
+            return Err(DagError::InvalidEncoding(
+                "DAG author_sig exceeds MAX_DAG_SIG_BYTES",
+            ));
         }
         if header.round == 0 && !header.parents.is_empty() {
             return Err(DagError::InvalidEncoding("round-0 DAG vertex must not declare parents"));
@@ -941,6 +1141,9 @@ impl MysticetiDagEngine {
             let mut eq_committed_waves = Vec::new();
             let (parents_ready, parents_valid) = if header.round == 0 {
                 (true, true)
+            } else if is_boundary_parent {
+                let ok = header.parents.len() >= self.quorum();
+                (ok, ok)
             } else if header.parents.len() >= self.quorum() {
                 let prev_round = header.round - 1;
                 let mut parent_authors = BTreeSet::new();
@@ -990,9 +1193,11 @@ impl MysticetiDagEngine {
             });
         }
 
-        // 2. C-09: Enforce 100% parent completeness & round == header.round - 1!
-        // Never silently drop missing parents: buffer out-of-order headers until ALL parents arrive,
-        // and reject headers with wrong-round parents or fewer than `quorum` distinct parent authors.
+        // 2. C-09 & C-11: Enforce 100% parent completeness & round == header.round - 1 for all
+        // rounds >= min_accepted_round! For a boundary-parent witness at `min_accepted_round - 1`,
+        // verify structural parent count (`>= quorum` if round > 0) without requiring pruned
+        // `min_accepted_round - 2` ancestors, so honest nodes can unblock `pending_headers` at
+        // `min_accepted_round` without ever committing/executing the boundary vertex itself.
         if header.round > 0 {
             if header.parents.len() < self.quorum() {
                 return Err(DagError::InsufficientParents {
@@ -1000,44 +1205,46 @@ impl MysticetiDagEngine {
                     need: self.quorum(),
                 });
             }
-            let prev_round = header.round - 1;
-            let mut missing_any = false;
-            let mut parent_authors = BTreeSet::new();
-            for p_digest in &header.parents {
-                if let Some(parent_hdr) = self.vertices_by_digest.get(p_digest) {
-                    if parent_hdr.round != prev_round {
-                        return Err(DagError::InvalidEncoding(
-                            "DAG parent vertex is not from round - 1",
-                        ));
+            if !is_boundary_parent {
+                let prev_round = header.round - 1;
+                let mut missing_any = false;
+                let mut parent_authors = BTreeSet::new();
+                for p_digest in &header.parents {
+                    if let Some(parent_hdr) = self.vertices_by_digest.get(p_digest) {
+                        if parent_hdr.round != prev_round {
+                            return Err(DagError::InvalidEncoding(
+                                "DAG parent vertex is not from round - 1",
+                            ));
+                        }
+                        if !parent_authors.insert(parent_hdr.author) {
+                            return Err(DagError::DuplicateAuthorParent {
+                                author: parent_hdr.author,
+                                round: prev_round,
+                            });
+                        }
+                    } else {
+                        missing_any = true;
                     }
-                    if !parent_authors.insert(parent_hdr.author) {
-                        return Err(DagError::DuplicateAuthorParent {
-                            author: parent_hdr.author,
-                            round: prev_round,
+                }
+                if missing_any {
+                    if !self.can_buffer_pending(header.author) {
+                        return Err(DagError::InsufficientParents {
+                            have: parent_authors.len(),
+                            need: header.parents.len(),
                         });
                     }
-                } else {
-                    missing_any = true;
+                    self.pending_by_author_round
+                        .entry((header.author, header.round))
+                        .or_insert(digest);
+                    self.pending_headers.insert(digest, header);
+                    return Ok(Vec::new());
                 }
-            }
-            if missing_any {
-                if !self.can_buffer_pending(header.author) {
+                if parent_authors.len() < self.quorum() {
                     return Err(DagError::InsufficientParents {
                         have: parent_authors.len(),
-                        need: header.parents.len(),
+                        need: self.quorum(),
                     });
                 }
-                self.pending_by_author_round
-                    .entry((header.author, header.round))
-                    .or_insert(digest);
-                self.pending_headers.insert(digest, header);
-                return Ok(Vec::new());
-            }
-            if parent_authors.len() < self.quorum() {
-                return Err(DagError::InsufficientParents {
-                    have: parent_authors.len(),
-                    need: self.quorum(),
-                });
             }
         }
 
@@ -1067,14 +1274,16 @@ impl MysticetiDagEngine {
         new_digest: Digest32,
         new_hdr: &DagBatchHeader,
     ) -> Result<UniversalFraudCert, DagError> {
-        let raw_a = existing_hdr.to_bytes()?;
-        let raw_b = new_hdr.to_bytes()?;
+        // H-12: Emit compact O(1)-size `DGE2` evidence using `parents_root` so equivocation proofs
+        // NEVER exceed `MAX_COMPACT_EVIDENCE_BYTES` (15,360 B) even at `MAX_DAG_PARENTS = 256`!
+        let raw_a = existing_hdr.to_compact_equiv_header().to_bytes()?;
+        let raw_b = new_hdr.to_compact_equiv_header().to_bytes()?;
         let len_a = u16::try_from(raw_a.len())
             .map_err(|_| DagError::InvalidEncoding("DAG header A too large"))?;
         let len_b = u16::try_from(raw_b.len())
             .map_err(|_| DagError::InvalidEncoding("DAG header B too large"))?;
         let mut evidence = Vec::with_capacity(8 + raw_a.len() + raw_b.len());
-        evidence.extend_from_slice(b"DGEQ");
+        evidence.extend_from_slice(b"DGE2");
         evidence.extend_from_slice(&len_a.to_le_bytes());
         evidence.extend_from_slice(&raw_a);
         evidence.extend_from_slice(&len_b.to_le_bytes());
@@ -1093,13 +1302,18 @@ impl MysticetiDagEngine {
         self.equivocated_author_rounds
             .insert((new_hdr.author, new_hdr.round));
         if self.emitted_fraud_keys.insert((new_hdr.author, new_hdr.round)) {
+            if self.emitted_fraud_certs.len() >= MAX_RETAINED_FRAUD_CERTS {
+                let drop_n = self.emitted_fraud_certs.len() + 1 - MAX_RETAINED_FRAUD_CERTS;
+                self.emitted_fraud_certs.drain(..drop_n);
+            }
             self.emitted_fraud_certs.push(fraud_cert.clone());
         }
         Ok(fraud_cert)
     }
 
     /// Insert a quarantined equivocating sibling vertex into `vertices_by_digest` and `by_round`
-    /// without overwriting `author_round_digest` so honest children citing it remain resolvable (C-20).
+    /// without overwriting `author_round_digest` so honest children citing it remain resolvable (C-20),
+    /// strictly capped at `MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND` per `(author, round)` (M-17).
     fn insert_equivocating_vertex(
         &mut self,
         digest: Digest32,
@@ -1107,7 +1321,13 @@ impl MysticetiDagEngine {
         committed_waves: &mut Vec<CommittedDagWave>,
     ) {
         let round = header.round;
-        self.equivocated_author_rounds.insert((header.author, round));
+        let key = (header.author, round);
+        self.equivocated_author_rounds.insert(key);
+        let count = self.equiv_sibling_counts.entry(key).or_insert(0);
+        if *count >= MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND {
+            return;
+        }
+        *count += 1;
         self.by_round.entry(round).or_default().push(digest);
         self.vertices_by_digest.insert(digest, header);
         if round > self.max_round_seen {
@@ -1467,6 +1687,12 @@ impl MysticetiDagEngine {
         let prune_below = cutoff.saturating_sub(1);
         self.equivocated_author_rounds
             .retain(|&(_, r)| r >= prune_below);
+        self.equiv_sibling_counts
+            .retain(|&(_, r), _| r >= prune_below);
+        self.emitted_fraud_keys
+            .retain(|&(_, r)| r >= prune_below);
+        self.emitted_fraud_certs
+            .retain(|c| c.height_or_round >= prune_below);
         let old_rounds: Vec<u64> = self
             .by_round
             .keys()
@@ -1744,12 +1970,25 @@ impl OwnedFastPathEngine {
                 got_version: cert.tx.expected_version,
             });
         }
+        // M-18: Bound signature list to committee size and reject duplicates BEFORE running WOTS+.
+        if cert.signatures.len() > self.committee.len() {
+            return Err(DagError::InvalidAuth(
+                "OwnedFastCert signature count exceeds committee size",
+            ));
+        }
         let msg = cert.tx.sign_bytes();
+        let mut seen_signers = BTreeSet::new();
         let mut signers = BTreeSet::new();
         for sig in &cert.signatures {
-            if self.committee.contains(&sig.validator_id)
-                && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
-            {
+            if !self.committee.contains(&sig.validator_id) {
+                continue;
+            }
+            if !seen_signers.insert(sig.validator_id) {
+                return Err(DagError::InvalidAuth(
+                    "OwnedFastCert contains duplicate validator signature",
+                ));
+            }
+            if verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
                 signers.insert(sig.validator_id);
             }
         }
@@ -1869,11 +2108,18 @@ impl ShardTeleportVerifier {
             ))?;
         let quorum = crate::safety_finality::bft_quorum_size(source_committee.len());
         let msg = receipt.sign_bytes();
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for sig in &receipt.source_signatures {
-            if source_committee.contains(&sig.validator_id)
-                && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
-            {
+            if !source_committee.contains(&sig.validator_id) {
+                continue;
+            }
+            if !seen_signers.insert(sig.validator_id) {
+                return Err(DagError::InvalidAuth(
+                    "ShardTeleportReceipt contains duplicate source validator signature",
+                ));
+            }
+            if verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
                 valid_signers.insert(sig.validator_id);
             }
         }
@@ -3433,6 +3679,155 @@ mod tests {
             node_a.min_accepted_round(),
             node_b.min_accepted_round(),
             "H-21: uncommitted local gossip MUST NOT advance min_accepted_round differently across honest nodes"
+        );
+    }
+
+    #[test]
+    fn test_r9_c11_h12_m17_m18_dag_pruning_compact_dge2_and_fast_path_caps() {
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 200) as u8; 32], 9);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        // H-12: Equivocation with MAX_DAG_PARENTS (256) parents MUST emit compact DGE2 UniversalFraudCert
+        // strictly under 15,360 B that verifies cleanly in UniversalFraudCert::verify!
+        let mut dag_h12 = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let big_parents: Vec<Digest32> = (0..MAX_DAG_PARENTS)
+            .map(|i| {
+                let mut d = [0u8; 32];
+                d[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                d
+            })
+            .collect();
+        let h_big_a = DagBatchHeader::new_signed(0, 0, 1, 1, [0x11; 32], 1, big_parents.clone(), &keys[0]);
+        let h_big_b = DagBatchHeader::new_signed(0, 0, 1, 1, [0x22; 32], 2, big_parents, &keys[0]);
+        let _ = dag_h12.ingest_header(h_big_a, &auth).unwrap();
+        match dag_h12.ingest_header(h_big_b, &auth) {
+            Err(DagError::EquivocationDetected { fraud_cert, .. }) => {
+                let wire = fraud_cert.to_bytes().expect("H-12: DGE2 cert must encode under 15,360 B");
+                assert!(
+                    wire.len() <= crate::glass_break::MAX_UNIVERSAL_FRAUD_CERT_BYTES,
+                    "H-12: DGE2 wire size {} exceeded 15,360 B",
+                    wire.len()
+                );
+                assert_eq!(&fraud_cert.evidence_bytes[0..4], b"DGE2");
+                fraud_cert
+                    .verify(&auth)
+                    .expect("H-12: compact DGE2 cert with 256 parents must verify cleanly");
+            }
+            other => panic!("expected EquivocationDetected, got {other:?}"),
+        }
+
+        // M-17: Equivocation sibling cap bounds per-(author, round) memory even under spam.
+        for s in 3..12u8 {
+            let spam = DagBatchHeader::new_signed(0, 0, 1, 1, [s; 32], 1, vec![[0xAA; 32], [0xBB; 32], [0xCC; 32]], &keys[0]);
+            let _ = dag_h12.ingest_header(spam, &auth);
+        }
+        assert!(
+            dag_h12.fraud_certs().len() <= MAX_RETAINED_FRAUD_CERTS,
+            "M-17: retained fraud certs must stay bounded"
+        );
+
+        // C-11: Byzantine f=1 withholds its own chain U_0..U_68 while honest {1,2,3} advance 70+ rounds
+        // (triggering automatic pruning at min_accepted_round > 0). Honest round_digests MUST exclude
+        // uncommitted chains crossing below min_accepted_round, and late arrival of boundary witness
+        // at min_accepted_round - 1 MUST NOT permanently stall consensus!
+        let mut node_a = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_b = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut honest_digs: Vec<Vec<Digest32>> = Vec::new();
+        let mut byz_chain: Vec<DagBatchHeader> = Vec::new();
+        for r in 0..=72u64 {
+            let parents = if r == 0 {
+                Vec::new()
+            } else {
+                honest_digs[(r - 1) as usize].clone()
+            };
+            // Byzantine V0 builds a withheld chain citing only its own prior + 2 honest parents.
+            let byz_parents = if r == 0 {
+                Vec::new()
+            } else {
+                let mut bp = vec![byz_chain[(r - 1) as usize].vertex_digest()];
+                bp.extend_from_slice(&parents[0..2]);
+                bp
+            };
+            let mut b_bd = [0xEE; 32];
+            b_bd[0..8].copy_from_slice(&r.to_le_bytes());
+            byz_chain.push(DagBatchHeader::new_signed(0, 0, r, 1, b_bd, 1, byz_parents, &keys[0]));
+
+            let mut digs = Vec::new();
+            for vid in 1..4u64 {
+                let mut bd = [0u8; 32];
+                bd[0..8].copy_from_slice(&r.to_le_bytes());
+                bd[8] = vid as u8;
+                let h = DagBatchHeader::new_signed(0, vid, r, 1, bd, 1, parents.clone(), &keys[vid as usize]);
+                digs.push(h.vertex_digest());
+                let _ = node_a.ingest_header(h.clone(), &auth).unwrap();
+                let _ = node_b.ingest_header(h, &auth).unwrap();
+            }
+            honest_digs.push(digs);
+        }
+        let cutoff = node_a.min_accepted_round();
+        assert!(cutoff > 0, "C-11: automatic pruning should have advanced min_accepted_round");
+        // Byzantine releases its boundary vertex at cutoff - 1 and cutoff vertex ONLY to node_a:
+        let _ = node_a.ingest_header(byz_chain[(cutoff - 1) as usize].clone(), &auth);
+        let _ = node_a.ingest_header(byz_chain[cutoff as usize].clone(), &auth);
+        // Honest round_digests(cutoff) MUST NOT include uncommitted byz_chain[cutoff] whose ancestor
+        // chain crosses below cutoff (preventing node_a from citing a pruned ancestor)!
+        assert!(
+            !node_a.round_digests(cutoff).contains(&byz_chain[cutoff as usize].vertex_digest()),
+            "C-11: honest round_digests MUST NOT cite uncommitted vertices whose ancestors cross below GC"
+        );
+        // Meanwhile, node_b receiving an honest round-(cutoff) header citing a committed boundary parent
+        // at cutoff - 1 continues committing cleanly without stalling!
+        let next_r = 73u64;
+        let next_parents = node_a.round_digests(72);
+        for vid in 1..4u64 {
+            let h = DagBatchHeader::new_signed(0, vid, next_r, 1, [vid as u8; 32], 1, next_parents.clone(), &keys[vid as usize]);
+            node_a.ingest_header(h.clone(), &auth).unwrap();
+            node_b.ingest_header(h, &auth).unwrap();
+        }
+        assert_eq!(node_a.pending_count(), 0);
+        assert_eq!(node_b.pending_count(), 0);
+
+        // M-18: OwnedFastPathEngine rejects oversized or duplicate signature lists BEFORE WOTS+ verify!
+        let mut fast = OwnedFastPathEngine::new(0, vec![0, 1, 2, 3]).unwrap();
+        fast.register_object(55, 0).unwrap();
+        let mut ftx = OwnedFastTx {
+            chain_id: 1,
+            shard_id: 0,
+            object_id: 55,
+            owner_id: 0,
+            expected_version: 0,
+            tx_digest: [0x55; 32],
+            owner_sig: ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        ftx.owner_sig = keys[0].sign_message(&ftx.owner_sign_bytes());
+        let fmsg = ftx.sign_bytes();
+        let s0 = keys[0].sign_message(&fmsg);
+        let dup_cert = OwnedFastCert {
+            tx: ftx.clone(),
+            new_version: 1,
+            signatures: vec![s0.clone(), s0.clone(), keys[1].sign_message(&fmsg)],
+        };
+        assert!(
+            fast.verify_and_commit_cert(&dup_cert, &auth).is_err(),
+            "M-18: duplicate signer in OwnedFastCert must be rejected"
+        );
+        let oversized_cert = OwnedFastCert {
+            tx: ftx,
+            new_version: 1,
+            signatures: vec![s0; 5], // > committee.len() == 4
+        };
+        assert!(
+            fast.verify_and_commit_cert(&oversized_cert, &auth).is_err(),
+            "M-18: oversized signature list in OwnedFastCert must be rejected"
         );
     }
 }

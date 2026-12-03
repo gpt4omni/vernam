@@ -1288,27 +1288,39 @@ pub struct BftEquivocationRecord {
 
 type ViewChangeLock = (u64, [u8; 16], Option<[u8; 32]>);
 
+/// Maximum future view lookahead accepted in `on_view_change_frame` / `on_certified_view_change_lock` (M-16).
+pub const MAX_VIEW_CHANGE_LOOKAHEAD: u64 = 64;
+
+/// Maximum distinct certified Prepare QC locks cached per `target_view` (M-16).
+const MAX_CERTIFIED_LOCKS_PER_VIEW: usize = 8;
+
 /// Transient state held by a validator during a single `(height, view)` BFT round.
 #[derive(Default)]
 struct RoundState {
     proposed_block: Option<TxBatchBlock>,
     prepare_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     prepare_voter_tag: BTreeMap<u32, [u8; 16]>,
-    /// Verified transferable `VotePhase::Prepare` signatures collected per `block_tag` so
-    /// standalone `BftValidator::try_enter_commit` mints a genuine `locked_prepare_qc` (MED-03).
-    prepare_qc_sigs: BTreeMap<[u8; 16], BTreeMap<u32, crate::safety_finality::ValidatorVoteSig>>,
+    /// Verified transferable `VotePhase::Prepare` signatures collected per authenticated
+    /// `BlockHeader::header_hash()` so standalone `BftValidator::try_enter_commit` mints a
+    /// genuine `locked_prepare_qc` without allowing `block_tag` poisoning or OOM (MED-03, H-11).
+    prepare_qc_sigs: BTreeMap<Digest32, BTreeMap<u32, crate::safety_finality::ValidatorVoteSig>>,
+    /// Per-voter authenticated `header_hash` already accepted in `prepare_qc_sigs` (H-11).
+    prepare_qc_voter_hdr: BTreeMap<u32, Digest32>,
     commit_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
     view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<ViewChangeLock>>>,
-    /// Cryptographically verified Prepare QC locks received for `target_view` (M-16, H-25).
+    /// Deduplicated, cryptographically verified Prepare QC locks keyed by `(target_view, hdr_hash)` (M-16, H-25).
     certified_view_change_locks: BTreeMap<
         u64,
-        Vec<(
-            ViewChangeLock,
-            crate::safety_finality::BlockHeader,
-            QuorumCertificate,
-        )>,
+        BTreeMap<
+            Digest32,
+            (
+                ViewChangeLock,
+                crate::safety_finality::BlockHeader,
+                QuorumCertificate,
+            ),
+        >,
     >,
 }
 
@@ -1318,6 +1330,7 @@ impl RoundState {
         self.prepare_votes.clear();
         self.prepare_voter_tag.clear();
         self.prepare_qc_sigs.clear();
+        self.prepare_qc_voter_hdr.clear();
         self.commit_votes.clear();
         self.commit_voter_tag.clear();
         self.prepared_tag = None;
@@ -1839,19 +1852,44 @@ impl BftValidator {
                 "Prepare QC signature height/view mismatch",
             ));
         }
+        if !ct_eq_16(&block.prev_tag, &self.ledger.tip_tag) {
+            return Err(BftError::InvalidEncoding(
+                "Prepare QC signature prev_tag does not match local tip_tag",
+            ));
+        }
+        let expected_leader = self.config.leader_for(block.height, block.view);
+        if block.leader_id != expected_leader {
+            return Err(BftError::WrongLeader {
+                expected: expected_leader,
+                got: block.leader_id,
+            });
+        }
         let voter_u32 = u32::try_from(sig.validator_id)
             .map_err(|_| BftError::UnknownValidator(u32::MAX))?;
         if (voter_u32 as usize) >= self.config.num_validators {
             return Err(BftError::UnknownValidator(voter_u32));
         }
         let hdr = Self::build_prepare_qc_header(block);
+        let hdr_hash = hdr.header_hash();
         let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
         if !verifier.verify_validator_vote(sig.validator_id, &msg, &sig) {
             return Err(BftError::InvalidMac);
         }
+        // H-11: Key strictly by authenticated `hdr_hash` and allow at most one Prepare QC
+        // header per voter per (height, view) so untrusted `block.block_tag` can never poison
+        // `locked_prepare_qc` or allocate unbounded buckets.
+        if let Some(&prev_hdr) = self.round.prepare_qc_voter_hdr.get(&voter_u32) {
+            if prev_hdr != hdr_hash {
+                return Err(BftError::InvalidEncoding(
+                    "equivocating Prepare QC signature for same (height, view)",
+                ));
+            }
+            return Ok(());
+        }
+        self.round.prepare_qc_voter_hdr.insert(voter_u32, hdr_hash);
         self.round
             .prepare_qc_sigs
-            .entry(block.block_tag)
+            .entry(hdr_hash)
             .or_default()
             .insert(voter_u32, sig);
         Ok(())
@@ -1902,16 +1940,17 @@ impl BftValidator {
         self.locked_block_tag = Some(tag);
         if let Some(ref prop) = self.round.proposed_block {
             self.locked_content_digest = Some(prop.content_digest());
-            // MED-03: Automatically assemble transferable Prepare QC inside standalone BftValidator
-            // whenever >= quorum verified Prepare signatures have been collected!
-            if let Some(sig_map) = self.round.prepare_qc_sigs.get(&tag)
+            // MED-03 & H-11: Assemble transferable Prepare QC strictly from signatures keyed by
+            // `prep_hdr.header_hash()` so every collected signature matches `prep_hdr`!
+            let prep_hdr = Self::build_prepare_qc_header(prop);
+            let prep_hash = prep_hdr.header_hash();
+            if let Some(sig_map) = self.round.prepare_qc_sigs.get(&prep_hash)
                 && sig_map.len() >= self.config.quorum()
             {
-                let prep_hdr = Self::build_prepare_qc_header(prop);
                 let prep_qc = QuorumCertificate {
                     height: prep_hdr.height,
                     view: prep_hdr.view,
-                    header_hash: prep_hdr.header_hash(),
+                    header_hash: prep_hash,
                     phase: VotePhase::Prepare,
                     signatures: sig_map.values().cloned().collect(),
                 };
@@ -2148,6 +2187,7 @@ impl BftValidator {
             || vote.voter_id != frame.from
             || vote.height != self.next_height()
             || vote.view <= self.current_view
+            || vote.view > self.current_view.saturating_add(MAX_VIEW_CHANGE_LOOKAHEAD)
             || !ct_eq_16(&vote.prev_tag, &self.ledger.tip_tag)
             || vote.locked_view.is_some_and(|lv| lv >= vote.view)
         {
@@ -2190,6 +2230,7 @@ impl BftValidator {
             return Err(BftError::ValidatorOffline(self.id));
         }
         if target_view <= self.current_view
+            || target_view > self.current_view.saturating_add(MAX_VIEW_CHANGE_LOOKAHEAD)
             || prepared_header.height != self.next_height()
             || prepared_header.view >= target_view
             || prepare_qc.phase != VotePhase::Prepare
@@ -2236,15 +2277,28 @@ impl BftValidator {
                 verifier,
             )
             .map_err(|_| BftError::InvalidEncoding("ViewChange Prepare QC failed verification"))?;
-        self.round
+        // M-16: Deduplicate by authenticated `hdr_hash` and cap distinct certified locks per target_view.
+        let view_locks = self
+            .round
             .certified_view_change_locks
             .entry(target_view)
-            .or_default()
-            .push((
+            .or_default();
+        if view_locks.contains_key(&hdr_hash) {
+            return Ok(());
+        }
+        if view_locks.len() >= MAX_CERTIFIED_LOCKS_PER_VIEW {
+            return Err(BftError::InvalidEncoding(
+                "too many distinct certified Prepare QC locks for target_view",
+            ));
+        }
+        view_locks.insert(
+            hdr_hash,
+            (
                 (prepared_header.view, derived_tag, Some(prepared_header.tx_root)),
                 prepared_header.clone(),
                 prepare_qc.clone(),
-            ));
+            ),
+        );
         Ok(())
     }
 
@@ -2297,7 +2351,7 @@ impl BftValidator {
         // AND preserve `(prepared_header, prepare_qc)` in `self.locked_prepare_qc` so lock
         // transferability survives consecutive multi-view changes!
         if let Some(cert_locks) = self.round.certified_view_change_locks.get(&target_view) {
-            for ((lv, tag, digest_opt), hdr, qc) in cert_locks {
+            for ((lv, tag, digest_opt), hdr, qc) in cert_locks.values() {
                 if *lv < target_view && digest_opt.is_some() {
                     let strictly_higher = self.locked_view.is_none_or(|cur| *lv > cur);
                     let upgrades_same_lock_with_qc = self.locked_view == Some(*lv)
@@ -5250,6 +5304,121 @@ mod tests {
         assert!(
             cluster2.validators[0].locked_prepare_qc().is_some(),
             "MED-03: standalone try_enter_commit MUST automatically build locked_prepare_qc"
+        );
+    }
+
+    #[test]
+    fn test_r9_h11_m16_prepare_qc_auth_and_view_change_bounds() {
+        let mut cluster = BftCluster::new(BftConfig::default(), initial_test_balances(), 64, 8, 8);
+        let online = vec![0u32, 1, 2, 3];
+        let leader = cluster.config.leader_for(1, 0);
+        let (block, pp, mut prep) = cluster.validators[leader as usize]
+            .leader_propose(Vec::new(), &online)
+            .unwrap();
+        for f in &pp {
+            prep.extend(
+                cluster.validators[f.to as usize]
+                    .on_pre_prepare(f, block.clone(), &online)
+                    .unwrap(),
+            );
+        }
+        for f in &prep {
+            let _ = cluster.validators[f.to as usize].on_prepare_frame(f);
+        }
+
+        // H-11: Byzantine peer spoofs a fake block with identical `block_tag` & `prev_tag`
+        // but different `txs` (different `header_hash`), signed with its own key, and submits it
+        // BEFORE honest sigs. It MUST NOT poison the honest block's Prepare QC bucket!
+        let mut spoofed_block = block.clone();
+        spoofed_block.txs.push(BinaryTx {
+            sender_id: 1,
+            recipient_id: 2,
+            amount: 1,
+            page_id: 0,
+            nonce: 0,
+        });
+        let spoof_sig = BftValidator::sign_prepare_qc_vote(
+            &spoofed_block,
+            &cluster.consensus_keys[3],
+        )
+        .unwrap();
+        cluster.validators[0]
+            .on_prepare_qc_signature(&spoofed_block, spoof_sig, &cluster.consensus_auth)
+            .unwrap();
+
+        // Wrong prev_tag MUST be rejected immediately before keying.
+        let mut bad_prev_block = block.clone();
+        bad_prev_block.prev_tag[0] ^= 0xFF;
+        let bad_prev_sig = BftValidator::sign_prepare_qc_vote(
+            &bad_prev_block,
+            &cluster.consensus_keys[2],
+        )
+        .unwrap();
+        assert!(cluster.validators[0]
+            .on_prepare_qc_signature(&bad_prev_block, bad_prev_sig, &cluster.consensus_auth)
+            .is_err());
+
+        // Equivocating voter 3 attempting to ALSO sign the honest block MUST be rejected.
+        let equiv_sig3 = BftValidator::sign_prepare_qc_vote(
+            &block,
+            &cluster.consensus_keys[3],
+        )
+        .unwrap();
+        assert!(cluster.validators[0]
+            .on_prepare_qc_signature(&block, equiv_sig3, &cluster.consensus_auth)
+            .is_err());
+
+        // Honest quorum {0, 1, 2} signing the genuine `block` still succeeds cleanly!
+        for i in [0usize, 1, 2] {
+            let sig = BftValidator::sign_prepare_qc_vote(&block, &cluster.consensus_keys[i])
+                .unwrap();
+            cluster.validators[0]
+                .on_prepare_qc_signature(&block, sig, &cluster.consensus_auth)
+                .unwrap();
+        }
+        let _ = cluster.validators[0].try_enter_commit(&online).unwrap();
+        let (locked_hdr, locked_qc) = cluster.validators[0]
+            .locked_prepare_qc()
+            .expect("H-11: honest Prepare QC must not be poisoned by spoofed block_tag")
+            .clone();
+        assert_eq!(locked_hdr.tx_root, block.content_digest());
+
+        // M-16: ViewChange lookahead beyond MAX_VIEW_CHANGE_LOOKAHEAD MUST be rejected,
+        // and replaying the exact same certified lock MUST deduplicate (not push duplicates)!
+        let far_view = cluster.validators[1].current_view + MAX_VIEW_CHANGE_LOOKAHEAD + 1;
+        let mut derived_tag = [0u8; 16];
+        derived_tag.copy_from_slice(&locked_hdr.header_hash()[..16]);
+        assert!(cluster.validators[1]
+            .on_certified_view_change_lock(
+                far_view,
+                derived_tag,
+                Some(locked_hdr.tx_root),
+                &locked_hdr,
+                &locked_qc,
+                &cluster.consensus_auth,
+            )
+            .is_err());
+        let valid_target = cluster.validators[1].current_view + 1;
+        for _ in 0..32 {
+            cluster.validators[1]
+                .on_certified_view_change_lock(
+                    valid_target,
+                    derived_tag,
+                    Some(locked_hdr.tx_root),
+                    &locked_hdr,
+                    &locked_qc,
+                    &cluster.consensus_auth,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cluster.validators[1]
+                .round
+                .certified_view_change_locks
+                .get(&valid_target)
+                .map(|m| m.len()),
+            Some(1),
+            "M-16: duplicate Prepare QC replays must deduplicate by header_hash"
         );
     }
 }

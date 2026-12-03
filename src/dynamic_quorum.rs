@@ -46,14 +46,12 @@ pub const MAX_STEADY_STATE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 // Domain separators in F_(2^127 - 1) for Carter-Wegman universal polynomial hashing.
 const DOMAIN_SUBSHARE_SINGLE: u128 = 0x5652_4E4D_0001;
 const DOMAIN_SUBSHARE_BATCH: u128 = 0x5652_4E4D_0002;
-const DOMAIN_TRIAL_CHALLENGE: u128 = 0x5652_4E4D_0003;
+#[cfg(test)]
 const DOMAIN_TRIAL_DIGEST: u128 = 0x5652_4E4D_0004;
 const DOMAIN_TRIAL_ENDORSEMENT: u128 = 0x5652_4E4D_0005;
 const DOMAIN_EPOCH_BEACON: u128 = 0x5652_4E4D_0006;
 const DOMAIN_BLOCK_STATE_ROOT: u128 = 0x5652_4E4D_0007;
-const DOMAIN_CHECKPOINT_STATE: u128 = 0x5652_4E4D_0008;
 const DOMAIN_CHECKPOINT_MAC: u128 = 0x5652_4E4D_0009;
-const DOMAIN_SECRET_LEDGER_ROOT: u128 = 0x5652_4E4D_000A;
 
 // ============================================================================
 // Errors
@@ -1025,6 +1023,7 @@ pub struct BatchRedistributionResult {
 }
 
 /// Helper: generate all combinations of size `k` from `0..n` up to `max_combos`.
+#[cfg(test)]
 fn generate_combinations(n: usize, k: usize, max_combos: usize) -> Vec<Vec<usize>> {
     let mut results = Vec::new();
     let mut current = Vec::with_capacity(k);
@@ -1110,68 +1109,40 @@ pub fn verify_committee_shares(
     }
 
     // Fault localization when redundancy `N' - t' >= 2`:
-    // Any honest subset of size `threshold` agrees on all remaining honest shares (inliers > threshold).
+    // H-18: Polynomial-time O(N^3) Berlekamp-Welch decoding over F_(2^127 - 1) guarantees
+    // exact unique error localization for ALL `e <= floor((N' - t') / 2)` at ANY committee size
+    // N (including N >= 18 where capped combinatorial subset search starved index 0).
     let mut suspected_validators = Vec::new();
     if checked_points >= 2 {
         let n = shares.len();
-        // H-10: Never starve index 0 (e.g. N=16, t=11 where C(15,10)=3003 > 2048)!
-        // First probe cyclic single-exclusion windows (localizes any 1-error in <= N steps),
-        // then test all combinations up to a generous cap (covers 100% of C(16,11)=4368),
-        // early-stopping once a unique majority-inlier polynomial `k > (N + t - 1) / 2` is found.
-        let mut candidate_combos: Vec<Vec<usize>> = Vec::new();
-        for skip in 0..n {
-            let mut w = Vec::with_capacity(threshold);
-            for offset in 1..=threshold {
-                w.push((skip + offset) % n);
-            }
-            w.sort_unstable();
-            candidate_combos.push(w);
-        }
-        let lex_combos = generate_combinations(n, threshold, 8_192);
-        candidate_combos.extend(lex_combos);
-
+        let max_e = checked_points / 2;
         let unique_inlier_floor = (n + threshold - 1) / 2;
-        let mut best_inlier_count = 0usize;
-        let mut best_inlier_sets: BTreeSet<Vec<ValidatorId>> = BTreeSet::new();
-
-        for combo in candidate_combos {
-            let candidate_base: Vec<Share> = combo.iter().map(|&idx| shares[idx].clone()).collect();
-            let mut inliers = Vec::with_capacity(n);
-            for &idx in &combo {
-                inliers.push(shares[idx].x);
-            }
-            for (idx, share) in shares.iter().enumerate() {
-                if combo.contains(&idx) {
-                    continue;
+        let mut points: Vec<(u64, u128)> = shares.iter().map(|s| (s.x, s.y)).collect();
+        if let Some(mut p_poly) =
+            crate::vault_recovery::berlekamp_welch_decode(&points, threshold, max_e)
+        {
+            let mut outliers = Vec::new();
+            for s in shares {
+                let x_f = s.x as u128;
+                let mut eval = 0u128;
+                for &coeff in p_poly.iter().rev() {
+                    eval = add_mod(mul_mod(eval, x_f), coeff);
                 }
-                let predicted = lagrange_eval_at(&candidate_base, share.x as u128)?;
-                if predicted == share.y {
-                    inliers.push(share.x);
+                if eval != s.y {
+                    outliers.push(s.x);
                 }
             }
-            inliers.sort_unstable();
-            if inliers.len() > best_inlier_count {
-                best_inlier_count = inliers.len();
-                best_inlier_sets.clear();
-                best_inlier_sets.insert(inliers);
-                if best_inlier_count > unique_inlier_floor {
-                    break;
-                }
-            } else if inliers.len() == best_inlier_count {
-                best_inlier_sets.insert(inliers);
+            for c in &mut p_poly {
+                crate::field::zeroize_u128(c);
+            }
+            let inliers = n.saturating_sub(outliers.len());
+            if inliers > unique_inlier_floor && inliers > threshold {
+                outliers.sort_unstable();
+                suspected_validators = outliers;
             }
         }
-
-        // Only claim localization when a unique maximum-inlier polynomial explains strictly > threshold shares.
-        if best_inlier_count > threshold && best_inlier_sets.len() == 1 {
-            let honest_set: BTreeSet<ValidatorId> =
-                best_inlier_sets.into_iter().next().unwrap().into_iter().collect();
-            for s in shares {
-                if !honest_set.contains(&s.x) {
-                    suspected_validators.push(s.x);
-                }
-            }
-            suspected_validators.sort_unstable();
+        for (_, y) in &mut points {
+            crate::field::zeroize_u128(y);
         }
     }
 
@@ -2049,42 +2020,32 @@ pub struct CandidateTrial {
 }
 
 impl CandidateTrial {
-    /// Compute the deterministic beacon-bound challenge response in `F_(2^127 - 1)`.
+    /// Compute the deterministic beacon-bound SHA3-256 challenge response projected into `F_(2^127 - 1)` (M-22).
     pub fn expected_challenge_response(&self) -> u128 {
-        poly_universal_hash(
-            self.epoch_beacon_challenge,
-            DOMAIN_TRIAL_CHALLENGE,
-            &[
-                self.candidate_id as u128,
-                self.target_epoch as u128,
-                reduce(self.beaver_a),
-                reduce(self.beaver_b),
-                reduce(self.beaver_c),
-                self.pad_capacity_bytes as u128,
-            ],
-        )
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_DQ_TRIAL_CHALLENGE_V2");
+        h.update(&self.epoch_beacon_challenge.to_le_bytes());
+        h.update(&self.candidate_id.to_le_bytes());
+        h.update(&self.target_epoch.to_le_bytes());
+        h.update(&reduce(self.beaver_a).to_le_bytes());
+        h.update(&reduce(self.beaver_b).to_le_bytes());
+        h.update(&reduce(self.beaver_c).to_le_bytes());
+        h.update(&self.pad_capacity_bytes.to_le_bytes());
+        digest_to_field_elem(&h.finalize())
     }
 
-    /// Compute the canonical field digest of this trial for validator endorsement MACs.
+    /// Compute the full 256-bit collision-resistant SHA3-256 digest of this trial (M-22).
+    pub fn digest_256(&self) -> [u8; 32] {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_DQ_TRIAL_DIGEST_V2");
+        h.update(&self.sign_bytes());
+        h.finalize()
+    }
+
+    /// Compute the collision-resistant field digest of this trial for validator endorsement MACs (M-22).
+    /// Replaces public-scalar `poly_universal_hash` (which allowed O(1) `beaver_b` solving) with SHA3-256.
     pub fn digest(&self) -> u128 {
-        let z_bits = self.entropy_z_score.to_bits() as u128;
-        let qber_bits = self.qber.to_bits() as u128;
-        poly_universal_hash(
-            self.epoch_beacon_challenge,
-            DOMAIN_TRIAL_DIGEST,
-            &[
-                self.candidate_id as u128,
-                self.target_epoch as u128,
-                z_bits,
-                qber_bits,
-                self.beaver_triple_verified as u128,
-                reduce(self.beaver_a),
-                reduce(self.beaver_b),
-                reduce(self.beaver_c),
-                self.pad_capacity_bytes as u128,
-                self.challenge_response,
-            ],
-        )
+        digest_to_field_elem(&self.digest_256())
     }
 
     /// Canonical signing bytes bound to all fields of this [`CandidateTrial`] for non-repudiable
@@ -2640,7 +2601,7 @@ impl DynamicCommitteeManager {
     /// presenting a cryptographically verified [`crate::safety_finality::EquivocationProof`].
     ///
     /// Unlike `slash_and_schedule_ejection`, this does NOT require a quorum of validator
-    /// attestations — even if 99% of validators collude, a single honest node's verified
+    /// attestations - even if 99% of validators collude, a single honest node's verified
     /// double-sign evidence marks the offender for ejection immediately.
     pub fn slash_with_equivocation_proof(
         &mut self,
@@ -3035,10 +2996,14 @@ pub struct EpochCheckpoint {
     pub start_height: u64,
     pub end_height: u64,
     pub prev_checkpoint_root: u128,
-    /// Public universal-hash evaluation point generated at checkpoint finalization.
+    /// Full 256-bit SHA3-256 digest of the previous checkpoint state root (C-10).
+    pub prev_checkpoint_digest: [u8; 32],
+    /// Public epoch-binding challenge scalar generated at checkpoint finalization.
     pub state_root_r: u128,
-    /// Carter-Wegman universal state commitment over active balances + committee + metadata.
+    /// Canonical field projection of `state_root_digest` in `F_(2^127 - 1)` (C-10).
     pub state_root: u128,
+    /// Full 256-bit collision-resistant SHA3-256 Merkle commitment over active balances + committee (C-10).
+    pub state_root_digest: [u8; 32],
     pub committee: Vec<ValidatorId>,
     pub threshold: usize,
     pub active_accounts: usize,
@@ -3051,13 +3016,19 @@ pub struct EpochCheckpoint {
 impl EpochCheckpoint {
     /// Canonical field-element encoding of this checkpoint for threshold Carter-Wegman MACs.
     pub fn mac_payload(&self) -> Vec<u128> {
-        let mut elems = Vec::with_capacity(8 + self.committee.len());
+        let mut elems = Vec::with_capacity(16 + self.committee.len());
         elems.push(self.epoch as u128);
         elems.push(self.start_height as u128);
         elems.push(self.end_height as u128);
         elems.push(self.prev_checkpoint_root);
+        for chunk in self.prev_checkpoint_digest.chunks_exact(8) {
+            elems.push(u64::from_le_bytes(chunk.try_into().unwrap()) as u128);
+        }
         elems.push(self.state_root_r);
         elems.push(self.state_root);
+        for chunk in self.state_root_digest.chunks_exact(8) {
+            elems.push(u64::from_le_bytes(chunk.try_into().unwrap()) as u128);
+        }
         elems.push(self.threshold as u128);
         elems.push(self.active_accounts as u128);
         for &vid in &self.committee {
@@ -3066,11 +3037,13 @@ impl EpochCheckpoint {
         elems
     }
 
-    /// Domain-separated canonical bytes signed by external committee validators (MED-04).
+    /// Domain-separated canonical bytes signed by external committee validators (MED-04, C-10).
     pub fn sign_bytes(&self) -> Vec<u8> {
         let payload = self.mac_payload();
-        let mut out = Vec::with_capacity(28 + payload.len() * 16);
-        out.extend_from_slice(b"VRNM_PRUNED_CHECKPOINT_V1");
+        let mut out = Vec::with_capacity(92 + payload.len() * 16);
+        out.extend_from_slice(b"VRNM_PRUNED_CHECKPOINT_V2");
+        out.extend_from_slice(&self.prev_checkpoint_digest);
+        out.extend_from_slice(&self.state_root_digest);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         for elem in payload {
             out.extend_from_slice(&elem.to_le_bytes());
@@ -3101,7 +3074,85 @@ pub struct PruningMetrics {
     pub estimated_state_bytes: usize,
 }
 
-/// Compute a canonical universal-polynomial state root over active balances + committee membership.
+/// Project a 256-bit SHA3-256 digest canonically into `F_(2^127 - 1)` (C-10, M-22).
+#[inline]
+fn digest_to_field_elem(digest: &[u8; 32]) -> u128 {
+    let lo = u128::from_le_bytes(digest[..16].try_into().expect("16 bytes"));
+    let hi = u128::from_le_bytes(digest[16..].try_into().expect("16 bytes"));
+    reduce(lo ^ hi)
+}
+
+/// Binary SHA3-256 Merkle root over domain-separated leaf hashes (C-10).
+fn merkle_root_sha3(domain: &[u8], leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(domain);
+        h.update(b"EMPTY");
+        return h.finalize();
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    let mut depth: u32 = 0;
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let left = pair[0];
+            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_DQ_MERKLE_NODE_V1");
+            h.update(domain);
+            h.update(&depth.to_le_bytes());
+            h.update(&left);
+            h.update(&right);
+            next.push(h.finalize());
+        }
+        level = next;
+        depth = depth.saturating_add(1);
+    }
+    level[0]
+}
+
+/// Compute a full 256-bit collision-resistant SHA3-256 Merkle state root over active balances +
+/// committee membership (C-10: eliminates O(1) second-preimage balance forgery on public `r`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_checkpoint_state_root_digest(
+    r: u128,
+    epoch: u64,
+    start_height: u64,
+    end_height: u64,
+    prev_checkpoint_root: u128,
+    committee: &[ValidatorId],
+    threshold: usize,
+    active_balances: &BTreeMap<AccountId, u128>,
+) -> [u8; 32] {
+    let mut leaves = Vec::with_capacity(active_balances.len());
+    for (&acct, &bal) in active_balances {
+        let mut lh = crate::keccak::Sha3_256::new();
+        lh.update(b"VRNM_DQ_ACCT_LEAF_V2");
+        lh.update(&acct.to_le_bytes());
+        lh.update(&reduce(bal).to_le_bytes());
+        leaves.push(lh.finalize());
+    }
+    let balances_root = merkle_root_sha3(b"VRNM_DQ_BALANCES_TREE_V2", &leaves);
+
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_DQ_CHECKPOINT_STATE_V2");
+    h.update(&reduce(r).to_le_bytes());
+    h.update(&epoch.to_le_bytes());
+    h.update(&start_height.to_le_bytes());
+    h.update(&end_height.to_le_bytes());
+    h.update(&reduce(prev_checkpoint_root).to_le_bytes());
+    h.update(&(threshold as u64).to_le_bytes());
+    h.update(&(committee.len() as u64).to_le_bytes());
+    for &vid in committee {
+        h.update(&vid.to_le_bytes());
+    }
+    h.update(&(active_balances.len() as u64).to_le_bytes());
+    h.update(&balances_root);
+    h.finalize()
+}
+
+/// Compute a collision-resistant SHA3-256 Merkle state root projected into `F_(2^127 - 1)` (C-10).
+#[allow(clippy::too_many_arguments)]
 pub fn compute_checkpoint_state_root(
     r: u128,
     epoch: u64,
@@ -3112,25 +3163,58 @@ pub fn compute_checkpoint_state_root(
     threshold: usize,
     active_balances: &BTreeMap<AccountId, u128>,
 ) -> u128 {
-    let mut elems = Vec::with_capacity(6 + committee.len() + 2 * active_balances.len());
-    elems.push(epoch as u128);
-    elems.push(start_height as u128);
-    elems.push(end_height as u128);
-    elems.push(prev_checkpoint_root);
-    elems.push(threshold as u128);
-    elems.push(committee.len() as u128);
-    for &vid in committee {
-        elems.push(vid as u128);
-    }
-    for (&acct, &bal) in active_balances {
-        elems.push(acct as u128);
-        elems.push(reduce(bal));
-    }
-    poly_universal_hash(r, DOMAIN_CHECKPOINT_STATE, &elems)
+    let digest = compute_checkpoint_state_root_digest(
+        r,
+        epoch,
+        start_height,
+        end_height,
+        prev_checkpoint_root,
+        committee,
+        threshold,
+        active_balances,
+    );
+    digest_to_field_elem(&digest)
 }
 
-/// Compute a canonical universal-polynomial commitment over a secret-shared account ledger
-/// (committing to each validator's share coordinate + share value without reconstructing secrets).
+/// Compute a full 256-bit collision-resistant SHA3-256 Merkle commitment over a secret-shared
+/// account ledger without reconstructing secrets (C-10).
+pub fn compute_secret_shared_ledger_root_digest(
+    r: u128,
+    epoch: u64,
+    committee: &[ValidatorId],
+    threshold: usize,
+    ledger: &BTreeMap<AccountId, Vec<Share>>,
+) -> [u8; 32] {
+    let mut leaves = Vec::with_capacity(ledger.len());
+    for (&acct, shares) in ledger {
+        let mut lh = crate::keccak::Sha3_256::new();
+        lh.update(b"VRNM_DQ_SS_LEAF_V2");
+        lh.update(&acct.to_le_bytes());
+        lh.update(&(shares.len() as u64).to_le_bytes());
+        for s in shares {
+            lh.update(&s.x.to_le_bytes());
+            lh.update(&s.y().to_le_bytes());
+        }
+        leaves.push(lh.finalize());
+    }
+    let ledger_root = merkle_root_sha3(b"VRNM_DQ_SS_TREE_V2", &leaves);
+
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_DQ_SECRET_LEDGER_V2");
+    h.update(&reduce(r).to_le_bytes());
+    h.update(&epoch.to_le_bytes());
+    h.update(&(threshold as u64).to_le_bytes());
+    h.update(&(committee.len() as u64).to_le_bytes());
+    for &vid in committee {
+        h.update(&vid.to_le_bytes());
+    }
+    h.update(&(ledger.len() as u64).to_le_bytes());
+    h.update(&ledger_root);
+    h.finalize()
+}
+
+/// Compute a collision-resistant SHA3-256 Merkle commitment over a secret-shared account ledger
+/// projected into `F_(2^127 - 1)` (C-10).
 pub fn compute_secret_shared_ledger_root(
     r: u128,
     epoch: u64,
@@ -3138,21 +3222,8 @@ pub fn compute_secret_shared_ledger_root(
     threshold: usize,
     ledger: &BTreeMap<AccountId, Vec<Share>>,
 ) -> u128 {
-    let mut elems = Vec::with_capacity(4 + committee.len() + ledger.len() * (1 + 2 * committee.len()));
-    elems.push(epoch as u128);
-    elems.push(threshold as u128);
-    elems.push(committee.len() as u128);
-    for &vid in committee {
-        elems.push(vid as u128);
-    }
-    for (&acct, shares) in ledger {
-        elems.push(acct as u128);
-        for s in shares {
-            elems.push(s.x as u128);
-            elems.push(s.y());
-        }
-    }
-    poly_universal_hash(r, DOMAIN_SECRET_LEDGER_ROOT, &elems)
+    let digest = compute_secret_shared_ledger_root_digest(r, epoch, committee, threshold, ledger);
+    digest_to_field_elem(&digest)
 }
 
 /// Ledger maintaining active account state, threshold-authenticated epoch checkpoints,
@@ -3162,6 +3233,7 @@ pub struct PrunedCheckpointLedger {
     retention_epochs: u64,
     current_height: u64,
     genesis_root: u128,
+    genesis_digest: [u8; 32],
     last_state_root: u128,
     committee: Vec<ValidatorId>,
     bft: BftParams,
@@ -3220,7 +3292,7 @@ impl PrunedCheckpointLedger {
             retention_epochs,
             &initial_committee,
         );
-        let genesis_root = compute_checkpoint_state_root(
+        let genesis_digest = compute_checkpoint_state_root_digest(
             genesis_r,
             0,
             0,
@@ -3230,12 +3302,14 @@ impl PrunedCheckpointLedger {
             bft.threshold,
             &initial_balances,
         );
+        let genesis_root = digest_to_field_elem(&genesis_digest);
 
         Ok(Self {
             blocks_per_epoch,
             retention_epochs,
             current_height: 0,
             genesis_root,
+            genesis_digest,
             last_state_root: genesis_root,
             committee: initial_committee,
             bft,
@@ -3308,12 +3382,17 @@ impl PrunedCheckpointLedger {
             .last()
             .map(|c| c.state_root)
             .unwrap_or(self.genesis_root);
+        let prev_checkpoint_digest = self
+            .checkpoints
+            .last()
+            .map(|c| c.state_root_digest)
+            .unwrap_or(self.genesis_digest);
         let state_root_r = derive_next_epoch_beacon(
             add_mod(prev_checkpoint_root, height as u128),
             epoch,
             &self.committee,
         );
-        let cp_state_root = compute_checkpoint_state_root(
+        let cp_state_digest = compute_checkpoint_state_root_digest(
             state_root_r,
             epoch,
             start_height,
@@ -3323,13 +3402,16 @@ impl PrunedCheckpointLedger {
             self.bft.threshold,
             &preview_balances,
         );
+        let cp_state_root = digest_to_field_elem(&cp_state_digest);
         Ok(Some(EpochCheckpoint {
             epoch,
             start_height,
             end_height: height,
             prev_checkpoint_root,
+            prev_checkpoint_digest,
             state_root_r,
             state_root: cp_state_root,
+            state_root_digest: cp_state_digest,
             committee: self.committee.clone(),
             threshold: self.bft.threshold,
             active_accounts: preview_balances.len(),
@@ -3416,6 +3498,11 @@ impl PrunedCheckpointLedger {
                 .last()
                 .map(|c| c.state_root)
                 .unwrap_or(self.genesis_root);
+            let prev_checkpoint_digest = self
+                .checkpoints
+                .last()
+                .map(|c| c.state_root_digest)
+                .unwrap_or(self.genesis_digest);
             let mut next_balances = self.active_balances.clone();
             for (&acct, &bal) in &staged {
                 next_balances.insert(acct, bal);
@@ -3425,7 +3512,7 @@ impl PrunedCheckpointLedger {
                 epoch,
                 &self.committee,
             );
-            let cp_state_root = compute_checkpoint_state_root(
+            let cp_state_digest = compute_checkpoint_state_root_digest(
                 state_root_r,
                 epoch,
                 start_height,
@@ -3435,13 +3522,16 @@ impl PrunedCheckpointLedger {
                 self.bft.threshold,
                 &next_balances,
             );
+            let cp_state_root = digest_to_field_elem(&cp_state_digest);
             let mut checkpoint = EpochCheckpoint {
                 epoch,
                 start_height,
                 end_height,
                 prev_checkpoint_root,
+                prev_checkpoint_digest,
                 state_root_r,
                 state_root: cp_state_root,
+                state_root_digest: cp_state_digest,
                 committee: self.committee.clone(),
                 threshold: self.bft.threshold,
                 active_accounts: next_balances.len(),
@@ -3610,6 +3700,7 @@ impl PrunedCheckpointLedger {
         committee_verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     ) -> Result<(), DynamicQuorumError> {
         let mut expected_prev_root = self.genesis_root;
+        let mut expected_prev_digest = self.genesis_digest;
         for (idx, cp) in self.checkpoints.iter().enumerate() {
             let expected_epoch = idx as u64;
             if cp.epoch != expected_epoch {
@@ -3642,7 +3733,10 @@ impl PrunedCheckpointLedger {
                     "non-canonical field element in checkpoint",
                 ));
             }
-            if cp.prev_checkpoint_root != expected_prev_root {
+            if cp.prev_checkpoint_root != expected_prev_root
+                || !crate::keccak::ct_eq_32(&cp.prev_checkpoint_digest, &expected_prev_digest)
+                || cp.state_root != digest_to_field_elem(&cp.state_root_digest)
+            {
                 return Err(DynamicQuorumError::CheckpointVerificationFailed(
                     "broken checkpoint chain link",
                 ));
@@ -3674,17 +3768,19 @@ impl PrunedCheckpointLedger {
             }
 
             expected_prev_root = cp.state_root;
+            expected_prev_digest = cp.state_root_digest;
         }
         Ok(())
     }
 
     /// Verify the entire checkpoint chain from genesis to tip, including:
     /// - Contiguous epoch numbers and block height ranges
-    /// - Cryptographic chaining (`prev_checkpoint_root == prior.state_root`)
+    /// - Cryptographic chaining (`prev_checkpoint_root == prior.state_root` & 256-bit digest)
     /// - Valid BFT threshold and distinct committee validator signers
     /// - Constant-time Carter-Wegman MAC verification on all `>= threshold` validator shares
     pub fn verify_checkpoint_chain(&self) -> Result<(), DynamicQuorumError> {
         let mut expected_prev_root = self.genesis_root;
+        let mut expected_prev_digest = self.genesis_digest;
         for (idx, cp) in self.checkpoints.iter().enumerate() {
             let expected_epoch = idx as u64;
             if cp.epoch != expected_epoch {
@@ -3717,7 +3813,10 @@ impl PrunedCheckpointLedger {
                     "non-canonical field element in checkpoint",
                 ));
             }
-            if cp.prev_checkpoint_root != expected_prev_root {
+            if cp.prev_checkpoint_root != expected_prev_root
+                || !crate::keccak::ct_eq_32(&cp.prev_checkpoint_digest, &expected_prev_digest)
+                || cp.state_root != digest_to_field_elem(&cp.state_root_digest)
+            {
                 return Err(DynamicQuorumError::CheckpointVerificationFailed(
                     "broken checkpoint chain link",
                 ));
@@ -3759,17 +3858,18 @@ impl PrunedCheckpointLedger {
             }
 
             expected_prev_root = cp.state_root;
+            expected_prev_digest = cp.state_root_digest;
         }
         Ok(())
     }
 
-    /// Recompute the state root from live `active_balances` + active `committee` and verify exact
-    /// equality against the latest epoch checkpoint (valid when called right after an epoch boundary).
+    /// Recompute the 256-bit SHA3-256 Merkle state root from live `active_balances` + active
+    /// `committee` and verify exact equality against the latest epoch checkpoint (C-10).
     pub fn verify_active_state_against_latest_checkpoint(&self) -> Result<(), DynamicQuorumError> {
         let latest = self.checkpoints.last().ok_or(
             DynamicQuorumError::CheckpointVerificationFailed("no checkpoints finalized yet"),
         )?;
-        let recomputed = compute_checkpoint_state_root(
+        let recomputed_digest = compute_checkpoint_state_root_digest(
             latest.state_root_r,
             latest.epoch,
             latest.start_height,
@@ -3779,7 +3879,10 @@ impl PrunedCheckpointLedger {
             latest.threshold,
             &self.active_balances,
         );
-        if recomputed != latest.state_root {
+        let recomputed = digest_to_field_elem(&recomputed_digest);
+        if !crate::keccak::ct_eq_32(&recomputed_digest, &latest.state_root_digest)
+            || recomputed != latest.state_root
+        {
             return Err(DynamicQuorumError::CheckpointVerificationFailed(
                 "live active state root does not match latest checkpoint",
             ));
@@ -5163,5 +5266,71 @@ mod tests {
             reconstruct_secret(&r7.reshare.redistributed_accounts[&1][..3], 3).unwrap(),
             987_654_321
         );
+    }
+
+    #[test]
+    fn test_r9_c10_h18_m22_sha3_roots_berlekamp_welch_19_and_trial_digest() {
+        // C-10: Attempting to forge a second-preimage balance set against compute_checkpoint_state_root
+        // MUST fail because state roots use full 256-bit SHA3-256 Merkle roots (not public-r poly hash).
+        let mut bal_a = BTreeMap::new();
+        bal_a.insert(1u64, 1_000u128);
+        bal_a.insert(2u64, 2_000u128);
+        let mut bal_b = BTreeMap::new();
+        bal_b.insert(1u64, 1_000u128 + 7);
+        bal_b.insert(2u64, 2_000u128 - 7);
+        let comm = [1u64, 2, 3, 4];
+        let dig_a = compute_checkpoint_state_root_digest(7, 1, 1, 10, 0, &comm, 3, &bal_a);
+        let dig_b = compute_checkpoint_state_root_digest(7, 1, 1, 10, 0, &comm, 3, &bal_b);
+        assert_ne!(dig_a, dig_b);
+        assert_ne!(
+            compute_checkpoint_state_root(7, 1, 1, 10, 0, &comm, 3, &bal_a),
+            compute_checkpoint_state_root(7, 1, 1, 10, 0, &comm, 3, &bal_b)
+        );
+        // Secret-shared ledger root also uses SHA3-256 Merkle digests.
+        let s_a = split_secret(100, 2, &comm).unwrap();
+        let mut s_b = s_a.clone();
+        s_b[0] = Share::new(s_b[0].x, add_mod(s_b[0].y(), 1)).unwrap();
+        let mut map_a = BTreeMap::new();
+        map_a.insert(1u64, s_a);
+        let mut map_b = BTreeMap::new();
+        map_b.insert(1u64, s_b);
+        assert_ne!(
+            compute_secret_shared_ledger_root_digest(7, 1, &comm, 2, &map_a),
+            compute_secret_shared_ledger_root_digest(7, 1, &comm, 2, &map_b)
+        );
+
+        // H-18: N = 19, f = 6, t = 7 (BGW f+1) with 3 un-ejected Byzantine share corruptions
+        // (would hang or fail under brute-force combinations!) MUST localize ALL 3 via Berlekamp-Welch!
+        let ids19: Vec<ValidatorId> = (1..=19).collect();
+        let mut shares19 = split_secret(42_424_242, 7, &ids19).unwrap();
+        for &idx in &[0usize, 6, 12] {
+            shares19[idx] = Share::new(shares19[idx].x, add_mod(shares19[idx].y(), 777 + idx as u128)).unwrap();
+        }
+        let report19 = verify_committee_shares(&shares19, 7).unwrap();
+        assert!(!report19.is_consistent);
+        assert_eq!(
+            report19.suspected_validators,
+            vec![1, 7, 13],
+            "H-18: N=19 t=7 with 3 Byzantine corruptions must localize all 3 in polynomial time"
+        );
+        let mut mgr19 = DynamicCommitteeManager::new(ids19, 2, 32).unwrap();
+        let mut ledger19 = BTreeMap::new();
+        ledger19.insert(1u64, shares19);
+        let receipt19 = mgr19
+            .execute_epoch_transition_with_beacon(&ledger19, 0x9999)
+            .expect("H-18: N=19 resharing with 3 Byzantine corruptions must not deadlock");
+        assert_eq!(
+            reconstruct_secret(&receipt19.reshare.redistributed_accounts[&1][..7], 7).unwrap(),
+            42_424_242
+        );
+
+        // M-22: CandidateTrial::digest() and expected_challenge_response() use collision-resistant SHA3-256.
+        let t1 = CandidateTrial::generate_passing(5, 1, 0xCAFE, 0.1, 0.01, 2 * 1024 * 1024);
+        let mut t2 = t1.clone();
+        t2.beaver_a = add_mod(t2.beaver_a, 1);
+        t2.beaver_b = sub_mod(t2.beaver_b, 1);
+        assert_ne!(t1.digest_256(), t2.digest_256());
+        assert_ne!(t1.digest(), t2.digest());
+        assert_eq!(t1.challenge_response, t1.expected_challenge_response());
     }
 }

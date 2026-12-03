@@ -6,7 +6,7 @@
 //! # Honest Threat Model Under a 99.9% Malicious Cartel (`f > (N - 1) / 3`)
 //! Under standard BFT / FLP impossibility, no protocol can maintain uninterrupted automatic
 //! liveness if `> 1/3` (up to `99.9%`!) of active validators collude to equivocate or sign
-//! invalid state transitions. Vernam ALWAYS chooses **Safety over Liveness** — and then uses
+//! invalid state transitions. Vernam ALWAYS chooses **Safety over Liveness** - and then uses
 //! **Glass-Break Honest-Minority Recovery** so the honest minority can deterministically burn
 //! 100% of the cartel's bonds and cleanly reconstitute consensus from the last verified safe
 //! checkpoint without any founder key, admin multisig, or central coordinator:
@@ -18,7 +18,7 @@
 //!    self-verifying compact binary certificate gossiped on priority wire lane `0x05`.
 //! 2. **Single-Shard Isolation**:
 //!    Each [`GlassBreakCoordinator`] is scoped to `shard_id: u16`. If shard `k`'s committee is
-//!    compromised, ONLY shard `k` freezes and reconstitutes — all other healthy shards continue
+//!    compromised, ONLY shard `k` freezes and reconstitutes - all other healthy shards continue
 //!    processing millions of TPS uninterrupted!
 //! 3. **Deterministic Reconstitution (`Normal -> Frozen -> Reconstituting -> Recovered`)**:
 //!    Every honest node independently derives the EXACT same [`RecoveryCommitteePlan`] seeded by
@@ -666,6 +666,63 @@ impl UniversalFraudCert {
                         ));
                     }
                     Ok(())
+                } else if self.evidence_bytes.starts_with(b"DGE2") {
+                    let ev = &self.evidence_bytes;
+                    if ev.len() < 8 {
+                        return Err(GlassBreakError::InvalidProof("truncated DGE2 evidence".into()));
+                    }
+                    let len_a = u16::from_le_bytes([ev[4], ev[5]]) as usize;
+                    let start_b = 6usize
+                        .checked_add(len_a)
+                        .ok_or_else(|| GlassBreakError::InvalidProof("DGE2 len_a overflow".into()))?;
+                    if ev.len() < start_b + 2 {
+                        return Err(GlassBreakError::InvalidProof("truncated DGE2 header B".into()));
+                    }
+                    let len_b = u16::from_le_bytes([ev[start_b], ev[start_b + 1]]) as usize;
+                    if ev.len() != start_b + 2 + len_b {
+                        return Err(GlassBreakError::InvalidProof("DGE2 byte length mismatch".into()));
+                    }
+                    let ha = crate::dag_consensus::CompactDagEquivHeader::from_bytes(&ev[6..start_b])
+                        .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+                    let hb = crate::dag_consensus::CompactDagEquivHeader::from_bytes(
+                        &ev[start_b + 2..start_b + 2 + len_b],
+                    )
+                    .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+                    if ha.shard_id != self.shard_id
+                        || hb.shard_id != self.shard_id
+                        || ha.epoch != self.epoch
+                        || hb.epoch != self.epoch
+                        || ha.author != hb.author
+                        || ha.round != hb.round
+                        || ha.round != self.height_or_round
+                        || self.offenders.len() != 1
+                        || self.offenders[0] != ha.author
+                    {
+                        return Err(GlassBreakError::InvalidProof(
+                            "DGE2 headers mismatch UniversalFraudCert metadata".into(),
+                        ));
+                    }
+                    let da = ha.vertex_digest();
+                    let db = hb.vertex_digest();
+                    if da == db || da != self.digest_a || db != self.digest_b {
+                        return Err(GlassBreakError::InvalidProof(
+                            "DGE2 vertex digests mismatch or identical".into(),
+                        ));
+                    }
+                    if !verifier.verify_validator_vote_non_repudiable(
+                        ha.author,
+                        &ha.signing_bytes(),
+                        &ha.author_sig,
+                    ) || !verifier.verify_validator_vote_non_repudiable(
+                        hb.author,
+                        &hb.signing_bytes(),
+                        &hb.author_sig,
+                    ) {
+                        return Err(GlassBreakError::InvalidProof(
+                            "DGE2 author signatures failed cryptographic verification".into(),
+                        ));
+                    }
+                    Ok(())
                 } else if self.evidence_bytes.starts_with(b"DGEQ") {
                     let ev = &self.evidence_bytes;
                     if ev.len() < 8 {
@@ -784,14 +841,15 @@ impl UniversalFraudCert {
                         "SpdzMacCheaterBlame cannot be submitted as StateFraud".into(),
                     ));
                 }
-                let prev_hash = sfp
-                    .prev_header
-                    .header_hash::<crate::protocol_bridge::Sha3StateHash256>();
-                // C-02: Cryptographically bind ALL 7 SupplySnapshot fields into offending_header.state_root!
+                // C-02: Cryptographically bind ALL 8 SupplySnapshot fields (including
+                // `minted_in_current_epoch`) into offending_header.state_root!
                 let expected_bad_state_root = crate::state_validity::bind_state_and_supply_root(
                     &sfp.bad_header.state_root,
                     &sfp.bad_header.supply,
                 );
+                // H-16: Bind cert.digest_a strictly to signed `offending_header.prev_header_hash`
+                // (never unbound `sfp.prev_header.header_hash()`) so relayers cannot malleate
+                // `fraud_bundle_root`!
                 if sfp.offending_height != self.height_or_round
                     || sfp.bad_header.height != offending_header.height
                     || sfp.bad_header.epoch != offending_header.epoch
@@ -805,15 +863,15 @@ impl UniversalFraudCert {
                     || sfp.bad_header.supply.total_burned != offending_header.total_burned
                     || sfp.bad_header.supply.circulating_supply
                         != offending_header.circulating_supply
-                    || prev_hash != self.digest_a
+                    || !ct_eq_32(&offending_header.prev_header_hash, &self.digest_a)
                 {
                     return Err(GlassBreakError::InvalidProof(
                         "StateFraudProof metadata mismatches offending BlockHeader or cert".into(),
                     ));
                 }
-                // C-02: Unconditionally anchor ALL fields of sfp.prev_header against an
-                // authenticated parent BlockHeader (no `&&` bypass!) or canonical empty genesis
-                // at height 1.
+                // C-02 & H-16: Unconditionally anchor ALL fields of sfp.prev_header (including
+                // `tx_root` and genesis `prev_block_hash`) against an authenticated parent
+                // BlockHeader or canonical empty genesis at height 1.
                 if let Some(parent_hdr) = ctx
                     .known_parent_headers
                     .and_then(|m| m.get(&offending_header.prev_header_hash))
@@ -823,10 +881,14 @@ impl UniversalFraudCert {
                             &sfp.prev_header.state_root,
                             &sfp.prev_header.supply,
                         );
+                    let prev_genesis_link_ok =
+                        parent_hdr.height != 0 || sfp.prev_header.prev_block_hash == [0u8; 32];
                     if offending_header.shard_id != parent_hdr.shard_id
                         || parent_hdr.height.checked_add(1) != Some(offending_header.height)
                         || sfp.prev_header.height != parent_hdr.height
                         || sfp.prev_header.epoch != parent_hdr.epoch
+                        || !prev_genesis_link_ok
+                        || !ct_eq_32(&sfp.prev_header.tx_root, &parent_hdr.tx_root)
                         || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
                         || !ct_eq_32(&sfp.prev_header.nullifier_root, &parent_hdr.nullifier_root)
                         || sfp.prev_header.supply.total_minted != parent_hdr.total_minted
@@ -850,7 +912,9 @@ impl UniversalFraudCert {
                     >(&[]);
                     if sfp.prev_header.height != 0
                         || sfp.prev_header.epoch != 0
+                        || sfp.prev_header.prev_block_hash != [0u8; 32]
                         || sfp.prev_header.supply != crate::state_validity::SupplySnapshot::default()
+                        || !ct_eq_32(&sfp.prev_header.tx_root, &empty_genesis_root)
                         || !ct_eq_32(&sfp.prev_header.state_root, &empty_genesis_root)
                         || !ct_eq_32(&sfp.prev_header.nullifier_root, &empty_genesis_root)
                     {
@@ -869,7 +933,7 @@ impl UniversalFraudCert {
                 let vote_msg = offending_header.vote_sign_bytes(vote_phase);
                 verify_exact_offender_sigs(&vote_msg, &sigs)?;
 
-                // C-07, C-17 & H-08: Verify using configured chain_id / custom TxAuthVerifier / active_committee.
+                // C-03, C-07, C-17 & H-08: Verify using configured chain_id / custom TxAuthVerifier / active_committee.
                 if let Some(custom_tx_v) = ctx.tx_verifier {
                     struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
                     impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
@@ -881,6 +945,39 @@ impl UniversalFraudCert {
                             crate::state_validity::TxAuthError,
                         > {
                             self.0.verify_tx_auth(tx)
+                        }
+
+                        fn verify_tx_auth_at_height(
+                            &self,
+                            tx: &crate::state_validity::ValidatedTx,
+                            block_height: u64,
+                        ) -> Result<
+                            crate::state_validity::NullifierKey,
+                            crate::state_validity::TxAuthError,
+                        > {
+                            self.0.verify_tx_auth_at_height(tx, block_height)
+                        }
+
+                        fn verify_tx_auth_readonly(
+                            &self,
+                            tx: &crate::state_validity::ValidatedTx,
+                            block_height: u64,
+                        ) -> Result<
+                            crate::state_validity::NullifierKey,
+                            crate::state_validity::TxAuthError,
+                        > {
+                            self.0.verify_tx_auth_readonly(tx, block_height)
+                        }
+
+                        fn verify_tx_auth_for_fraud_proof(
+                            &self,
+                            tx: &crate::state_validity::ValidatedTx,
+                            block_height: u64,
+                        ) -> Result<
+                            crate::state_validity::NullifierKey,
+                            crate::state_validity::TxAuthError,
+                        > {
+                            self.0.verify_tx_auth_for_fraud_proof(tx, block_height)
                         }
 
                         fn verify_shield_withdraw_auth(
@@ -1207,16 +1304,67 @@ impl UniversalFraudCert {
         domain_digest_256(b"VRNM_UNIVERSAL_FRAUD_CERT_V1", &[&bytes])
     }
 
-    /// Canonical, non-malleable offense identity key (C-07).
+    /// Canonical per-offender offense identity key (H-16).
     ///
-    /// Hashes ONLY the cryptographically bound offense identity fields (sorting `(digest_a, digest_b)`
-    /// for symmetric `Equivocation`, and excluding unauthenticated metadata such as `SpdzBlame.epoch`)
-    /// so 1 valid cert can NEVER be mutated into multiple distinct keys to exhaust
-    /// `MAX_STORED_FRAUD_CERTS` or split `fraud_bundle_root` across honest nodes.
+    /// Computing one key per `(offender_vid, offense)` ensures `fraud_bundle_root` is 100%
+    /// invariant to how relayers split or merge offender subsets on multi-signer `StateFraud` or
+    /// `ShardDeltaFraud` certs, eliminating zero-stake `fraud_bundle_root` deadlock!
+    pub fn canonical_offense_key_for_offender(&self, vid: ValidatorId) -> Digest32 {
+        let mut buf = Vec::with_capacity(104);
+        buf.push(self.kind as u8);
+        buf.extend_from_slice(&self.shard_id.to_le_bytes());
+        buf.extend_from_slice(&self.height_or_round.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&vid.to_le_bytes());
+        match self.kind {
+            UniversalFraudKind::Equivocation => {
+                buf.extend_from_slice(&self.epoch.to_le_bytes());
+                let (d_lo, d_hi) = if self.digest_a <= self.digest_b {
+                    (&self.digest_a, &self.digest_b)
+                } else {
+                    (&self.digest_b, &self.digest_a)
+                };
+                buf.extend_from_slice(d_lo);
+                buf.extend_from_slice(d_hi);
+            }
+            UniversalFraudKind::StateFraud => {
+                buf.extend_from_slice(&self.epoch.to_le_bytes());
+                buf.extend_from_slice(&self.digest_a);
+                buf.extend_from_slice(&self.digest_b);
+            }
+            UniversalFraudKind::SpdzBlame => {
+                buf.extend_from_slice(&self.digest_a);
+            }
+            UniversalFraudKind::ShardDeltaFraud => {
+                buf.extend_from_slice(&self.epoch.to_le_bytes());
+                buf.extend_from_slice(&self.digest_a);
+            }
+            UniversalFraudKind::DelegationCapBreach | UniversalFraudKind::ChannelDispute => {
+                buf.extend_from_slice(&self.digest_a);
+            }
+        }
+        domain_digest_256(b"VRNM_CANONICAL_OFFENSE_KEY_V1", &[&buf])
+    }
+
+    /// Canonical sorted deduplicated per-`(offender_vid, offense)` keys for `fraud_bundle_root` (H-16).
+    pub fn canonical_offender_offense_keys(&self) -> Vec<Digest32> {
+        let mut sorted_offenders = self.offenders.clone();
+        sorted_offenders.sort_unstable();
+        sorted_offenders.dedup();
+        sorted_offenders
+            .into_iter()
+            .map(|vid| self.canonical_offense_key_for_offender(vid))
+            .collect()
+    }
+
+    /// Canonical, non-malleable offense identity key (C-07, H-16).
     pub fn canonical_offense_key(&self) -> Digest32 {
         let mut sorted_offenders = self.offenders.clone();
         sorted_offenders.sort_unstable();
         sorted_offenders.dedup();
+        if sorted_offenders.len() == 1 {
+            return self.canonical_offense_key_for_offender(sorted_offenders[0]);
+        }
         let mut buf = Vec::with_capacity(96 + sorted_offenders.len() * 8);
         buf.push(self.kind as u8);
         buf.extend_from_slice(&self.shard_id.to_le_bytes());
@@ -1526,6 +1674,11 @@ pub struct GlassBreakCoordinator {
     state: GlassBreakState,
     proven_offenders: BTreeSet<ValidatorId>,
     fraud_certs: BTreeMap<Digest32, UniversalFraudCert>,
+    /// Canonical per-`(offender_vid, offense)` keys used to compute a subset-invariant
+    /// `fraud_bundle_root` (H-16).
+    proven_offense_keys: BTreeSet<Digest32>,
+    /// Verified epoch beacon scalar anchored into `recovery_seed` (H-20).
+    epoch_beacon_gamma: u128,
     /// Deduplication set for non-consensus disputes (`DelegationCapBreach`, `ChannelDispute`)
     /// kept strictly separate from `fraud_certs` so they never pollute `fraud_bundle_root` (M-17).
     seen_non_consensus_disputes: BTreeSet<Digest32>,
@@ -1570,6 +1723,8 @@ impl GlassBreakCoordinator {
             state: GlassBreakState::Normal,
             proven_offenders: BTreeSet::new(),
             fraud_certs: BTreeMap::new(),
+            proven_offense_keys: BTreeSet::new(),
+            epoch_beacon_gamma: 0,
             seen_non_consensus_disputes: BTreeSet::new(),
             known_parent_headers: BTreeMap::new(),
             channel_anchors: BTreeMap::new(),
@@ -1632,6 +1787,11 @@ impl GlassBreakCoordinator {
     /// Configure the chain ID used when verifying `StateFraud` proofs (C-07).
     pub fn set_chain_id(&mut self, chain_id: u64) {
         self.chain_id = chain_id;
+    }
+
+    /// Pin the verified epoch beacon output `gamma` anchored into deterministic recovery seeds (H-20).
+    pub fn set_epoch_beacon_gamma(&mut self, gamma: u128) {
+        self.epoch_beacon_gamma = gamma;
     }
 
     /// Register an on-chain `ItStreamChannel` anchor for `ChannelDispute` verification (C-06).
@@ -1763,7 +1923,13 @@ impl GlassBreakCoordinator {
             return Ok((0, self.is_frozen()));
         }
 
-        if self.fraud_certs.contains_key(&offense_key) {
+        let per_offender_keys = cert.canonical_offender_offense_keys();
+        if self.fraud_certs.contains_key(&offense_key)
+            || (!per_offender_keys.is_empty()
+                && per_offender_keys
+                    .iter()
+                    .all(|k| self.proven_offense_keys.contains(k)))
+        {
             return Ok((0, self.is_frozen()));
         }
 
@@ -1782,13 +1948,17 @@ impl GlassBreakCoordinator {
             }
         }
 
-        // C-07: Never consume `fraud_certs` capacity or mutate `fraud_bundle_root` for redundant
-        // certs that neither prove any new active offender nor slash any remaining bond!
+        // C-07 & H-16: Record per-`(offender_vid, offense)` keys so split/merged offender subsets
+        // always yield the exact same `fraud_bundle_root`, and never consume `fraud_certs`
+        // capacity for redundant certs that neither prove any new active offender nor slash bond.
         if newly_proven_active_offenders > 0 || total_slashed > 0 {
             if self.fraud_certs.len() >= MAX_STORED_FRAUD_CERTS {
                 return Err(GlassBreakError::InvalidProof(
                     "fraud_certs storage capacity reached".into(),
                 ));
+            }
+            for k in per_offender_keys {
+                self.proven_offense_keys.insert(k);
             }
             self.fraud_certs.insert(offense_key, cert);
         }
@@ -1858,24 +2028,25 @@ impl GlassBreakCoordinator {
         let target_n = target_committee_size.max(4);
         let slashed_offenders: Vec<ValidatorId> = self.proven_offenders.iter().copied().collect();
 
-        // Compute deterministic fraud bundle root & UNGRINDABLE recovery seed derived strictly
-        // from immutable pre-freeze chain entropy + sorted unique offender IDs (never mutable
-        // evidence_bytes, H-26, C-07).
-        let cert_keys: BTreeSet<Digest32> = self.fraud_certs.keys().copied().collect();
-        let fraud_bundle_root = compute_fraud_bundle_root(&cert_keys);
+        // Compute deterministic subset-invariant fraud bundle root (H-16) & UNGRINDABLE recovery
+        // seed anchored strictly to immutable pre-freeze chain entropy + verified epoch beacon +
+        // sorted unique offender IDs + canonical fraud_bundle_root (H-20, H-26, C-07).
+        let fraud_bundle_root = compute_fraud_bundle_root(&self.proven_offense_keys);
         let mut off_raw = Vec::with_capacity(slashed_offenders.len() * 8);
         for &vid in &slashed_offenders {
             off_raw.extend_from_slice(&vid.to_le_bytes());
         }
         let recovery_seed = domain_digest_256(
-            b"VRNM_GLASS_BREAK_V2",
+            b"VRNM_GLASS_BREAK_V3",
             &[
                 &self.shard_id.to_le_bytes(),
                 &compromised_epoch.to_le_bytes(),
+                &self.epoch_beacon_gamma.to_le_bytes(),
                 &safe_cp.height.to_le_bytes(),
                 &safe_cp.header_hash,
                 &safe_cp.state_root,
                 &off_raw,
+                &fraud_bundle_root,
             ],
         );
 
@@ -2054,9 +2225,20 @@ impl GlassBreakCoordinator {
             }
         })?;
 
+        if header.signatures.len() > new_set.len() {
+            return Err(GlassBreakError::InvalidProof(
+                "RecoveryGenesisHeader signature count exceeds reconstituted committee size".into(),
+            ));
+        }
         let msg = header.sign_bytes();
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for sig in &header.signatures {
+            if !seen_signers.insert(sig.validator_id) {
+                return Err(GlassBreakError::InvalidProof(
+                    "RecoveryGenesisHeader contains duplicate signer".into(),
+                ));
+            }
             if !new_set.contains(&sig.validator_id)
                 || self.proven_offenders.contains(&sig.validator_id)
             {
@@ -2838,5 +3020,171 @@ mod tests {
             .propose_reconstitution(&candidates, 7)
             .expect("H-23: target_committee_size = 7 with 2 same-OS survivors MUST NOT deadlock");
         assert_eq!(plan.reconstituted_committee.len(), 7);
+    }
+
+    #[test]
+    fn test_r9_h16_h20_canonical_bundle_root_and_beacon_seed() {
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..8u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 180) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        // H-16: Two honest nodes ingesting the EXACT same offending StateFraud block split differently
+        // (Node A: one 3-signer cert [0,1,2]; Node B: three 1-signer certs [0], [1], [2])
+        // MUST derive the EXACT same canonical fraud_bundle_root and recovery_seed!
+        let mut eng = crate::state_validity::DeterministicStateEngine::<crate::protocol_bridge::Sha3StateHash256>::genesis();
+        let alice = [0x11u8; 32];
+        let r1 = crate::state_validity::epoch_reward(1);
+        let mint1 = crate::state_validity::ValidatedTx {
+            kind: crate::state_validity::TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: r1,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let pub_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(1, 1);
+        let hdr1 = eng.apply_block_verified_at_epoch(1, &[mint1], &pub_v).unwrap();
+        let mut evil_sup = hdr1.supply;
+        evil_sup.total_minted += r1;
+        evil_sup.circulating_supply += r1;
+        evil_sup.liquid_supply += r1;
+        evil_sup.express_balances_sum += r1;
+        evil_sup.minted_in_current_epoch += r1;
+        let bad_val_hdr = crate::state_validity::BlockValidityHeader {
+            height: 2,
+            epoch: 1,
+            prev_block_hash: hdr1.header_hash::<crate::protocol_bridge::Sha3StateHash256>(),
+            state_root: hdr1.state_root,
+            tx_root: hdr1.tx_root,
+            nullifier_root: hdr1.nullifier_root,
+            supply: evil_sup,
+        };
+        let state_fp = eng.audit_proposed_block(&bad_val_hdr, &[], &pub_v).unwrap_err();
+
+        let cp = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: hdr1.header_hash::<crate::protocol_bridge::Sha3StateHash256>(),
+            state_root: hdr1.state_root,
+            validator_set_root: [0x33; 32],
+        };
+        let mut tok_a = TokenomicsEngine::with_defaults();
+        tok_a.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let mut tok_b = TokenomicsEngine::with_defaults();
+        tok_b.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 0..4u64 {
+            tok_a.register_genesis_validator(vid).unwrap();
+            tok_b.register_genesis_validator(vid).unwrap();
+        }
+        let mut coord_a = GlassBreakCoordinator::new(
+            0, 1, vec![0, 1, 2, 3], cp.clone(), QuorumDiversityPolicy::default(),
+        ).unwrap();
+        let mut coord_b = GlassBreakCoordinator::new(
+            0, 1, vec![0, 1, 2, 3], cp, QuorumDiversityPolicy::default(),
+        ).unwrap();
+        // H-20: Bind the same verified epoch beacon gamma on both nodes.
+        coord_a.set_epoch_beacon_gamma(0xCAFE_BABE_1234_5678);
+        coord_b.set_epoch_beacon_gamma(0xCAFE_BABE_1234_5678);
+
+        let parent_hdr = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 1,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: hdr1.tx_root,
+            state_root: crate::state_validity::bind_state_and_supply_root(
+                &hdr1.state_root,
+                &hdr1.supply,
+            ),
+            validator_set_root: [0x33; 32],
+            nullifier_root: hdr1.nullifier_root,
+            total_minted: hdr1.supply.total_minted,
+            total_burned: hdr1.supply.total_burned,
+            circulating_supply: hdr1.supply.circulating_supply,
+            timestamp_secs: 1_700_000_001,
+        };
+        let bad_hdr = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            epoch: 1,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: parent_hdr.header_hash(),
+            tx_root: bad_val_hdr.tx_root,
+            state_root: crate::state_validity::bind_state_and_supply_root(
+                &bad_val_hdr.state_root,
+                &bad_val_hdr.supply,
+            ),
+            validator_set_root: [0x33; 32],
+            nullifier_root: bad_val_hdr.nullifier_root,
+            total_minted: evil_sup.total_minted,
+            total_burned: evil_sup.total_burned,
+            circulating_supply: evil_sup.circulating_supply,
+            timestamp_secs: 1_700_000_002,
+        };
+        let msg = bad_hdr.vote_sign_bytes(VotePhase::Commit);
+        let sigs_all: Vec<_> = [0usize, 1, 2].iter().map(|&i| keys[i].sign_message(&msg)).collect();
+        coord_a.record_known_parent_header(parent_hdr.clone()).unwrap();
+        coord_b.record_known_parent_header(parent_hdr.clone()).unwrap();
+        let comm_set: BTreeSet<ValidatorId> = [0, 1, 2, 3].into_iter().collect();
+
+        // Node A gets one combined StateFraud cert for [0, 1, 2].
+        let combined_cert = crate::protocol_bridge::bridge_state_fraud_to_universal_cert(
+            &state_fp,
+            Some(&parent_hdr),
+            &bad_hdr,
+            VotePhase::Commit,
+            1,
+            &sigs_all,
+            &auth,
+            Some(&comm_set),
+        ).unwrap();
+        coord_a.ingest_fraud_cert(combined_cert, &auth, &mut tok_a).unwrap();
+
+        // Node B gets three individual StateFraud certs [2], [1], [0] in reverse order!
+        for i in [2usize, 1, 0] {
+            let single_sig = vec![keys[i].sign_message(&msg)];
+            let single_cert = crate::protocol_bridge::bridge_state_fraud_to_universal_cert(
+                &state_fp,
+                Some(&parent_hdr),
+                &bad_hdr,
+                VotePhase::Commit,
+                1,
+                &single_sig,
+                &auth,
+                Some(&comm_set),
+            ).unwrap();
+            coord_b.ingest_fraud_cert(single_cert, &auth, &mut tok_b).unwrap();
+        }
+        assert!(coord_a.is_frozen() && coord_b.is_frozen());
+
+        let cands = vec![
+            RecoveryCandidate { validator_id: 3, was_honest_core_survivor: true, verified_pop_epochs: 5, diversity: diverse_profile(0) },
+            RecoveryCandidate { validator_id: 4, was_honest_core_survivor: false, verified_pop_epochs: 2, diversity: diverse_profile(1) },
+            RecoveryCandidate { validator_id: 5, was_honest_core_survivor: false, verified_pop_epochs: 2, diversity: diverse_profile(2) },
+            RecoveryCandidate { validator_id: 6, was_honest_core_survivor: false, verified_pop_epochs: 2, diversity: diverse_profile(3) },
+        ];
+        let mut coord_c = coord_b.clone();
+        let plan_a = coord_a.propose_reconstitution(&cands, 4).unwrap();
+        let plan_b = coord_b.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(
+            plan_a.fraud_bundle_root, plan_b.fraud_bundle_root,
+            "H-16: subset-split StateFraud certs MUST produce identical canonical fraud_bundle_root"
+        );
+        assert_eq!(
+            plan_a.recovery_seed, plan_b.recovery_seed,
+            "H-16/H-20: identical beacon + canonical fraud_bundle_root MUST produce identical recovery_seed"
+        );
+
+        // H-20: Changing epoch_beacon_gamma changes recovery_seed deterministically.
+        coord_c.set_epoch_beacon_gamma(0xDEAD_BEEF);
+        let plan_c = coord_c.propose_reconstitution(&cands, 4).unwrap();
+        assert_ne!(plan_a.recovery_seed, plan_c.recovery_seed);
     }
 }
