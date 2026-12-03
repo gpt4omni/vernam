@@ -2533,6 +2533,9 @@ struct PendingBrachaEntry {
     echo_round: u8,
     ready_msg_type: u8,
     sent_ready: bool,
+    /// C-06 / C-07: Passive adoption entry (entered from 3-of-4 candidate recovery or peer
+    /// adoption); never amplifies `READY` unilaterally from `ECHO`s, only from `>= 2` peer `READY`s.
+    passive_only: bool,
     /// H-08: Latched `true` once this expired `sent_ready == false` entry in `bracha_sync_log`
     /// attests `BRACHA_SYNC_STATUS_UNREADY_PENDING` to a peer, guaranteeing we will never
     /// subsequently amplify `READY` from late `ECHO`s.
@@ -2550,20 +2553,80 @@ struct PendingBrachaEntry {
     delta: PendingBrachaDelta,
 }
 
+/// Compact sorted disjoint inclusive interval set `[lo, hi]` tracking evicted Bracha IDs (M-10).
+///
+/// Replaces single scalar watermarks so a single high outlier ID (e.g., `u64::MAX`,
+/// `(1 << 48) - 1`, or `bank_capacity - 1`) occupies only one point interval `[id, id]` and
+/// NEVER poisons `might_have_evicted` for subsequent lower sequential IDs!
+struct EvictedIdIntervals {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl EvictedIdIntervals {
+    const MAX_RANGES: usize = 4_096;
+
+    fn new() -> Self {
+        Self { ranges: Vec::new() }
+    }
+
+    fn insert(&mut self, id: u64) {
+        let pos = self.ranges.partition_point(|&(lo, _)| lo <= id);
+        if pos > 0 && self.ranges[pos - 1].1 >= id {
+            return;
+        }
+        let merge_prev = pos > 0 && self.ranges[pos - 1].1.saturating_add(1) == id;
+        let merge_next = pos < self.ranges.len() && id.saturating_add(1) == self.ranges[pos].0;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_hi = self.ranges[pos].1;
+                self.ranges[pos - 1].1 = next_hi;
+                self.ranges.remove(pos);
+            }
+            (true, false) => {
+                self.ranges[pos - 1].1 = id;
+            }
+            (false, true) => {
+                self.ranges[pos].0 = id;
+            }
+            (false, false) => {
+                self.ranges.insert(pos, (id, id));
+                if self.ranges.len() > Self::MAX_RANGES {
+                    // Coalesce ONLY the adjacent pair with the smallest gap so distant outlier IDs
+                    // can never merge into active sequential ranges.
+                    let mut best_idx = 0usize;
+                    let mut best_gap = u64::MAX;
+                    for i in 0..self.ranges.len() - 1 {
+                        let gap = self.ranges[i + 1].0.saturating_sub(self.ranges[i].1);
+                        if gap < best_gap {
+                            best_gap = gap;
+                            best_idx = i;
+                        }
+                    }
+                    let hi = self.ranges[best_idx + 1].1;
+                    self.ranges[best_idx].1 = hi;
+                    self.ranges.remove(best_idx + 1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u64) -> bool {
+        let pos = self.ranges.partition_point(|&(lo, _)| lo <= id);
+        pos > 0 && id <= self.ranges[pos - 1].1
+    }
+}
+
 /// Bounded ring of completed Bracha `(key, round) -> decision_digest` entries so late 3rd-peer
 /// `READY`/`ECHO` frames can NEVER re-create zombie mailbox entries (H-13) and lagged peers can
-/// recover committed decision proofs via `MSG_PEER_BRACHA_SYNC_REQ` (HIGH-11 / H-08).
-///
-/// **H-08 Watermark Fix:** Replaces the permanent `evicted_any` latch with per-namespace monotonic
-/// evicted watermarks (`max_evicted_tx_id`, `max_evicted_pss_id`, `max_evicted_mint_by_client`) so
-/// fresh post-eviction keys (`> watermark`) continue returning `ABSENT` cleanly after 4,096+ commits!
+/// recover committed decision proofs via `MSG_PEER_BRACHA_SYNC_REQ` (HIGH-11 / H-08 / M-10).
 struct CompletedBrachaRing {
     order: VecDeque<(u64, u8)>,
     map: HashMap<(u64, u8), [u8; 32]>,
     evicted_count: u64,
-    max_evicted_tx_id: Option<u64>,
-    max_evicted_pss_id: Option<u64>,
-    max_evicted_mint_by_client: HashMap<u16, u64>,
+    evicted_tx_ids: EvictedIdIntervals,
+    evicted_pss_ids: EvictedIdIntervals,
+    evicted_mint_by_client: HashMap<u16, EvictedIdIntervals>,
 }
 
 impl CompletedBrachaRing {
@@ -2574,9 +2637,9 @@ impl CompletedBrachaRing {
             order: VecDeque::with_capacity(256),
             map: HashMap::with_capacity(256),
             evicted_count: 0,
-            max_evicted_tx_id: None,
-            max_evicted_pss_id: None,
-            max_evicted_mint_by_client: HashMap::new(),
+            evicted_tx_ids: EvictedIdIntervals::new(),
+            evicted_pss_ids: EvictedIdIntervals::new(),
+            evicted_mint_by_client: HashMap::new(),
         }
     }
 
@@ -2591,22 +2654,18 @@ impl CompletedBrachaRing {
                     let (old_id, old_round) = old;
                     match old_round {
                         ROUND_TX_ECHO | ROUND_TX_READY => {
-                            self.max_evicted_tx_id = Some(
-                                self.max_evicted_tx_id.map_or(old_id, |prev| prev.max(old_id)),
-                            );
+                            self.evicted_tx_ids.insert(old_id);
                         }
                         ROUND_PSS_ECHO | ROUND_PSS_READY => {
-                            self.max_evicted_pss_id = Some(
-                                self.max_evicted_pss_id.map_or(old_id, |prev| prev.max(old_id)),
-                            );
+                            self.evicted_pss_ids.insert(old_id);
                         }
                         ROUND_MINT_ECHO | ROUND_MINT_READY => {
                             let cid = (old_id >> 48) as u16;
                             let seq = old_id & 0x0000_FFFF_FFFF_FFFF;
-                            let entry = self.max_evicted_mint_by_client.entry(cid).or_insert(0);
-                            if seq > *entry {
-                                *entry = seq;
-                            }
+                            self.evicted_mint_by_client
+                                .entry(cid)
+                                .or_insert_with(EvictedIdIntervals::new)
+                                .insert(seq);
                         }
                         _ => {}
                     }
@@ -2631,22 +2690,54 @@ impl CompletedBrachaRing {
         self.evicted_count > 0
     }
 
-    /// H-08: Returns `true` ONLY if `(key, round)` falls at or below the monotonic evicted watermark
-    /// for its namespace (so fresh keys above the watermark are known NOT to have been evicted!).
+    /// M-10: Returns `true` ONLY if `(key, round)` is contained in the evicted interval set for
+    /// its namespace (immune to non-monotonic outlier ID watermark poisoning!).
     #[inline]
     fn might_have_evicted(&self, key: (u64, u8)) -> bool {
         let (id, round) = key;
         match round {
-            ROUND_TX_ECHO | ROUND_TX_READY => self.max_evicted_tx_id.is_some_and(|w| id <= w),
-            ROUND_PSS_ECHO | ROUND_PSS_READY => self.max_evicted_pss_id.is_some_and(|w| id <= w),
+            ROUND_TX_ECHO | ROUND_TX_READY => self.evicted_tx_ids.contains(id),
+            ROUND_PSS_ECHO | ROUND_PSS_READY => self.evicted_pss_ids.contains(id),
             ROUND_MINT_ECHO | ROUND_MINT_READY => {
                 let cid = (id >> 48) as u16;
                 let seq = id & 0x0000_FFFF_FFFF_FFFF;
-                self.max_evicted_mint_by_client
+                self.evicted_mint_by_client
                     .get(&cid)
-                    .is_some_and(|&w| seq <= w)
+                    .is_some_and(|iv| iv.contains(seq))
             }
             _ => false,
+        }
+    }
+}
+
+/// Hard cap on `promised_absent` tombstones per daemon (once reached, unknown keys safely return
+/// `BRACHA_SYNC_STATUS_UNKNOWN` instead of `ABSENT` so no promised tombstone is ever forgotten, C-08).
+const MAX_PROMISED_ABSENT_TOMBSTONES: usize = 16_384;
+
+/// C-08: Unified single-mutex Bracha state eliminating lock-dropping TOCTOU races across
+/// `completed`, `pending`, `sync_log`, `active`, and `promised_absent` tombstones!
+struct BrachaCoordinatorState {
+    completed: CompletedBrachaRing,
+    pending: HashMap<(u64, u8), PendingBrachaEntry>,
+    sync_log: HashMap<(u64, u8), PendingBrachaEntry>,
+    /// Keys `(key, ready_round)` actively executing `bracha_commit_agreement_ex`.
+    /// Inserted BEFORE broadcasting `ECHO`, removed atomically when moving into `completed`,
+    /// `pending`, or `sync_log` so `handle_peer_bracha_sync_req` NEVER returns `ABSENT` for an
+    /// in-flight or transitioning Bracha instance!
+    active: HashSet<(u64, u8)>,
+    /// Abort tombstones latched whenever `handle_peer_bracha_sync_req` replies `ABSENT` so this
+    /// daemon can NEVER subsequently emit `ECHO` or `READY` for a tombstoned `(key, ready_round)`.
+    promised_absent: HashSet<(u64, u8)>,
+}
+
+impl BrachaCoordinatorState {
+    fn new() -> Self {
+        Self {
+            completed: CompletedBrachaRing::new(),
+            pending: HashMap::new(),
+            sync_log: HashMap::new(),
+            active: HashSet::new(),
+            promised_absent: HashSet::new(),
         }
     }
 }
@@ -2728,13 +2819,13 @@ struct DaemonInner {
     client_out_tapes: Vec<Mutex<OtpPadTape>>,
     mailboxes: Mutex<HashMap<(u64, u8), RoundMailbox>>,
     mailbox_cv: Condvar,
-    completed_bracha: Mutex<CompletedBrachaRing>,
-    /// C-05: Staged Bracha commit deltas retained across local timeouts so late `>= 3` READY
-    /// quorums still apply atomically in the peer reader loop (preventing 1-of-4 state splits).
-    pending_bracha_commits: Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
-    /// HIGH-11: Durable sync log holding expired or overflowed unresolved Bracha deltas until
-    /// peer state-sync proves either COMMITTED (applying the delta) or unanimous ABSENT.
-    bracha_sync_log: Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
+    /// C-08: Single unified mutex guarding `completed`, `pending`, `sync_log`, `active`, and
+    /// `promised_absent` tombstones to eliminate lock-dropping TOCTOU races and invisible in-flight runs.
+    bracha_state: Mutex<BrachaCoordinatorState>,
+    /// M-11: Per-bucket and global in-flight `apply_bracha_delta` counters keeping quarantine
+    /// latched while any concurrent delta application is still executing.
+    in_flight_bucket_applies: Vec<AtomicUsize>,
+    in_flight_global_applies: AtomicUsize,
     /// HIGH-11: Per-bucket fail-closed quarantine flags blocking consensus on any bucket with
     /// unresolved deltas in `bracha_sync_log` until peer state-sync catches up.
     quarantined_buckets: Vec<AtomicBool>,
@@ -2885,9 +2976,11 @@ impl MpcValidatorDaemon {
             client_out_tapes,
             mailboxes: Mutex::new(HashMap::new()),
             mailbox_cv: Condvar::new(),
-            completed_bracha: Mutex::new(CompletedBrachaRing::new()),
-            pending_bracha_commits: Mutex::new(HashMap::new()),
-            bracha_sync_log: Mutex::new(HashMap::new()),
+            bracha_state: Mutex::new(BrachaCoordinatorState::new()),
+            in_flight_bucket_applies: (0..config.num_buckets)
+                .map(|_| AtomicUsize::new(0))
+                .collect(),
+            in_flight_global_applies: AtomicUsize::new(0),
             quarantined_buckets: (0..config.num_buckets)
                 .map(|_| AtomicBool::new(false))
                 .collect(),
@@ -3109,7 +3202,7 @@ impl MpcValidatorDaemon {
 
     /// HIGH-11: Number of unresolved parked Bracha deltas currently preserved in the sync log.
     pub fn pending_sync_log_len(&self) -> usize {
-        lock_recover(&self.inner.bracha_sync_log).len()
+        lock_recover(&self.inner.bracha_state).sync_log.len()
     }
 
     /// HIGH-11: Query live peers via `MSG_PEER_BRACHA_SYNC_REQ` for every unresolved entry in
@@ -3683,7 +3776,8 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                             // H-16: Reject already-completed refresh_ids, reap stale PSS mailboxes (> 2 * io_timeout),
                             // and enforce strict per-peer & global PSS mailbox caps so 1 Byzantine peer
                             // can never exhaust RAM or block legitimate PSS refreshes.
-                            let is_completed = lock_recover(&inner.completed_bracha)
+                            let is_completed = lock_recover(&inner.bracha_state)
+                                .completed
                                 .contains(&(refresh_id, ROUND_PSS_READY));
                             if is_completed {
                                 zeroize_u128_slice(&mut deltas);
@@ -3749,7 +3843,9 @@ fn deposit_peer_round_msg(
             | ROUND_PSS_READY
             | ROUND_MINT_ECHO
             | ROUND_MINT_READY
-    ) && lock_recover(&inner.completed_bracha).contains(&(tx_id, round))
+    ) && lock_recover(&inner.bracha_state)
+        .completed
+        .contains(&(tx_id, round))
     {
         return;
     }
@@ -3843,13 +3939,62 @@ fn mark_delta_quarantined(inner: &DaemonInner, delta: &PendingBrachaDelta) {
     }
 }
 
-/// HIGH-11: Recompute per-bucket and global quarantine flags strictly from remaining unresolved
-/// entries in `bracha_sync_log` (and `sync_log_overflowed`). Must be called AFTER `apply_bracha_delta`.
+/// M-11: RAII guard tracking an in-flight `apply_bracha_delta` so `recompute_quarantine_flags`
+/// NEVER prematurely clears a bucket or global quarantine flag while another thread is still
+/// applying a resolved delta.
+struct InFlightApplyGuard<'a> {
+    inner: &'a DaemonInner,
+    bucket_id: Option<usize>,
+}
+
+impl<'a> InFlightApplyGuard<'a> {
+    fn new(inner: &'a DaemonInner, delta: &PendingBrachaDelta) -> Self {
+        let bucket_id = match delta {
+            PendingBrachaDelta::Mint { bucket_id, .. }
+            | PendingBrachaDelta::Transfer { bucket_id, .. } => {
+                if let Some(counter) = inner.in_flight_bucket_applies.get(*bucket_id) {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+                Some(*bucket_id)
+            }
+            PendingBrachaDelta::PssRefresh { .. } => {
+                inner.in_flight_global_applies.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        };
+        mark_delta_quarantined(inner, delta);
+        Self { inner, bucket_id }
+    }
+}
+
+impl Drop for InFlightApplyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.bucket_id {
+            if let Some(counter) = self.inner.in_flight_bucket_applies.get(b) {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        } else {
+            self.inner
+                .in_flight_global_applies
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// HIGH-11 / M-11: Recompute per-bucket and global quarantine flags strictly from remaining
+/// unresolved entries in `bracha_state.sync_log`, `sync_log_overflowed`, AND active in-flight
+/// `apply_bracha_delta` counters. Must be called AFTER dropping `InFlightApplyGuard`.
 fn recompute_quarantine_flags(inner: &DaemonInner) {
-    let sync_log = lock_recover(&inner.bracha_sync_log);
+    let st = lock_recover(&inner.bracha_state);
     let mut bucket_flags = vec![false; inner.num_buckets];
-    let mut global_flag = inner.sync_log_overflowed.load(Ordering::Acquire);
-    for entry in sync_log.values() {
+    let mut global_flag = inner.sync_log_overflowed.load(Ordering::Acquire)
+        || inner.in_flight_global_applies.load(Ordering::Acquire) > 0;
+    for (b_idx, counter) in inner.in_flight_bucket_applies.iter().enumerate() {
+        if counter.load(Ordering::Acquire) > 0 {
+            bucket_flags[b_idx] = true;
+        }
+    }
+    for entry in st.sync_log.values() {
         match &entry.delta {
             PendingBrachaDelta::Mint { bucket_id, .. }
             | PendingBrachaDelta::Transfer { bucket_id, .. } => {
@@ -3877,22 +4022,18 @@ fn send_bracha_sync_req(inner: &DaemonInner, key: u64, ready_round: u8) {
     let _ = broadcast_to_peers_best_effort(inner, MSG_PEER_BRACHA_SYNC_REQ, &enc);
 }
 
-/// HIGH-11: Dispatch peer state-sync requests for every unresolved entry in `bracha_sync_log`
-/// and `pending_bracha_commits`.
+/// HIGH-11: Dispatch peer state-sync requests for every unresolved entry in `bracha_state`.
 fn request_peer_bracha_sync_for_all(inner: &DaemonInner) -> usize {
-    let mut keys: Vec<(u64, u8)> = Vec::new();
-    {
-        let pending = lock_recover(&inner.pending_bracha_commits);
-        keys.extend(pending.keys().copied());
-    }
-    {
-        let sync_log = lock_recover(&inner.bracha_sync_log);
-        for &k in sync_log.keys() {
+    let keys: Vec<(u64, u8)> = {
+        let st = lock_recover(&inner.bracha_state);
+        let mut keys: Vec<(u64, u8)> = st.pending.keys().copied().collect();
+        for &k in st.sync_log.keys() {
             if !keys.contains(&k) {
                 keys.push(k);
             }
         }
-    }
+        keys
+    };
     let count = keys.len();
     for (key, ready_round) in keys {
         if try_resolve_pending_bracha_commit(inner, key, ready_round).is_none() {
@@ -3902,10 +4043,15 @@ fn request_peer_bracha_sync_for_all(inner: &DaemonInner) -> usize {
     count
 }
 
-/// HIGH-11 / H-08: Respond to a peer's `MSG_PEER_BRACHA_SYNC_REQ(key, ready_round)` with our local
-/// commit digest (`COMMITTED`), `PENDING` (`sent_ready == true`), `UNREADY_PENDING` (expired in
-/// `bracha_sync_log` with `sent_ready == false`, latching `promised_unready = true`), `ABSENT`, or
-/// `UNKNOWN` (only if `key` is at or below the namespace's evicted watermark).
+/// HIGH-11 / H-08 / C-08: Atomically respond to a peer's `MSG_PEER_BRACHA_SYNC_REQ(key, ready_round)`
+/// under the single unified `bracha_state` mutex:
+/// - `COMMITTED(digest)` if in `completed`
+/// - `PENDING` if actively executing in `active` (NEVER falsely `ABSENT`!), in `pending`, or
+///   in `sync_log` with `sent_ready == true`
+/// - `UNREADY_PENDING` if in `sync_log` with `sent_ready == false` (latching `promised_unready`)
+/// - `UNKNOWN` if `completed.might_have_evicted(lookup_key)` or tombstone table is full
+/// - `ABSENT` ONLY after atomically recording a `promised_absent` abort tombstone so this daemon
+///   will NEVER subsequently emit `ECHO` or `READY` for `lookup_key`!
 fn handle_peer_bracha_sync_req(inner: &DaemonInner, peer_id: usize, req: BrachaSyncReqPayload) {
     if !matches!(
         req.ready_round,
@@ -3916,37 +4062,35 @@ fn handle_peer_bracha_sync_req(inner: &DaemonInner, peer_id: usize, req: BrachaS
     if req.ready_round == ROUND_TX_READY && (req.key as usize) >= inner.bank_capacity {
         return;
     }
-    // H-08: Promote any already-expired pending entry into `bracha_sync_log` before answering so
+    // H-08: Promote any already-expired pending entry into `sync_log` before answering so
     // peers whose clocks are slightly behind immediately report `UNREADY_PENDING` instead of stalling.
     reap_expired_pending_bracha(inner, Instant::now());
 
     let lookup_key = (req.key, req.ready_round);
     let (status, digest) = {
-        let done = lock_recover(&inner.completed_bracha);
-        if let Some(d) = done.get_digest(&lookup_key) {
+        let mut st = lock_recover(&inner.bracha_state);
+        if let Some(d) = st.completed.get_digest(&lookup_key) {
             (BRACHA_SYNC_STATUS_COMMITTED, d)
-        } else {
-            let maybe_evicted = done.might_have_evicted(lookup_key);
-            drop(done);
-            let mut sync_log = lock_recover(&inner.bracha_sync_log);
-            if let Some(entry) = sync_log.get_mut(&lookup_key) {
-                if entry.sent_ready {
-                    (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
-                } else {
-                    entry.promised_unready = true;
-                    (BRACHA_SYNC_STATUS_UNREADY_PENDING, [0u8; 32])
-                }
+        } else if st.active.contains(&lookup_key) {
+            (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+        } else if let Some(entry) = st.sync_log.get_mut(&lookup_key) {
+            if entry.sent_ready {
+                (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
             } else {
-                drop(sync_log);
-                let pending = lock_recover(&inner.pending_bracha_commits);
-                if pending.contains_key(&lookup_key) {
-                    (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
-                } else if maybe_evicted {
-                    (BRACHA_SYNC_STATUS_UNKNOWN, [0u8; 32])
-                } else {
-                    (BRACHA_SYNC_STATUS_ABSENT, [0u8; 32])
-                }
+                entry.promised_unready = true;
+                (BRACHA_SYNC_STATUS_UNREADY_PENDING, [0u8; 32])
             }
+        } else if st.pending.contains_key(&lookup_key) {
+            (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+        } else if st.completed.might_have_evicted(lookup_key) {
+            (BRACHA_SYNC_STATUS_UNKNOWN, [0u8; 32])
+        } else if st.promised_absent.contains(&lookup_key) {
+            (BRACHA_SYNC_STATUS_ABSENT, [0u8; 32])
+        } else if st.promised_absent.len() < MAX_PROMISED_ABSENT_TOMBSTONES {
+            st.promised_absent.insert(lookup_key);
+            (BRACHA_SYNC_STATUS_ABSENT, [0u8; 32])
+        } else {
+            (BRACHA_SYNC_STATUS_UNKNOWN, [0u8; 32])
         }
     };
     let resp = BrachaSyncRespPayload {
@@ -3972,21 +4116,16 @@ fn record_bracha_sync_committed(
     if peer_id >= DIST_NUM_VALIDATORS || peer_id == inner.validator_id {
         return;
     }
+    let mut st = lock_recover(&inner.bracha_state);
+    if let Some(entry) = st.sync_log.get_mut(&(key, ready_round))
+        && ct_eq_32(&entry.decision_digest, &decision_digest)
     {
-        let mut sync_log = lock_recover(&inner.bracha_sync_log);
-        if let Some(entry) = sync_log.get_mut(&(key, ready_round))
-            && ct_eq_32(&entry.decision_digest, &decision_digest)
-        {
-            entry.committed_peers[peer_id] = true;
-        }
+        entry.committed_peers[peer_id] = true;
     }
+    if let Some(entry) = st.pending.get_mut(&(key, ready_round))
+        && ct_eq_32(&entry.decision_digest, &decision_digest)
     {
-        let mut pending = lock_recover(&inner.pending_bracha_commits);
-        if let Some(entry) = pending.get_mut(&(key, ready_round))
-            && ct_eq_32(&entry.decision_digest, &decision_digest)
-        {
-            entry.committed_peers[peer_id] = true;
-        }
+        entry.committed_peers[peer_id] = true;
     }
 }
 
@@ -4024,14 +4163,8 @@ fn handle_peer_bracha_sync_resp(inner: &DaemonInner, peer_id: usize, resp: Brach
     }
 }
 
-/// HIGH-11 / H-08: Record a peer's `ABSENT` or `UNREADY_PENDING` attestation.
-///
-/// BFT safety for `N = 4, f = 1`:
-/// - If our local entry has `sent_ready == false`, `>= 2` peers confirming `ABSENT`/`UNREADY_PENDING`
-///   means `>= 3` total validators (`>= 2` honest) never emitted `READY`, making a `2f + 1 = 3`
-///   honest commit impossible even with `f = 1` Byzantine liar/crash!
-/// - If our local entry has `sent_ready == true`, ALL `3` other peers (`DIST_NUM_VALIDATORS - 1`)
-///   must confirm `ABSENT`/`UNREADY_PENDING` so `>= 2` honest peers never emitted `READY`.
+/// HIGH-11 / H-08 / C-08: Record a peer's `ABSENT` or `UNREADY_PENDING` attestation atomically
+/// under `bracha_state`.
 fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, peer_id: usize) {
     if peer_id >= DIST_NUM_VALIDATORS || peer_id == inner.validator_id {
         return;
@@ -4040,8 +4173,8 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
     let mut cleared_sync_log = false;
 
     {
-        let mut sync_log = lock_recover(&inner.bracha_sync_log);
-        if let Some(entry) = sync_log.get_mut(&(key, ready_round)) {
+        let mut st = lock_recover(&inner.bracha_state);
+        if let Some(entry) = st.sync_log.get_mut(&(key, ready_round)) {
             entry.absent_peers[peer_id] = true;
             let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
             let needed = if entry.sent_ready {
@@ -4050,7 +4183,7 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
                 DIST_NUM_VALIDATORS - 2
             };
             if absent_count >= needed
-                && let Some(removed) = sync_log.remove(&(key, ready_round))
+                && let Some(removed) = st.sync_log.remove(&(key, ready_round))
             {
                 if removed.supply_reserved
                     && let PendingBrachaDelta::Mint { public_amount, .. } = removed.delta
@@ -4059,12 +4192,7 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
                 }
                 cleared_sync_log = true;
             }
-        }
-    }
-
-    if !cleared_sync_log {
-        let mut pending = lock_recover(&inner.pending_bracha_commits);
-        if let Some(entry) = pending.get_mut(&(key, ready_round)) {
+        } else if let Some(entry) = st.pending.get_mut(&(key, ready_round)) {
             entry.absent_peers[peer_id] = true;
             let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
             let needed = if entry.sent_ready {
@@ -4073,7 +4201,7 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
                 DIST_NUM_VALIDATORS - 2
             };
             if absent_count >= needed
-                && let Some(removed) = pending.remove(&(key, ready_round))
+                && let Some(removed) = st.pending.remove(&(key, ready_round))
                 && removed.supply_reserved
                 && let PendingBrachaDelta::Mint { public_amount, .. } = removed.delta
             {
@@ -4091,19 +4219,13 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
     }
 }
 
-/// H-07 / H-08 / HIGH-11: Move expired parked Bracha entries out of active `pending_bracha_commits`
-/// into the durable `bracha_sync_log` and fail-closed quarantine their affected buckets instead of
-/// silently discarding them (preventing permanent 1-of-4 state splits after transient partitions).
-///
-/// H-08 fix: Keep `entry.supply_reserved = true` and NEVER decrement `in_flight_supply` during
-/// reaping; `in_flight_supply` is released ONLY upon commit (`apply_bracha_delta`) or proven abort
-/// deletion (`record_bracha_sync_absent`), guaranteeing `committed_supply + in_flight_supply <=
-/// MAX_DIST_SUPPLY` at all times!
+/// H-07 / H-08 / HIGH-11 / C-08: Move expired parked Bracha entries out of active `pending` into
+/// durable `sync_log` atomically under `bracha_state` and fail-closed quarantine affected buckets.
 fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
     let reap_ttl = inner.io_timeout.saturating_mul(16);
     let expired_keys: Vec<(u64, u8)> = {
-        let pending = lock_recover(&inner.pending_bracha_commits);
-        pending
+        let st = lock_recover(&inner.bracha_state);
+        st.pending
             .iter()
             .filter(|(_, e)| now.saturating_duration_since(e.created_at) >= reap_ttl)
             .map(|(&k, _)| k)
@@ -4120,16 +4242,12 @@ fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
 
     let mut sync_reqs_to_send: Vec<(u64, u8)> = Vec::new();
     {
-        let mut pending = lock_recover(&inner.pending_bracha_commits);
-        let mut sync_log = lock_recover(&inner.bracha_sync_log);
+        let mut st = lock_recover(&inner.bracha_state);
         for k in expired_keys {
-            if let Some(entry) = pending.remove(&k) {
-                // HIGH-11: Quarantine the bucket BEFORE dropping `pending` so no concurrent
-                // request can observe a gap and read stale pre-commit shares.
-                // H-08: Preserve `entry.supply_reserved` and `in_flight_supply` while committable!
+            if let Some(entry) = st.pending.remove(&k) {
                 mark_delta_quarantined(inner, &entry.delta);
-                if sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
-                    sync_log.insert(k, entry);
+                if st.sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
+                    st.sync_log.insert(k, entry);
                 } else {
                     inner.sync_log_overflowed.store(true, Ordering::Release);
                     inner.global_pss_quarantined.store(true, Ordering::Release);
@@ -4143,58 +4261,57 @@ fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
     }
 }
 
-/// H-07 / HIGH-11: Returns `true` if `bucket_id` has ANY unresolved parked Bracha delta, any
-/// logged sync entry, or an active bucket/global quarantine flag, preventing subsequent transfers,
-/// mints, or queries from operating on stale pre-commit shares.
+/// H-07 / HIGH-11 / M-11: Returns `true` if `bucket_id` has ANY unresolved parked Bracha delta,
+/// logged sync entry, active in-flight delta apply, or quarantine flag.
 fn has_pending_bracha_for_bucket(inner: &DaemonInner, bucket_id: usize, now: Instant) -> bool {
     reap_expired_pending_bracha(inner, now);
-    if inner.global_pss_quarantined.load(Ordering::Acquire) {
+    if inner.global_pss_quarantined.load(Ordering::Acquire)
+        || inner.in_flight_global_applies.load(Ordering::Acquire) > 0
+    {
         return true;
     }
     if inner
         .quarantined_buckets
         .get(bucket_id)
         .is_some_and(|flag| flag.load(Ordering::Acquire))
+        || inner
+            .in_flight_bucket_applies
+            .get(bucket_id)
+            .is_some_and(|c| c.load(Ordering::Acquire) > 0)
     {
         return true;
     }
-    let pending_hit = {
-        let pending = lock_recover(&inner.pending_bracha_commits);
-        pending.values().any(|entry| match &entry.delta {
-            PendingBrachaDelta::Mint { bucket_id: b, .. }
-            | PendingBrachaDelta::Transfer { bucket_id: b, .. } => *b == bucket_id,
-            PendingBrachaDelta::PssRefresh { .. } => true,
-        })
-    };
-    if pending_hit {
-        return true;
-    }
-    let sync_log = lock_recover(&inner.bracha_sync_log);
-    sync_log.values().any(|entry| match &entry.delta {
+    let st = lock_recover(&inner.bracha_state);
+    let touches_bucket = |entry: &PendingBrachaEntry| match &entry.delta {
         PendingBrachaDelta::Mint { bucket_id: b, .. }
         | PendingBrachaDelta::Transfer { bucket_id: b, .. } => *b == bucket_id,
         PendingBrachaDelta::PssRefresh { .. } => true,
-    })
+    };
+    st.pending.values().any(touches_bucket) || st.sync_log.values().any(touches_bucket)
 }
 
-/// HIGH-11: Returns `true` if ANY bucket or global PSS state has unresolved or quarantined Bracha
-/// deltas (blocks PSS refresh from rotating stale shares).
+/// HIGH-11 / M-11: Returns `true` if ANY bucket or global PSS state has unresolved, in-flight,
+/// or quarantined Bracha deltas.
 fn has_any_pending_bracha(inner: &DaemonInner, now: Instant) -> bool {
     reap_expired_pending_bracha(inner, now);
-    if inner.global_pss_quarantined.load(Ordering::Acquire) {
+    if inner.global_pss_quarantined.load(Ordering::Acquire)
+        || inner.in_flight_global_applies.load(Ordering::Acquire) > 0
+    {
         return true;
     }
     if inner
         .quarantined_buckets
         .iter()
         .any(|flag| flag.load(Ordering::Acquire))
+        || inner
+            .in_flight_bucket_applies
+            .iter()
+            .any(|c| c.load(Ordering::Acquire) > 0)
     {
         return true;
     }
-    if !lock_recover(&inner.pending_bracha_commits).is_empty() {
-        return true;
-    }
-    !lock_recover(&inner.bracha_sync_log).is_empty()
+    let st = lock_recover(&inner.bracha_state);
+    !st.pending.is_empty() || !st.sync_log.is_empty()
 }
 
 /// Atomically apply a verified Bracha-committed delta to local daemon state (C-05 / HIGH-11).
@@ -4259,18 +4376,21 @@ fn apply_bracha_delta(
     out
 }
 
-/// Internal helper advancing or finalizing a parked Bracha entry stored in `store_mu`
-/// (`pending_bracha_commits` or `bracha_sync_log`).
-fn try_resolve_bracha_in_map(
+/// Internal helper advancing or finalizing a parked Bracha entry stored in `bracha_state`
+/// (`pending` or `sync_log`) atomically under the unified mutex with `InFlightApplyGuard` (C-08 / M-11).
+fn try_resolve_bracha_in_state(
     inner: &DaemonInner,
-    store_mu: &Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
     is_sync_log: bool,
     key: u64,
     ready_round: u8,
 ) -> Option<Option<u64>> {
     let my_id = inner.validator_id;
-    let mut store = lock_recover(store_mu);
-    let entry = store.get_mut(&(key, ready_round))?;
+    let mut st = lock_recover(&inner.bracha_state);
+    let entry = if is_sync_log {
+        st.sync_log.get_mut(&(key, ready_round))?
+    } else {
+        st.pending.get_mut(&(key, ready_round))?
+    };
     let my_digest = entry.decision_digest;
     let echo_round = entry.echo_round;
     let ready_msg_type = entry.ready_msg_type;
@@ -4309,20 +4429,18 @@ fn try_resolve_bracha_in_map(
         }
         let echo_total = 1 + peer_echo_matches;
         let committed_peer_count = entry.committed_peers.iter().filter(|&&b| b).count();
-        // C-05: Standard N=4, f=1 Bracha ECHO threshold is `>= DIST_THRESHOLD` (`2f + 1 = 3`).
-        // H-08: Once an expired `sent_ready == false` entry in `bracha_sync_log` has attested
-        // `UNREADY_PENDING` (`promised_unready == true`), it MUST NOT amplify READY from ECHOes.
-        if !entry.sent_ready
-            && !entry.promised_unready
-            && (echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2)
-        {
+        // C-05 / C-06 / H-08: Passive entries NEVER amplify READY from ECHOes; promised_unready
+        // entries NEVER amplify READY at all (only commit unconditionally on >= 2 COMMITTED or >= 3 READY).
+        let can_amplify = if entry.passive_only {
+            peer_ready_matches >= 2
+        } else {
+            echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2
+        };
+        if !entry.sent_ready && !entry.promised_unready && can_amplify {
             entry.sent_ready = true;
             should_broadcast_ready = true;
         }
         let ready_total = usize::from(entry.sent_ready) + peer_ready_matches;
-        // H-07: Commit unconditionally whenever `>= 2` (`f + 1`) distinct peers attest
-        // `BRACHA_SYNC_STATUS_COMMITTED` with matching `decision_digest`, regardless of
-        // `promised_unready`, guaranteeing at least 1 honest peer committed!
         if (entry.sent_ready && ready_total >= DIST_THRESHOLD)
             || peer_ready_matches >= DIST_THRESHOLD
             || committed_peer_count >= 2
@@ -4331,21 +4449,24 @@ fn try_resolve_bracha_in_map(
         }
     }
 
-    let committed_entry = if should_commit {
-        let removed = store.remove(&(key, ready_round));
-        if let Some(ref rem) = removed {
-            // Keep bucket quarantined across apply_bracha_delta so no concurrent reader observes
-            // pre-commit state during the window after removing from the map.
-            mark_delta_quarantined(inner, &rem.delta);
-            let mut done = lock_recover(&inner.completed_bracha);
-            done.insert((key, echo_round), my_digest);
-            done.insert((key, ready_round), my_digest);
-        }
-        removed
+    let committed_bundle = if should_commit {
+        let removed = if is_sync_log {
+            st.sync_log.remove(&(key, ready_round))
+        } else {
+            st.pending.remove(&(key, ready_round))
+        };
+        removed.map(|rem| {
+            // M-11: Increment in-flight apply counter & latch quarantine BEFORE releasing `st`!
+            let guard = InFlightApplyGuard::new(inner, &rem.delta);
+            st.active.remove(&(key, ready_round));
+            st.completed.insert((key, echo_round), my_digest);
+            st.completed.insert((key, ready_round), my_digest);
+            (rem, guard)
+        })
     } else {
         None
     };
-    drop(store);
+    drop(st);
 
     if should_broadcast_ready {
         let pkt = BrachaDigestPayload {
@@ -4357,43 +4478,36 @@ fn try_resolve_bracha_in_map(
         zeroize_slice(&mut ready_enc);
     }
 
-    if let Some(entry) = committed_entry {
+    if let Some((entry, apply_guard)) = committed_bundle {
         {
             let mut map = lock_recover(&inner.mailboxes);
             let _ = map.remove(&(key, echo_round));
             let _ = map.remove(&(key, ready_round));
         }
         let res = apply_bracha_delta(inner, entry.delta, entry.supply_reserved);
-        if is_sync_log || inner.global_pss_quarantined.load(Ordering::Acquire)
-            || inner
-                .quarantined_buckets
-                .iter()
-                .any(|f| f.load(Ordering::Acquire))
-        {
-            recompute_quarantine_flags(inner);
-        }
+        // M-11: Release in-flight apply counter ONLY AFTER `apply_bracha_delta` completes,
+        // then recompute quarantine flags (which still remain latched if any other apply is in-flight!).
+        drop(apply_guard);
+        recompute_quarantine_flags(inner);
         return Some(res);
     }
     None
 }
 
-/// C-05 / H-05 / HIGH-11: Attempt to advance or finalize a parked or sync-logged Bracha commit
-/// entry upon receiving late `ECHO`/`READY` or `BRACHA_SYNC_RESP` peer messages so 1-of-4
-/// Byzantine staggered delays or transient partitions NEVER split cluster state.
+/// C-05 / H-05 / HIGH-11 / C-08: Attempt to advance or finalize a parked or sync-logged Bracha
+/// commit entry upon receiving late `ECHO`/`READY` or `BRACHA_SYNC_RESP` peer messages.
 fn try_resolve_pending_bracha_commit(
     inner: &DaemonInner,
     key: u64,
     ready_round: u8,
 ) -> Option<Option<u64>> {
-    if let Some(res) =
-        try_resolve_bracha_in_map(inner, &inner.pending_bracha_commits, false, key, ready_round)
-    {
+    if let Some(res) = try_resolve_bracha_in_state(inner, false, key, ready_round) {
         return Some(res);
     }
-    try_resolve_bracha_in_map(inner, &inner.bracha_sync_log, true, key, ready_round)
+    try_resolve_bracha_in_state(inner, true, key, ready_round)
 }
 
-/// Send a binary payload encrypted under ONE pairwise OTP+MAC link to `peer_id` (H-14 / M-08).
+/// Send a binary payload encrypted under ONE pairwise OTP+MAC link to `peer_id` (H-14 / M-08 / L-11).
 fn send_to_peer(
     inner: &DaemonInner,
     peer_id: usize,
@@ -4413,7 +4527,12 @@ fn send_to_peer(
     }
     let frame = encrypt_and_mac_frame(&mut link.tape, msg_type, my_id as u8, 0, payload)?;
     let stream = link.stream.as_mut().expect("checked connected above");
-    write_all_frame(stream, &frame)?;
+    if let Err(e) = write_all_frame(stream, &frame) {
+        // L-11: Drop corrupted TCP stream immediately after OTP tape burn so no subsequent frame
+        // is written onto a partial-write / desynchronized socket!
+        link.stream = None;
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -4599,7 +4718,10 @@ fn wait_for_seq_echo_quorum(
                     }
                 }
             }
-            if conflicts >= 1 {
+            // C-07: Abort ONLY on `conflicts >= 2` (f + 1 distinct peers disagreeing) so a single
+            // Byzantine peer sending a conflicting SEQ_ECHO to one honest node can NEVER trigger
+            // a unilateral pre-Bracha abort while the other 2 honest nodes + Byzantine proceed!
+            if conflicts >= 2 {
                 let _ = map.remove(&(tx_id, ROUND_SEQ_ECHO));
                 return Err(DistributedMpcError::ProtocolError(format!(
                     "V0 bucket_seq equivocation detected for bucket {expected_bucket_id} seq {expected_seq}"
@@ -4623,13 +4745,20 @@ fn wait_for_seq_echo_quorum(
     }
 }
 
-/// H-06 / M-02: Wait for `>= 2` matching peer `ROUND_MINT_SEQ_ECHO` echoes (`1 + 2 = 3 >=
+/// H-06 / M-02 / C-07: Wait for `>= 2` matching peer `ROUND_MINT_SEQ_ECHO` echoes (`1 + 2 = 3 >=
 /// DIST_THRESHOLD`) matching the FULL mint tuple `(client_id, bucket_id, slot, public_amount,
 /// bucket_seq)`.
+///
+/// C-07 hardening:
+/// - Tolerates 1 Byzantine conflicting echo (`conflicts == 1`) without aborting before Bracha!
+/// - If `>= 2` distinct peers agree on a valid alternative `alt_seq` for our EXACT local mint
+///   tuple `(client_id, bucket_id, slot, public_amount)` (e.g., Byzantine `V0` equivocated
+///   `bucket_seq` to us while agreeing on `alt_seq` with the other 2 honest validators), returns
+///   `Ok((alt_seq, true))` so we adopt `alt_seq` in our turnstile and enter passive Bracha!
 fn wait_for_mint_seq_echo_quorum(
     inner: &DaemonInner,
     expected: MintSeqPayload,
-) -> Result<(), DistributedMpcError> {
+) -> Result<(u64, bool), DistributedMpcError> {
     let my_id = inner.validator_id;
     let deadline = Instant::now() + inner.io_timeout;
     let mut map = lock_recover(&inner.mailboxes);
@@ -4645,33 +4774,53 @@ fn wait_for_mint_seq_echo_quorum(
             }
             let mut matches = 0usize;
             let mut conflicts = 0usize;
+            let mut alt_seq_counts: [(u64, usize); DIST_NUM_VALIDATORS] =
+                [(0, 0); DIST_NUM_VALIDATORS];
+            let mut alt_len = 0usize;
             for peer_id in 0..DIST_NUM_VALIDATORS {
                 if peer_id == my_id {
                     continue;
                 }
                 if let Some(PeerRoundMsg::MintSeq(p)) = mb.received[peer_id].as_ref() {
-                    if p.client_id == expected.client_id
+                    let tuple_ok = p.client_id == expected.client_id
                         && p.bucket_id == expected.bucket_id
                         && p.slot == expected.slot
-                        && p.public_amount == expected.public_amount
-                        && p.bucket_seq == expected.bucket_seq
-                    {
+                        && p.public_amount == expected.public_amount;
+                    if tuple_ok && expected.bucket_seq > 0 && p.bucket_seq == expected.bucket_seq {
                         matches += 1;
                     } else {
                         conflicts += 1;
+                        if tuple_ok && p.bucket_seq > 0 && p.bucket_seq != u64::MAX {
+                            if let Some(slot) = alt_seq_counts[..alt_len]
+                                .iter_mut()
+                                .find(|(s, _)| *s == p.bucket_seq)
+                            {
+                                slot.1 += 1;
+                            } else if alt_len < DIST_NUM_VALIDATORS {
+                                alt_seq_counts[alt_len] = (p.bucket_seq, 1);
+                                alt_len += 1;
+                            }
+                        }
                     }
                 }
             }
-            if conflicts >= 1 {
+            if matches >= DIST_THRESHOLD - 1 {
+                let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
+                return Ok((expected.bucket_seq, false));
+            }
+            if let Some(&(alt_seq, _)) = alt_seq_counts[..alt_len]
+                .iter()
+                .find(|&&(_, cnt)| cnt >= DIST_THRESHOLD - 1)
+            {
+                let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
+                return Ok((alt_seq, true));
+            }
+            if conflicts >= 2 {
                 let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
                 return Err(DistributedMpcError::ProtocolError(
                     "V0 mint bucket_seq or mint tuple equivocation detected in MINT_SEQ_ECHO"
                         .to_string(),
                 ));
-            }
-            if matches >= DIST_THRESHOLD - 1 {
-                let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
-                return Ok(());
             }
         }
         let now = Instant::now();
@@ -4700,10 +4849,9 @@ fn live_verified_peer_count(inner: &DaemonInner) -> usize {
         .count()
 }
 
-/// H-09 / L-08: Park or quarantine an unresolved `staged_delta` into `pending_bracha_commits` or
-/// `bracha_sync_log`, transferring ownership of `in_flight_supply` atomically BEFORE releasing locks
-/// so callers NEVER suffer a TOCTOU double-decrement (`L-08`) and broadcast errors NEVER drop
-/// `staged_delta` unquarantined (`H-09`).
+/// H-09 / L-08 / C-08: Atomically move an unresolved `staged_delta` out of `bracha_state.active`
+/// into `bracha_state.pending` or `bracha_state.sync_log`, transferring ownership of
+/// `in_flight_supply` BEFORE releasing the unified lock.
 #[allow(clippy::too_many_arguments)]
 fn park_or_quarantine_bracha_delta(
     inner: &DaemonInner,
@@ -4713,6 +4861,8 @@ fn park_or_quarantine_bracha_delta(
     ready_msg_type: u8,
     my_digest: [u8; 32],
     sent_ready: bool,
+    passive_only: bool,
+    promised_unready: bool,
     staged_delta: PendingBrachaDelta,
     now: Instant,
     force_quarantine: bool,
@@ -4725,7 +4875,8 @@ fn park_or_quarantine_bracha_delta(
         echo_round,
         ready_msg_type,
         sent_ready,
-        promised_unready: false,
+        passive_only,
+        promised_unready,
         created_at: now,
         supply_reserved: is_mint,
         absent_peers: [false; DIST_NUM_VALIDATORS],
@@ -4734,23 +4885,23 @@ fn park_or_quarantine_bracha_delta(
     };
     let mut need_sync_req = false;
     {
-        let mut pending = lock_recover(&inner.pending_bracha_commits);
-        if !force_quarantine && pending.len() < MAX_PENDING_MAILBOXES {
-            pending.insert((key, ready_round), entry);
+        let mut st = lock_recover(&inner.bracha_state);
+        // C-08: Atomically remove from `active` in the SAME critical section as inserting into
+        // `pending` / `sync_log` so `handle_peer_bracha_sync_req` NEVER observes a gap!
+        st.active.remove(&(key, ready_round));
+        if !force_quarantine && st.pending.len() < MAX_PENDING_MAILBOXES {
+            st.pending.insert((key, ready_round), entry);
         } else {
-            let mut sync_log = lock_recover(&inner.bracha_sync_log);
             mark_delta_quarantined(inner, &entry.delta);
-            if sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
-                sync_log.insert((key, ready_round), entry);
+            if st.sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
+                st.sync_log.insert((key, ready_round), entry);
             } else {
                 inner.sync_log_overflowed.store(true, Ordering::Release);
                 inner.global_pss_quarantined.store(true, Ordering::Release);
             }
             need_sync_req = true;
         }
-        // L-08: Disarm caller's `MintSupplyReserveGuard` BEFORE releasing the map locks so even if
-        // a concurrent `ABSENT`/`UNREADY_PENDING` sync immediately removes the entry and decrements
-        // `in_flight_supply`, the caller NEVER double-decrements!
+        // L-08: Disarm caller's `MintSupplyReserveGuard` BEFORE releasing the map lock!
         if let Some(flag) = supply_transferred {
             *flag = true;
         }
@@ -4761,17 +4912,11 @@ fn park_or_quarantine_bracha_delta(
     try_resolve_pending_bracha_commit(inner, key, ready_round)
 }
 
-/// C-05 / H-05 / H-09 / L-08: 2-round Bracha Reliable Broadcast atomic commit agreement for
-/// `N = 4, f = 1` (`ECHO` 4/4 + `READY` amplification at `f + 1 = 2` + commit at `2f + 1 = 3`).
-///
-/// Hardened against 1-of-4 Byzantine selective link drops, broadcast errors (`H-09`), and
-/// staggered-entry timeout splits:
-/// - Never discards `staged_delta` unquarantined on `ECHO` or `READY` broadcast errors (`H-09`):
-///   checks local `peer_ready_matches >= 3` or parks `staged_delta` into `bracha_sync_log` with
-///   fail-closed quarantine and initiates peer state-sync.
-/// - Disarms `supply_transferred` atomically inside `bracha_commit_agreement` (`L-08`).
+/// C-05 / C-06 / C-07 / C-08 / H-05 / H-09 / L-08: 2-round Bracha Reliable Broadcast atomic commit
+/// agreement for `N = 4, f = 1` with optional `passive_only` adoption mode and unified
+/// `bracha_state.active` / `promised_absent` safety!
 #[allow(clippy::too_many_arguments)]
-fn bracha_commit_agreement(
+fn bracha_commit_agreement_ex(
     inner: &DaemonInner,
     key: u64,
     echo_msg_type: u8,
@@ -4781,34 +4926,73 @@ fn bracha_commit_agreement(
     my_digest: [u8; 32],
     staged_delta: PendingBrachaDelta,
     mut supply_transferred: Option<&mut bool>,
+    passive_only: bool,
 ) -> Result<Option<u64>, DistributedMpcError> {
     let my_id = inner.validator_id;
+    let lookup_key = (key, ready_round);
+
+    // C-08: Register `lookup_key` in `bracha_state.active` BEFORE broadcasting ECHO so any
+    // concurrent `handle_peer_bracha_sync_req` returns `PENDING` instead of falsely replying
+    // `ABSENT`. Also check whether we already replied `ABSENT` (tombstone) for `lookup_key`!
+    let promised_absent = {
+        let mut st = lock_recover(&inner.bracha_state);
+        if st.completed.contains(&lookup_key) {
+            return Ok(None);
+        }
+        let was_tombstoned = st.promised_absent.contains(&lookup_key);
+        st.active.insert(lookup_key);
+        was_tombstoned
+    };
+    struct ActiveBrachaGuard<'a> {
+        inner: &'a DaemonInner,
+        lookup_key: (u64, u8),
+        armed: bool,
+    }
+    impl Drop for ActiveBrachaGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = lock_recover(&self.inner.bracha_state);
+                st.active.remove(&self.lookup_key);
+            }
+        }
+    }
+    let mut active_guard = ActiveBrachaGuard {
+        inner,
+        lookup_key,
+        armed: true,
+    };
+
     let pkt = BrachaDigestPayload {
         id: key,
         decision_digest: my_digest,
     };
-    let mut enc = pkt.encode();
-    let echo_bcast = broadcast_to_peers_best_effort(inner, echo_msg_type, &enc);
-    zeroize_slice(&mut enc);
-    if let Err(err) = echo_bcast {
-        // H-09: Even a partial ECHO broadcast (e.g. delivered == 1) can let the other 3 nodes
-        // reach READY and commit; NEVER drop `staged_delta` unquarantined!
-        if let Some(res) = park_or_quarantine_bracha_delta(
-            inner,
-            key,
-            echo_round,
-            ready_round,
-            ready_msg_type,
-            my_digest,
-            false,
-            staged_delta,
-            Instant::now(),
-            true,
-            supply_transferred.as_deref_mut(),
-        ) {
-            return Ok(res);
+    let effective_passive = passive_only || promised_absent;
+    if !effective_passive {
+        let mut enc = pkt.encode();
+        let echo_bcast = broadcast_to_peers_best_effort(inner, echo_msg_type, &enc);
+        zeroize_slice(&mut enc);
+        if let Err(err) = echo_bcast {
+            // H-09 / C-08: Atomically transition `active` -> `sync_log` with quarantine!
+            active_guard.armed = false;
+            if let Some(res) = park_or_quarantine_bracha_delta(
+                inner,
+                key,
+                echo_round,
+                ready_round,
+                ready_msg_type,
+                my_digest,
+                false,
+                false,
+                false,
+                staged_delta,
+                Instant::now(),
+                true,
+                supply_transferred.as_deref_mut(),
+            ) {
+                return Ok(res);
+            }
+            return Err(err);
         }
-        return Err(err);
     }
 
     let deadline = Instant::now() + inner.io_timeout;
@@ -4852,10 +5036,20 @@ fn bracha_commit_agreement(
         }
 
         let echo_total = 1 + peer_echo_matches;
-        // C-05: Emit READY at standard N=4, f=1 Bracha threshold `2f + 1 = 3` (`DIST_THRESHOLD`)
-        // OR `f + 1 = 2` peer READY amplification so 1 Byzantine peer selectively delivering ECHO
-        // can NEVER permanently freeze a bucket or cluster!
-        if !sent_ready && (echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2) {
+        // C-05 / C-06 / C-08:
+        // - If `promised_absent`, NEVER emit READY (honor our ABSENT promise; only passively commit
+        //   if all 3 other peers emit READY for `my_digest`).
+        // - If `passive_only`, NEVER emit READY from ECHOes; amplify READY ONLY once `>= 2` peers
+        //   (`>= 1` honest) emit READY for `my_digest`.
+        // - Otherwise, emit READY at standard Bracha threshold `echo_total >= 3 || peer_ready >= 2`.
+        let should_send_ready = !sent_ready
+            && !promised_absent
+            && if passive_only {
+                peer_ready_matches >= 2
+            } else {
+                echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2
+            };
+        if should_send_ready {
             sent_ready = true;
             drop(map);
             let mut ready_enc = pkt.encode();
@@ -4878,24 +5072,30 @@ fn bracha_commit_agreement(
                 }
             }
             if let Err(err) = bcast_res {
-                // H-09: If we already hold local READY quorum (>= 3), commit immediately;
-                // otherwise quarantine and park `staged_delta` in `bracha_sync_log`!
                 if 1 + peer_ready_matches >= DIST_THRESHOLD {
                     let _ = map.remove(&(key, echo_round));
                     let _ = map.remove(&(key, ready_round));
                     drop(map);
-                    let mut done = lock_recover(&inner.completed_bracha);
-                    done.insert((key, echo_round), my_digest);
-                    done.insert((key, ready_round), my_digest);
-                    drop(done);
+                    let apply_guard = {
+                        let mut st = lock_recover(&inner.bracha_state);
+                        let guard = InFlightApplyGuard::new(inner, &staged_delta);
+                        st.active.remove(&lookup_key);
+                        st.completed.insert((key, echo_round), my_digest);
+                        st.completed.insert((key, ready_round), my_digest);
+                        active_guard.armed = false;
+                        guard
+                    };
                     let is_mint = matches!(staged_delta, PendingBrachaDelta::Mint { .. });
                     if let Some(flag) = supply_transferred.as_deref_mut() {
                         *flag = true;
                     }
                     let res = apply_bracha_delta(inner, staged_delta, is_mint);
+                    drop(apply_guard);
+                    recompute_quarantine_flags(inner);
                     return Ok(res);
                 }
                 drop(map);
+                active_guard.armed = false;
                 if let Some(res) = park_or_quarantine_bracha_delta(
                     inner,
                     key,
@@ -4904,6 +5104,8 @@ fn bracha_commit_agreement(
                     ready_msg_type,
                     my_digest,
                     true,
+                    passive_only,
+                    false,
                     staged_delta,
                     Instant::now(),
                     true,
@@ -4916,27 +5118,34 @@ fn bracha_commit_agreement(
         }
 
         let ready_total = usize::from(sent_ready) + peer_ready_matches;
-        if sent_ready && ready_total >= DIST_THRESHOLD {
+        if (sent_ready && ready_total >= DIST_THRESHOLD) || peer_ready_matches >= DIST_THRESHOLD {
             let _ = map.remove(&(key, echo_round));
             let _ = map.remove(&(key, ready_round));
             drop(map);
-            // H-13 / HIGH-11: Record completed Bracha keys + decision digest so late 3rd-peer
-            // READY frames never create zombies and lagged peers can state-sync commit proofs.
-            let mut done = lock_recover(&inner.completed_bracha);
-            done.insert((key, echo_round), my_digest);
-            done.insert((key, ready_round), my_digest);
-            drop(done);
+            // C-08 / M-11: Atomically move `active` -> `completed` + latch InFlightApplyGuard!
+            let apply_guard = {
+                let mut st = lock_recover(&inner.bracha_state);
+                let guard = InFlightApplyGuard::new(inner, &staged_delta);
+                st.active.remove(&lookup_key);
+                st.completed.insert((key, echo_round), my_digest);
+                st.completed.insert((key, ready_round), my_digest);
+                active_guard.armed = false;
+                guard
+            };
             let is_mint = matches!(staged_delta, PendingBrachaDelta::Mint { .. });
             if let Some(flag) = supply_transferred.as_deref_mut() {
                 *flag = true;
             }
             let res = apply_bracha_delta(inner, staged_delta, is_mint);
+            drop(apply_guard);
+            recompute_quarantine_flags(inner);
             return Ok(res);
         }
 
         let now = Instant::now();
         if now >= deadline {
             drop(map);
+            active_guard.armed = false;
             if let Some(res) = park_or_quarantine_bracha_delta(
                 inner,
                 key,
@@ -4945,9 +5154,11 @@ fn bracha_commit_agreement(
                 ready_msg_type,
                 my_digest,
                 sent_ready,
+                passive_only,
+                promised_absent,
                 staged_delta,
                 now,
-                false,
+                effective_passive,
                 supply_transferred.as_deref_mut(),
             ) {
                 return Ok(res);
@@ -5291,89 +5502,102 @@ fn handle_client_mint(
         local_turn_seq: my_local_turn_seq,
     };
     let mint_seq_bytes = mint_seq_pkt.encode();
-    if let Err(e) = broadcast_to_peers(inner, MSG_PEER_MINT_SEQ, &mint_seq_bytes) {
+    // C-07: Use best-effort broadcast and 3-of-4 hint wait so a single Byzantine validator
+    // withholding or corrupting `MINT_SEQ` to one honest peer can NEVER cause a 2-vs-1 state split!
+    if let Err(e) = broadcast_to_peers_best_effort(inner, MSG_PEER_MINT_SEQ, &mint_seq_bytes) {
         return send_client_error(stream, inner, client_id, &e);
     }
-    let mut mint_seq_mb = match wait_for_peer_round(inner, mint_key, ROUND_MINT_SEQ) {
-        Ok(mb) => mb,
+    let (mut mint_seq_mb, missing_mint_seq) = match wait_for_peer_round_with_3of4_hint(
+        inner,
+        mint_key,
+        ROUND_MINT_SEQ,
+        ROUND_MINT_SEQ_ECHO,
+    ) {
+        Ok(res) => res,
         Err(e) => return send_client_error(stream, inner, client_id, &e),
     };
     let mut proposed_mint_seq = my_mint_seq;
     let mut peer_turn_seqs = [my_local_turn_seq; DIST_NUM_VALIDATORS];
+    let mut matching_peers = 0usize;
+    let mut v0_seq_valid = my_id == 0;
     for peer_id in 0..DIST_NUM_VALIDATORS {
-        if peer_id == my_id {
+        if peer_id == my_id || missing_mint_seq == Some(peer_id) {
             continue;
         }
-        match mint_seq_mb.received[peer_id].take() {
-            Some(PeerRoundMsg::MintSeq(p))
-                if p.client_id == client_id as u16
-                    && p.bucket_id == bucket_id as u32
-                    && p.slot == slot as u8
-                    && p.public_amount == public_amount =>
-            {
-                peer_turn_seqs[peer_id] = p.local_turn_seq.max(1);
-                if peer_id == 0 {
-                    if p.bucket_seq == 0 || p.bucket_seq == u64::MAX {
-                        return send_client_error(
-                            stream,
-                            inner,
-                            client_id,
-                            &DistributedMpcError::ProtocolError(
-                                "validator 0 sent invalid bucket_seq in MINT_SEQ".to_string(),
-                            ),
-                        );
-                    }
-                    proposed_mint_seq = p.bucket_seq;
-                }
-            }
-            _ => {
-                return send_client_error(
-                    stream,
-                    inner,
-                    client_id,
-                    &DistributedMpcError::InconsistentShares,
-                );
+        if let Some(PeerRoundMsg::MintSeq(p)) = mint_seq_mb.received[peer_id].take()
+            && p.client_id == client_id as u16
+            && p.bucket_id == bucket_id as u32
+            && p.slot == slot as u8
+            && p.public_amount == public_amount
+        {
+            matching_peers += 1;
+            peer_turn_seqs[peer_id] = p.local_turn_seq.max(1);
+            if peer_id == 0 && p.bucket_seq > 0 && p.bucket_seq != u64::MAX {
+                proposed_mint_seq = p.bucket_seq;
+                v0_seq_valid = true;
             }
         }
     }
-    if proposed_mint_seq == 0 || proposed_mint_seq == u64::MAX {
+    // Require `>= 2` matching peers (`1 + 2 = 3 >= DIST_THRESHOLD`, tolerating `f = 1` Byzantine
+    // peer sending corrupted `MINT_SEQ` to us while sending honest `MINT_SEQ` to other peers!).
+    if matching_peers < DIST_THRESHOLD - 1 {
         return send_client_error(
             stream,
             inner,
             client_id,
-            &DistributedMpcError::ProtocolError("missing valid mint bucket_seq from V0".to_string()),
+            &DistributedMpcError::InconsistentShares,
         );
     }
-    // H-06: Update BFT quorum turn floor and reject any V0 allocation exceeding lookahead window!
-    {
+    // H-06 / C-07: Compute BFT quorum turn floor; if `V0` gave a valid sequence within lookahead,
+    // broadcast `MINT_SEQ_ECHO`; otherwise wait in passive adoption mode for `>= 2` honest peers
+    // agreeing on `(same mint tuple, adopted_seq)` in `MINT_SEQ_ECHO`!
+    let quorum_floor = {
         let (ref q_mu, _) = inner.bucket_order[bucket_id];
         let mut ts = lock_recover(q_mu);
-        let quorum_floor = ts.observe_peer_turn_seqs(peer_turn_seqs);
-        if proposed_mint_seq > quorum_floor.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD) {
-            return send_client_error(
-                stream,
-                inner,
-                client_id,
-                &DistributedMpcError::Timeout("V0 mint bucket_seq exceeds quorum lookahead window"),
-            );
-        }
-    }
+        ts.observe_peer_turn_seqs(peer_turn_seqs)
+    };
+    let v0_within_lookahead = v0_seq_valid
+        && proposed_mint_seq > 0
+        && proposed_mint_seq != u64::MAX
+        && proposed_mint_seq <= quorum_floor.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD);
     let mint_echo_pkt = MintSeqPayload {
         mint_key,
         client_id: client_id as u16,
         bucket_id: bucket_id as u32,
         slot: slot as u8,
         public_amount,
-        bucket_seq: proposed_mint_seq,
+        bucket_seq: if v0_within_lookahead {
+            proposed_mint_seq
+        } else {
+            0
+        },
         local_turn_seq: my_local_turn_seq,
     };
-    let mint_echo_bytes = mint_echo_pkt.encode();
-    if let Err(e) = broadcast_to_peers_best_effort(inner, MSG_PEER_MINT_SEQ_ECHO, &mint_echo_bytes) {
-        return send_client_error(stream, inner, client_id, &e);
+    if v0_within_lookahead {
+        let mint_echo_bytes = mint_echo_pkt.encode();
+        if let Err(e) =
+            broadcast_to_peers_best_effort(inner, MSG_PEER_MINT_SEQ_ECHO, &mint_echo_bytes)
+        {
+            return send_client_error(stream, inner, client_id, &e);
+        }
     }
-    if let Err(e) = wait_for_mint_seq_echo_quorum(inner, mint_echo_pkt) {
-        return send_client_error(stream, inner, client_id, &e);
+    let (agreed_mint_seq, adopted_from_peers) = match wait_for_mint_seq_echo_quorum(inner, mint_echo_pkt) {
+        Ok(res) => res,
+        Err(e) => return send_client_error(stream, inner, client_id, &e),
+    };
+    if agreed_mint_seq == 0
+        || agreed_mint_seq == u64::MAX
+        || agreed_mint_seq > quorum_floor.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD)
+    {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::Timeout("V0 mint bucket_seq exceeds quorum lookahead window"),
+        );
     }
+    let proposed_mint_seq = agreed_mint_seq;
+    let passive_mint_bracha = adopted_from_peers || !v0_within_lookahead;
     mint_seq_guard.tentative_v0_seq = 0;
     mint_seq_guard.assigned_seq = proposed_mint_seq;
 
@@ -5463,7 +5687,7 @@ fn handle_client_mint(
         public_amount,
     };
     mint_seq_guard.entered_bracha = true;
-    if let Err(e) = bracha_commit_agreement(
+    if let Err(e) = bracha_commit_agreement_ex(
         inner,
         mint_key,
         MSG_PEER_MINT_ECHO,
@@ -5473,6 +5697,7 @@ fn handle_client_mint(
         mint_digest,
         delta,
         Some(&mut supply_guard.committed),
+        passive_mint_bracha,
     ) {
         return send_client_error(stream, inner, client_id, &e);
     }
@@ -6268,16 +6493,47 @@ fn execute_daemon_transfer(
         complete_degree2_share(&mut z_blind_shares.0, miss)?;
     }
 
-    let z_blind = reconstruct_4_verified(&z_blind_shares.0)?;
-
-    if z_blind != 0 {
-        return Err(DistributedMpcError::RlcCheckFailed {
-            blinded_residual: z_blind,
-        });
+    // C-06: Byzantine-tolerant 3-of-4 recovery before Bracha in RTT #2b!
+    // If 1 Byzantine peer sent honest `z_blind` to the other 2 honest peers and a corrupted
+    // `z_blind'` to us, 4-of-4 `reconstruct_4_verified` fails. Test the 3 subsets excluding each
+    // peer: when a unique subset yields `z_blind == 0`, reconstruct its exact 4th share and enter
+    // Bracha in `passive_only = true` mode (never emitting ECHO unilaterally; amplifying READY
+    // ONLY once `>= 2` peers emit READY for that exact digest!).
+    let mut passive_tx_bracha = false;
+    match reconstruct_4_verified(&z_blind_shares.0) {
+        Ok(0) => {}
+        Ok(z_nonzero) => {
+            return Err(DistributedMpcError::RlcCheckFailed {
+                blinded_residual: z_nonzero,
+            });
+        }
+        Err(_) => {
+            let mut matched_cand: Option<[u128; DIST_NUM_VALIDATORS]> = None;
+            let mut match_count = 0usize;
+            for cand_bad in 0..DIST_NUM_VALIDATORS {
+                if cand_bad == my_id {
+                    continue;
+                }
+                let mut cand = z_blind_shares.0;
+                if complete_degree2_share(&mut cand, cand_bad).is_ok()
+                    && matches!(reconstruct_4_verified(&cand), Ok(0))
+                {
+                    matched_cand = Some(cand);
+                    match_count += 1;
+                }
+            }
+            if match_count == 1
+                && let Some(cand) = matched_cand
+            {
+                z_blind_shares.0 = cand;
+                passive_tx_bracha = true;
+            } else {
+                return Err(DistributedMpcError::InconsistentShares);
+            }
+        }
     }
 
-    // ---- C-05 / H-05 / C-04 / HIGH-11: Bracha 2-round Reliable Broadcast (`TX_ECHO` 4/4 +
-    //      `TX_READY` >= 3) binding `agreed_bucket_seq` into the decision digest ----
+    // ---- C-05 / C-06 / H-05 / C-04 / HIGH-11: Bracha 2-round Reliable Broadcast ----
     let beta = opened.0[DIST_SQUARES_PER_TX];
     let mut credit_deltas = ZeroizeU128Array([0u128; DIST_BUCKET_SIZE]);
     for k in 0..DIST_BUCKET_SIZE {
@@ -6314,7 +6570,7 @@ fn execute_daemon_transfer(
     drop(opened);
 
     seq_guard.entered_bracha = true;
-    bracha_commit_agreement(
+    bracha_commit_agreement_ex(
         inner,
         tx_id,
         MSG_PEER_TX_ECHO,
@@ -6324,6 +6580,7 @@ fn execute_daemon_transfer(
         my_tx_digest,
         tx_delta,
         None,
+        passive_tx_bracha,
     )?;
     Ok(())
 }
@@ -6673,7 +6930,12 @@ fn handle_client_pss_refresh(
         }
     }
 
-    // Step 3: Verify degree-2 parity AND `R_src(0) == 0` for EVERY source validator before mutating state!
+    // Step 3 (C-06): Verify degree-2 parity AND `R_src(0) == 0` for EVERY source validator.
+    // If 4-of-4 parity fails (e.g., 1 Byzantine peer sent honest `PSS_VERIFY` to the other 2
+    // honest validators and corrupted `rlc_evals'` to us), test the 3 subsets excluding each peer:
+    // if a unique subset satisfies `R_src(0) == 0` for ALL `src`, reconstruct that excluded peer's
+    // exact column and enter Bracha in `passive_only = true` mode so the cluster NEVER splits!
+    let mut all_four_ok = true;
     for src in 0..DIST_NUM_VALIDATORS {
         let mut shares = [
             all_rlc_evals.0[0][src],
@@ -6683,16 +6945,57 @@ fn handle_client_pss_refresh(
         ];
         let v_res = reconstruct_4_verified(&shares);
         zeroize_u128_slice(&mut shares);
-        match v_res {
-            Ok(0) => {}
-            _ => {
-                return send_client_error(
-                    stream,
-                    inner,
-                    client_id,
-                    &DistributedMpcError::InconsistentShares,
-                );
+        if !matches!(v_res, Ok(0)) {
+            all_four_ok = false;
+            break;
+        }
+    }
+    let mut passive_pss_bracha = false;
+    if !all_four_ok {
+        let mut matched_mat: Option<[[u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS]> = None;
+        let mut match_count = 0usize;
+        for cand_bad in 0..DIST_NUM_VALIDATORS {
+            if cand_bad == my_id {
+                continue;
             }
+            let mut cand_mat = all_rlc_evals.0;
+            let mut cand_ok = true;
+            for src in 0..DIST_NUM_VALIDATORS {
+                let mut col = [
+                    cand_mat[0][src],
+                    cand_mat[1][src],
+                    cand_mat[2][src],
+                    cand_mat[3][src],
+                ];
+                if complete_degree2_share(&mut col, cand_bad).is_ok()
+                    && matches!(reconstruct_4_verified(&col), Ok(0))
+                {
+                    cand_mat[cand_bad][src] = col[cand_bad];
+                } else {
+                    cand_ok = false;
+                }
+                zeroize_u128_slice(&mut col);
+                if !cand_ok {
+                    break;
+                }
+            }
+            if cand_ok {
+                matched_mat = Some(cand_mat);
+                match_count += 1;
+            }
+        }
+        if match_count == 1
+            && let Some(cand_mat) = matched_mat
+        {
+            all_rlc_evals.0 = cand_mat;
+            passive_pss_bracha = true;
+        } else {
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::InconsistentShares,
+            );
         }
     }
 
@@ -6715,11 +7018,11 @@ fn handle_client_pss_refresh(
     drop(my_self_deltas);
     drop(mb);
 
-    // Step 4 (C-05 / H-05): Bracha 2-round Reliable Broadcast (`PSS_ECHO` 4/4 + `PSS_READY` >= 3)
+    // Step 4 (C-05 / C-06 / H-05): Bracha 2-round Reliable Broadcast (`PSS_ECHO` 4/4 + `PSS_READY` >= 3)
     // over verified blinded `all_rlc_evals` so 1 Byzantine peer can NEVER split cluster PSS state!
     let my_pss_digest = compute_pss_decision_digest(refresh_id, &all_rlc_evals.0);
     drop(all_rlc_evals);
-    let new_epoch = match bracha_commit_agreement(
+    let new_epoch = match bracha_commit_agreement_ex(
         inner,
         refresh_id,
         MSG_PEER_PSS_ECHO,
@@ -6729,6 +7032,7 @@ fn handle_client_pss_refresh(
         my_pss_digest,
         PendingBrachaDelta::PssRefresh { total_deltas },
         None,
+        passive_pss_bracha,
     ) {
         Ok(Some(ep)) => ep,
         Ok(None) => inner.epoch.load(Ordering::Acquire),
@@ -6977,15 +7281,32 @@ impl DistributedWalletClient {
 
         for i in 0..DIST_NUM_VALIDATORS {
             let link = &mut self.links[i];
-            let frame = encrypt_and_mac_frame(
+            let frame = match encrypt_and_mac_frame(
                 &mut link.out_tape,
                 MSG_CLIENT_MINT,
                 0xFF,
                 self.client_id as u16,
                 &payload,
-            )?;
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    zeroize_slice(&mut payload);
+                    // L-11: Clear any already-sent streams 0..i so unread replies cannot desync!
+                    for j in 0..=i {
+                        self.links[j].stream = None;
+                    }
+                    return Err(e);
+                }
+            };
             let stream = link.stream.as_mut().expect("checked connected above");
-            write_all_frame(stream, &frame)?;
+            if let Err(e) = write_all_frame(stream, &frame) {
+                zeroize_slice(&mut payload);
+                // L-11: Clear failed stream `i` and partially-sent streams `0..i`!
+                for j in 0..=i {
+                    self.links[j].stream = None;
+                }
+                return Err(e);
+            }
         }
         zeroize_slice(&mut payload);
 
@@ -7077,16 +7398,34 @@ impl DistributedWalletClient {
         for (i, sub) in submissions.iter().enumerate() {
             let mut encoded = sub.encode();
             let link = &mut self.links[i];
-            let frame = encrypt_and_mac_frame(
+            let frame = match encrypt_and_mac_frame(
                 &mut link.out_tape,
                 MSG_CLIENT_TRANSFER,
                 0xFF,
                 self.client_id as u16,
                 &encoded,
-            )?;
-            zeroize_slice(&mut encoded);
+            ) {
+                Ok(f) => {
+                    zeroize_slice(&mut encoded);
+                    f
+                }
+                Err(e) => {
+                    zeroize_slice(&mut encoded);
+                    // L-11: Clear partially-sent streams `0..=i` on mid-loop failure!
+                    for j in 0..=i {
+                        self.links[j].stream = None;
+                    }
+                    return Err(e);
+                }
+            };
             let stream = link.stream.as_mut().expect("checked connected above");
-            write_all_frame(stream, &frame)?;
+            if let Err(e) = write_all_frame(stream, &frame) {
+                // L-11: Clear failed stream `i` and partially-sent streams `0..i`!
+                for j in 0..=i {
+                    self.links[j].stream = None;
+                }
+                return Err(e);
+            }
         }
 
         // Collect all 4 daemons' signed/MACed verdicts.
@@ -9162,14 +9501,15 @@ mod tests {
         }
         let expired_at = Instant::now() - d0.io_timeout.saturating_mul(20);
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (999_001, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: [0x11; 32],
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: expired_at,
                     supply_reserved: true,
@@ -9182,13 +9522,14 @@ mod tests {
                     },
                 },
             );
-            pend.insert(
+            st.pending.insert(
                 (999_002, ROUND_TX_READY),
                 PendingBrachaEntry {
                     decision_digest: [0x22; 32],
                     echo_round: ROUND_TX_ECHO,
                     ready_msg_type: MSG_PEER_TX_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
                     supply_reserved: false,
@@ -9219,8 +9560,11 @@ mod tests {
             0,
             "H-08: proven abort deletion must release in_flight_supply"
         );
-        lock_recover(&d0.pending_bracha_commits).clear();
-        lock_recover(&d0.bracha_sync_log).clear();
+        {
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.clear();
+            st.sync_log.clear();
+        }
         recompute_quarantine_flags(d0);
 
         cluster.stop_all();
@@ -9293,14 +9637,15 @@ mod tests {
             mb.received[2] = Some(PeerRoundMsg::BrachaDigest(digest));
         }
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (test_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: digest,
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: true,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
                     supply_reserved: true,
@@ -9319,7 +9664,9 @@ mod tests {
             "H-05: resolving parked mint with quorum READY must report Some"
         );
         assert!(
-            lock_recover(&d0.completed_bracha).contains(&(test_key, ROUND_MINT_READY)),
+            lock_recover(&d0.bracha_state)
+                .completed
+                .contains(&(test_key, ROUND_MINT_READY)),
             "H-05: resolved mint must be marked in completed_bracha"
         );
         assert_eq!(lock_recover(&d0.mint_supply).in_flight_supply, 0);
@@ -9385,34 +9732,33 @@ mod tests {
         assert_eq!(SeqEchoPayload::decode(&seq_pkt.encode()).unwrap(), seq_pkt);
         assert!(SeqEchoPayload::decode(&[0u8; 4]).is_err());
 
-        // Live TCP V0 bucket_seq equivocation detection: conflicting SEQ_ECHO causes all honest
-        // peers to abort immediately BEFORE locking BucketTurnstile, and the next honest transfer
-        // on the same bucket still commits cleanly with zero deadlock!
+        // Live TCP V0 bucket_seq equivocation detection: f + 1 = 2 conflicting SEQ_ECHO peers
+        // cause all honest peers to abort immediately BEFORE locking BucketTurnstile, and the
+        // next honest transfer on the same bucket still commits cleanly with zero deadlock!
         let eq_tx_id = clients[0].allocate_tx_id();
-        for vid in [0usize, 1, 2] {
-            deposit_peer_round_msg(
-                &cluster.daemon(vid).inner,
-                eq_tx_id,
-                ROUND_SEQ_ECHO,
-                3,
-                PeerRoundMsg::SeqEcho(SeqEchoPayload {
-                    tx_id: eq_tx_id,
-                    bucket_id: 0,
-                    bucket_seq: 999,
-                }),
-            );
+        for vid in 0..DIST_NUM_VALIDATORS {
+            let mut injected = 0usize;
+            for fake_peer in 0..DIST_NUM_VALIDATORS {
+                if fake_peer == vid {
+                    continue;
+                }
+                deposit_peer_round_msg(
+                    &cluster.daemon(vid).inner,
+                    eq_tx_id,
+                    ROUND_SEQ_ECHO,
+                    fake_peer,
+                    PeerRoundMsg::SeqEcho(SeqEchoPayload {
+                        tx_id: eq_tx_id,
+                        bucket_id: 0,
+                        bucket_seq: 999,
+                    }),
+                );
+                injected += 1;
+                if injected == 2 {
+                    break;
+                }
+            }
         }
-        deposit_peer_round_msg(
-            &cluster.daemon(3).inner,
-            eq_tx_id,
-            ROUND_SEQ_ECHO,
-            1,
-            PeerRoundMsg::SeqEcho(SeqEchoPayload {
-                tx_id: eq_tx_id,
-                bucket_id: 0,
-                bucket_seq: 999,
-            }),
-        );
         let eq_subs = build_split_submissions(eq_tx_id, 0, 0, 100, 650, 1);
         assert!(
             clients[0].send_raw_submissions(eq_subs).is_err(),
@@ -9434,23 +9780,24 @@ mod tests {
         for peer in 1..DIST_NUM_VALIDATORS {
             let dp = &cluster.daemon(peer).inner;
             {
-                let mut done = lock_recover(&dp.completed_bracha);
-                done.insert((sync_mint_key, ROUND_MINT_ECHO), sync_digest);
-                done.insert((sync_mint_key, ROUND_MINT_READY), sync_digest);
+                let mut st = lock_recover(&dp.bracha_state);
+                st.completed.insert((sync_mint_key, ROUND_MINT_ECHO), sync_digest);
+                st.completed.insert((sync_mint_key, ROUND_MINT_READY), sync_digest);
             }
             let mut b = lock_recover(&dp.buckets[0]);
             b.shares[3] = add_mod(b.shares[3], 777u128);
         }
         let v0_share_before = cluster.daemon(0).local_balance_share(0, 3).unwrap();
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (sync_mint_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: sync_digest,
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
                     supply_reserved: false,
@@ -9489,14 +9836,15 @@ mod tests {
         // all 3 peers confirm BRACHA_SYNC_STATUS_ABSENT.
         let fake_key = 888_999u64;
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (fake_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: [0xEE; 32],
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
                     supply_reserved: false,
@@ -9529,14 +9877,15 @@ mod tests {
         thread::sleep(Duration::from_millis(40));
         let part_key = 888_777u64;
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (part_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: [0xCC; 32],
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
                     supply_reserved: false,
@@ -9852,14 +10201,15 @@ mod tests {
                 let mut sup = lock_recover(&dv.mint_supply);
                 sup.in_flight_supply += 250;
             }
-            let mut pend = lock_recover(&dv.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&dv.bracha_state);
+            st.pending.insert(
                 (stuck_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: stuck_digest,
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - dv.io_timeout.saturating_mul(20),
                     supply_reserved: true,
@@ -9919,7 +10269,7 @@ mod tests {
             sup.in_flight_supply += 400;
         }
         let mut supply_handed_off = false;
-        let bcast_res = bracha_commit_agreement(
+        let bcast_res = bracha_commit_agreement_ex(
             d0,
             bcast_err_key,
             MSG_PEER_MINT_ECHO,
@@ -9933,6 +10283,7 @@ mod tests {
                 public_amount: 400,
             },
             Some(&mut supply_handed_off),
+            false,
         );
         assert!(bcast_res.is_err());
         assert!(
@@ -10034,14 +10385,15 @@ mod tests {
             rmb.received[2] = Some(PeerRoundMsg::BrachaDigest(c05_digest));
         }
         {
-            let mut pend = lock_recover(&d0.pending_bracha_commits);
-            pend.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
                 (c05_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: c05_digest,
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
                     supply_reserved: true,
@@ -10069,14 +10421,15 @@ mod tests {
             sup.in_flight_supply += 444;
         }
         {
-            let mut sync_log = lock_recover(&d0.bracha_sync_log);
-            sync_log.insert(
+            let mut st = lock_recover(&d0.bracha_state);
+            st.sync_log.insert(
                 (h07_key, ROUND_MINT_READY),
                 PendingBrachaEntry {
                     decision_digest: h07_digest,
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    passive_only: false,
                     promised_unready: true, // Latched by Byzantine V3 BRACHA_SYNC_REQ!
                     created_at: Instant::now(),
                     supply_reserved: true,
@@ -10117,7 +10470,9 @@ mod tests {
             "H-07: f+1=2 honest COMMITTED sync proofs must heal promised_unready lagged peer"
         );
         assert!(
-            lock_recover(&d0.completed_bracha).contains(&(h07_key, ROUND_MINT_READY)),
+            lock_recover(&d0.bracha_state)
+                .completed
+                .contains(&(h07_key, ROUND_MINT_READY)),
             "H-07: caught-up mint must be recorded in completed_bracha"
         );
 
@@ -10162,6 +10517,238 @@ mod tests {
         assert!(
             wait_for_seq_echo_quorum(d0, seq_tx, 0, 5).is_ok(),
             "H-06: SEQ_ECHO must complete at 3/4 quorum when V3 withholds"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r11_c06_c07_c08_m10_m11_l11_byzantine_bracha_and_sync_regressions() {
+        // 1. M-10: CompletedBrachaRing interval-set tracking is immune to non-monotonic outlier
+        //    ID watermark poisoning (u64::MAX / (1<<48)-1 / bank_capacity-1)!
+        let mut ring = CompletedBrachaRing::new();
+        ring.insert((u64::MAX, ROUND_PSS_ECHO), [0xAA; 32]);
+        ring.insert((u64::MAX, ROUND_PSS_READY), [0xAA; 32]);
+        for rid in 1u64..=4_200 {
+            ring.insert((rid, ROUND_PSS_ECHO), [0x11; 32]);
+            ring.insert((rid, ROUND_PSS_READY), [0x11; 32]);
+        }
+        assert!(ring.might_have_evicted((u64::MAX, ROUND_PSS_READY)));
+        assert!(ring.might_have_evicted((1, ROUND_PSS_READY)));
+        assert!(
+            !ring.might_have_evicted((5_000, ROUND_PSS_READY)),
+            "M-10: single u64::MAX outlier MUST NOT poison might_have_evicted for fresh IDs!"
+        );
+        assert!(
+            !ring.might_have_evicted((u64::MAX - 1, ROUND_PSS_READY)),
+            "M-10: un-evicted ID below outlier MUST NOT report UNKNOWN!"
+        );
+
+        let cfg = DistributedClusterConfig {
+            num_buckets: 2,
+            beaver_tx_capacity: 16,
+            num_clients: 1,
+            io_timeout: Duration::from_secs(3),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(cfg).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        // 2. C-07: Single Byzantine peer (V3) injecting corrupted MINT_SEQ and conflicting
+        //    MINT_SEQ_ECHO to V2 MUST NOT split honest validators!
+        //    Pre-deposit corrupted MINT_SEQ and conflicting MINT_SEQ_ECHO from V3 onto V2
+        //    BEFORE client 0 mints mint_id = 1!
+        let next_mint_key = 1u64; // client_id=0, client_mint_id=1
+        deposit_peer_round_msg(
+            &cluster.daemon(2).inner,
+            next_mint_key,
+            ROUND_MINT_SEQ,
+            3,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                mint_key: next_mint_key,
+                client_id: 0,
+                bucket_id: 0,
+                slot: 0,
+                public_amount: 999_999, // Corrupted amount from Byzantine V3 to V2!
+                bucket_seq: 0,
+                local_turn_seq: 1,
+            }),
+        );
+        deposit_peer_round_msg(
+            &cluster.daemon(2).inner,
+            next_mint_key,
+            ROUND_MINT_SEQ_ECHO,
+            3,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                mint_key: next_mint_key,
+                client_id: 0,
+                bucket_id: 0,
+                slot: 0,
+                public_amount: 1_000,
+                bucket_seq: 999, // Conflicting bucket_seq from Byzantine V3 to V2!
+                local_turn_seq: 1,
+            }),
+        );
+        clients[0]
+            .mint_split_shares(0, 0, 1_000)
+            .expect("C-07: 1 Byzantine peer corrupting MINT_SEQ + MINT_SEQ_ECHO to V2 must NOT split cluster");
+        assert_eq!(
+            clients[0].query_balance(0, 0).unwrap(),
+            1_000,
+            "C-07: all 4 validators must agree on minted balance 1000"
+        );
+
+        // 3. C-06 (Transfer RTT #2b): Byzantine V3 sends corrupted `z_blind_3'` to V2 while sending
+        //    honest `z_blind_3` to V0 and V1! V2 recovers the unique 3-of-4 degree-2 candidate,
+        //    enters passive Bracha, amplifies READY on V0+V1 READY, and commits in lockstep!
+        let split_tx_id = clients[0].allocate_tx_id();
+        deposit_peer_round_msg(
+            &cluster.daemon(2).inner,
+            split_tx_id,
+            ROUND_RTT2B,
+            3,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id: split_tx_id,
+                z_blind_i: 0xDEAD_BEEF_1234_5678u128, // Corrupted RTT #2b share from V3 to V2!
+            }),
+        );
+        let subs_c06 = build_split_submissions(split_tx_id, 0, 0, 250, 750, 1);
+        let rcpt_c06 = clients[0]
+            .send_raw_submissions(subs_c06)
+            .expect("C-06: selective RTT #2b corruption by V3 to V2 must NOT cause 2-vs-1 split!");
+        assert_eq!(rcpt_c06.committed_validators, 4);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 750);
+        assert_eq!(clients[0].query_balance(0, 1).unwrap(), 250);
+
+        // 4. C-06 (PSS_VERIFY): Byzantine V3 sends corrupted `rlc_evals'` to V2 while sending
+        //    honest `PSS_VERIFY` to V0 and V1! V2 recovers the unique 3-of-4 candidate, enters
+        //    passive Bracha, and advances to epoch 2 in lockstep with V0 and V1!
+        let next_refresh_id = 1u64;
+        deposit_peer_round_msg(
+            &cluster.daemon(2).inner,
+            next_refresh_id,
+            ROUND_PSS_VERIFY,
+            3,
+            PeerRoundMsg::PssVerify(PssVerifyPayload {
+                refresh_id: next_refresh_id,
+                rlc_evals: [1, 2, 3, 4], // Corrupted PSS_VERIFY evals from V3 to V2!
+            }),
+        );
+        let pss_rep = clients[0]
+            .trigger_distributed_pss_refresh()
+            .expect("C-06: selective PSS_VERIFY corruption by V3 to V2 must NOT brick cluster!");
+        assert_eq!(pss_rep.new_epoch, 2);
+        for v in 0..DIST_NUM_VALIDATORS {
+            assert_eq!(cluster.daemon(v).epoch(), 2);
+        }
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 750);
+        assert_eq!(clients[0].query_balance(0, 1).unwrap(), 250);
+
+        // 5. C-08: In-flight `active` Bracha returns `PENDING` (never `ABSENT`), AND replying
+        //    `ABSENT` latches a `promised_absent` tombstone preventing unilateral ECHO/READY!
+        let d0 = &cluster.daemon(0).inner;
+        let d1 = &cluster.daemon(1).inner;
+        let active_key = 909_001u64;
+        {
+            let mut st = lock_recover(&d1.bracha_state);
+            st.active.insert((active_key, ROUND_MINT_READY));
+        }
+        {
+            let mut st = lock_recover(&d0.bracha_state);
+            st.sync_log.insert(
+                (active_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0x77; 32],
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    passive_only: false,
+                    promised_unready: false,
+                    created_at: Instant::now(),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    committed_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 1,
+                        slot: 0,
+                        public_amount: 100,
+                    },
+                },
+            );
+        }
+        mark_delta_quarantined(
+            d0,
+            &PendingBrachaDelta::Mint {
+                bucket_id: 1,
+                slot: 0,
+                public_amount: 100,
+            },
+        );
+        // V1 responds to V0's BRACHA_SYNC_REQ: because active_key is in `d1.active`, V1 MUST reply
+        // PENDING (NOT ABSENT), so V0's absent_peers[1] MUST remain false!
+        handle_peer_bracha_sync_req(
+            d1,
+            0,
+            BrachaSyncReqPayload {
+                key: active_key,
+                ready_round: ROUND_MINT_READY,
+            },
+        );
+        thread::sleep(Duration::from_millis(50));
+        {
+            let st0 = lock_recover(&d0.bracha_state);
+            let e = st0.sync_log.get(&(active_key, ROUND_MINT_READY)).unwrap();
+            assert!(
+                !e.absent_peers[1],
+                "C-08: in-flight active Bracha on V1 MUST reply PENDING, never ABSENT!"
+            );
+        }
+        // Now test promised_absent tombstone: when V1 replies ABSENT for tomb_key, V1 latches
+        // `promised_absent` so a later `bracha_commit_agreement` on V1 will NOT emit ECHO/READY!
+        let tomb_key = 909_002u64;
+        handle_peer_bracha_sync_req(
+            d1,
+            0,
+            BrachaSyncReqPayload {
+                key: tomb_key,
+                ready_round: ROUND_MINT_READY,
+            },
+        );
+        assert!(
+            lock_recover(&d1.bracha_state)
+                .promised_absent
+                .contains(&(tomb_key, ROUND_MINT_READY)),
+            "C-08: replying ABSENT must latch promised_absent tombstone"
+        );
+        {
+            let mut st1 = lock_recover(&d1.bracha_state);
+            st1.active.remove(&(active_key, ROUND_MINT_READY));
+        }
+        {
+            let mut st0 = lock_recover(&d0.bracha_state);
+            st0.sync_log.remove(&(active_key, ROUND_MINT_READY));
+        }
+        recompute_quarantine_flags(d0);
+
+        // 6. M-11: While an InFlightApplyGuard is active on bucket 1, recompute_quarantine_flags
+        //    MUST keep bucket 1 quarantined even when sync_log is empty!
+        let guard = InFlightApplyGuard::new(
+            d0,
+            &PendingBrachaDelta::Mint {
+                bucket_id: 1,
+                slot: 0,
+                public_amount: 1,
+            },
+        );
+        recompute_quarantine_flags(d0);
+        assert!(
+            cluster.daemon(0).is_bucket_quarantined(1),
+            "M-11: bucket 1 must stay quarantined while concurrent apply_bracha_delta is in flight"
+        );
+        drop(guard);
+        recompute_quarantine_flags(d0);
+        assert!(
+            !cluster.daemon(0).is_bucket_quarantined(1),
+            "M-11: bucket 1 quarantine lifts once all in-flight applies finish"
         );
 
         cluster.stop_all();

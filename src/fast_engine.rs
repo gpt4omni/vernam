@@ -29,7 +29,7 @@
 //!   Shamir IT-MPC engine with 16-bit range proofs, blinded one-hot recipient updates, degree-2
 //!   tamper detection, and pre-MPC sender auth + monotonic nonce checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Instant;
@@ -625,7 +625,7 @@ impl CompactBatchProposal {
     /// Wire byte length of the equivalent full (non-compact) batch of [`CompactTx`] entries.
     #[inline]
     pub const fn full_block_wire_bytes(tx_count: usize) -> usize {
-        COMPACT_HEADER_SIZE + tx_count * COMPACT_TX_SIZE
+        COMPACT_HEADER_SIZE.saturating_add(tx_count.saturating_mul(COMPACT_TX_SIZE))
     }
 
     /// Bandwidth reduction factor (`full_wire_bytes / compact_wire_bytes`).
@@ -722,12 +722,27 @@ impl CompactBatchProposal {
 }
 
 /// High-speed bounded, collision-safe mempool supporting BIP-152-style compact batch relay
-/// using per-round Carter-Wegman universal-hash 64-bit short IDs (M-13).
+/// using per-round Carter-Wegman universal-hash 64-bit short IDs with validator-local sender
+/// authentication and bounded FIFO eviction (M-13).
 pub struct FastMempool {
     round_key: RoundShortIdKey,
     by_short_id: HashMap<u64, Vec<CompactTx>>,
+    fifo_order: VecDeque<u64>,
     total_txs: usize,
     max_txs: usize,
+    evict_oldest_on_full: bool,
+    /// Optional validator-local `(verifier_id, sender_auth_keys)` enforcing authenticated admission (M-13).
+    validator_auth: Option<(usize, Vec<[u8; 32]>)>,
+}
+
+impl Drop for FastMempool {
+    fn drop(&mut self) {
+        if let Some((_, ref mut keys)) = self.validator_auth {
+            for k in keys.iter_mut() {
+                zeroize_slice(k);
+            }
+        }
+    }
 }
 
 impl FastMempool {
@@ -736,9 +751,37 @@ impl FastMempool {
         Self {
             round_key,
             by_short_id: HashMap::new(),
+            fifo_order: VecDeque::new(),
             total_txs: 0,
             max_txs: MAX_FAST_MEMPOOL_TXS,
+            evict_oldest_on_full: false,
+            validator_auth: None,
         }
+    }
+
+    /// Create an authenticated validator-local mempool enforcing `tx.verify_validator_auth` on
+    /// every admission (`insert`, `insert_batch`, and `patch_missing_txs`) (M-13).
+    pub fn new_authenticated(
+        round_key: RoundShortIdKey,
+        max_txs: usize,
+        verifier_id: usize,
+        sender_auth_keys: Vec<[u8; 32]>,
+    ) -> Result<Self, FastEngineError> {
+        if verifier_id >= FAST_NUM_VALIDATORS {
+            return Err(FastEngineError::InvalidParameters(
+                "verifier_id out of range",
+            ));
+        }
+        let cap = max_txs.max(1).min(MAX_FAST_MEMPOOL_TXS);
+        Ok(Self {
+            round_key,
+            by_short_id: HashMap::with_capacity(cap.min(4096)),
+            fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            total_txs: 0,
+            max_txs: cap,
+            evict_oldest_on_full: false,
+            validator_auth: Some((verifier_id, sender_auth_keys)),
+        })
     }
 
     /// Create a new mempool pre-sized for `capacity` pending transactions (capped at `MAX_FAST_MEMPOOL_TXS`).
@@ -747,8 +790,11 @@ impl FastMempool {
         Self {
             round_key,
             by_short_id: HashMap::with_capacity(cap),
+            fifo_order: VecDeque::with_capacity(cap.min(4096)),
             total_txs: 0,
             max_txs: MAX_FAST_MEMPOOL_TXS,
+            evict_oldest_on_full: false,
+            validator_auth: None,
         }
     }
 
@@ -758,9 +804,38 @@ impl FastMempool {
         Self {
             round_key,
             by_short_id: HashMap::with_capacity(cap.min(4096)),
+            fifo_order: VecDeque::with_capacity(cap.min(4096)),
             total_txs: 0,
             max_txs: cap,
+            evict_oldest_on_full: false,
+            validator_auth: None,
         }
+    }
+
+    /// Enable or disable bounded FIFO eviction of the oldest admitted entry when full (M-13).
+    pub fn set_evict_oldest_on_full(&mut self, enabled: bool) {
+        self.evict_oldest_on_full = enabled;
+    }
+
+    /// Evict up to `count` oldest admitted transactions in O(count) amortized time (M-13).
+    pub fn evict_oldest(&mut self, count: usize) -> usize {
+        let mut evicted = 0usize;
+        while evicted < count {
+            let Some(old_sid) = self.fifo_order.pop_front() else {
+                break;
+            };
+            if let Some(bucket) = self.by_short_id.get_mut(&old_sid) {
+                if !bucket.is_empty() {
+                    bucket.remove(0);
+                    self.total_txs = self.total_txs.saturating_sub(1);
+                    evicted += 1;
+                }
+                if bucket.is_empty() {
+                    self.by_short_id.remove(&old_sid);
+                }
+            }
+        }
+        evicted
     }
 
     /// Number of pending transactions currently indexed in the mempool.
@@ -781,51 +856,136 @@ impl FastMempool {
         self.round_key.short_id(tx)
     }
 
+    fn validate_tx_for_admission(
+        &self,
+        index: usize,
+        tx: &CompactTx,
+        explicit_auth: Option<(usize, &[[u8; 32]])>,
+    ) -> Result<(), FastEngineError> {
+        if tx.amount == 0 {
+            return Err(FastEngineError::InvalidTx {
+                index,
+                reason: "zero transfer amount",
+            });
+        }
+        if tx.sender_id == tx.recipient_id {
+            return Err(FastEngineError::InvalidTx {
+                index,
+                reason: "self-transfer forbidden",
+            });
+        }
+        if tx.page_id == 0 {
+            return Err(FastEngineError::InvalidTx {
+                index,
+                reason: "page_id must be >= 1",
+            });
+        }
+        let auth_pair = explicit_auth.or_else(|| {
+            self.validator_auth
+                .as_ref()
+                .map(|(vid, keys)| (*vid, keys.as_slice()))
+        });
+        if let Some((verifier_id, keys)) = auth_pair {
+            if verifier_id >= FAST_NUM_VALIDATORS {
+                return Err(FastEngineError::InvalidParameters(
+                    "verifier_id out of range",
+                ));
+            }
+            let s = tx.sender_id as usize;
+            let r = tx.recipient_id as usize;
+            if s >= keys.len() {
+                return Err(FastEngineError::AccountOutOfRange {
+                    account_id: tx.sender_id,
+                    max_accounts: keys.len(),
+                });
+            }
+            if r >= keys.len() {
+                return Err(FastEngineError::AccountOutOfRange {
+                    account_id: tx.recipient_id,
+                    max_accounts: keys.len(),
+                });
+            }
+            if !tx.verify_validator_auth(verifier_id, &keys[s]) {
+                return Err(FastEngineError::InvalidTx {
+                    index,
+                    reason: "invalid per-sender authorization",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_batch_admission(&self, txs: &[CompactTx]) -> Result<(), FastEngineError> {
+        for (i, tx) in txs.iter().enumerate() {
+            self.validate_tx_for_admission(i, tx, None)?;
+        }
+        if !self.evict_oldest_on_full {
+            let mut new_count = 0usize;
+            for tx in txs {
+                let sid = self.round_key.short_id(tx);
+                let exists = self
+                    .by_short_id
+                    .get(&sid)
+                    .is_some_and(|b| b.contains(tx));
+                if !exists {
+                    new_count += 1;
+                }
+            }
+            if self.total_txs.saturating_add(new_count) > self.max_txs {
+                return Err(FastEngineError::InvalidParameters(
+                    "fast mempool capacity exceeded",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn insert_bucketed(&mut self, sid: u64, tx: CompactTx) -> Result<(), FastEngineError> {
-        let bucket = self.by_short_id.entry(sid).or_default();
-        if bucket.contains(&tx) {
+        if let Some(bucket) = self.by_short_id.get(&sid)
+            && bucket.contains(&tx)
+        {
             return Ok(());
         }
         if self.total_txs >= self.max_txs {
-            if bucket.is_empty() {
-                self.by_short_id.remove(&sid);
+            if self.evict_oldest_on_full && self.evict_oldest(1) > 0 {
+                // Freed one slot via bounded FIFO eviction.
+            } else {
+                return Err(FastEngineError::InvalidParameters(
+                    "fast mempool capacity exceeded",
+                ));
             }
-            return Err(FastEngineError::InvalidParameters(
-                "fast mempool capacity exceeded",
-            ));
         }
+        let bucket = self.by_short_id.entry(sid).or_default();
         if bucket.len() >= MAX_SHORT_ID_BUCKET_DEPTH {
             return Err(FastEngineError::InvalidParameters(
                 "fast mempool short-ID collision bucket full",
             ));
         }
         bucket.push(tx);
+        self.fifo_order.push_back(sid);
         self.total_txs += 1;
         Ok(())
     }
 
     /// Admit and index a single transaction in O(1), returning its 64-bit short ID.
-    /// Enforces `max_txs` capacity cap and collision-safe bucketing without silent overwrite (M-13).
+    /// Enforces `max_txs` capacity cap, collision-safe bucketing, and (when configured)
+    /// validator-local sender authentication (M-13).
     #[inline]
     pub fn insert(&mut self, tx: CompactTx) -> Result<u64, FastEngineError> {
-        if tx.amount == 0 {
-            return Err(FastEngineError::InvalidTx {
-                index: 0,
-                reason: "zero transfer amount",
-            });
-        }
-        if tx.sender_id == tx.recipient_id {
-            return Err(FastEngineError::InvalidTx {
-                index: 0,
-                reason: "self-transfer forbidden",
-            });
-        }
-        if tx.page_id == 0 {
-            return Err(FastEngineError::InvalidTx {
-                index: 0,
-                reason: "page_id must be >= 1",
-            });
-        }
+        self.validate_tx_for_admission(0, &tx, None)?;
+        let sid = self.round_key.short_id(&tx);
+        self.insert_bucketed(sid, tx)?;
+        Ok(sid)
+    }
+
+    /// Admit and index a single transaction after verifying validator-local sender auth (M-13).
+    pub fn insert_authenticated(
+        &mut self,
+        tx: CompactTx,
+        verifier_id: usize,
+        sender_auth_keys: &[[u8; 32]],
+    ) -> Result<u64, FastEngineError> {
+        self.validate_tx_for_admission(0, &tx, Some((verifier_id, sender_auth_keys)))?;
         let sid = self.round_key.short_id(&tx);
         self.insert_bucketed(sid, tx)?;
         Ok(sid)
@@ -833,16 +993,32 @@ impl FastMempool {
 
     /// Admit and index a slice of transactions in O(N), returning their 64-bit short IDs.
     pub fn insert_batch(&mut self, txs: &[CompactTx]) -> Result<Vec<u64>, FastEngineError> {
+        self.validate_batch_admission(txs)?;
         let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
         self.by_short_id.reserve(reserve_n);
         let mut sids = Vec::with_capacity(txs.len());
-        for (i, &tx) in txs.iter().enumerate() {
-            if tx.amount == 0 || tx.sender_id == tx.recipient_id || tx.page_id == 0 {
-                return Err(FastEngineError::InvalidTx {
-                    index: i,
-                    reason: "mempool admission check failed",
-                });
-            }
+        for &tx in txs {
+            let sid = self.round_key.short_id(&tx);
+            self.insert_bucketed(sid, tx)?;
+            sids.push(sid);
+        }
+        Ok(sids)
+    }
+
+    /// Admit and index a slice of transactions after verifying validator-local sender auth (M-13).
+    pub fn insert_batch_authenticated(
+        &mut self,
+        txs: &[CompactTx],
+        verifier_id: usize,
+        sender_auth_keys: &[[u8; 32]],
+    ) -> Result<Vec<u64>, FastEngineError> {
+        for (i, tx) in txs.iter().enumerate() {
+            self.validate_tx_for_admission(i, tx, Some((verifier_id, sender_auth_keys)))?;
+        }
+        let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
+        self.by_short_id.reserve(reserve_n);
+        let mut sids = Vec::with_capacity(txs.len());
+        for &tx in txs {
             let sid = self.round_key.short_id(&tx);
             self.insert_bucketed(sid, tx)?;
             sids.push(sid);
@@ -873,6 +1049,7 @@ impl FastMempool {
     pub fn rotate_round_key(&mut self, new_key: RoundShortIdKey) {
         let mut next_map: HashMap<u64, Vec<CompactTx>> =
             HashMap::with_capacity(self.by_short_id.len());
+        let mut next_fifo: VecDeque<u64> = VecDeque::with_capacity(self.total_txs);
         let mut count = 0usize;
         for (_, bucket) in self.by_short_id.drain() {
             for tx in bucket {
@@ -880,12 +1057,14 @@ impl FastMempool {
                 let dst = next_map.entry(sid).or_default();
                 if !dst.contains(&tx) && dst.len() < MAX_SHORT_ID_BUCKET_DEPTH {
                     dst.push(tx);
+                    next_fifo.push_back(sid);
                     count += 1;
                 }
             }
         }
         self.round_key = new_key;
         self.by_short_id = next_map;
+        self.fifo_order = next_fifo;
         self.total_txs = count;
     }
 
@@ -895,6 +1074,12 @@ impl FastMempool {
             if let Some(removed) = self.by_short_id.remove(&sid) {
                 self.total_txs = self.total_txs.saturating_sub(removed.len());
             }
+        }
+        if self.total_txs == 0 {
+            self.fifo_order.clear();
+        } else if self.fifo_order.len() > self.total_txs.saturating_mul(2).max(1024) {
+            self.fifo_order
+                .retain(|sid| self.by_short_id.contains_key(sid));
         }
     }
 
@@ -1022,18 +1207,22 @@ impl FastMempool {
         proposal.short_ids.get(sid_pos).copied()
     }
 
-    /// Complete batch reconstruction by patching missing indices fetched via `blocktxn` fallback.
+    /// Complete batch reconstruction by patching missing indices fetched via `blocktxn` fallback
+    /// after validating structural and (if configured) per-sender auth invariants (M-13).
     pub fn patch_missing_txs(
         &mut self,
         buf: &mut [CompactTx],
         fetched: &[(usize, CompactTx)],
     ) -> Result<(), FastEngineError> {
-        for &(idx, tx) in fetched {
+        for &(idx, ref tx) in fetched {
             if idx >= buf.len() {
                 return Err(FastEngineError::InvalidParameters(
                     "missing tx patch index out of bounds",
                 ));
             }
+            self.validate_tx_for_admission(idx, tx, None)?;
+        }
+        for &(idx, tx) in fetched {
             buf[idx] = tx;
             let sid = self.round_key.short_id(&tx);
             let _ = self.insert_bucketed(sid, tx);
@@ -1047,7 +1236,7 @@ impl FastMempool {
 // ============================================================================
 
 /// O(1) flat indexed ledger state with per-validator independent sender authorization keys (C-26).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IndexedLedger {
     pub height: u64,
     pub tip_tag: [u8; 32],
@@ -1058,6 +1247,26 @@ pub struct IndexedLedger {
     sender_auth_keys: Vec<[u8; 32]>,
     /// Reusable LIFO undo log `(account_id, prev_balance, prev_page_id)` for atomic rollback.
     undo_log: Vec<(u32, u64, u64)>,
+}
+
+impl fmt::Debug for IndexedLedger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexedLedger")
+            .field("height", &self.height)
+            .field("tip_tag", &self.tip_tag)
+            .field("verifier_id", &self.verifier_id)
+            .field("num_accounts", &self.balances.len())
+            .field("sender_auth_keys", &"<REDACTED>")
+            .finish()
+    }
+}
+
+impl Drop for IndexedLedger {
+    fn drop(&mut self) {
+        for k in self.sender_auth_keys.iter_mut() {
+            zeroize_slice(k);
+        }
+    }
 }
 
 impl IndexedLedger {
@@ -1329,20 +1538,23 @@ struct FastLinkSlot {
     cw_key: FastCwKey,
 }
 
-/// Flat contiguous O(1) single-use pairwise OTP+CW deck (eliminates `BTreeMap` overhead).
+/// Flat contiguous O(1) single-use pairwise OTP+CW deck with O(1) prefix draining (M-14).
 struct FastLinkDeck {
-    slots: Vec<Option<FastLinkSlot>>,
-    next_send_idx: usize,
+    slots: VecDeque<Option<FastLinkSlot>>,
+    base_slot_id: u64,
+    next_send_idx: u64,
 }
 
 impl FastLinkDeck {
     fn create_pair(count: usize) -> (Self, Self) {
         let mut out_deck = Self {
-            slots: Vec::with_capacity(count),
+            slots: VecDeque::with_capacity(count),
+            base_slot_id: 0,
             next_send_idx: 0,
         };
         let mut in_deck = Self {
-            slots: Vec::with_capacity(count),
+            slots: VecDeque::with_capacity(count),
+            base_slot_id: 0,
             next_send_idx: 0,
         };
         Self::replenish_pair(&mut out_deck, &mut in_deck, count);
@@ -1369,11 +1581,11 @@ impl FastLinkDeck {
             pad.copy_from_slice(
                 &pads[i * FAST_VOTE_PAYLOAD_LEN..(i + 1) * FAST_VOTE_PAYLOAD_LEN],
             );
-            out_deck.slots.push(Some(FastLinkSlot {
+            out_deck.slots.push_back(Some(FastLinkSlot {
                 otp_pad: FastOtpPad(pad),
                 cw_key: cw_a,
             }));
-            in_deck.slots.push(Some(FastLinkSlot {
+            in_deck.slots.push_back(Some(FastLinkSlot {
                 otp_pad: FastOtpPad(pad),
                 cw_key: cw_b,
             }));
@@ -1383,8 +1595,17 @@ impl FastLinkDeck {
     }
 
     #[inline]
+    fn drain_consumed_prefix(&mut self) {
+        while matches!(self.slots.front(), Some(None)) {
+            self.slots.pop_front();
+            self.base_slot_id = self.base_slot_id.saturating_add(1);
+        }
+    }
+
+    #[inline]
     fn remaining_send_slots(&self) -> usize {
-        self.slots.len().saturating_sub(self.next_send_idx)
+        let end_id = self.base_slot_id.saturating_add(self.slots.len() as u64);
+        usize::try_from(end_id.saturating_sub(self.next_send_idx)).unwrap_or(usize::MAX)
     }
 
     fn seal_vote(
@@ -1397,12 +1618,17 @@ impl FastLinkDeck {
         let next_idx = idx
             .checked_add(1)
             .ok_or(FastEngineError::OtpDeckExhausted)?;
+        let rel = idx
+            .checked_sub(self.base_slot_id)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(FastEngineError::OtpDeckExhausted)?;
         let slot = self
             .slots
-            .get_mut(idx)
+            .get_mut(rel)
             .and_then(Option::take)
             .ok_or(FastEngineError::OtpDeckExhausted)?;
         self.next_send_idx = next_idx;
+        self.drain_consumed_prefix();
 
         let FastLinkSlot { otp_pad, cw_key } = slot;
         let mut ct = [0u8; FAST_VOTE_PAYLOAD_LEN];
@@ -1411,9 +1637,9 @@ impl FastLinkDeck {
         }
         drop(otp_pad);
 
-        let tag = cw_key.mac_vote_consume(idx as u64, from, to, &ct);
+        let tag = cw_key.mac_vote_consume(idx, from, to, &ct);
         Ok(FastVoteFrame {
-            slot_id: idx as u64,
+            slot_id: idx,
             from,
             to,
             ciphertext: ct,
@@ -1430,13 +1656,17 @@ impl FastLinkDeck {
         if frame.from != expected_from || frame.to != expected_to {
             return Err(FastEngineError::InvalidEncoding("vote endpoint mismatch"));
         }
-        let slot_idx =
-            usize::try_from(frame.slot_id).map_err(|_| FastEngineError::OtpDeckExhausted)?;
+        let rel = frame
+            .slot_id
+            .checked_sub(self.base_slot_id)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(FastEngineError::OtpDeckExhausted)?;
         let slot = self
             .slots
-            .get_mut(slot_idx)
+            .get_mut(rel)
             .and_then(Option::take)
             .ok_or(FastEngineError::OtpDeckExhausted)?;
+        self.drain_consumed_prefix();
 
         let FastLinkSlot { otp_pad, cw_key } = slot;
         let computed = cw_key.mac_vote_consume(frame.slot_id, frame.from, frame.to, &frame.ciphertext);
@@ -1606,6 +1836,7 @@ impl FastExpressCluster {
                 }
                 zeroize_slice(&mut raw);
             }
+            let mempool_keys = per_acct_keys.clone();
             validators_vec.push(FastValidator {
                 id: id as u32,
                 ledger: IndexedLedger::new_for_validator(
@@ -1613,7 +1844,13 @@ impl FastExpressCluster {
                     initial_balances.clone(),
                     per_acct_keys,
                 ),
-                mempool: FastMempool::new(round_key.duplicate_for_round()),
+                mempool: FastMempool::new_authenticated(
+                    round_key.duplicate_for_round(),
+                    MAX_FAST_MEMPOOL_TXS,
+                    id,
+                    mempool_keys,
+                )
+                .expect("valid validator id"),
                 tx_scratch: Vec::with_capacity(4096),
                 out_seal_keys: HashMap::with_capacity(total_rounds / 2),
                 in_seal_keys: HashMap::with_capacity(total_rounds),
@@ -1742,16 +1979,30 @@ impl FastExpressCluster {
         self.current_view
     }
 
+    /// Bounds-checked read-only view of validator `id`'s flat [`IndexedLedger`] (L-12).
+    #[inline]
+    pub fn try_validator_ledger(&self, validator_id: usize) -> Option<&IndexedLedger> {
+        self.validators.get(validator_id).map(|v| &v.ledger)
+    }
+
     /// Read-only view of validator `id`'s flat [`IndexedLedger`].
     #[inline]
     pub fn validator_ledger(&self, validator_id: usize) -> &IndexedLedger {
-        &self.validators[validator_id].ledger
+        self.try_validator_ledger(validator_id)
+            .expect("validator_id out of range")
+    }
+
+    /// Bounds-checked read-only view of validator `id`'s [`FastMempool`] (L-12).
+    #[inline]
+    pub fn try_validator_mempool(&self, validator_id: usize) -> Option<&FastMempool> {
+        self.validators.get(validator_id).map(|v| &v.mempool)
     }
 
     /// Read-only view of validator `id`'s [`FastMempool`].
     #[inline]
     pub fn validator_mempool(&self, validator_id: usize) -> &FastMempool {
-        &self.validators[validator_id].mempool
+        self.try_validator_mempool(validator_id)
+            .expect("validator_id out of range")
     }
 
     /// Total number of blocks initially provisioned.
@@ -1760,9 +2011,13 @@ impl FastExpressCluster {
         self.provisioned_blocks
     }
 
-    /// Gossip a batch of transactions into all 4 validators' [`FastMempool`]s, returning their
-    /// 64-bit universal-hash short IDs.
+    /// Atomically gossip a batch of authenticated transactions into all 4 validators'
+    /// [`FastMempool`]s, pre-validating every validator before mutating any mempool so a partial
+    /// error can never desynchronize peer mempools (M-13).
     pub fn gossip_to_mempools(&mut self, txs: &[CompactTx]) -> Result<Vec<u64>, FastEngineError> {
+        for v in self.validators.iter() {
+            v.mempool.validate_batch_admission(txs)?;
+        }
         let mut first_sids = Vec::new();
         for (i, v) in self.validators.iter_mut().enumerate() {
             let sids = v.mempool.insert_batch(txs)?;
@@ -1778,9 +2033,9 @@ impl FastExpressCluster {
     /// Under directed per-(leader, follower) keys (C-26), `forger_id` has NO outbound key for
     /// `(height, view)` and holds a completely independent key from `victim_id`.
     pub fn follower_has_outbound_seal_key(&self, validator_id: usize, height: u64, view: u64) -> bool {
-        self.validators[validator_id]
-            .out_seal_keys
-            .contains_key(&(height, view))
+        self.validators
+            .get(validator_id)
+            .is_some_and(|v| v.out_seal_keys.contains_key(&(height, view)))
     }
 
     /// Execute a full 2-phase BFT round (PrePrepare -> Prepare -> Commit) for `txs` across all
@@ -2370,6 +2625,14 @@ impl FastExpressCluster {
                 }
             }
         }
+        // M-14: Prune all unused view seal keys for finalized `height` across every validator.
+        let max_v = view.max(INITIAL_VIEWS_PER_HEIGHT as u64 - 1);
+        for v in self.validators.iter_mut() {
+            for vw in 0..=max_v {
+                v.out_seal_keys.remove(&(height, vw));
+                v.in_seal_keys.remove(&(height, vw));
+            }
+        }
         let commit_quorum = commit_voters.iter().filter(|&&b| b).count();
         let tx_count = self.validators[donor_idx.unwrap_or(0)].tx_scratch.len();
 
@@ -2538,12 +2801,20 @@ fn compose_bits_16(bits: &[Share4; FAST_RANGE_BITS]) -> Share4 {
 /// Strictly single-use stack-allocated `(3, 4)` Shamir Beaver triple `([a], [b], [c])` with `c = a * b`.
 ///
 /// Uses fixed `[u128; 4]` arrays (zero per-triple heap allocations), omits `Copy`/`Clone` to
-/// enforce move-only single-use semantics at compile time, and wipes all shares on `Drop`.
-#[derive(Debug)]
+/// enforce move-only single-use semantics at compile time, redacts shares in `Debug` (L-12),
+/// and wipes all shares on `Drop`.
 pub struct FastBeaverTriple {
     a: Share4,
     b: Share4,
     c: Share4,
+}
+
+impl fmt::Debug for FastBeaverTriple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastBeaverTriple")
+            .field("shares", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl FastBeaverTriple {
@@ -2582,9 +2853,17 @@ impl Drop for FastBeaverTriple {
 }
 
 /// Zero-per-triple-allocation offline Beaver triple factory storing contiguous [`FastBeaverTriple`]s.
-#[derive(Debug)]
 pub struct FastBeaverPool {
     triples: Vec<FastBeaverTriple>,
+}
+
+impl fmt::Debug for FastBeaverPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastBeaverPool")
+            .field("len", &self.triples.len())
+            .field("triples", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl FastBeaverPool {
@@ -2775,7 +3054,9 @@ pub fn mpc_mul_3_of_4(
 // ============================================================================
 
 /// Compute one validator's 16-byte split-verifier sender authorization tag for a
-/// [`FastTransferRequest`], binding `(bucket_id, sender_slot, nonce, v_bits, r_bits, selector_shares)`.
+/// [`FastTransferRequest`], binding `(bucket_id, sender_slot, nonce, v_bits, r_bits, selector_shares)`
+/// with strict `validator_id < FAST_NUM_VALIDATORS` bounds checking (L-12).
+#[allow(clippy::too_many_arguments)]
 pub fn compute_shielded_request_validator_auth(
     validator_id: u32,
     sender_verifier_key: &[u8; 32],
@@ -2785,8 +3066,13 @@ pub fn compute_shielded_request_validator_auth(
     v_bits: &[Share4; FAST_RANGE_BITS],
     r_bits: &[Share4; FAST_RANGE_BITS],
     selector_shares: &[Share4; FAST_BUCKET_SIZE],
-) -> [u8; 16] {
+) -> Result<[u8; 16], FastEngineError> {
     let vid = validator_id as usize;
+    if vid >= FAST_NUM_VALIDATORS {
+        return Err(FastEngineError::InvalidParameters(
+            "validator_id out of range",
+        ));
+    }
     let mut raw = Vec::with_capacity(4 + 32 + 8 + 8 + 8 + (FAST_RANGE_BITS * 2 + FAST_BUCKET_SIZE) * 16);
     raw.extend_from_slice(&validator_id.to_le_bytes());
     raw.extend_from_slice(sender_verifier_key);
@@ -2804,9 +3090,10 @@ pub fn compute_shielded_request_validator_auth(
         raw.extend_from_slice(&sel[vid].to_le_bytes());
     }
     let digest = domain_digest_256(b"VRNM_FAST_SHIELDED_AUTH_V2", &[&raw]);
+    zeroize_slice(&mut raw);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&digest[..16]);
-    tag
+    Ok(tag)
 }
 
 /// Zero-heap-allocation confidential transfer request for [`FastShieldedCluster`].
@@ -2816,7 +3103,6 @@ pub fn compute_shielded_request_validator_auth(
 /// - 16 post-transfer remainder bits `r_j in {0, 1}` (`r = B_sender - v`),
 /// - 16 blinded one-hot recipient selector bits `s_k in {0, 1}` with `sum(s_k) == 1`,
 /// plus a strictly monotonic `nonce` and 4 independent per-validator sender auth tags (C-26).
-#[derive(Debug)]
 pub struct FastTransferRequest {
     pub bucket_id: usize,
     pub sender_slot: usize,
@@ -2825,6 +3111,17 @@ pub struct FastTransferRequest {
     pub v_bits: [Share4; FAST_RANGE_BITS],
     pub r_bits: [Share4; FAST_RANGE_BITS],
     pub selector_shares: [Share4; FAST_BUCKET_SIZE],
+}
+
+impl fmt::Debug for FastTransferRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastTransferRequest")
+            .field("bucket_id", &self.bucket_id)
+            .field("sender_slot", &self.sender_slot)
+            .field("nonce", &self.nonce)
+            .field("shares", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl FastTransferRequest {
@@ -2927,9 +3224,16 @@ impl Drop for FastTransferRequest {
 }
 
 /// Fixed-size stack-array anonymity bucket storing `(3, 4)` Shamir balance shares for 16 accounts.
-#[derive(Debug)]
 struct FastAnonymityBucket {
     balances: [Share4; FAST_BUCKET_SIZE],
+}
+
+impl fmt::Debug for FastAnonymityBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastAnonymityBucket")
+            .field("balances", &"<REDACTED>")
+            .finish()
+    }
 }
 
 impl Drop for FastAnonymityBucket {
@@ -3163,13 +3467,27 @@ fn execute_transfer_on_bucket_state(
     Ok(())
 }
 
+/// Structured per-bucket outcome returned by [`FastShieldedCluster::execute_parallel_batch_with_report`]
+/// (M-12: eliminates silent partial-commit ambiguity and guarantees honest users' nonces are NEVER
+/// burned for rolled-back transactions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelBatchReport {
+    /// Total number of valid confidential transfers committed across all buckets.
+    pub committed_txs: usize,
+    /// Per-bucket `(bucket_id, committed_count)` for every bucket that committed >= 1 valid tx.
+    pub committed_buckets: Vec<(usize, usize)>,
+    /// Per-bucket `(bucket_id, failed_tx_index_in_bucket, err)` for every bucket that encountered
+    /// an error (preceding valid txs in that bucket are checkpoint-committed alongside their
+    /// nonces; the offending tx burns ONLY its own nonce; post-break txs preserve nonces + triples).
+    pub rejected_buckets: Vec<(usize, usize, FastEngineError)>,
+}
+
 /// Multi-core parallel sharded IT-MPC shielded ledger cluster (`(3, 4)` Shamir threshold).
 ///
 /// Inspired by **Solana Sealevel** and **Bitcoin Core `CCheckQueue`**:
 /// partitions incoming confidential transfers by disjoint `bucket_id` and executes all buckets
 /// simultaneously across all available CPU cores (`std::thread::available_parallelism()`) via
 /// `std::thread::scope` with **zero lock contention** and **zero per-transfer heap allocations**.
-#[derive(Debug)]
 pub struct FastShieldedCluster {
     buckets: Vec<FastAnonymityBucket>,
     bucket_minted: Vec<u128>,
@@ -3178,6 +3496,27 @@ pub struct FastShieldedCluster {
     /// Strictly monotonic highest seen authenticated nonce per `(bucket, slot)` (C-26: blocks
     /// zero-amount or failed-transfer replay Beaver-triple DoS!).
     last_seen_nonce: Vec<[u64; FAST_BUCKET_SIZE]>,
+}
+
+impl fmt::Debug for FastShieldedCluster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastShieldedCluster")
+            .field("num_buckets", &self.buckets.len())
+            .field("sender_keys", &"<REDACTED>")
+            .finish()
+    }
+}
+
+impl Drop for FastShieldedCluster {
+    fn drop(&mut self) {
+        for b in self.sender_keys.iter_mut() {
+            for v in b.iter_mut() {
+                for slot_k in v.iter_mut() {
+                    zeroize_slice(slot_k);
+                }
+            }
+        }
+    }
 }
 
 impl FastShieldedCluster {
@@ -3263,7 +3602,7 @@ impl FastShieldedCluster {
                 &req.v_bits,
                 &req.r_bits,
                 &req.selector_shares,
-            );
+            )?;
         }
         Ok(())
     }
@@ -3291,7 +3630,7 @@ impl FastShieldedCluster {
                 &req.v_bits,
                 &req.r_bits,
                 &req.selector_shares,
-            );
+            )?;
             if !ct_eq_16(&expected, &req.sender_auth_tags[vid]) {
                 return Err(FastEngineError::InvalidTx {
                     index: 0,
@@ -3434,19 +3773,28 @@ impl FastShieldedCluster {
         }
     }
 
-    /// Execute a batch of confidential transfers across disjoint anonymity buckets in parallel
-    /// across all available CPU cores via `std::thread::scope` with zero lock contention and
-    /// zero Beaver-triple memory copies.
+    /// Execute a batch of confidential transfers across disjoint anonymity buckets in parallel,
+    /// returning a structured [`ParallelBatchReport`] enumerating every committed and rejected
+    /// bucket (M-12).
     ///
-    /// C-26: Verifies per-sender split-verifier auth and strictly monotonic nonces across the
-    /// entire batch BEFORE consuming ANY Beaver triples.
-    pub fn execute_parallel_batch(
+    /// Guarantees:
+    /// - Preceding valid transfers in a bucket are checkpoint-committed alongside their nonces
+    ///   (a later malicious transfer in the same 16-slot bucket can NEVER roll back an honest
+    ///   user's transfer while burning its nonce).
+    /// - A rejected transfer leaves bucket balances at the last valid checkpoint while burning
+    ///   ONLY its own nonce against replay Beaver-triple drain.
+    /// - All unexecuted post-break transfers preserve both their nonces and Beaver triples.
+    pub fn execute_parallel_batch_with_report(
         &mut self,
         requests: &[FastTransferRequest],
         pool: &mut FastBeaverPool,
-    ) -> Result<usize, FastEngineError> {
+    ) -> Result<ParallelBatchReport, FastEngineError> {
         if requests.is_empty() {
-            return Ok(0);
+            return Ok(ParallelBatchReport {
+                committed_txs: 0,
+                committed_buckets: Vec::new(),
+                rejected_buckets: Vec::new(),
+            });
         }
         let num_buckets = self.buckets.len();
 
@@ -3492,8 +3840,7 @@ impl FastShieldedCluster {
                 available: pool.triples.len(),
             });
         }
-        // Save pre-batch nonces so innocent buckets/slots are restored on rollback (M-19)
-        // while still burning the failing transfer's nonce against replay Beaver drain (C-26).
+        // Save pre-batch nonces so innocent buckets/slots are restored on rollback (M-19 / M-12).
         let prev_nonces = self.last_seen_nonce.clone();
         self.last_seen_nonce = staged_nonces;
 
@@ -3529,14 +3876,15 @@ impl FastShieldedCluster {
         let chunk_size = active_jobs.len().div_ceil(worker_count);
 
         // 4. Execute all disjoint bucket lanes simultaneously across `worker_count` OS threads.
-        //    Track exact `txs_attempted` per bucket so unexecuted post-break triples and nonces
-        //    are preserved while consumed triples and disjoint valid buckets commit cleanly (M-17).
+        //    `execute_transfer_on_bucket_state` mutates `staged_balances` ONLY on Ok(()), so
+        //    every preceding valid transfer is cleanly checkpointed even if a later transfer fails (M-12).
         struct BucketExecResult {
             bucket_id: usize,
             rel_offset: usize,
             total_triples: usize,
             consumed_triples: usize,
             txs_attempted: usize,
+            txs_committed: usize,
             err: Option<FastEngineError>,
         }
         let worker_results: Vec<Vec<BucketExecResult>> = std::thread::scope(|scope| {
@@ -3548,19 +3896,23 @@ impl FastShieldedCluster {
                         job_chunk.iter_mut()
                     {
                         let mut attempted = 0usize;
+                        let mut committed = 0usize;
                         let mut bucket_err: Option<FastEngineError> = None;
                         for (req, tx_triples) in bucket_reqs
                             .iter()
                             .zip(triples_slice.chunks_exact_mut(TRIPLES_PER_SHIELDED_TX))
                         {
                             attempted += 1;
-                            if let Err(e) = execute_transfer_on_bucket_state(
+                            match execute_transfer_on_bucket_state(
                                 staged_balances,
                                 req,
                                 tx_triples,
                             ) {
-                                bucket_err = Some(e);
-                                break;
+                                Ok(()) => committed += 1,
+                                Err(e) => {
+                                    bucket_err = Some(e);
+                                    break;
+                                }
                             }
                         }
                         out.push(BucketExecResult {
@@ -3569,6 +3921,7 @@ impl FastShieldedCluster {
                             total_triples: bucket_reqs.len() * TRIPLES_PER_SHIELDED_TX,
                             consumed_triples: attempted * TRIPLES_PER_SHIELDED_TX,
                             txs_attempted: attempted,
+                            txs_committed: committed,
                             err: bucket_err,
                         });
                     }
@@ -3581,31 +3934,40 @@ impl FastShieldedCluster {
                 .collect()
         });
 
-        // 5. M-17: Commit disjoint valid buckets independently (only rolling back failing buckets),
-        //    burn nonces ONLY for executed/committed requests (preventing replay Beaver drain),
-        //    and preserve all unexecuted post-break Beaver triples back into `pool.triples`!
+        // 5. M-12 / M-17: Commit every valid checkpointed prefix per bucket (matching its burned
+        //    nonces 1:1), burn ONLY the offending tx's nonce on failure, preserve all unexecuted
+        //    post-break nonces and Beaver triples, and return a complete ParallelBatchReport!
         let flat_results: Vec<BucketExecResult> = worker_results.into_iter().flatten().collect();
-        let first_err = flat_results.iter().find_map(|r| r.err.clone());
+        let any_err = flat_results.iter().any(|r| r.err.is_some());
 
-        if let Some(err) = first_err {
+        let mut committed_txs = 0usize;
+        let mut committed_buckets = Vec::new();
+        let mut rejected_buckets = Vec::new();
+
+        if any_err {
             let mut triple_ranges: Vec<(usize, usize, usize)> =
                 Vec::with_capacity(flat_results.len());
             for (job, res) in active_jobs.into_iter().zip(flat_results.into_iter()) {
                 let (bucket_id, mut staged, bucket_reqs, _, _) = job;
                 debug_assert_eq!(bucket_id, res.bucket_id);
                 triple_ranges.push((res.rel_offset, res.consumed_triples, res.total_triples));
-                if res.err.is_none() {
-                    // Valid disjoint bucket commits independently (balances + nonces stay burned).
+                if res.txs_committed > 0 {
+                    // M-12: Commit all valid checkpointed transfers in this bucket so honest users'
+                    // valid transfers are NEVER rolled back while their nonces are burned!
                     self.buckets[bucket_id].balances = staged;
-                } else {
-                    // Failing bucket rolls back its balances, restores unexecuted post-break nonces,
-                    // and burns ONLY the nonces of requests whose Beaver triples were actually consumed.
+                    committed_txs += res.txs_committed;
+                    committed_buckets.push((bucket_id, res.txs_committed));
+                }
+                if let Some(err) = res.err {
+                    // Restore unexecuted post-break nonces; burn ONLY committed valid prefix + the
+                    // single offending tx whose Beaver triples were actually consumed.
                     self.last_seen_nonce[bucket_id] = prev_nonces[bucket_id];
                     for req in bucket_reqs.iter().take(res.txs_attempted) {
                         if req.nonce > self.last_seen_nonce[bucket_id][req.sender_slot] {
                             self.last_seen_nonce[bucket_id][req.sender_slot] = req.nonce;
                         }
                     }
+                    rejected_buckets.push((bucket_id, res.txs_committed, err));
                 }
                 zeroize_share4_slice(&mut staged);
             }
@@ -3623,16 +3985,47 @@ impl FastShieldedCluster {
                 }
             }
             pool.triples.truncate(write_pos);
-            return Err(err);
+            return Ok(ParallelBatchReport {
+                committed_txs,
+                committed_buckets,
+                rejected_buckets,
+            });
         }
 
-        for (bucket_id, mut staged, _, _, _) in active_jobs {
+        for (job, res) in active_jobs.into_iter().zip(flat_results.into_iter()) {
+            let (bucket_id, mut staged, _, _, _) = job;
             self.buckets[bucket_id].balances = staged;
+            committed_txs += res.txs_committed;
+            committed_buckets.push((bucket_id, res.txs_committed));
             zeroize_share4_slice(&mut staged);
         }
         pool.triples.truncate(new_pool_len);
 
-        Ok(requests.len())
+        Ok(ParallelBatchReport {
+            committed_txs,
+            committed_buckets,
+            rejected_buckets,
+        })
+    }
+
+    /// Execute a batch of confidential transfers across disjoint anonymity buckets in parallel
+    /// across all available CPU cores via `std::thread::scope` with zero lock contention and
+    /// zero Beaver-triple memory copies.
+    ///
+    /// Delegates to [`Self::execute_parallel_batch_with_report`], returning `Ok(committed_txs)`
+    /// if every bucket succeeded or `Err(first_err)` if any bucket encountered a failing transfer.
+    /// Callers requiring exact per-bucket commit/reject visibility should call
+    /// [`Self::execute_parallel_batch_with_report`] directly (M-12).
+    pub fn execute_parallel_batch(
+        &mut self,
+        requests: &[FastTransferRequest],
+        pool: &mut FastBeaverPool,
+    ) -> Result<usize, FastEngineError> {
+        let report = self.execute_parallel_batch_with_report(requests, pool)?;
+        if let Some((_, _, first_err)) = report.rejected_buckets.into_iter().next() {
+            return Err(first_err);
+        }
+        Ok(report.committed_txs)
     }
 }
 
@@ -4512,5 +4905,108 @@ mod tests {
             .expect("M-17: unexecuted post-break transfer nonce & preserved triples must succeed cleanly");
         assert_eq!(m17_shielded.reconstruct_balance(1, 2).unwrap(), 9_950);
         assert_eq!(m17_shielded.reconstruct_balance(1, 3).unwrap(), 50);
+    }
+
+    #[test]
+    fn test_r11_m12_m13_m14_l12_shielded_report_auth_mempool_deck_drain_and_redaction() {
+        // 1. M-12: Preceding valid honest tx in a failing bucket MUST checkpoint-commit alongside
+        //    its nonce (never rolled back while burning its nonce!), and ParallelBatchReport
+        //    reports exact committed vs rejected buckets!
+        let mut sc = FastShieldedCluster::new(2).unwrap();
+        sc.mint_balance(0, 0, 5_000).unwrap();
+        sc.mint_balance(0, 2, 5_000).unwrap();
+        sc.mint_balance(0, 4, 5_000).unwrap();
+        let mut pool = FastBeaverPool::new(10 * TRIPLES_PER_SHIELDED_TX);
+
+        // tx 0 in bucket 0: honest user 0 -> 1 for 200 (VALID)
+        let mut honest_pre = FastTransferRequest::new(0, 0, 5_000, 1, 200).unwrap();
+        sc.sign_request(&mut honest_pre, 1).unwrap();
+        // tx 1 in bucket 0: malicious user 2 -> 3 with corrupted share (INVALID)
+        let mut evil_mid = FastTransferRequest::new(0, 2, 5_000, 3, 50).unwrap();
+        evil_mid.v_bits[0][3] = add_mod(evil_mid.v_bits[0][3], 1);
+        sc.sign_request(&mut evil_mid, 1).unwrap();
+        // tx 2 in bucket 0: honest user 4 -> 5 (post-break UNEXECUTED)
+        let mut honest_post = FastTransferRequest::new(0, 4, 5_000, 5, 100).unwrap();
+        sc.sign_request(&mut honest_post, 1).unwrap();
+
+        let report = sc
+            .execute_parallel_batch_with_report(&[honest_pre, evil_mid, honest_post], &mut pool)
+            .unwrap();
+        assert_eq!(report.committed_txs, 1);
+        assert_eq!(report.committed_buckets, vec![(0, 1)]);
+        assert_eq!(report.rejected_buckets.len(), 1);
+        assert_eq!(report.rejected_buckets[0].0, 0);
+        assert_eq!(report.rejected_buckets[0].1, 1);
+        // Honest tx 0 committed its balance (matches its burned nonce 1)!
+        assert_eq!(sc.reconstruct_balance(0, 0).unwrap(), 4_800);
+        assert_eq!(sc.reconstruct_balance(0, 1).unwrap(), 200);
+        // Malicious tx 1 did not move funds, and post-break tx 2's nonce 1 is still usable!
+        assert_eq!(sc.reconstruct_balance(0, 2).unwrap(), 5_000);
+        let mut retry_post = FastTransferRequest::new(0, 4, 5_000, 5, 100).unwrap();
+        sc.sign_request(&mut retry_post, 1).unwrap();
+        sc.execute_single_transfer(&retry_post, &mut pool).unwrap();
+        assert_eq!(sc.reconstruct_balance(0, 4).unwrap(), 4_900);
+        assert_eq!(sc.reconstruct_balance(0, 5).unwrap(), 100);
+
+        // 2. M-13: FastExpressCluster::gossip_to_mempools rejects unsigned/partially-invalid
+        //    batches atomically across all 4 validators (zero desync!).
+        let mut fc = FastExpressCluster::new(vec![10_000; 8], 4);
+        let mut partially_bad = CompactTx::new(0, 1, 10, 1);
+        fc.sign_tx(&mut partially_bad).unwrap();
+        partially_bad.auth_tags[3][0] ^= 0xFF; // valid on V0..V2, invalid on V3!
+        assert!(fc.gossip_to_mempools(&[partially_bad]).is_err());
+        for vid in 0..FAST_NUM_VALIDATORS {
+            assert_eq!(
+                fc.validator_mempool(vid).len(),
+                0,
+                "M-13: partial-batch mempool error on V3 must not mutate V0..V2"
+            );
+        }
+
+        // 3. M-14: FastLinkDeck drains leading None tombstones and finalized height seal keys are pruned.
+        let (mut out_d, mut in_d) = FastLinkDeck::create_pair(4);
+        let vp = [0xA5u8; FAST_VOTE_PAYLOAD_LEN];
+        for _ in 0..4 {
+            let f = out_d.seal_vote(0, 1, &vp).unwrap();
+            assert_eq!(in_d.open_vote(&f, 0, 1).unwrap(), vp);
+        }
+        assert_eq!(out_d.slots.len(), 0);
+        assert_eq!(in_d.slots.len(), 0);
+        assert_eq!(out_d.base_slot_id, 4);
+
+        let mut ok_tx = CompactTx::new(0, 1, 10, 1);
+        fc.sign_tx(&mut ok_tx).unwrap();
+        fc.commit_batch(&[ok_tx]).unwrap();
+        for vid in 0..FAST_NUM_VALIDATORS {
+            for vw in 0..INITIAL_VIEWS_PER_HEIGHT as u64 {
+                assert!(!fc.follower_has_outbound_seal_key(vid, 1, vw));
+                assert!(!fc.validators[vid].in_seal_keys.contains_key(&(1, vw)));
+            }
+        }
+
+        // 4. L-12: Redacted Debug, bounds-checked validator_id, saturating full_block_wire_bytes.
+        assert!(format!("{:?}", fc.validator_ledger(0)).contains("<REDACTED>"));
+        assert!(format!("{sc:?}").contains("<REDACTED>"));
+        assert!(format!("{pool:?}").contains("<REDACTED>"));
+        assert!(fc.try_validator_ledger(99).is_none());
+        assert!(fc.try_validator_mempool(99).is_none());
+        assert!(!fc.follower_has_outbound_seal_key(99, 1, 0));
+        assert!(
+            compute_shielded_request_validator_auth(
+                99,
+                &[0u8; 32],
+                0,
+                0,
+                1,
+                &[[0u128; 4]; FAST_RANGE_BITS],
+                &[[0u128; 4]; FAST_RANGE_BITS],
+                &[[0u128; 4]; FAST_BUCKET_SIZE],
+            )
+            .is_err()
+        );
+        assert_eq!(
+            CompactBatchProposal::full_block_wire_bytes(usize::MAX),
+            usize::MAX
+        );
     }
 }

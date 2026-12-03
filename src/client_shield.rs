@@ -117,7 +117,12 @@ impl ClientVaultShare {
     }
 
     /// Mutate Party 0's share directly (used ONLY by adversarial tests to simulate a cheating client).
+    #[cfg(test)]
     pub fn tamper_client_value(&mut self, delta: u128) {
+        assert!(
+            delta < PRIME_P,
+            "tamper_client_value requires canonical delta < PRIME_P"
+        );
         self.value_0 = add_mod(self.value_0, delta);
     }
 }
@@ -280,6 +285,22 @@ impl fmt::Debug for NetworkAlphaEpoch {
             .field("tainted", &self.is_tainted())
             .finish()
     }
+}
+
+/// Derive a share-representation-independent note nullifier binding `(sender_addr,
+/// recipient_addr, nonce)` so linearly malleating additive SPDZ shares of `meta_tag_auth`
+/// (or any share vector) can NEVER produce a fresh nullifier to replay a claimed note (C-05).
+fn derive_note_nullifier(
+    sender_addr: &[u8; 32],
+    recipient_addr: &[u8; 32],
+    nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_NOTE_NULLIFIER_V1");
+    h.update(sender_addr);
+    h.update(recipient_addr);
+    h.update(nonce);
+    h.finalize()
 }
 
 /// Stage-1 note commitment binding `(sender_addr, recipient_addr, nonce, amount_shares, amount_bits)`
@@ -1238,12 +1259,17 @@ impl ClientBlindedVault {
         if !ct_eq_32(&note.note_id, &expected_note_id) {
             return Err(VaultError::InvalidNoteCommitment);
         }
+        let note_nullifier =
+            derive_note_nullifier(&note.sender_addr, &note.recipient_addr, &note.nonce);
         {
             let claimed = self
                 .claimed_notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if claimed.contains(&note.note_id) {
+            if claimed.contains(&note_nullifier)
+                || claimed.contains(&core_note_id)
+                || claimed.contains(&note.note_id)
+            {
                 return Err(VaultError::NoteAlreadyClaimed {
                     note_id: note.note_id,
                 });
@@ -1476,11 +1502,17 @@ impl ClientBlindedVault {
                 .claimed_notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !claimed.insert(note.note_id) {
+            if claimed.contains(&note_nullifier)
+                || claimed.contains(&core_note_id)
+                || claimed.contains(&note.note_id)
+            {
                 return Err(VaultError::NoteAlreadyClaimed {
                     note_id: note.note_id,
                 });
             }
+            claimed.insert(note_nullifier);
+            claimed.insert(core_note_id);
+            claimed.insert(note.note_id);
         }
         self.write_back_balance(&slots[0]);
         Ok(())
@@ -2318,5 +2350,95 @@ mod tests {
             !epoch.is_tainted() && !bob_v1.is_tainted() && !alice.is_tainted(),
             "H-05: forged same-vault note must NOT taint NetworkAlphaEpoch"
         );
+    }
+
+    #[test]
+    fn test_r11_c05_malleated_meta_tag_auth_shares_cannot_replay_deposit_note() {
+        let commit = ItCwCommitmentScheme::new_random();
+        let committee_engine =
+            SpdzProtocolEngine::new(SpdzCommitteeConfig::new(4, 16).unwrap()).unwrap();
+        let epoch =
+            NetworkAlphaEpoch::new_with_epoch(11, committee_engine.party_keys().to_vec()).unwrap();
+
+        let alice_addr = [0xA1u8; 32];
+        let bob_addr = [0xB2u8; 32];
+        let shared_key = [0x77u8; 32];
+        let mut alice =
+            ClientBlindedVault::open_vault_with_network_epoch(alice_addr, &epoch, 16, 1_000)
+                .unwrap();
+        let mut bob =
+            ClientBlindedVault::open_vault_with_network_epoch(bob_addr, &epoch, 16, 0).unwrap();
+
+        // 1. Alice sends Bob one legitimate cross-vault deposit note for 400.
+        let note = alice
+            .execute_cosigned_spend_authenticated(1001, bob_addr, 400, 1_000, &shared_key)
+            .unwrap();
+        bob.absorb_deposit_note_with_sender_auth(1002, &note, &shared_key, &commit)
+            .unwrap();
+        assert_eq!(bob.verify_and_reconstruct_balance(1003, &commit).unwrap(), 400);
+
+        // 2. C-05 exploit attempt on cross-vault note: Bob linearly perturbs two additive shares
+        // of `meta_tag_auth` by (+delta, -delta), recomputes `note_id` and `sender_auth_tag`
+        // (preserving exact SPDZ sum and MAC!), and attempts to replay the note!
+        let mut malleated = note.clone();
+        let delta = 987_654_321u128;
+        malleated.meta_tag_auth.shares_mut()[0].value =
+            add_mod(malleated.meta_tag_auth.shares()[0].value, delta);
+        malleated.meta_tag_auth.shares_mut()[1].value =
+            sub_mod(malleated.meta_tag_auth.shares()[1].value, delta);
+        let (_, new_note_id) = derive_note_id(
+            &malleated.sender_addr,
+            &malleated.recipient_addr,
+            &malleated.nonce,
+            &malleated.amount_shares,
+            &malleated.amount_bits,
+            &malleated.meta_tag_auth,
+        );
+        assert_ne!(new_note_id, note.note_id, "malleated share must produce distinct note_id");
+        malleated.note_id = new_note_id;
+        malleated.sender_auth_tag = Some(compute_sender_note_auth_tag(
+            &shared_key,
+            &malleated.note_id,
+            &malleated.sender_addr,
+            &malleated.recipient_addr,
+            &malleated.nonce,
+        ));
+        assert!(
+            matches!(
+                bob.absorb_deposit_note_with_sender_auth(1004, &malleated, &shared_key, &commit),
+                Err(VaultError::NoteAlreadyClaimed { .. })
+            ),
+            "C-05: malleated meta_tag_auth shares MUST be rejected by core_note_id/nullifier deduplication"
+        );
+        assert_eq!(bob.verify_and_reconstruct_balance(1005, &commit).unwrap(), 400);
+
+        // 3. C-05 exploit attempt on same-vault note (re-tagged with K_self):
+        let same_note = bob.execute_cosigned_spend(1006, bob_addr, 100, 400).unwrap();
+        bob.absorb_deposit_note(1007, &same_note, &commit).unwrap();
+        assert_eq!(bob.verify_and_reconstruct_balance(1008, &commit).unwrap(), 400);
+
+        let mut malleated_same = same_note.clone();
+        malleated_same.meta_tag_auth.shares_mut()[0].value =
+            add_mod(malleated_same.meta_tag_auth.shares()[0].value, 42);
+        malleated_same.meta_tag_auth.shares_mut()[1].value =
+            sub_mod(malleated_same.meta_tag_auth.shares()[1].value, 42);
+        let (_, new_same_id) = derive_note_id(
+            &malleated_same.sender_addr,
+            &malleated_same.recipient_addr,
+            &malleated_same.nonce,
+            &malleated_same.amount_shares,
+            &malleated_same.amount_bits,
+            &malleated_same.meta_tag_auth,
+        );
+        malleated_same.note_id = new_same_id;
+        malleated_same.sender_auth_tag = Some(bob.compute_self_note_auth_tag(&malleated_same));
+        assert!(
+            matches!(
+                bob.absorb_deposit_note(1009, &malleated_same, &commit),
+                Err(VaultError::NoteAlreadyClaimed { .. })
+            ),
+            "C-05: malleated same-vault note MUST be rejected as NoteAlreadyClaimed"
+        );
+        assert_eq!(bob.verify_and_reconstruct_balance(1010, &commit).unwrap(), 400);
     }
 }

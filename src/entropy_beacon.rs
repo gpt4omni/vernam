@@ -935,8 +935,39 @@ pub struct IcChallenge {
     pub auth_tag: [u8; 16],
 }
 
+/// Derive a pairwise authentication tag for an [`IcResponse`] using the shared
+/// `(holder_id -> verifier_id)` channel secret (H-07).
+#[allow(clippy::too_many_arguments)]
+fn compute_ic_response_tag(
+    cw_r: u128,
+    cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    holder_id: u32,
+    verifier_id: u32,
+    masked_m: u128,
+    masked_tag: u128,
+) -> [u8; 16] {
+    let mut pre = [0u8; 22 + 16 + 16 + 8 + 4 + 4 + 4 + 16 + 16];
+    pre[0..22].copy_from_slice(b"VRNM_BEACON_IC_RS_V1__");
+    pre[22..38].copy_from_slice(&cw_r.to_le_bytes());
+    pre[38..54].copy_from_slice(&cw_mask.to_le_bytes());
+    pre[54..62].copy_from_slice(&epoch.to_le_bytes());
+    pre[62..66].copy_from_slice(&dealer_id.to_le_bytes());
+    pre[66..70].copy_from_slice(&holder_id.to_le_bytes());
+    pre[70..74].copy_from_slice(&verifier_id.to_le_bytes());
+    pre[74..90].copy_from_slice(&masked_m.to_le_bytes());
+    pre[90..106].copy_from_slice(&masked_tag.to_le_bytes());
+    let digest = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
 /// Commit-phase zero-knowledge response proving `dealer_id` gave `holder_id` a valid IC-MAC
-/// without leaking a single bit of `holder_id`'s share `y_j`.
+/// without leaking a single bit of `holder_id`'s share `y_j`, sender-authenticated under the
+/// `(holder_id -> verifier_id)` pairwise channel secret (H-07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcResponse {
     pub epoch: u64,
@@ -945,6 +976,8 @@ pub struct IcResponse {
     pub verifier_id: u32,
     pub masked_m: u128,
     pub masked_tag: u128,
+    /// Pairwise authentication tag proving `holder_id` authored this response (H-07).
+    pub auth_tag: [u8; 16],
 }
 
 /// Secret symmetric bivariate polynomial `F(x, y) = sum_{a,b < t} c_{a,b} x^a y^b`
@@ -1813,6 +1846,9 @@ pub struct VernamBeacon {
     local_dealer_ic_keys: BTreeMap<(u32, u32), IcVerifierKey>,
     /// Locally generated IC-MAC challenges sent by this validator: `(dealer_id, holder_id) -> c`.
     sent_ic_challenges: BTreeMap<(u32, u32), u128>,
+    /// Pairs `(dealer_id, holder_id)` whose Commit-phase IC-MAC response already verified
+    /// cleanly, ignoring any subsequent replayed/conflicting responses (H-07).
+    verified_ic_responses: BTreeSet<(u32, u32)>,
     /// Public blinded IC-MAC transcripts `(c, masked_m, masked_tag)` recorded when this holder
     /// answered `(dealer_id, verifier_id)` (allows `verify_ic_mac_resolution` after `tag.z` and
     /// `tag.tag_z` are immediately volatile-zeroized on single-use `answer_ic_challenge`; C-04).
@@ -1873,6 +1909,9 @@ pub struct VernamBeacon {
 
     /// Verified direct reveals from qualified dealers: `dealer_id -> s_dealer`.
     verified_reveals: BTreeMap<u32, u128>,
+    /// Write-once buffered authenticated `SecretReveal` polynomials awaiting enough verified
+    /// recovery points (`min_required`) to promote into `verified_reveals` (H-08).
+    pending_reveals: BTreeMap<u32, Vec<u128>>,
     /// Verified recovery shares per dealer: `dealer_id -> (holder_id -> y_holder)`.
     verified_recovery_shares: BTreeMap<u32, BTreeMap<u32, u128>>,
     /// Verified recovery row polynomials per dealer: `dealer_id -> (holder_id -> row_poly)` (C-09).
@@ -1897,6 +1936,7 @@ impl VernamBeacon {
             received_shares: BTreeMap::new(),
             local_dealer_ic_keys: BTreeMap::new(),
             sent_ic_challenges: BTreeMap::new(),
+            verified_ic_responses: BTreeSet::new(),
             answered_ic_transcripts: BTreeMap::new(),
             local_complaints: Vec::new(),
             local_complaint_keys: BTreeSet::new(),
@@ -1918,6 +1958,7 @@ impl VernamBeacon {
             qualified_dealers: BTreeSet::new(),
             disqualified_dealers: BTreeSet::new(),
             verified_reveals: BTreeMap::new(),
+            pending_reveals: BTreeMap::new(),
             verified_recovery_shares: BTreeMap::new(),
             verified_recovery_rows: BTreeMap::new(),
             finalized_output: None,
@@ -2360,6 +2401,11 @@ impl VernamBeacon {
         let dealers: Vec<u32> = self.received_shares.keys().copied().collect();
         for dealer_id in dealers {
             for holder_id in 0..self.config.num_validators as u32 {
+                // L-06: Never overwrite an already-sent challenge `c` for `(dealer_id, holder_id)`
+                // on repeated incremental Commit-phase calls!
+                if self.sent_ic_challenges.contains_key(&(dealer_id, holder_id)) {
+                    continue;
+                }
                 let Some(&(cw_r, cw_mask)) = self.outbound_pairwise_auth.get(&holder_id) else {
                     continue;
                 };
@@ -2439,6 +2485,14 @@ impl VernamBeacon {
             });
         }
 
+        let &(out_cw_r, out_cw_mask) = self
+            .outbound_pairwise_auth
+            .get(&challenge.verifier_id)
+            .ok_or(BeaconError::MacVerificationFailed {
+                dealer: self.validator_id,
+                recipient: challenge.verifier_id,
+            })?;
+
         let c = challenge.challenge_c;
 
         let record = self
@@ -2470,6 +2524,17 @@ impl VernamBeacon {
             (c, masked_m, masked_tag),
         );
 
+        let auth_tag = compute_ic_response_tag(
+            out_cw_r,
+            out_cw_mask,
+            self.epoch,
+            challenge.dealer_id,
+            self.validator_id,
+            challenge.verifier_id,
+            masked_m,
+            masked_tag,
+        );
+
         Ok(IcResponse {
             epoch: self.epoch,
             dealer_id: challenge.dealer_id,
@@ -2477,10 +2542,15 @@ impl VernamBeacon {
             verifier_id: challenge.verifier_id,
             masked_m,
             masked_tag,
+            auth_tag,
         })
     }
 
     /// Verify a holder's Commit-phase zero-knowledge IC-MAC response.
+    ///
+    /// Authenticates `response.holder_id` under `inbound_pairwise_auth` BEFORE checking
+    /// `verify_masked_response` or recording any `InvalidIcMac` complaint (H-07), and ignores
+    /// subsequent replayed/spoofed responses once `(dealer_id, holder_id)` already succeeded.
     ///
     /// Returns `Ok(true)` if valid, `Ok(false)` if invalid (and records a `CommitComplaint`).
     pub fn verify_ic_response(&mut self, response: &IcResponse) -> Result<bool, BeaconError> {
@@ -2493,6 +2563,39 @@ impl VernamBeacon {
                 validator_id: response.verifier_id,
                 num_validators: self.config.num_validators,
             });
+        }
+
+        // H-07: Strictly authenticate `response.holder_id` via pairwise channel secret BEFORE
+        // checking `verify_masked_response` or recording any `InvalidIcMac` complaint!
+        let &(cw_r, cw_mask) = self
+            .inbound_pairwise_auth
+            .get(&response.holder_id)
+            .ok_or(BeaconError::MacVerificationFailed {
+                dealer: response.holder_id,
+                recipient: self.validator_id,
+            })?;
+        let expected_tag = compute_ic_response_tag(
+            cw_r,
+            cw_mask,
+            response.epoch,
+            response.dealer_id,
+            response.holder_id,
+            response.verifier_id,
+            response.masked_m,
+            response.masked_tag,
+        );
+        if !ct_eq_16(&response.auth_tag, &expected_tag) {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: response.holder_id,
+                recipient: self.validator_id,
+            });
+        }
+
+        if self
+            .verified_ic_responses
+            .contains(&(response.dealer_id, response.holder_id))
+        {
+            return Ok(true);
         }
 
         let Some(&c) = self
@@ -2508,6 +2611,8 @@ impl VernamBeacon {
         };
         let key = &record.ic_verifier_keys[response.holder_id as usize];
         if key.verify_masked_response(c, response.masked_m, response.masked_tag) {
+            self.verified_ic_responses
+                .insert((response.dealer_id, response.holder_id));
             Ok(true)
         } else {
             self.record_local_complaint(
@@ -3733,13 +3838,32 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        // C-05, C-07 & C-09: Verify `reveal.univariate_poly` (degree d = f) against collected
-        // bivariate + IC-MAC verified share points. Require at least `quorum - 1 = 2f` matching
-        // verified non-dealer points (or `quorum = 2f + 1` when `self.validator_id == dealer_id`).
-        // Because any forged degree-f polynomial can match at most `f` honest + `(f - 1)` corrupt
-        // non-dealer nodes (`2f - 1 < 2f`), no forged SecretReveal can EVER pass!
-        let holder_points = self.collect_verified_dealer_points(reveal.dealer_id);
-        let min_required = if self.validator_id == reveal.dealer_id {
+        // H-08: Buffer authenticated `SecretReveal`s matching `expected_my_share` write-once in
+        // `pending_reveals` so out-of-order arrival before `RecoveryShare`s never drops an honest
+        // dealer's reveal or causes an f-Byzantine liveness halt in `finalize_epoch`.
+        self.pending_reveals
+            .entry(reveal.dealer_id)
+            .or_insert_with(|| reveal.univariate_poly.clone());
+
+        self.try_promote_pending_reveal(reveal.dealer_id)
+    }
+
+    /// Promote a buffered authenticated `SecretReveal` for `dealer_id` into `verified_reveals`
+    /// once `>= min_required` verified share points agree on the degree-`(t - 1)` polynomial (H-08).
+    fn try_promote_pending_reveal(&mut self, dealer_id: u32) -> Result<bool, BeaconError> {
+        if self.verified_reveals.contains_key(&dealer_id) {
+            self.pending_reveals.remove(&dealer_id);
+            return Ok(true);
+        }
+        let Some(poly) = self.pending_reveals.get(&dealer_id) else {
+            return Ok(false);
+        };
+
+        // C-05, C-07 & C-09: Verify `poly` (degree d = f) against collected bivariate + IC-MAC
+        // verified share points. Require at least `quorum - 1 = 2f` matching verified non-dealer
+        // points (or `quorum = 2f + 1` when `self.validator_id == dealer_id`).
+        let holder_points = self.collect_verified_dealer_points(dealer_id);
+        let min_required = if self.validator_id == dealer_id {
             self.config.quorum()
         } else {
             self.config
@@ -3753,7 +3877,7 @@ impl VernamBeacon {
 
         let mut matching_xy = Vec::with_capacity(holder_points.len());
         for &(_holder_id, x_h, y_h) in &holder_points {
-            if eval_poly(&reveal.univariate_poly, x_h) == y_h {
+            if eval_poly(poly, x_h) == y_h {
                 matching_xy.push((x_h, y_h));
             }
         }
@@ -3766,8 +3890,9 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        self.verified_reveals
-            .insert(reveal.dealer_id, reveal.univariate_poly[0]);
+        let secret = poly[0];
+        self.verified_reveals.insert(dealer_id, secret);
+        self.pending_reveals.remove(&dealer_id);
         Ok(true)
     }
 
@@ -4011,6 +4136,7 @@ impl VernamBeacon {
                     .entry(recovery.dealer_id)
                     .or_default()
                     .insert(recovery.holder_id, recovery.row_poly.clone());
+                let _ = self.try_promote_pending_reveal(recovery.dealer_id);
             }
             return Ok(true);
         }
@@ -4048,6 +4174,7 @@ impl VernamBeacon {
                 .entry(recovery.dealer_id)
                 .or_default()
                 .insert(recovery.holder_id, recovery.row_poly.clone());
+            let _ = self.try_promote_pending_reveal(recovery.dealer_id);
         }
         Ok(true)
     }
@@ -4080,6 +4207,7 @@ impl VernamBeacon {
         let qualified: Vec<u32> = self.qualified_dealers.iter().copied().collect();
 
         for &dealer_id in &qualified {
+            let _ = self.try_promote_pending_reveal(dealer_id);
             let holder_points = self.collect_verified_dealer_points(dealer_id);
             let min_clique = if self.verified_reveals.contains_key(&dealer_id) {
                 self.config
@@ -4341,6 +4469,11 @@ impl Drop for VernamBeacon {
         }
         for c in self.sent_ic_challenges.values_mut() {
             zeroize_u128(c);
+        }
+        for poly in self.pending_reveals.values_mut() {
+            for c in poly.iter_mut() {
+                zeroize_u128(c);
+            }
         }
     }
 }
@@ -6360,11 +6493,21 @@ mod tests {
                     auth_tag: pw_tag,
                 };
                 assert!(!nodes[target_v].verify_pairwise_check(&bogus_pw).unwrap());
-                // Also send garbage IcResponse from holder V3 to verifier target_v!
+                // Also send authenticated garbage IcResponse from holder V3 to verifier target_v!
                 let ch = all_challenges[target_v]
                     .iter()
                     .find(|c| c.dealer_id == d && c.holder_id == 3)
                     .unwrap();
+                let ic_tag = compute_ic_response_tag(
+                    pw_r,
+                    pw_mask,
+                    epoch,
+                    d,
+                    3,
+                    ch.verifier_id,
+                    0,
+                    0,
+                );
                 let bogus_ic = IcResponse {
                     epoch,
                     dealer_id: d,
@@ -6372,6 +6515,7 @@ mod tests {
                     verifier_id: ch.verifier_id,
                     masked_m: 0,
                     masked_tag: 0,
+                    auth_tag: ic_tag,
                 };
                 assert!(!nodes[target_v].verify_ic_response(&bogus_ic).unwrap());
             }
@@ -7263,5 +7407,140 @@ mod tests {
         // Confirm V0 adopted holder-verified vk and accepts V1's recovery share for dealer 3!
         let rec_v1_d3 = nodes_c02[1].generate_recovery_share_signed(3, &bkeys[1]).unwrap();
         assert!(nodes_c02[0].receive_recovery_share_verified(&rec_v1_d3, &bauth).unwrap());
+    }
+
+    #[test]
+    fn test_r11_h07_h08_l06_ic_response_auth_out_of_order_reveal_and_idempotent_challenges() {
+        let cfg = BeaconConfig::bft(4).unwrap(); // N=4, f=1, quorum=3, threshold=2
+        let epoch = 99u64;
+        let (bkeys, bauth) = make_beacon_auth(4, 0x77);
+        let (sk, rk) = make_pairwise_otp_matrix(&cfg);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(cfg, epoch, id).unwrap())
+            .collect();
+
+        let all_envelopes: Vec<Vec<ShareEnvelope>> = (0..4)
+            .map(|d| {
+                let refs: Vec<(u32, &OtpChannelKey)> =
+                    (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+                nodes[d]
+                    .generate_commit_envelopes_with_secret(100 + d as u128, &refs)
+                    .unwrap()
+            })
+            .collect();
+        for d in 0..4 {
+            for r in 0..4 {
+                nodes[r]
+                    .receive_commit_envelope(&all_envelopes[d][r], &rk[r][d])
+                    .unwrap();
+            }
+        }
+        // Pairwise consistency checks.
+        let pw_all: Vec<Vec<PairwiseConsistencyCheck>> = nodes
+            .iter()
+            .map(|n| n.generate_pairwise_checks())
+            .collect();
+        for checks in &pw_all {
+            for chk in checks {
+                assert!(nodes[chk.to_id as usize].verify_pairwise_check(chk).unwrap());
+            }
+        }
+
+        // L-06: Calling generate_ic_challenges() a second time MUST NOT overwrite sent_ic_challenges!
+        let ch1 = nodes[0].generate_ic_challenges();
+        let snapshot_challenges = nodes[0].sent_ic_challenges.clone();
+        let ch2 = nodes[0].generate_ic_challenges();
+        assert!(
+            ch2.is_empty(),
+            "L-06: repeated generate_ic_challenges must not re-issue/overwrite existing challenges"
+        );
+        assert_eq!(nodes[0].sent_ic_challenges, snapshot_challenges);
+
+        // H-07: Spoofed unauthenticated IcResponse impersonating honest holder 1 for honest dealer 0
+        // MUST be rejected with MacVerificationFailed and MUST NOT record an InvalidIcMac complaint!
+        let spoofed_ic = IcResponse {
+            epoch,
+            dealer_id: 0,
+            holder_id: 1,
+            verifier_id: 0,
+            masked_m: 0,
+            masked_tag: 0,
+            auth_tag: [0xEEu8; 16],
+        };
+        assert!(
+            matches!(
+                nodes[0].verify_ic_response(&spoofed_ic),
+                Err(BeaconError::MacVerificationFailed { dealer: 1, recipient: 0 })
+            ),
+            "H-07: unauthenticated IcResponse must fail closed before recording complaint"
+        );
+        assert!(
+            nodes[0].local_complaints().is_empty(),
+            "H-07: spoofed IcResponse must NOT record InvalidIcMac complaint"
+        );
+
+        // Legitimate IC challenges & responses succeed.
+        let mut all_ch = vec![ch1];
+        for v in 1..4 {
+            all_ch.push(nodes[v].generate_ic_challenges());
+        }
+        for chs in &all_ch {
+            for ch in chs {
+                let resp = nodes[ch.holder_id as usize].answer_ic_challenge(ch).unwrap();
+                assert!(nodes[ch.verifier_id as usize].verify_ic_response(&resp).unwrap());
+                // H-07: Once (dealer, holder) verified, a replayed/corrupted response even with
+                // valid auth_tag from a compromised later message must NOT add a complaint!
+                if ch.verifier_id == 0 && ch.dealer_id == 0 && ch.holder_id == 1 {
+                    let (r, m) = nodes[1].outbound_pairwise_auth[&0];
+                    let replay_tag = compute_ic_response_tag(r, m, epoch, 0, 1, 0, 0, 0);
+                    let replay = IcResponse {
+                        epoch,
+                        dealer_id: 0,
+                        holder_id: 1,
+                        verifier_id: 0,
+                        masked_m: 0,
+                        masked_tag: 0,
+                        auth_tag: replay_tag,
+                    };
+                    assert!(nodes[0].verify_ic_response(&replay).unwrap());
+                    assert!(nodes[0].local_complaints().is_empty());
+                }
+            }
+        }
+
+        // Lock commit phase on all honest validators {0, 1, 2}.
+        for v in 0..3 {
+            let q = nodes[v].lock_commit_phase().unwrap();
+            assert_eq!(q, vec![0, 1, 2, 3]);
+        }
+
+        // H-08: Honest dealers {0, 1, 2} broadcast SecretReveal BEFORE ANY RecoveryShares arrive,
+        // while Byzantine validator 3 stays completely silent in Phase 2!
+        let honest_reveals: Vec<SecretReveal> = (0..3)
+            .map(|d| nodes[d].generate_reveal_signed(&bkeys[d]).unwrap())
+            .collect();
+        for v in 0..3 {
+            for rev in &honest_reveals {
+                // Buffered in pending_reveals while < min_required recovery points exist.
+                let _ = nodes[v].receive_reveal_verified(rev, &bauth).unwrap();
+            }
+        }
+        // Now honest validators {0, 1, 2} broadcast RecoveryShares for ALL qualified dealers {0..=3}
+        // (Byzantine validator 3 stays silent).
+        for d in 0..4u32 {
+            for h in 0..3usize {
+                let rs = nodes[h].generate_recovery_share_signed(d, &bkeys[h]).unwrap();
+                for v in 0..3usize {
+                    assert!(nodes[v].receive_recovery_share_verified(&rs, &bauth).unwrap());
+                }
+            }
+        }
+        // All 3 honest validators MUST promote buffered SecretReveals and finalize identically!
+        let out0 = nodes[0].finalize_epoch().expect("H-08: V0 must finalize");
+        let out1 = nodes[1].finalize_epoch().expect("H-08: V1 must finalize");
+        let out2 = nodes[2].finalize_epoch().expect("H-08: V2 must finalize");
+        assert_eq!(out0.gamma, out1.gamma);
+        assert_eq!(out1.gamma, out2.gamma);
+        assert_eq!(out0.qualified_validators, vec![0, 1, 2, 3]);
     }
 }

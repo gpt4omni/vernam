@@ -416,12 +416,15 @@ impl Stage1Gate {
             } else {
                 DEFAULT_MAX_Z_SCORE
             },
+            // L-08: Enforce the 4.5 bits/byte Stage-1 min-entropy floor required by
+            // `MultiSourceExtractor`'s Chor-Goldreich/Dodis 2-source bound (71 bits per 127-bit
+            // field element), defaulting NaN/negative/sub-floor values to 4.5.
             min_entropy_bits_per_byte: if min_entropy_bits_per_byte.is_finite()
-                && min_entropy_bits_per_byte >= 0.0
+                && min_entropy_bits_per_byte >= 4.5
             {
                 min_entropy_bits_per_byte.min(8.0)
             } else {
-                1.5
+                4.5
             },
             bytes_harvested: 0,
             last_min_entropy: 0.0,
@@ -1417,14 +1420,48 @@ impl MultiSourceExtractor {
                 "MultiSourceConfig::inner_dim_d must be >= 1".into(),
             ));
         }
-        if config.min_healthy_sources == 0 {
+        // M-06: 2-source Chor-Goldreich/Dodis bilinear-Toeplitz extraction strictly requires
+        // >= 2 independent healthy sources (with m == 1, the pairwise bilinear loop executes 0
+        // iterations and would output raw unextracted Stage-1 bytes!).
+        if config.min_healthy_sources < 2 {
             return Err(HwEntropyError::InvalidResponse(
-                "MultiSourceConfig::min_healthy_sources must be >= 1".into(),
+                "MultiSourceConfig::min_healthy_sources must be >= 2 for 2-source extraction".into(),
             ));
         }
         if config.min_physical_sources > config.min_healthy_sources {
             return Err(HwEntropyError::InvalidResponse(
                 "MultiSourceConfig::min_physical_sources cannot exceed min_healthy_sources".into(),
+            ));
+        }
+        // L-07: Validate all derived usize buffer and bit lengths with checked arithmetic and a
+        // sane upper bound (64 MiB per source per block) to prevent panics or release-mode wraps.
+        const MAX_RAW_BYTES_PER_SOURCE: usize = 64 * 1024 * 1024;
+        let ext_len = config
+            .out_elems_l
+            .checked_add(config.inner_dim_d)
+            .and_then(|s| s.checked_sub(1))
+            .ok_or_else(|| {
+                HwEntropyError::InvalidResponse(
+                    "MultiSourceConfig (out_elems_l + inner_dim_d - 1) usize overflow".into(),
+                )
+            })?;
+        let raw_bytes_needed = config
+            .out_elems_l
+            .checked_add(ext_len)
+            .and_then(|s| s.checked_mul(16))
+            .ok_or_else(|| {
+                HwEntropyError::InvalidResponse(
+                    "MultiSourceConfig raw byte buffer sizing usize overflow".into(),
+                )
+            })?;
+        if raw_bytes_needed > MAX_RAW_BYTES_PER_SOURCE {
+            return Err(HwEntropyError::InvalidResponse(format!(
+                "MultiSourceConfig raw_bytes_needed {raw_bytes_needed} exceeds {MAX_RAW_BYTES_PER_SOURCE}"
+            )));
+        }
+        if config.out_elems_l.checked_mul(127).is_none() {
+            return Err(HwEntropyError::InvalidResponse(
+                "MultiSourceConfig out_elems_l * 127 bit-length usize overflow".into(),
             ));
         }
         // H-09: Validate Chor-Goldreich / Dodis 2-source bilinear-Toeplitz parameter bound over
@@ -1666,7 +1703,7 @@ impl MultiSourceExtractor {
             ext: x_ext_all,
         };
 
-        if contributing_total < self.config.min_healthy_sources
+        if contributing_total < self.config.min_healthy_sources.max(2)
             || contributing_physical < self.config.min_physical_sources
         {
             drop(staging);
@@ -1759,7 +1796,16 @@ impl MultiSourceExtractor {
             }
         }
 
-        let report = self.output_monitor.gate(&mut page)?;
+        let report = match self.output_monitor.gate(&mut page) {
+            Ok(r) => r,
+            Err(err) => {
+                // L-09: Immediately zeroize and discard any cached page bytes on Stage-2 fault!
+                zeroize_slice(&mut self.page_cache);
+                self.cache_pos = 0;
+                self.cache_len = 0;
+                return Err(err);
+            }
+        };
         self.last_output_health = Some(report);
         self.total_bytes_extracted = self.total_bytes_extracted.saturating_add(256);
         Ok(page)
@@ -1768,6 +1814,14 @@ impl MultiSourceExtractor {
 
 impl EntropySource for MultiSourceExtractor {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), QkdError> {
+        // L-09: Fail closed BEFORE serving any cached page_cache bytes if output_monitor faulted!
+        if let Some(fault) = self.output_monitor.last_fault().cloned() {
+            zeroize_slice(&mut self.page_cache);
+            self.cache_pos = 0;
+            self.cache_len = 0;
+            zeroize_slice(buf);
+            return Err(QkdError::from(fault));
+        }
         if buf.is_empty() {
             return Ok(());
         }
@@ -2083,9 +2137,12 @@ mod tests {
 
         // Scenario C: OsCsprngFallback alone MUST be rejected when min_physical_sources >= 1.
         let mut os_only = MultiSourceExtractor::new(
-            vec![Box::new(OsCsprngHarvester::new())],
+            vec![
+                Box::new(OsCsprngHarvester::new()),
+                Box::new(OsCsprngHarvester::new()),
+            ],
             MultiSourceConfig {
-                min_healthy_sources: 1,
+                min_healthy_sources: 2,
                 min_physical_sources: 1,
                 ..MultiSourceConfig::default()
             },
@@ -2361,5 +2418,84 @@ mod tests {
             Err(RandomnessError::NoHealthyEntropySources),
             "M-02: latched Stage-2 output_monitor fault must reject certified_entropy_budget"
         );
+    }
+
+    #[test]
+    fn test_r11_m06_l07_l08_l09_extractor_min_sources_overflow_stage1_floor_and_cache_wipe() {
+        // M-06: min_healthy_sources == 1 MUST be rejected by MultiSourceExtractor::new.
+        assert!(
+            MultiSourceExtractor::new(
+                vec![Box::new(UniformMockHarvester::new(
+                    "solo",
+                    EntropySourceKind::CpuTimingJitter,
+                ))],
+                MultiSourceConfig {
+                    min_healthy_sources: 1,
+                    min_physical_sources: 1,
+                    ..MultiSourceConfig::default()
+                },
+            )
+            .is_err(),
+            "M-06: min_healthy_sources < 2 must fail closed"
+        );
+
+        // L-07: Extreme dimensions that would overflow usize MUST be rejected cleanly without panic.
+        assert!(
+            MultiSourceExtractor::new(
+                vec![],
+                MultiSourceConfig {
+                    out_elems_l: usize::MAX / 16,
+                    inner_dim_d: usize::MAX / 4,
+                    ..MultiSourceConfig::default()
+                },
+            )
+            .is_err(),
+            "L-07: overflowing extractor dimensions must fail closed"
+        );
+
+        // L-08: Stage1Gate::new defaults NaN / negative / sub-floor (< 4.5) thresholds to 4.5.
+        let g_nan = Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, f64::NAN);
+        let g_low = Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, 0.0);
+        let g_neg = Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, -2.0);
+        assert_eq!(g_nan.min_entropy_bits_per_byte, 4.5);
+        assert_eq!(g_low.min_entropy_bits_per_byte, 4.5);
+        assert_eq!(g_neg.min_entropy_bits_per_byte, 4.5);
+
+        // L-09: Once output_monitor latches a fault, fill_random MUST NOT serve remaining cached
+        // page_cache bytes; it must wipe page_cache + caller buf and fail closed!
+        let mut ext = MultiSourceExtractor::new(
+            vec![
+                Box::new(UniformMockHarvester::new(
+                    "cpu-a",
+                    EntropySourceKind::CpuTimingJitter,
+                )),
+                Box::new(UniformMockHarvester::new(
+                    "irq-b",
+                    EntropySourceKind::IoIrqTimingJitter,
+                )),
+            ],
+            MultiSourceConfig {
+                min_healthy_sources: 2,
+                min_physical_sources: 2,
+                ..MultiSourceConfig::default()
+            },
+        )
+        .unwrap();
+        // Prime page_cache by requesting 32 bytes (leaves 224 bytes cached).
+        let mut first = [0u8; 32];
+        ext.fill_random(&mut first).unwrap();
+        assert!(ext.cache_pos < ext.cache_len);
+        // Latch Stage-2 fault.
+        ext.output_monitor
+            .latch_fault(HwEntropyError::Io("latched stage2 fault".into()));
+        let mut second = [0xCCu8; 32];
+        assert!(
+            ext.fill_random(&mut second).is_err(),
+            "L-09: fill_random must fail closed on latched output_monitor fault even with cached bytes"
+        );
+        assert_eq!(second, [0u8; 32], "L-09: caller buffer must be zeroized");
+        assert_eq!(ext.page_cache, [0u8; 256], "L-09: page_cache must be wiped on fault");
+        assert_eq!(ext.cache_pos, 0);
+        assert_eq!(ext.cache_len, 0);
     }
 }
