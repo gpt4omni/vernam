@@ -28,6 +28,7 @@ pub mod client_shield;
 pub mod cold_wallet;
 pub mod ct_hardening;
 pub mod dag_consensus;
+pub mod distributed_beaver;
 pub mod distributed_mpc;
 pub mod dynamic_quorum;
 pub mod entropy_beacon;
@@ -41,6 +42,7 @@ pub mod field;
 #[cfg(not(feature = "mainnet"))]
 pub mod geo_triangulation;
 pub mod glass_break;
+pub mod hardware_signer;
 pub mod hw_entropy;
 pub mod hyper_engine;
 #[cfg(feature = "hyperscale")]
