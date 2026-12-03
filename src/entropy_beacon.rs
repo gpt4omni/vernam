@@ -530,6 +530,74 @@ pub fn cw_mac_envelope(
     tag.to_le_bytes()
 }
 
+fn cw_mac_envelope_with_auth(
+    cw_r: u128,
+    cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    recipient_id: u32,
+    ciphertext: &[u8],
+    retransmit_auth_ct: Option<&[u8; 32]>,
+) -> [u8; 16] {
+    let r = reduce(cw_r);
+    let mut acc = 0u128;
+
+    // Bind structured header fields, exact byte length, and retransmit-auth flag (prevents
+    // truncation/padding collisions and stripping or injecting `retransmit_auth_ct`, H-18).
+    let header_elems = [
+        reduce(epoch as u128),
+        reduce(dealer_id as u128),
+        reduce(recipient_id as u128),
+        reduce(ciphertext.len() as u128),
+        if retransmit_auth_ct.is_some() { 1u128 } else { 0u128 },
+    ];
+    for elem in header_elems {
+        acc = mul_mod(add_mod(acc, elem), r);
+    }
+
+    // Absorb ciphertext in 15-byte blocks (120 bits < 2^127 - 1).
+    for chunk in ciphertext.chunks(15) {
+        let mut buf = [0u8; 16];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let block = u128::from_le_bytes(buf);
+        acc = mul_mod(add_mod(acc, block), r);
+    }
+
+    if let Some(auth_ct) = retransmit_auth_ct {
+        for chunk in auth_ct.chunks(15) {
+            let mut buf = [0u8; 16];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let block = u128::from_le_bytes(buf);
+            acc = mul_mod(add_mod(acc, block), r);
+        }
+    }
+
+    let tag = add_mod(acc, reduce(cw_mask));
+    tag.to_le_bytes()
+}
+
+/// Derive a one-time 32-byte keystream from a fresh single-use `OtpChannelKey`'s CW MAC scalars
+/// to transport the dealer's initial pairwise auth key `(cw_r, cw_mask)` inside a retransmitted
+/// Commit envelope without increasing OTP pad length (`H-18`).
+fn derive_retransmit_auth_keystream(
+    fresh_cw_r: u128,
+    fresh_cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    recipient_id: u32,
+) -> [u8; 32] {
+    let mut pre = [0u8; 24 + 16 + 16 + 8 + 4 + 4];
+    pre[0..24].copy_from_slice(b"VRNM_BEACON_RETX_AUTH_V1");
+    pre[24..40].copy_from_slice(&fresh_cw_r.to_le_bytes());
+    pre[40..56].copy_from_slice(&fresh_cw_mask.to_le_bytes());
+    pre[56..64].copy_from_slice(&epoch.to_le_bytes());
+    pre[64..68].copy_from_slice(&dealer_id.to_le_bytes());
+    pre[68..72].copy_from_slice(&recipient_id.to_le_bytes());
+    let ks = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    ks
+}
+
 struct OtpChannelSecret {
     otp_pad: Vec<u8>,
     cw_r: u128,
@@ -648,6 +716,10 @@ pub struct ShareEnvelope {
     pub recipient_id: u32,
     pub ciphertext: Vec<u8>,
     pub mac_tag: [u8; 16],
+    /// H-18: On Commit envelope retransmission, carries the dealer's initial `(cw_r, cw_mask)`
+    /// pairwise auth key masked under the fresh single-use channel key and authenticated by
+    /// `mac_tag`, preventing permanent pairwise auth desync when the original envelope was lost.
+    pub retransmit_auth_ct: Option<[u8; 32]>,
 }
 
 impl ShareEnvelope {
@@ -661,7 +733,7 @@ impl ShareEnvelope {
         key: &OtpChannelKey,
     ) -> Result<Self, BeaconError> {
         let (env, _auth) =
-            Self::seal_extract_auth(epoch, dealer_id, recipient_id, plaintext, key)?;
+            Self::seal_extract_auth(epoch, dealer_id, recipient_id, plaintext, key, None)?;
         Ok(env)
     }
 
@@ -682,6 +754,7 @@ impl ShareEnvelope {
         recipient_id: u32,
         plaintext: &[u8],
         key: &OtpChannelKey,
+        preserve_initial_auth: Option<(u128, u128)>,
     ) -> Result<(Self, (u128, u128)), BeaconError> {
         if key.pad_len < plaintext.len() {
             return Err(BeaconError::CorruptedPayload {
@@ -705,15 +778,35 @@ impl ShareEnvelope {
         for i in 0..plaintext.len() {
             ciphertext[i] = plaintext[i] ^ secret.otp_pad[i];
         }
-        let mac_tag = cw_mac_envelope(
+        let retransmit_auth_ct = preserve_initial_auth.map(|(init_r, init_mask)| {
+            let mut ks = derive_retransmit_auth_keystream(
+                secret.cw_r,
+                secret.cw_mask,
+                epoch,
+                dealer_id,
+                recipient_id,
+            );
+            let mut plain_auth = [0u8; 32];
+            plain_auth[0..16].copy_from_slice(&init_r.to_le_bytes());
+            plain_auth[16..32].copy_from_slice(&init_mask.to_le_bytes());
+            let mut ct = [0u8; 32];
+            for i in 0..32 {
+                ct[i] = plain_auth[i] ^ ks[i];
+            }
+            zeroize_slice(&mut plain_auth);
+            zeroize_slice(&mut ks);
+            ct
+        });
+        let mac_tag = cw_mac_envelope_with_auth(
             secret.cw_r,
             secret.cw_mask,
             epoch,
             dealer_id,
             recipient_id,
             &ciphertext,
+            retransmit_auth_ct.as_ref(),
         );
-        let auth = (secret.cw_r, secret.cw_mask);
+        let auth = preserve_initial_auth.unwrap_or((secret.cw_r, secret.cw_mask));
         // `secret` drops here and volatile-zeroizes `otp_pad`, `cw_r`, and `cw_mask`.
         Ok((
             Self {
@@ -722,6 +815,7 @@ impl ShareEnvelope {
                 recipient_id,
                 ciphertext,
                 mac_tag,
+                retransmit_auth_ct,
             },
             auth,
         ))
@@ -754,13 +848,14 @@ impl ShareEnvelope {
                     recipient: self.recipient_id,
                 });
             };
-            let expected_tag = cw_mac_envelope(
+            let expected_tag = cw_mac_envelope_with_auth(
                 peeked.cw_r,
                 peeked.cw_mask,
                 self.epoch,
                 self.dealer_id,
                 self.recipient_id,
                 &self.ciphertext,
+                self.retransmit_auth_ct.as_ref(),
             );
             if !ct_eq_16(&expected_tag, &self.mac_tag) {
                 return Err(BeaconError::MacVerificationFailed {
@@ -780,7 +875,39 @@ impl ShareEnvelope {
         for i in 0..self.ciphertext.len() {
             plaintext[i] = self.ciphertext[i] ^ secret.otp_pad[i];
         }
-        let auth = (secret.cw_r, secret.cw_mask);
+        let auth = if let Some(auth_ct) = self.retransmit_auth_ct {
+            let mut ks = derive_retransmit_auth_keystream(
+                secret.cw_r,
+                secret.cw_mask,
+                self.epoch,
+                self.dealer_id,
+                self.recipient_id,
+            );
+            let mut plain_auth = [0u8; 32];
+            for i in 0..32 {
+                plain_auth[i] = auth_ct[i] ^ ks[i];
+            }
+            zeroize_slice(&mut ks);
+            let mut r_buf = [0u8; 16];
+            let mut m_buf = [0u8; 16];
+            r_buf.copy_from_slice(&plain_auth[0..16]);
+            m_buf.copy_from_slice(&plain_auth[16..32]);
+            let init_r = u128::from_le_bytes(r_buf);
+            let init_mask = u128::from_le_bytes(m_buf);
+            zeroize_slice(&mut plain_auth);
+            zeroize_slice(&mut r_buf);
+            zeroize_slice(&mut m_buf);
+            if init_r == 0 || init_r >= PRIME_P || init_mask >= PRIME_P {
+                zeroize_slice(&mut plaintext);
+                return Err(BeaconError::CorruptedPayload {
+                    dealer: self.dealer_id,
+                    recipient: self.recipient_id,
+                });
+            }
+            (init_r, init_mask)
+        } else {
+            (secret.cw_r, secret.cw_mask)
+        };
         // `secret` drops here and volatile-zeroizes `otp_pad`, `cw_r`, and `cw_mask`.
         Ok((plaintext, auth))
     }
@@ -2211,6 +2338,7 @@ impl VernamBeacon {
                 recipient_id,
                 &encoded,
                 key,
+                None,
             );
             match env_res {
                 Ok((env, auth)) => {
@@ -2368,16 +2496,19 @@ impl VernamBeacon {
                 have: 0,
                 need: 1,
             })?;
+        let initial_auth = self.outbound_pairwise_auth.get(&recipient_id).copied();
         let (env, auth) = ShareEnvelope::seal_extract_auth(
             self.epoch,
             self.validator_id,
             recipient_id,
             encoded,
             fresh_key,
+            initial_auth,
         )?;
-        // HIGH-20: Preserve the initial `outbound_pairwise_auth[recipient_id]` across
-        // retransmissions so a delayed original envelope arriving first at `recipient_id`
-        // never permanently desynchronizes pairwise authentication keys.
+        // HIGH-20 + H-18: Preserve the initial `outbound_pairwise_auth[recipient_id]` AND
+        // transport it inside the fresh-key-authenticated `retransmit_auth_ct` field so whether
+        // the recipient opens the delayed original envelope OR the retransmitted envelope, both
+        // peers hold the exact same pairwise authentication key!
         self.outbound_pairwise_auth
             .entry(recipient_id)
             .or_insert(auth);
@@ -7532,6 +7663,7 @@ mod tests {
             recipient_id: 1,
             ciphertext: vec![0xAAu8; cfg.share_payload_bytes() + 64],
             mac_tag: [0x11u8; 16],
+            retransmit_auth_ct: None,
         };
         assert!(matches!(
             nodes_h02[1].receive_commit_envelope(&oversized_fake, &rk[1][0]),
@@ -8241,5 +8373,79 @@ mod tests {
         assert!(clock.on_block_finalized(20).is_none());
         assert_eq!(clock.current_epoch(), 1);
         assert_eq!(clock.stage, EpochPipelineStage::AwaitingBeacon);
+    }
+
+    #[test]
+    fn test_r14_h18_retransmit_commit_envelope_preserves_pairwise_auth_when_original_dropped() {
+        let config = BeaconConfig::bft(4).unwrap();
+        let epoch = 2026u64;
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let secrets = [101u128, 202, 303, 404];
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 1 {
+                    // Simulate original V0 -> V1 Commit envelope dropped on the wire!
+                    continue;
+                }
+                nodes[r].receive_commit_envelope(&env, &rk[r][d]).unwrap();
+            }
+        }
+
+        // V0 retransmits under a fresh single-use OTP key; V1 opens ONLY the retransmitted envelope.
+        let initial_out_auth = nodes[0].outbound_pairwise_auth[&1];
+        let (fresh_sk, fresh_rk) = OtpChannelKey::generate_pair_for_config(&config);
+        let retrans_env = nodes[0].retransmit_commit_envelope(1, &fresh_sk).unwrap();
+        assert!(retrans_env.retransmit_auth_ct.is_some());
+
+        // Tampering or stripping retransmit_auth_ct MUST fail CW-MAC without burning fresh_rk!
+        let mut stripped = retrans_env.clone();
+        stripped.retransmit_auth_ct = None;
+        assert!(matches!(
+            nodes[1].receive_commit_envelope(&stripped, &fresh_rk),
+            Err(BeaconError::MacVerificationFailed { dealer: 0, recipient: 1 })
+        ));
+        assert!(!fresh_rk.is_consumed());
+
+        // Opening genuine retransmitted envelope synchronizes V1.inbound_pairwise_auth[0] == V0.outbound_pairwise_auth[1]!
+        nodes[1]
+            .receive_commit_envelope(&retrans_env, &fresh_rk)
+            .unwrap();
+        assert_eq!(nodes[0].outbound_pairwise_auth[&1], initial_out_auth);
+        assert_eq!(
+            nodes[1].inbound_pairwise_auth[&0], initial_out_auth,
+            "H-18: retransmitted envelope must restore exact initial pairwise auth key at recipient"
+        );
+
+        // Commit-phase PairwiseConsistencyCheck from V0 -> V1 authenticates across ALL dealers!
+        let checks0 = nodes[0].generate_pairwise_checks();
+        for chk in checks0.iter().filter(|c| c.to_id == 1) {
+            assert!(
+                nodes[1].verify_pairwise_check(chk).unwrap(),
+                "H-18: V0 -> V1 pairwise check must succeed for dealer {}",
+                chk.dealer_id
+            );
+        }
+
+        // Commit-phase IcChallenge (V1 -> V0) and IcResponse (V0 -> V1) MUST succeed without
+        // burning V0's one-time IcHolderTag.z on a desynchronized MAC!
+        let challenges_1 = nodes[1].generate_ic_challenges();
+        let chal_1_to_0 = challenges_1
+            .iter()
+            .find(|c| c.dealer_id == 2 && c.holder_id == 0)
+            .expect("V1 generates IC challenge for V0");
+        let resp_0_to_1 = nodes[0].answer_ic_challenge(chal_1_to_0).unwrap();
+        assert!(
+            nodes[1].verify_ic_response(&resp_0_to_1).unwrap(),
+            "H-18: V0 -> V1 IC response must authenticate cleanly after retransmit!"
+        );
     }
 }

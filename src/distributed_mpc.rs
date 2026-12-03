@@ -44,7 +44,7 @@
 //! Zero external crates, zero computational cryptography, zero `unsafe` code.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -2326,6 +2326,14 @@ pub const MAX_BUCKET_SEQ_LOOKAHEAD: u64 = 64;
 /// - Strict lookahead bound `target_seq <= next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD` and O(log N)
 ///   gap jump so a Byzantine `V0` sending `u64::MAX` can NEVER spin-hang or brick a bucket (C-19).
 /// - Serializes `MSG_CLIENT_MINT` bucket mutations against transfers on the same bucket (M-06).
+/// C-08: Strongly-typed owner token for `BucketTurnstile` sequences so an unregistered or
+/// non-owning transfer/mint can NEVER unlock or roll back another active operation's turnstile!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnstileOwner {
+    Transfer(u64),
+    Mint(u64),
+}
+
 struct BucketTurnstile {
     next_alloc_seq: u64,
     next_turn_seq: u64,
@@ -2333,13 +2341,15 @@ struct BucketTurnstile {
     /// `V0` never allocates beyond `peer_quorum_turn_floor + MAX_BUCKET_SEQ_LOOKAHEAD`.
     peer_quorum_turn_floor: u64,
     skipped_seqs: BTreeSet<u64>,
-    registered_seqs: BTreeSet<u64>,
+    /// C-08: Maps each registered `seq` to the exact `TurnstileOwner` that registered it.
+    registered_seqs: BTreeMap<u64, TurnstileOwner>,
     seen_seqs: BTreeSet<u64>,
     /// H-10: Recycled tentative `V0` sequence numbers whose `GAMMA_REVEAL`/`SEQ_ECHO` aborted
     /// BEFORE quorum `SEQ_ECHO`, so a non-`V0` Byzantine validator can NEVER advance
     /// `V0.next_alloc_seq` beyond `V1..V3`'s `next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD`!
     reusable_alloc_seqs: BTreeSet<u64>,
-    active_transfer: Option<u64>,
+    /// C-08: Active turnstile holder `(seq, owner)` preventing non-owner unlock/rollback.
+    active_transfer: Option<(u64, TurnstileOwner)>,
 }
 
 impl BucketTurnstile {
@@ -2349,20 +2359,65 @@ impl BucketTurnstile {
             next_turn_seq: 1,
             peer_quorum_turn_floor: 1,
             skipped_seqs: BTreeSet::new(),
-            registered_seqs: BTreeSet::new(),
+            registered_seqs: BTreeMap::new(),
             seen_seqs: BTreeSet::new(),
             reusable_alloc_seqs: BTreeSet::new(),
             active_transfer: None,
         }
     }
 
-    /// H-06: Record all 4 validators' reported `local_turn_seq`s and update the BFT-resilient
-    /// quorum floor (`sorted[1]`, immune to a single Byzantine peer lying with `0` or `u64::MAX`).
+    /// H-06 / H-14: Record all 4 validators' reported `local_turn_seq`s, update the BFT-resilient
+    /// quorum floor (`sorted[1]`, immune to a single Byzantine peer lying with `0` or `u64::MAX`),
+    /// and fast-forward `next_turn_seq` to `quorum_floor` when this bucket is completely idle.
     fn observe_peer_turn_seqs(&mut self, mut turn_seqs: [u64; DIST_NUM_VALIDATORS]) -> u64 {
         turn_seqs.sort_unstable();
         let quorum_floor = turn_seqs[1].max(1);
         self.peer_quorum_turn_floor = quorum_floor;
+        if self.active_transfer.is_none()
+            && self.registered_seqs.is_empty()
+            && quorum_floor > self.next_turn_seq
+        {
+            self.skipped_seqs = self.skipped_seqs.split_off(&quorum_floor);
+            self.next_turn_seq = quorum_floor;
+            while self.skipped_seqs.remove(&self.next_turn_seq) {
+                self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+            }
+            if self.next_alloc_seq < self.next_turn_seq {
+                self.next_alloc_seq = self.next_turn_seq;
+            }
+        }
         quorum_floor
+    }
+
+    /// H-14: Advance `next_turn_seq` to at least `committed_seq + 1` once idle after committing a
+    /// quorum-agreed passive mint so passive adoption never drifts > `MAX_BUCKET_SEQ_LOOKAHEAD`
+    /// behind peers and bricks transfers on this bucket.
+    fn advance_after_passive_commit(&mut self, committed_seq: u64) {
+        if committed_seq == 0 || committed_seq >= u64::MAX - 1 {
+            return;
+        }
+        let target = committed_seq.saturating_add(1);
+        if self.active_transfer.is_none()
+            && self.registered_seqs.is_empty()
+            && target > self.next_turn_seq
+        {
+            self.skipped_seqs = self.skipped_seqs.split_off(&target);
+            self.next_turn_seq = target;
+            while self.skipped_seqs.remove(&self.next_turn_seq) {
+                self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+            }
+            if self.next_alloc_seq < self.next_turn_seq {
+                self.next_alloc_seq = self.next_turn_seq;
+            }
+        } else if committed_seq >= self.next_turn_seq {
+            self.skipped_seqs.insert(committed_seq);
+            while self.skipped_seqs.remove(&self.next_turn_seq) {
+                self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+            }
+            if self.next_alloc_seq < self.next_turn_seq {
+                self.next_alloc_seq = self.next_turn_seq;
+            }
+        }
     }
 
     /// H-10 / H-06: Allocate a tentative sequence number on `V0`, reusing any previously aborted
@@ -2416,10 +2471,10 @@ impl BucketTurnstile {
         }
     }
 
-    /// Register a post-GAMMA_REVEAL sequence number, rejecting `0`, `u64::MAX`, stale
-    /// `< next_turn_seq`, lookahead beyond `next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD`, or
-    /// duplicate sequence numbers from a Byzantine `V0` (`C-19`, `H-06`).
-    fn register_seq(&mut self, seq: u64) -> bool {
+    /// Register a post-GAMMA_REVEAL sequence number bound to `owner`, rejecting `0`, `u64::MAX`,
+    /// stale `< next_turn_seq`, lookahead beyond `next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD`, or
+    /// duplicate sequence numbers from a Byzantine `V0` (`C-19`, `H-06`, `C-08`).
+    fn register_seq(&mut self, seq: u64, owner: TurnstileOwner) -> bool {
         if seq == 0
             || seq == u64::MAX
             || seq < self.next_turn_seq
@@ -2428,7 +2483,7 @@ impl BucketTurnstile {
         {
             return false;
         }
-        self.registered_seqs.insert(seq);
+        self.registered_seqs.insert(seq, owner);
         true
     }
 
@@ -2438,7 +2493,7 @@ impl BucketTurnstile {
         if self.active_transfer.is_some()
             || target_seq == u64::MAX
             || self.next_turn_seq >= target_seq
-            || self.registered_seqs.contains(&self.next_turn_seq)
+            || self.registered_seqs.contains_key(&self.next_turn_seq)
         {
             return false;
         }
@@ -2446,7 +2501,7 @@ impl BucketTurnstile {
             .registered_seqs
             .range(self.next_turn_seq..=target_seq)
             .next()
-            .copied()
+            .map(|(&s, _)| s)
             .unwrap_or(target_seq);
         if jump_to <= self.next_turn_seq {
             return false;
@@ -2459,12 +2514,19 @@ impl BucketTurnstile {
         true
     }
 
-    /// H-06: Roll back an uncommitted sequence number that aborted BEFORE entering Bracha when
-    /// no higher sequences are queued in `registered_seqs`, preventing `V0.next_alloc_seq` from
-    /// ever drifting ahead of honest peers under repeated Byzantine `SEQ_ECHO` / `RTT2A` aborts!
-    fn rollback_uncommitted_seq(&mut self, seq: u64) {
-        self.registered_seqs.remove(&seq);
-        if self.active_transfer == Some(seq) {
+    /// H-06 / C-08: Roll back an uncommitted sequence number that aborted BEFORE entering Bracha,
+    /// strictly verifying `owner` owns `seq` so an unregistered/duplicate transfer can NEVER unlock
+    /// or erase another active transfer's turnstile!
+    fn rollback_uncommitted_seq(&mut self, seq: u64, owner: TurnstileOwner) {
+        let owns_registered = self.registered_seqs.get(&seq) == Some(&owner);
+        let owns_active = self.active_transfer == Some((seq, owner));
+        if !owns_registered && !owns_active {
+            return;
+        }
+        if owns_registered {
+            self.registered_seqs.remove(&seq);
+        }
+        if owns_active {
             self.active_transfer = None;
         }
         if self.registered_seqs.is_empty() && seq >= self.next_turn_seq {
@@ -2472,15 +2534,26 @@ impl BucketTurnstile {
             self.skipped_seqs.remove(&seq);
             self.recycle_uncommitted_seq(seq);
         } else {
-            self.finish_seq(seq, true);
+            self.finish_seq_owned(seq, true);
         }
     }
 
-    fn finish_seq(&mut self, seq: u64, claimed: bool) {
-        self.registered_seqs.remove(&seq);
-        if self.active_transfer == Some(seq) {
+    fn finish_seq(&mut self, seq: u64, owner: TurnstileOwner, claimed: bool) {
+        let owns_registered = self.registered_seqs.get(&seq) == Some(&owner);
+        let owns_active = self.active_transfer == Some((seq, owner));
+        if !owns_registered && !owns_active {
+            return;
+        }
+        if owns_registered {
+            self.registered_seqs.remove(&seq);
+        }
+        if owns_active {
             self.active_transfer = None;
         }
+        self.finish_seq_owned(seq, claimed);
+    }
+
+    fn finish_seq_owned(&mut self, seq: u64, claimed: bool) {
         if claimed && self.next_turn_seq == seq {
             self.next_turn_seq = self.next_turn_seq.saturating_add(1);
         } else if seq >= self.next_turn_seq {
@@ -2807,14 +2880,14 @@ struct PreBrachaActiveGuard<'a> {
 impl<'a> PreBrachaActiveGuard<'a> {
     fn acquire(inner: &'a DaemonInner, key: u64, ready_round: u8) -> Self {
         let lookup_key = (key, ready_round);
-        {
+        let inserted = {
             let mut st = lock_recover(&inner.bracha_state);
-            st.active.insert(lookup_key);
-        }
+            st.active.insert(lookup_key)
+        };
         Self {
             inner,
             lookup_key,
-            armed: true,
+            armed: inserted,
         }
     }
 
@@ -4365,7 +4438,10 @@ fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
         let st = lock_recover(&inner.bracha_state);
         st.pending
             .iter()
-            .filter(|(_, e)| now.saturating_duration_since(e.created_at) >= reap_ttl)
+            // H-15: Never migrate an entry while Phase 2 READY broadcast is in flight!
+            .filter(|(_, e)| {
+                !e.ready_broadcast_in_flight && now.saturating_duration_since(e.created_at) >= reap_ttl
+            })
             .map(|(&k, _)| k)
             .collect()
     };
@@ -4382,6 +4458,15 @@ fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
     {
         let mut st = lock_recover(&inner.bracha_state);
         for k in expired_keys {
+            // H-15: Re-check `ready_broadcast_in_flight` under `bracha_state` lock before moving
+            // from `st.pending` into `st.sync_log`!
+            if st
+                .pending
+                .get(&k)
+                .is_some_and(|e| e.ready_broadcast_in_flight)
+            {
+                continue;
+            }
             if let Some(entry) = st.pending.remove(&k) {
                 mark_delta_quarantined(inner, &entry.delta);
                 if st.sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
@@ -4617,6 +4702,32 @@ fn try_resolve_bracha_in_state(
         return None;
     }
 
+    // H-15: RAII guard guarantees `ready_broadcast_in_flight` is cleared in BOTH `st.pending` and
+    // `st.sync_log` even on panic unwind or unexpected early exit!
+    struct ReadyBroadcastInFlightGuard<'a> {
+        inner: &'a DaemonInner,
+        lookup_key: (u64, u8),
+        armed: bool,
+    }
+    impl Drop for ReadyBroadcastInFlightGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = lock_recover(&self.inner.bracha_state);
+                if let Some(e) = st.pending.get_mut(&self.lookup_key) {
+                    e.ready_broadcast_in_flight = false;
+                }
+                if let Some(e) = st.sync_log.get_mut(&self.lookup_key) {
+                    e.ready_broadcast_in_flight = false;
+                }
+            }
+        }
+    }
+    let mut in_flight_guard = ReadyBroadcastInFlightGuard {
+        inner,
+        lookup_key: (key, ready_round),
+        armed: true,
+    };
+
     // Phase 2 (H-11 / CRIT-18): Attempt best-effort READY broadcast OUTSIDE locks; count
     // self-READY ONLY if delivery succeeded to >= 2 peers, but latch `ever_emitted_ready`
     // whenever `delivered >= 1` so we never falsely advertise `UNREADY_PENDING`.
@@ -4631,17 +4742,37 @@ fn try_resolve_bracha_in_state(
     let bcast_ok = delivered >= 2;
     let emitted_any = delivered >= 1;
 
-    // Phase 3: Re-acquire `bracha_state`, clear `ready_broadcast_in_flight`, latch
-    // `ever_emitted_ready` on `delivered >= 1`, update `sent_ready` ONLY on `delivered >= 2`,
+    // Phase 3 (H-15): Re-acquire `bracha_state`, locate entry in EITHER `st.pending` OR
+    // `st.sync_log` (in case a concurrent migration occurred), clear `ready_broadcast_in_flight`,
+    // latch `ever_emitted_ready` on `delivered >= 1`, update `sent_ready` ONLY on `delivered >= 2`,
     // and commit iff the verified post-broadcast quorum holds.
     let committed_bundle = {
         let mut st = lock_recover(&inner.bracha_state);
-        let entry = if is_sync_log {
-            st.sync_log.get_mut(&(key, ready_round))?
+        let lookup_key = (key, ready_round);
+        let in_sync_log = if is_sync_log {
+            if st.sync_log.contains_key(&lookup_key) {
+                true
+            } else if st.pending.contains_key(&lookup_key) {
+                false
+            } else {
+                in_flight_guard.armed = false;
+                return None;
+            }
+        } else if st.pending.contains_key(&lookup_key) {
+            false
+        } else if st.sync_log.contains_key(&lookup_key) {
+            true
         } else {
-            st.pending.get_mut(&(key, ready_round))?
+            in_flight_guard.armed = false;
+            return None;
+        };
+        let entry = if in_sync_log {
+            st.sync_log.get_mut(&lookup_key)?
+        } else {
+            st.pending.get_mut(&lookup_key)?
         };
         entry.ready_broadcast_in_flight = false;
+        in_flight_guard.armed = false;
         if emitted_any {
             entry.ever_emitted_ready = true;
         }
@@ -4658,16 +4789,16 @@ fn try_resolve_bracha_in_state(
             || peer_ready_matches >= DIST_THRESHOLD
             || committed_peer_count >= 2;
         if should_commit {
-            let removed = if is_sync_log {
-                st.sync_log.remove(&(key, ready_round))
+            let removed = if in_sync_log {
+                st.sync_log.remove(&lookup_key)
             } else {
-                st.pending.remove(&(key, ready_round))
+                st.pending.remove(&lookup_key)
             };
             removed.map(|rem| {
                 let guard = InFlightApplyGuard::new(inner, &rem.delta);
-                st.active.remove(&(key, ready_round));
+                st.active.remove(&lookup_key);
                 st.completed.insert((key, echo_round), my_digest);
-                st.completed.insert((key, ready_round), my_digest);
+                st.completed.insert(lookup_key, my_digest);
                 (rem, guard)
             })
         } else {
@@ -5601,8 +5732,11 @@ fn handle_client_mint(
         );
     }
 
-    // H-15: Check anti-replay `spent_mint_ids` using explicit client-supplied `client_mint_id`.
+    // H-15 / M-07: Acquire `PreBrachaActiveGuard` STRICTLY BEFORE inserting into `spent_mint_ids`
+    // so a racing `MSG_PEER_BRACHA_SYNC_REQ` can NEVER observe `locally_known_spent == true` while
+    // `!st.active.contains(...)` and latch a premature `promised_absent` tombstone!
     let mint_key = ((client_id as u64) << 48) | (client_mint_id & 0x0000_FFFF_FFFF_FFFF);
+    let mut pre_bracha_active = PreBrachaActiveGuard::acquire(inner, mint_key, ROUND_MINT_READY);
     {
         let mut spent = lock_recover(&inner.spent_mint_ids);
         if !spent.insert(mint_key) {
@@ -5614,9 +5748,6 @@ fn handle_client_mint(
             );
         }
     }
-    // H-10: Register `(mint_key, ROUND_MINT_READY)` in `bracha_state.active` immediately so no
-    // Byzantine peer can send an unsolicited `BRACHA_SYNC_REQ` during pre-Bracha sequencing!
-    let mut pre_bracha_active = PreBrachaActiveGuard::acquire(inner, mint_key, ROUND_MINT_READY);
 
     // H-07: Reap any expired uncommitted parked mints BEFORE evaluating in-flight supply cap!
     reap_expired_pending_bracha(inner, Instant::now());
@@ -5673,6 +5804,7 @@ fn handle_client_mint(
     struct MintSeqGuard<'a> {
         inner: &'a DaemonInner,
         bucket_id: usize,
+        owner: TurnstileOwner,
         tentative_v0_seq: u64,
         assigned_seq: u64,
         claimed: bool,
@@ -5680,13 +5812,16 @@ fn handle_client_mint(
     }
     impl Drop for MintSeqGuard<'_> {
         fn drop(&mut self) {
+            if self.assigned_seq == 0 && self.tentative_v0_seq == 0 {
+                return;
+            }
             let (ref q_mu, ref q_cv) = self.inner.bucket_order[self.bucket_id];
             let mut ts = lock_recover(q_mu);
             if self.assigned_seq != 0 {
                 if self.entered_bracha {
-                    ts.finish_seq(self.assigned_seq, self.claimed);
+                    ts.finish_seq(self.assigned_seq, self.owner, self.claimed);
                 } else {
-                    ts.rollback_uncommitted_seq(self.assigned_seq);
+                    ts.rollback_uncommitted_seq(self.assigned_seq, self.owner);
                 }
             } else if self.tentative_v0_seq != 0 {
                 ts.recycle_uncommitted_seq(self.tentative_v0_seq);
@@ -5697,6 +5832,7 @@ fn handle_client_mint(
     let mut mint_seq_guard = MintSeqGuard {
         inner,
         bucket_id,
+        owner: TurnstileOwner::Mint(mint_key),
         tentative_v0_seq: 0,
         assigned_seq: 0,
         claimed: false,
@@ -5817,22 +5953,26 @@ fn handle_client_mint(
     let mut proposed_mint_seq = my_mint_seq;
     let mut peer_turn_seqs = [my_local_turn_seq; DIST_NUM_VALIDATORS];
     let mut matching_peers = 0usize;
+    let mut mismatched_peers = 0usize;
     let mut v0_seq_valid = my_id == 0;
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id || missing_mint_seq == Some(peer_id) {
             continue;
         }
-        if let Some(PeerRoundMsg::MintSeq(p)) = mint_seq_mb.received[peer_id].take()
-            && p.client_id == client_id as u16
-            && p.bucket_id == bucket_id as u32
-            && p.slot == slot as u8
-            && p.public_amount == public_amount
-        {
-            matching_peers += 1;
-            peer_turn_seqs[peer_id] = p.local_turn_seq.max(1);
-            if peer_id == 0 && p.bucket_seq > 0 && p.bucket_seq != u64::MAX {
-                proposed_mint_seq = p.bucket_seq;
-                v0_seq_valid = true;
+        if let Some(PeerRoundMsg::MintSeq(p)) = mint_seq_mb.received[peer_id].take() {
+            if p.client_id == client_id as u16
+                && p.bucket_id == bucket_id as u32
+                && p.slot == slot as u8
+                && p.public_amount == public_amount
+            {
+                matching_peers += 1;
+                peer_turn_seqs[peer_id] = p.local_turn_seq.max(1);
+                if peer_id == 0 && p.bucket_seq > 0 && p.bucket_seq != u64::MAX {
+                    proposed_mint_seq = p.bucket_seq;
+                    v0_seq_valid = true;
+                }
+            } else {
+                mismatched_peers += 1;
             }
         }
     }
@@ -5892,15 +6032,18 @@ fn handle_client_mint(
         );
     }
     let proposed_mint_seq = agreed_mint_seq;
-    // C-07: Once a 3-of-4 `MINT_SEQ_ECHO` quorum is reached, peers may already be entering
-    // `bracha_commit_agreement_ex` and permanently committing this additive Mint delta!
-    // NEVER abort pre-Bracha on local-only gates (`quorum_floor` lookahead, local `register_seq`
-    // failure due to lagging local `next_turn_seq`, local `turn_deadline` timeout, or local
-    // `has_pending_bracha_for_bucket`). Instead degrade to `passive_mint_bracha = true` and ALWAYS
-    // enter `bracha_commit_agreement_ex` so a lagged honest validator passively adopts/parks/syncs
-    // any committed mint without causing a permanent 2-vs-1 `(3, 4)` Shamir state split!
+    // C-07: Degrade to `passive_mint_bracha = true` whenever ANY peer sent a mismatching
+    // `MINT_SEQ` tuple (`mismatched_peers > 0`)!
+    // - An equivocating client sending `(A, A, A, B)` forces at least 2 of the 3 `A`-validators
+    //   to receive V3's `MINT_SEQ(B)` before `next_peers >= 2` can ever occur (so `>= 2` enter
+    //   passive mode -> at most 1 `MINT_ECHO`, 0 `MINT_READY` -> clean abort, ZERO Shamir split!).
+    // - An honest `(A, A, A, A)` mint has `mismatched_peers == 0` even when early-exit fires at
+    //   `mb.count == 2 && next_peers >= 2`, so honest peers never spuriously deadlock!
+    // - Under 1 Byzantine validator corrupting `MINT_SEQ` to 1 honest peer, the 3 uncorrupted
+    //   peers stay active and the 1 targeted peer commits via passive Bracha amplification!
     let mut passive_mint_bracha = adopted_from_peers
         || !v0_within_lookahead
+        || mismatched_peers > 0
         || agreed_mint_seq > quorum_floor.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD);
     mint_seq_guard.tentative_v0_seq = 0;
 
@@ -5908,7 +6051,7 @@ fn handle_client_mint(
         let target_seq = proposed_mint_seq;
         let (ref q_mu, ref q_cv) = inner.bucket_order[bucket_id];
         let mut ts = lock_recover(q_mu);
-        if ts.register_seq(target_seq) {
+        if ts.register_seq(target_seq, mint_seq_guard.owner) {
             mint_seq_guard.assigned_seq = proposed_mint_seq;
             let turn_deadline = Instant::now() + inner.io_timeout;
             let gap_grace = (inner.io_timeout / 2).max(Duration::from_millis(50));
@@ -5926,7 +6069,7 @@ fn handle_client_mint(
                 let now = Instant::now();
                 if ts.next_turn_seq < target_seq
                     && ts.active_transfer.is_none()
-                    && !ts.registered_seqs.contains(&ts.next_turn_seq)
+                    && !ts.registered_seqs.contains_key(&ts.next_turn_seq)
                 {
                     let start = *gap_wait_start.get_or_insert(now);
                     if now.saturating_duration_since(start) >= gap_grace
@@ -5958,12 +6101,12 @@ fn handle_client_mint(
             if turn_timed_out {
                 // C-07: Do NOT abort pre-Bracha on local turnstile timeout; release local slot
                 // registration and enter Bracha in passive adoption mode!
-                ts.rollback_uncommitted_seq(target_seq);
+                ts.rollback_uncommitted_seq(target_seq, mint_seq_guard.owner);
                 mint_seq_guard.assigned_seq = 0;
                 q_cv.notify_all();
                 passive_mint_bracha = true;
             } else {
-                ts.active_transfer = Some(target_seq);
+                ts.active_transfer = Some((target_seq, mint_seq_guard.owner));
                 mint_seq_guard.claimed = true;
             }
         } else {
@@ -6010,6 +6153,17 @@ fn handle_client_mint(
         passive_mint_bracha,
     ) {
         return send_client_error(stream, inner, client_id, &e);
+    }
+
+    // H-14: When a quorum-agreed mint committed in passive adoption mode (without registering on
+    // the local turnstile), advance `next_turn_seq` to `max(next_turn_seq, agreed_mint_seq + 1)`
+    // so Byzantine `V0` cannot drift this validator > `MAX_BUCKET_SEQ_LOOKAHEAD` behind and brick
+    // future transfers on `bucket_id`!
+    if passive_mint_bracha && mint_seq_guard.assigned_seq == 0 {
+        let (ref q_mu, ref q_cv) = inner.bucket_order[bucket_id];
+        let mut ts = lock_recover(q_mu);
+        ts.advance_after_passive_commit(agreed_mint_seq);
+        q_cv.notify_all();
     }
 
     let mut ack = Vec::with_capacity(5);
@@ -6456,6 +6610,7 @@ fn execute_daemon_transfer(
     struct BucketSeqGuard<'a> {
         inner: &'a DaemonInner,
         bucket_id: usize,
+        owner: TurnstileOwner,
         /// H-10: Tentative sequence allocated on `V0` prior to unanimous `SEQ_ECHO`; recycled cleanly
         /// on any pre-`SEQ_ECHO` abort so a single non-`V0` Byzantine peer cannot drift `V0` past
         /// `MAX_BUCKET_SEQ_LOOKAHEAD` and permanently brick the bucket!
@@ -6473,9 +6628,9 @@ fn execute_daemon_transfer(
             let mut ts = lock_recover(q_mu);
             if self.assigned_seq != 0 {
                 if self.entered_bracha {
-                    ts.finish_seq(self.assigned_seq, self.claimed);
+                    ts.finish_seq(self.assigned_seq, self.owner, self.claimed);
                 } else {
-                    ts.rollback_uncommitted_seq(self.assigned_seq);
+                    ts.rollback_uncommitted_seq(self.assigned_seq, self.owner);
                 }
             } else {
                 ts.recycle_uncommitted_seq(self.tentative_v0_seq);
@@ -6486,6 +6641,7 @@ fn execute_daemon_transfer(
     let mut seq_guard = BucketSeqGuard {
         inner,
         bucket_id: sub.bucket_id,
+        owner: TurnstileOwner::Transfer(tx_id),
         tentative_v0_seq: 0,
         assigned_seq: 0,
         claimed: false,
@@ -6577,9 +6733,12 @@ fn execute_daemon_transfer(
 
     wait_for_seq_echo_quorum(inner, tx_id, sub.bucket_id as u32, proposed_bucket_seq)?;
     let agreed_bucket_seq = proposed_bucket_seq;
-    // H-10 / H-06: Quorum `>= 3` `SEQ_ECHO` succeeded; promote tentative `V0` seq to committed `assigned_seq`!
+    // H-10 / C-08: Quorum `>= 3` `SEQ_ECHO` succeeded; disarm `tentative_v0_seq` recycling,
+    // but DO NOT set `seq_guard.assigned_seq` until `ts.register_seq(target_seq, seq_guard.owner)`
+    // actually succeeds below! Otherwise an early `?` error in `reconstruct_4_verified` would
+    // trigger `rollback_uncommitted_seq` on a duplicate `bucket_seq` and unlock another active
+    // transfer's turnstile!
     seq_guard.tentative_v0_seq = 0;
-    seq_guard.assigned_seq = agreed_bucket_seq;
 
     // Independently check degree-2 Lagrange parity `[1, P - 3, 3, P - 1]` and reconstruct all openings.
     let mut opened = ZeroizeU128Array([0u128; DIST_RTT1_OPENINGS]);
@@ -6627,12 +6786,13 @@ fn execute_daemon_transfer(
         let target_seq = agreed_bucket_seq;
         let (ref q_mu, ref q_cv) = inner.bucket_order[sub.bucket_id];
         let mut ts = lock_recover(q_mu);
-        if !ts.register_seq(target_seq) {
-            seq_guard.assigned_seq = 0;
+        if !ts.register_seq(target_seq, seq_guard.owner) {
             return Err(DistributedMpcError::ProtocolError(
                 "stale or duplicate bucket_seq from V0".to_string(),
             ));
         }
+        // C-08: Assign `seq_guard.assigned_seq` STRICTLY AFTER `register_seq` succeeds!
+        seq_guard.assigned_seq = target_seq;
         let turn_deadline = Instant::now() + inner.io_timeout;
         let gap_grace = (inner.io_timeout / 2).max(Duration::from_millis(50));
         let mut gap_wait_start: Option<Instant> = None;
@@ -6645,7 +6805,7 @@ fn execute_daemon_transfer(
             // daemon, recover past the missing gap after `gap_grace` instead of deadlocking forever.
             if ts.next_turn_seq < target_seq
                 && ts.active_transfer.is_none()
-                && !ts.registered_seqs.contains(&ts.next_turn_seq)
+                && !ts.registered_seqs.contains_key(&ts.next_turn_seq)
             {
                 let start = *gap_wait_start.get_or_insert(now);
                 if now.saturating_duration_since(start) >= gap_grace {
@@ -6673,7 +6833,7 @@ fn execute_daemon_transfer(
                 .unwrap_or_else(|e| e.into_inner());
             ts = g;
         }
-        ts.active_transfer = Some(target_seq);
+        ts.active_transfer = Some((target_seq, seq_guard.owner));
         seq_guard.claimed = true;
     }
 
@@ -6951,7 +7111,10 @@ fn handle_client_pss_refresh(
     let mut off = 0usize;
     let refresh_id = read_u64(payload, &mut off)?;
 
-    // M-09: Reject replayed refresh_id values!
+    // M-09 / M-07: Acquire `PreBrachaActiveGuard` STRICTLY BEFORE inserting into
+    // `spent_refresh_ids` so a racing `MSG_PEER_BRACHA_SYNC_REQ` can never observe
+    // `locally_known_spent == true` while `!st.active.contains(...)` and tombstone a live refresh!
+    let mut pre_bracha_active = PreBrachaActiveGuard::acquire(inner, refresh_id, ROUND_PSS_READY);
     {
         let mut spent = inner
             .spent_refresh_ids
@@ -6967,9 +7130,6 @@ fn handle_client_pss_refresh(
             );
         }
     }
-    // H-10: Keep `(refresh_id, ROUND_PSS_READY)` registered in `bracha_state.active` across all
-    // pre-Bracha PSS rounds until handoff into `bracha_commit_agreement_ex`!
-    let mut pre_bracha_active = PreBrachaActiveGuard::acquire(inner, refresh_id, ROUND_PSS_READY);
 
     let my_id = inner.validator_id;
     let total_accounts = inner.num_buckets * DIST_BUCKET_SIZE;
@@ -9778,15 +9938,15 @@ mod tests {
         // H-06 regression: BucketTurnstile rejects duplicate/stale seqs and recovers past a
         // skipped V0 sequence gap instead of permanently deadlocking the bucket!
         let mut ts = BucketTurnstile::new();
-        assert!(!ts.register_seq(0));
-        assert!(ts.register_seq(2)); // V0 skipped seq=1!
-        assert!(!ts.register_seq(2)); // duplicate seq=2 rejected
+        assert!(!ts.register_seq(0, TurnstileOwner::Transfer(1)));
+        assert!(ts.register_seq(2, TurnstileOwner::Transfer(2))); // V0 skipped seq=1!
+        assert!(!ts.register_seq(2, TurnstileOwner::Transfer(3))); // duplicate seq=2 rejected
         assert!(ts.recover_missing_gap_toward(2));
         assert_eq!(ts.next_turn_seq, 2);
-        ts.active_transfer = Some(2);
-        ts.finish_seq(2, true);
+        ts.active_transfer = Some((2, TurnstileOwner::Transfer(2)));
+        ts.finish_seq(2, TurnstileOwner::Transfer(2), true);
         assert_eq!(ts.next_turn_seq, 3);
-        assert!(!ts.register_seq(2)); // stale seq=2 rejected
+        assert!(!ts.register_seq(2, TurnstileOwner::Transfer(4))); // stale seq=2 rejected
 
         // H-06 regression: Single-peer MSG_PEER_ABORT must NOT trigger RoundMailbox abort!
         let d0 = &cluster.daemon(0).inner;
@@ -9897,10 +10057,10 @@ mod tests {
         // C-19: BucketTurnstile MUST reject u64::MAX and lookahead > MAX_BUCKET_SEQ_LOOKAHEAD,
         // and recover_missing_gap_toward must jump in O(log N) without spinning.
         let mut ts = BucketTurnstile::new();
-        assert!(!ts.register_seq(0));
-        assert!(!ts.register_seq(u64::MAX));
-        assert!(!ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD + 1));
-        assert!(ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD));
+        assert!(!ts.register_seq(0, TurnstileOwner::Transfer(1)));
+        assert!(!ts.register_seq(u64::MAX, TurnstileOwner::Transfer(2)));
+        assert!(!ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD + 1, TurnstileOwner::Transfer(3)));
+        assert!(ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD, TurnstileOwner::Transfer(4)));
         assert!(ts.recover_missing_gap_toward(1 + MAX_BUCKET_SEQ_LOOKAHEAD));
         assert_eq!(ts.next_turn_seq, 1 + MAX_BUCKET_SEQ_LOOKAHEAD);
         assert!(!ts.recover_missing_gap_toward(u64::MAX));
@@ -10432,7 +10592,7 @@ mod tests {
         // After 100 pre-SEQ_ECHO aborts, honest V1..V3 (next_turn_seq == 1) still accept seq 1!
         let s1 = ts.alloc_seq().unwrap();
         assert_eq!(s1, 1);
-        assert!(ts.register_seq(s1));
+        assert!(ts.register_seq(s1, TurnstileOwner::Transfer(10)));
 
         // 2. H-08 Part 1: CompletedBrachaRing monotonic watermarks do NOT permanently latch
         // UNKNOWN for fresh post-eviction keys after > 4,096 lifetime commits!
@@ -11499,6 +11659,175 @@ mod tests {
                 .sync_log
                 .contains_key(&(key, ROUND_MINT_READY)),
             "CRIT-18: V2 must retain delta when V0 replies PENDING instead of UNREADY_PENDING"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r14_c07_c08_h14_h15_m07_distributed_mpc_hardening() {
+        // --- 1. C-08: Non-owning / duplicate seq rollback MUST NEVER unlock active transfer's turnstile! ---
+        let mut ts = BucketTurnstile::new();
+        let owner_t0 = TurnstileOwner::Transfer(100);
+        let owner_t1 = TurnstileOwner::Transfer(101);
+        assert!(ts.register_seq(1, owner_t0));
+        ts.active_transfer = Some((1, owner_t0));
+        // Duplicate seq 1 for T1 rejected:
+        assert!(!ts.register_seq(1, owner_t1));
+        // Even if rollback_uncommitted_seq or finish_seq is called with T1, T0's lock is UNTOUCHED!
+        ts.rollback_uncommitted_seq(1, owner_t1);
+        assert_eq!(
+            ts.active_transfer,
+            Some((1, owner_t0)),
+            "C-08: non-owning transfer T1 must NEVER unlock active transfer T0!"
+        );
+        assert!(ts.seen_seqs.contains(&1));
+        ts.finish_seq(1, owner_t1, true);
+        assert_eq!(ts.active_transfer, Some((1, owner_t0)));
+        assert_eq!(ts.next_turn_seq, 1);
+        // Only true owner T0 can release and advance turnstile:
+        ts.finish_seq(1, owner_t0, true);
+        assert!(ts.active_transfer.is_none());
+        assert_eq!(ts.next_turn_seq, 2);
+
+        // --- 2. H-14: 70 (> MAX_BUCKET_SEQ_LOOKAHEAD) passive mint commits NEVER brick bucket! ---
+        let mut ts_lag = BucketTurnstile::new();
+        for k in 1..=70u64 {
+            ts_lag.advance_after_passive_commit(k);
+        }
+        assert_eq!(ts_lag.next_turn_seq, 71);
+        assert!(
+            ts_lag.register_seq(71, TurnstileOwner::Transfer(200)),
+            "H-14: transfer seq 71 after 70 passive mints must register cleanly"
+        );
+        // Also verify observe_peer_turn_seqs fast-forwards an idle lagging validator to quorum_floor
+        // while staying immune to a single Byzantine peer lying with u64::MAX!
+        let mut ts_idle = BucketTurnstile::new();
+        assert_eq!(ts_idle.observe_peer_turn_seqs([1, 1, 1, u64::MAX]), 1);
+        assert_eq!(ts_idle.next_turn_seq, 1);
+        assert_eq!(ts_idle.observe_peer_turn_seqs([75, 75, 75, 1]), 75);
+        assert_eq!(ts_idle.next_turn_seq, 75);
+        assert!(ts_idle.register_seq(75, TurnstileOwner::Transfer(201)));
+
+        // --- 3. C-07, H-15, M-07 on a live 4-daemon cluster ---
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 16,
+            num_clients: 2,
+            io_timeout: Duration::from_millis(600),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        // H-15: An expired PendingBrachaEntry with `ready_broadcast_in_flight = true` MUST NOT be
+        // migrated into `sync_log` by `reap_expired_pending_bracha`!
+        let d0 = &cluster.daemon(0).inner;
+        let h15_key = 987_654u64;
+        {
+            let mut st = lock_recover(&d0.bracha_state);
+            st.pending.insert(
+                (h15_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0x55; 32],
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: true,
+                    passive_only: false,
+                    promised_unready: false,
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 0,
+                        slot: 0,
+                        public_amount: 10,
+                    },
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    committed_peers: [false; DIST_NUM_VALIDATORS],
+                    created_at: Instant::now() - Duration::from_secs(600),
+                },
+            );
+        }
+        reap_expired_pending_bracha(d0, Instant::now());
+        {
+            let mut st = lock_recover(&d0.bracha_state);
+            assert!(
+                st.pending.contains_key(&(h15_key, ROUND_MINT_READY)),
+                "H-15: reap_expired_pending_bracha must skip entries with ready_broadcast_in_flight == true!"
+            );
+            assert!(!st.sync_log.contains_key(&(h15_key, ROUND_MINT_READY)));
+            st.pending.remove(&(h15_key, ROUND_MINT_READY));
+        }
+
+        // M-07: Duplicate concurrent PreBrachaActiveGuard::acquire must NOT clear the active entry
+        // when the duplicate guard drops!
+        let m07_key = 555_111u64;
+        let g1 = PreBrachaActiveGuard::acquire(d0, m07_key, ROUND_MINT_READY);
+        {
+            let g2 = PreBrachaActiveGuard::acquire(d0, m07_key, ROUND_MINT_READY);
+            drop(g2);
+        }
+        assert!(
+            lock_recover(&d0.bracha_state)
+                .active
+                .contains(&(m07_key, ROUND_MINT_READY)),
+            "M-07: dropping duplicate PreBrachaActiveGuard must preserve active entry"
+        );
+        drop(g1);
+        assert!(
+            !lock_recover(&d0.bracha_state)
+                .active
+                .contains(&(m07_key, ROUND_MINT_READY))
+        );
+
+        // C-07: Equivocating client sending mint amount=1000 to V0, V1, V2 and amount=2000 to V3
+        // (0 Byzantine validators!) MUST NOT commit on V0, V1, V2 -> ZERO Shamir state split!
+        let equiv_mint_id = 42u64;
+        let client0 = &mut clients[0];
+        let cid = client0.client_id as u16;
+        for vid in 0..DIST_NUM_VALIDATORS {
+            let amt = if vid == 3 { 2_000u64 } else { 1_000u64 };
+            let mut payload = Vec::with_capacity(21);
+            push_u32(&mut payload, 0); // bucket 0
+            payload.push(0); // slot 0
+            push_u64(&mut payload, amt);
+            push_u64(&mut payload, equiv_mint_id);
+            let link = &mut client0.links[vid];
+            let frame = encrypt_and_mac_frame(
+                &mut link.out_tape,
+                MSG_CLIENT_MINT,
+                0xFF,
+                cid,
+                &payload,
+            )
+            .unwrap();
+            let stream = link.stream.as_mut().unwrap();
+            write_all_frame(stream, &frame).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for vid in 0..DIST_NUM_VALIDATORS {
+            if let Ok((hdr, _)) = client0.read_reply_from(vid, deadline) {
+                assert_ne!(
+                    hdr.msg_type, MSG_DAEMON_MINT_ACK,
+                    "C-07: equivocating client (A, A, A, B) must NEVER produce MSG_DAEMON_MINT_ACK!"
+                );
+            }
+        }
+        // Verify all 4 daemons preserved exact degree-2 consistency (0 balance, 0 committed_supply)!
+        let mut s_vals = [0u128; DIST_NUM_VALIDATORS];
+        for vid in 0..DIST_NUM_VALIDATORS {
+            let di = &cluster.daemon(vid).inner;
+            s_vals[vid] = lock_recover(&di.buckets[0]).shares[0];
+            assert_eq!(
+                lock_recover(&di.mint_supply).committed_supply,
+                0,
+                "C-07: daemon {vid} committed_supply must remain 0 after client equivocation"
+            );
+        }
+        assert_eq!(
+            reconstruct_4_verified(&s_vals).unwrap(),
+            0,
+            "C-07: all 4 Shamir shares must remain degree-2 consistent with value 0"
         );
 
         cluster.stop_all();

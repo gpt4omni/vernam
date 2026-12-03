@@ -68,6 +68,14 @@ pub enum RatchetError {
     SlotNotFound,
     UssVerificationFailed,
     EpochRollback { requested_epoch: u64, active_epoch: u64 },
+    /// L-05: Epoch jump or future-epoch enrollment exceeds `MAX_FUTURE_EPOCH_LOOKAHEAD`.
+    EpochLookaheadExceeded {
+        requested_epoch: u64,
+        active_epoch: u64,
+        max_lookahead: u64,
+    },
+    /// L-05: Enrolled USS share count reached `MAX_ENROLLED_USS_SHARES`.
+    EnrollmentCapacityExceeded { max_shares: usize },
 }
 
 impl fmt::Display for RatchetError {
@@ -1013,6 +1021,12 @@ impl Drop for UssEpochTracker {
     }
 }
 
+/// L-05: Maximum allowed forward epoch lookahead for `enroll_share` and `advance_epoch`.
+pub const MAX_FUTURE_EPOCH_LOOKAHEAD: u64 = 16;
+
+/// L-05: Hard upper bound on simultaneously enrolled USS verifier shares in `UssEpochTracker`.
+pub const MAX_ENROLLED_USS_SHARES: usize = 65_536;
+
 impl UssEpochTracker {
     pub const fn new(initial_epoch: u64) -> Self {
         Self {
@@ -1027,18 +1041,34 @@ impl UssEpochTracker {
         self.active_epoch
     }
 
-    /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs and
-    /// duplicate or already-burned `(epoch, account_id, slot_id)` enrollments (`L-04` / `MED-09`).
+    /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs,
+    /// unbounded distant future epochs (`L-05`), `u64::MAX`, capacity overflow, and duplicate or
+    /// already-burned `(epoch, account_id, slot_id)` enrollments (`L-04` / `MED-09` / `L-05`).
     pub fn enroll_share(
         &mut self,
         epoch: u64,
         account_id: [u8; 32],
         share: UssVerifierShare,
     ) -> Result<(), RatchetError> {
+        if epoch == u64::MAX {
+            return Err(RatchetError::EpochOverflow);
+        }
         if epoch < self.active_epoch {
             return Err(RatchetError::EpochExpired {
                 share_epoch: epoch,
                 active_epoch: self.active_epoch,
+            });
+        }
+        if epoch.saturating_sub(self.active_epoch) > MAX_FUTURE_EPOCH_LOOKAHEAD {
+            return Err(RatchetError::EpochLookaheadExceeded {
+                requested_epoch: epoch,
+                active_epoch: self.active_epoch,
+                max_lookahead: MAX_FUTURE_EPOCH_LOOKAHEAD,
+            });
+        }
+        if self.shares.len() >= MAX_ENROLLED_USS_SHARES {
+            return Err(RatchetError::EnrollmentCapacityExceeded {
+                max_shares: MAX_ENROLLED_USS_SHARES,
             });
         }
         let key = (epoch, account_id, share.slot_id);
@@ -1049,14 +1079,17 @@ impl UssEpochTracker {
         Ok(())
     }
 
-    /// Lookup and verify that a share is active in EXACTLY `self.active_epoch` (H-16: rejects
-    /// both expired epochs `epoch < active_epoch` AND premature future epochs `epoch > active_epoch`).
-    pub fn get_active_share(
+    /// Query whether a share is enrolled and unburned in EXACTLY `self.active_epoch` without
+    /// leaking a cloneable `&UssVerifierShare` reference (`M-11` / `H-16` / `MED-09`).
+    ///
+    /// All verification MUST go through [`Self::verify_and_burn`] and single-use extraction
+    /// through [`Self::take_active_share`].
+    pub fn has_active_share(
         &self,
         epoch: u64,
         account_id: [u8; 32],
         slot_id: u64,
-    ) -> Result<Option<&UssVerifierShare>, RatchetError> {
+    ) -> Result<bool, RatchetError> {
         if epoch != self.active_epoch {
             return Err(RatchetError::EpochExpired {
                 share_epoch: epoch,
@@ -1067,7 +1100,7 @@ impl UssEpochTracker {
         if self.burned_slots.contains(&key) {
             return Err(RatchetError::SlotAlreadyBurned);
         }
-        Ok(self.shares.get(&key))
+        Ok(self.shares.contains_key(&key))
     }
 
     /// Atomically remove and permanently burn an active verifier share for single-use consumption
@@ -1134,12 +1167,23 @@ impl UssEpochTracker {
     }
 
     /// Advance the active epoch to `new_epoch`, rejecting non-monotonic rollbacks (`<= active_epoch`,
-    /// L-04) and removing + volatile-zeroizing every share from epochs `< new_epoch`.
+    /// L-04), `u64::MAX`, and unbounded forward jumps (`> MAX_FUTURE_EPOCH_LOOKAHEAD`, L-05), and
+    /// removing + volatile-zeroizing every share from epochs `< new_epoch`.
     pub fn advance_epoch(&mut self, new_epoch: u64) -> Result<usize, RatchetError> {
+        if new_epoch == u64::MAX {
+            return Err(RatchetError::EpochOverflow);
+        }
         if new_epoch <= self.active_epoch {
             return Err(RatchetError::EpochRollback {
                 requested_epoch: new_epoch,
                 active_epoch: self.active_epoch,
+            });
+        }
+        if new_epoch.saturating_sub(self.active_epoch) > MAX_FUTURE_EPOCH_LOOKAHEAD {
+            return Err(RatchetError::EpochLookaheadExceeded {
+                requested_epoch: new_epoch,
+                active_epoch: self.active_epoch,
+                max_lookahead: MAX_FUTURE_EPOCH_LOOKAHEAD,
             });
         }
         self.active_epoch = new_epoch;
@@ -1353,7 +1397,7 @@ mod tests {
             Err(RatchetError::DuplicateSlotEnrollment)
         );
         assert_eq!(tracker.live_share_count(), 1);
-        assert!(tracker.get_active_share(1, acct, 0).unwrap().is_some());
+        assert!(tracker.has_active_share(1, acct, 0).unwrap());
 
         // Advance to Epoch 2 -> Epoch-1 share is purged and zeroized, lookups fail with EpochExpired.
         let purged = tracker.advance_epoch(2).unwrap();
@@ -1375,7 +1419,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            tracker.get_active_share(1, acct, 0),
+            tracker.has_active_share(1, acct, 0),
             Err(RatchetError::EpochExpired {
                 share_epoch: 1,
                 active_epoch: 2
@@ -1387,7 +1431,7 @@ mod tests {
         let v0_future = slot2.derive_verifier_share(0).unwrap();
         tracker.enroll_share(3, acct, v0_future).unwrap();
         assert!(matches!(
-            tracker.get_active_share(3, acct, 1),
+            tracker.has_active_share(3, acct, 1),
             Err(RatchetError::EpochExpired {
                 share_epoch: 3,
                 active_epoch: 2
@@ -1765,7 +1809,7 @@ mod tests {
             Err(RatchetError::SlotAlreadyBurned)
         );
         assert_eq!(
-            tracker.get_active_share(1, acct, 7),
+            tracker.has_active_share(1, acct, 7),
             Err(RatchetError::SlotAlreadyBurned)
         );
         assert_eq!(
@@ -1776,6 +1820,65 @@ mod tests {
         assert_eq!(
             tracker.enroll_share(1, acct, v0_dup),
             Err(RatchetError::DuplicateSlotEnrollment)
+        );
+    }
+
+    #[test]
+    fn test_r14_m11_l05_uss_tracker_bounded_lookahead_and_no_share_leak() {
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot_a = UssSigningSlot::generate(1, params).unwrap();
+        let slot_b = UssSigningSlot::generate(2, params).unwrap();
+        let slot_c = UssSigningSlot::generate(3, params).unwrap();
+        let acct = [0x99u8; 32];
+        let mut tracker = UssEpochTracker::new(10);
+
+        // L-05: Reject u64::MAX enrollment and distant future epochs > MAX_FUTURE_EPOCH_LOOKAHEAD!
+        assert_eq!(
+            tracker.enroll_share(u64::MAX, acct, slot_a.derive_verifier_share(0).unwrap()),
+            Err(RatchetError::EpochOverflow)
+        );
+        assert_eq!(
+            tracker.enroll_share(
+                10 + MAX_FUTURE_EPOCH_LOOKAHEAD + 1,
+                acct,
+                slot_b.derive_verifier_share(0).unwrap(),
+            ),
+            Err(RatchetError::EpochLookaheadExceeded {
+                requested_epoch: 10 + MAX_FUTURE_EPOCH_LOOKAHEAD + 1,
+                active_epoch: 10,
+                max_lookahead: MAX_FUTURE_EPOCH_LOOKAHEAD,
+            })
+        );
+        // Enrolling at exact lookahead boundary succeeds.
+        tracker
+            .enroll_share(
+                10 + MAX_FUTURE_EPOCH_LOOKAHEAD,
+                acct,
+                slot_c.derive_verifier_share(0).unwrap(),
+            )
+            .unwrap();
+
+        // L-05: Reject u64::MAX and unbounded forward jumps in advance_epoch!
+        assert_eq!(
+            tracker.advance_epoch(u64::MAX),
+            Err(RatchetError::EpochOverflow)
+        );
+        assert_eq!(
+            tracker.advance_epoch(10 + MAX_FUTURE_EPOCH_LOOKAHEAD + 1),
+            Err(RatchetError::EpochLookaheadExceeded {
+                requested_epoch: 10 + MAX_FUTURE_EPOCH_LOOKAHEAD + 1,
+                active_epoch: 10,
+                max_lookahead: MAX_FUTURE_EPOCH_LOOKAHEAD,
+            })
+        );
+        // Bounded jump to exact boundary succeeds and retains pre-enrolled share!
+        tracker
+            .advance_epoch(10 + MAX_FUTURE_EPOCH_LOOKAHEAD)
+            .unwrap();
+        assert!(
+            tracker
+                .has_active_share(10 + MAX_FUTURE_EPOCH_LOOKAHEAD, acct, 3)
+                .unwrap()
         );
     }
 }

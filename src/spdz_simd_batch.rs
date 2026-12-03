@@ -22,14 +22,19 @@
 //! Zero external crates.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use vernam_primitives::field::SecretField;
+use vernam_primitives::spdz::{
+    EpochTaintLatch, SpdzOpeningError, verify_mac_residuals_with_token,
+};
 
 use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_u128, ct_nonzero_or_one};
 use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod, zeroize_u128};
 use crate::keccak::Sha3_256;
 use crate::spdz_mpc::{
-    AuthValue, BlameCertificate, CheaterReason, SpdzCommitmentScheme, SpdzError,
+    AuthValue, BlameCertificate, CheaterReason, OpeningTaintGuard, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine, derive_sub_session_id,
 };
 
@@ -484,14 +489,17 @@ pub fn rlc_packed_8x(chunks: &[SpdzField8x], gamma: u128) -> u128 {
 
 /// Pre-packed Structure-of-Arrays (SoA) batch of `8 * num_chunks` SPDZ openings ready for
 /// single-pass AVX-512IFMA global MAC verification.
+///
+/// L-04: Fields are private so callers cannot construct truncated or empty batches bypassing
+/// canonical packing invariants; use the read-only accessors to inspect packed chunks.
 #[derive(Clone)]
 pub struct SoaSpdzBatch {
-    pub num_parties: usize,
-    pub num_items: usize,
+    num_parties: usize,
+    num_items: usize,
     /// Publicly opened values `x_k = sum_i x_{i,k} (mod P)` packed 8 per `SpdzField8x`.
-    pub opened_chunks: Vec<SpdzField8x>,
+    opened_chunks: Vec<SpdzField8x>,
     /// Per-party additive MAC shares `m_{party, k}` packed 8 per `SpdzField8x` (`[party][chunk]`).
-    pub party_mac_chunks: Vec<Vec<SpdzField8x>>,
+    party_mac_chunks: Vec<Vec<SpdzField8x>>,
 }
 
 impl fmt::Debug for SoaSpdzBatch {
@@ -519,6 +527,30 @@ impl Drop for SoaSpdzBatch {
 }
 
 impl SoaSpdzBatch {
+    /// Number of SPDZ parties in this packed batch.
+    #[inline]
+    pub fn num_parties(&self) -> usize {
+        self.num_parties
+    }
+
+    /// Number of opened field elements in this packed batch.
+    #[inline]
+    pub fn num_items(&self) -> usize {
+        self.num_items
+    }
+
+    /// Packed 8-wide chunks of publicly opened values.
+    #[inline]
+    pub fn opened_chunks(&self) -> &[SpdzField8x] {
+        &self.opened_chunks
+    }
+
+    /// Packed 8-wide per-party additive MAC share chunks (`[party][chunk]`).
+    #[inline]
+    pub fn party_mac_chunks(&self) -> &[Vec<SpdzField8x>] {
+        &self.party_mac_chunks
+    }
+
     /// Pack `opened_vals` and per-party `party_macs[party][k]` into aligned 8-wide SoA chunks
     /// (zero-padding tail lanes `< 8`, which contribute `0` to the RLC).
     pub fn from_slices(opened_vals: &[u128], party_macs: &[Vec<u128>]) -> Result<Self, SpdzError> {
@@ -527,6 +559,9 @@ impl SoaSpdzBatch {
             return Err(SpdzError::InvalidParameters("require >= 2 SPDZ parties"));
         }
         let num_items = opened_vals.len();
+        if num_items == 0 {
+            return Err(SpdzError::InvalidParameters("empty SPDZ batch"));
+        }
         for pm in party_macs {
             if pm.len() != num_items {
                 return Err(SpdzError::PartyMismatch);
@@ -603,16 +638,22 @@ impl SoaSpdzBatch {
 
 /// High-throughput `(N - 1)`-of-`N` SPDZ batch verifier using AVX-512IFMA stride-8 RLC folding.
 ///
-/// Enforces fail-closed epoch poisoning (C-01): ANY MAC check abort permanently latches
-/// `tainted = true` and rejects all subsequent batch verifications until a fresh MAC key epoch.
+/// Enforces fail-closed epoch poisoning (C-01 / H-17): shares the parent [`SpdzProtocolEngine`]'s
+/// `tainted` flag, Ring 0 [`EpochTaintLatch`], and exclusive `opening_gate` mutex so ALL openings
+/// serialize strictly and any MAC abort or unwind permanently invalidates the epoch everywhere.
 pub struct SpdzSimdBatchVerifier {
     party_alphas: ZeroizeU128Vec,
-    /// Shared epoch taint latch with the parent [`SpdzProtocolEngine`] (H-05).
+    /// Shared epoch taint flag with the parent [`SpdzProtocolEngine`] (H-05 / H-17).
     tainted: Arc<AtomicBool>,
+    /// Shared Ring 0 [`EpochTaintLatch`] with the parent [`SpdzProtocolEngine`] (H-17).
+    latch: Arc<EpochTaintLatch>,
+    /// Shared exclusive opening serialization mutex with the parent [`SpdzProtocolEngine`] (H-17).
+    opening_gate: Arc<Mutex<()>>,
 }
 
 impl SpdzSimdBatchVerifier {
-    /// Construct from an active [`SpdzProtocolEngine`], sharing its atomic taint latch (H-05).
+    /// Construct from an active [`SpdzProtocolEngine`], sharing its atomic taint flag,
+    /// Ring 0 `EpochTaintLatch`, and exclusive `opening_gate` (H-05 / H-17).
     pub fn from_engine(engine: &SpdzProtocolEngine) -> Self {
         let alphas: Vec<u128> = engine
             .party_keys()
@@ -622,6 +663,8 @@ impl SpdzSimdBatchVerifier {
         Self {
             party_alphas: ZeroizeU128Vec::new(alphas),
             tainted: engine.tainted_flag(),
+            latch: engine.shared_latch(),
+            opening_gate: engine.opening_gate(),
         }
     }
 
@@ -630,14 +673,23 @@ impl SpdzSimdBatchVerifier {
         self.party_alphas.len()
     }
 
-    /// Returns `true` if this verifier's MAC key epoch has been invalidated by a MAC check abort.
+    /// Returns `true` if this verifier's MAC key epoch has been invalidated by a MAC check abort
+    /// (H-17: bidirectionally synchronizes `tainted` and Ring 0 `latch`).
     #[inline]
     pub fn is_tainted(&self) -> bool {
-        self.tainted.load(Ordering::Acquire)
+        let flag_tainted = self.tainted.load(Ordering::Acquire);
+        let latch_tainted = self.latch.is_tainted();
+        if flag_tainted && !latch_tainted {
+            self.latch.taint();
+        } else if latch_tainted && !flag_tainted {
+            self.tainted.store(true, Ordering::Release);
+        }
+        flag_tainted || latch_tainted
     }
 
     /// Verify a full [`SoaSpdzBatch`] in ONE post-commit commit-then-reveal SPDZ MAC check
-    /// using challenge `gamma in F_p^*` (soundness `<= B / (2^127 - 1)`).
+    /// using challenge `gamma in F_p^*` (soundness `<= B / (2^127 - 1)`), strictly serialized
+    /// under `opening_gate` + Ring 0 `EpochTaintLatch::with_exclusive_opening` (`H-17`).
     ///
     /// - Each party `i` folds its own `party_mac_chunks[i]` via AVX-512IFMA `rlc_packed_8x`.
     /// - Opened values `opened_chunks` are folded via AVX-512IFMA `rlc_packed_8x`.
@@ -649,6 +701,7 @@ impl SpdzSimdBatchVerifier {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<(), BlameCertificate> {
+        let _gate = self.opening_gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_tainted() {
             return Err(BlameCertificate::new(
                 session_id,
@@ -659,7 +712,9 @@ impl SpdzSimdBatchVerifier {
             ));
         }
         let n = self.party_alphas.len();
-        if batch.num_parties != n
+        if batch.num_items == 0
+            || batch.opened_chunks.len() != batch.num_items.div_ceil(8)
+            || batch.num_parties != n
             || batch.party_mac_chunks.len() != n
             || batch
                 .party_mac_chunks
@@ -677,84 +732,125 @@ impl SpdzSimdBatchVerifier {
             ));
         }
 
-        // H-10 / M-11: Sample a post-input commit-then-reveal joint coin flip across all N parties
-        // using SHA3-256 domain-separated sub-session IDs (never raw or additive session offsets).
-        let coin_sid = derive_sub_session_id(session_id, b"SIMDBCOI", 0, 0);
-        let mac_sid = derive_sub_session_id(session_id, b"SIMDBMAC", 1, 0);
-        let mut coin_commits = Vec::with_capacity(n);
-        let mut coin_openings = Vec::with_capacity(n);
-        for i in 0..n {
-            let r_i = random_field_elem();
-            let (c, o) = commit_scheme.commit(coin_sid, i as u16, r_i);
-            coin_commits.push(c);
-            coin_openings.push(o);
-        }
-        let mut coin = 0u128;
-        for i in 0..n {
-            let r_i = commit_scheme.verify_opening(
-                coin_sid,
-                i as u16,
-                &coin_commits[i],
-                &coin_openings[i],
-            )?;
-            coin = add_mod(coin, r_i);
-        }
-        let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, coin));
+        // H-17: Execute commit-then-reveal coin flip and MAC residual check strictly inside
+        // Ring 0 `EpochTaintLatch::with_exclusive_opening` protected by `OpeningTaintGuard`
+        // so any abort or panic unwind atomically taints BOTH `latch` AND `tainted`.
+        let mut taint_guard = OpeningTaintGuard::new(&self.tainted, &self.latch);
+        let res = self.latch.with_exclusive_opening(|tok| {
+            // H-10 / M-11: Sample a post-input commit-then-reveal joint coin flip across all N parties
+            // using SHA3-256 domain-separated sub-session IDs (never raw or additive session offsets).
+            let coin_sid = derive_sub_session_id(session_id, b"SIMDBCOI", 0, 0);
+            let mac_sid = derive_sub_session_id(session_id, b"SIMDBMAC", 1, 0);
+            let mut coin_commits = Vec::with_capacity(n);
+            let mut coin_openings = Vec::with_capacity(n);
+            for i in 0..n {
+                let r_i = random_field_elem();
+                let (c, o) = commit_scheme.commit(coin_sid, i as u16, r_i);
+                coin_commits.push(c);
+                coin_openings.push(o);
+            }
+            let mut coin = 0u128;
+            for i in 0..n {
+                let r_i = commit_scheme.verify_opening(
+                    coin_sid,
+                    i as u16,
+                    &coin_commits[i],
+                    &coin_openings[i],
+                )?;
+                coin = add_mod(coin, r_i);
+            }
+            let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, coin));
 
-        let x_rlc = rlc_packed_8x(&batch.opened_chunks, effective_gamma);
+            let x_rlc = rlc_packed_8x(&batch.opened_chunks, effective_gamma);
 
-        let mut commits = Vec::with_capacity(n);
-        let mut openings = Vec::with_capacity(n);
-        for i in 0..n {
-            let m_rlc_i = rlc_packed_8x(&batch.party_mac_chunks[i], effective_gamma);
-            let sigma_i = sub_mod(m_rlc_i, mul_mod(self.party_alphas[i], x_rlc));
-            let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
-            commits.push(c);
-            openings.push(o);
-        }
+            let mut commits = Vec::with_capacity(n);
+            let mut openings = Vec::with_capacity(n);
+            for i in 0..n {
+                let m_rlc_i = rlc_packed_8x(&batch.party_mac_chunks[i], effective_gamma);
+                let sigma_i = sub_mod(m_rlc_i, mul_mod(self.party_alphas[i], x_rlc));
+                let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
+                commits.push(c);
+                openings.push(o);
+            }
 
-        let mut residual_sum = 0u128;
-        for i in 0..n {
-            // H-04: Taint shared SPDZ epoch immediately on Phase-2 opening mismatch after reveal begins.
-            let sigma_i = match commit_scheme.verify_opening(
-                mac_sid,
-                i as u16,
-                &commits[i],
-                &openings[i],
-            ) {
-                Ok(v) => v,
-                Err(cert) => {
-                    self.tainted.store(true, Ordering::Release);
+            let mut secret_sigmas: Vec<SecretField> = Vec::with_capacity(n);
+            let mut residual_sum = 0u128;
+            for i in 0..n {
+                let sigma_i = match commit_scheme.verify_opening(
+                    mac_sid,
+                    i as u16,
+                    &commits[i],
+                    &openings[i],
+                ) {
+                    Ok(v) => v,
+                    Err(cert) => {
+                        zeroize_u128(&mut residual_sum);
+                        return Err(cert);
+                    }
+                };
+                secret_sigmas.push(SecretField::new(sigma_i).map_err(|_| {
                     zeroize_u128(&mut residual_sum);
-                    return Err(cert);
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        Vec::new(),
+                    )
+                })?);
+                residual_sum = add_mod(residual_sum, sigma_i);
+            }
+
+            let receipt = match verify_mac_residuals_with_token(tok, &secret_sigmas) {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut h = Sha3_256::new();
+                    h.update(b"VRNM_SPDZ_SIMD_ABORT_DIGEST_V1");
+                    h.update(&session_id.to_le_bytes());
+                    h.update(&x_rlc.to_le_bytes());
+                    h.update(&residual_sum.to_le_bytes());
+                    let digest = h.finalize();
+                    zeroize_u128(&mut residual_sum);
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        None,
+                        None,
+                        CheaterReason::GlobalMacCheckAbort,
+                        digest.to_vec(),
+                    ));
                 }
             };
-            residual_sum = add_mod(residual_sum, sigma_i);
-        }
-
-        if !ct_eq_u128(residual_sum, 0) {
-            // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
-            self.tainted.store(true, Ordering::Release);
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_SPDZ_SIMD_ABORT_DIGEST_V1");
-            h.update(&session_id.to_le_bytes());
-            h.update(&x_rlc.to_le_bytes());
-            h.update(&residual_sum.to_le_bytes());
-            let digest = h.finalize();
             zeroize_u128(&mut residual_sum);
-            return Err(BlameCertificate::new(
-                session_id,
-                None,
-                None,
-                CheaterReason::GlobalMacCheckAbort,
-                digest.to_vec(),
-            ));
+            Ok(((), receipt))
+        });
+
+        match res {
+            Ok(()) => {
+                taint_guard.disarm();
+                Ok(())
+            }
+            Err(SpdzOpeningError::Inner(cert)) => {
+                drop(taint_guard);
+                Err(cert)
+            }
+            Err(SpdzOpeningError::EpochTainted { .. })
+            | Err(SpdzOpeningError::ReceiptMismatch)
+            | Err(SpdzOpeningError::OpeningBusy) => {
+                drop(taint_guard);
+                Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    b"SPDZ_SIMD_MAC_KEY_EPOCH_TAINTED".to_vec(),
+                ))
+            }
         }
-        Ok(())
     }
 
     /// Fast per-party local verifier step for real distributed/parallel SPDZ execution:
-    /// computes `sigma_i = rlc_packed_8x(party_mac_chunks, gamma) - alpha_i * rlc_packed_8x(opened_chunks, gamma)`.
+    /// computes `sigma_i = rlc_packed_8x(party_mac_chunks, gamma) - alpha_i * rlc_packed_8x(opened_chunks, gamma)`,
+    /// strictly serialized under `opening_gate` and checked against `tainted || latch.is_tainted()` (`H-17`).
     #[inline]
     pub fn compute_party_sigma_simd(
         &self,
@@ -763,9 +859,11 @@ impl SpdzSimdBatchVerifier {
         party_mac_chunks: &[SpdzField8x],
         gamma: u128,
     ) -> Option<u128> {
+        let _gate = self.opening_gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_tainted()
             || gamma == 0
             || gamma >= PRIME_P
+            || opened_chunks.is_empty()
             || opened_chunks.len() != party_mac_chunks.len()
         {
             return None;
@@ -1956,5 +2054,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_r14_h17_l04_simd_verifier_latch_gate_and_batch_bounds() {
+        let cfg = crate::spdz_mpc::SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let sibling = SpdzProtocolEngine::from_party_keys_with_latch(
+            cfg,
+            engine.party_keys().to_vec(),
+            engine.shared_latch(),
+        )
+        .unwrap();
+        let verifier = SpdzSimdBatchVerifier::from_engine(&engine);
+        let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+
+        // L-04: Empty SoaSpdzBatch rejected by from_slices, and truncated opened_chunks rejected by verify_soa_batch!
+        assert!(SoaSpdzBatch::from_slices(&[], &[vec![], vec![], vec![], vec![]]).is_err());
+        let good_av = engine.deal_secret(42).unwrap();
+        let mut malformed = SoaSpdzBatch::from_auth_values(&[good_av.clone()]).unwrap();
+        assert_eq!(malformed.num_items(), 1);
+        assert_eq!(malformed.num_parties(), 4);
+        assert_eq!(malformed.opened_chunks().len(), 1);
+        assert_eq!(malformed.party_mac_chunks().len(), 4);
+        malformed.opened_chunks.clear();
+        assert!(verifier.verify_soa_batch(1001, &malformed, 7, &commit).is_err());
+        assert!(!verifier.is_tainted(), "bad caller shape must not taint epoch");
+
+        // H-17: Aborting verify_soa_batch taints Ring-0 EpochTaintLatch AND sibling engine!
+        let mut tampered = good_av.clone();
+        tampered.shares_mut()[0].value = add_mod(tampered.shares()[0].value, 1);
+        let bad_batch = SoaSpdzBatch::from_auth_values(&[tampered]).unwrap();
+        assert!(verifier.verify_soa_batch(1002, &bad_batch, 7, &commit).is_err());
+        assert!(verifier.is_tainted());
+        assert!(engine.shared_latch().is_tainted());
+        assert!(sibling.is_tainted());
+
+        // H-17: Direct latch.taint() on a fresh engine is immediately observed by SpdzSimdBatchVerifier
+        // (both verify_soa_batch and compute_party_sigma_simd fail closed).
+        let eng2 = SpdzProtocolEngine::new(cfg).unwrap();
+        let ver2 = SpdzSimdBatchVerifier::from_engine(&eng2);
+        let good2 = SoaSpdzBatch::from_auth_values(&[eng2.deal_secret(99).unwrap()]).unwrap();
+        eng2.shared_latch().taint();
+        assert!(ver2.is_tainted());
+        assert!(ver2.verify_soa_batch(1003, &good2, 7, &commit).is_err());
+        assert!(
+            ver2.compute_party_sigma_simd(0, good2.opened_chunks(), &good2.party_mac_chunks()[0], 7)
+                .is_none()
+        );
     }
 }

@@ -469,8 +469,19 @@ impl Drop for ZeroizeMatrixGuard {
     }
 }
 
-/// Sample a fresh non-zero challenge scalar in `F_p^*` via N-party commit-then-reveal joint coin
-/// flip bound to `domain` and a `transcript_commit` over all prior inputs (C-08 / C-09).
+/// RAII guard that volatile-zeroizes per-party 256-bit commitment salts on drop (`M-10`).
+struct ZeroizeSaltVecGuard(Vec<[u8; 32]>);
+
+impl Drop for ZeroizeSaltVecGuard {
+    fn drop(&mut self) {
+        for salt in &mut self.0 {
+            crate::ct_hardening::zeroize_bytes(salt);
+        }
+    }
+}
+
+/// Sample a fresh non-zero challenge scalar in `F_p^*` via N-party salted commit-then-reveal
+/// joint coin flip bound to `domain` and a `transcript_commit` over all prior inputs (`C-08`, `C-09`, `M-10`).
 fn joint_commit_then_reveal_challenge(
     num_validators: usize,
     domain: &[u8],
@@ -478,15 +489,20 @@ fn joint_commit_then_reveal_challenge(
 ) -> Result<u128, MpcError> {
     loop {
         let mut shares = ZeroizeVecGuard(Vec::with_capacity(num_validators));
+        let mut salts = ZeroizeSaltVecGuard(Vec::with_capacity(num_validators));
         let mut commits = Vec::with_capacity(num_validators);
         for i in 0..num_validators {
             let g_i = random_field_elem();
+            let mut salt_i = [0u8; 32];
+            crate::field::fill_os_random(&mut salt_i);
             let mut h = crate::keccak::Sha3_256::new();
             h.update(domain);
             h.update(transcript_commit);
             h.update(&(i as u32).to_le_bytes());
+            h.update(&salt_i);
             h.update(&g_i.to_le_bytes());
             commits.push(h.finalize());
+            salts.0.push(salt_i);
             shares.push(g_i);
         }
         let mut acc = 0u128;
@@ -495,6 +511,7 @@ fn joint_commit_then_reveal_challenge(
             h.update(domain);
             h.update(transcript_commit);
             h.update(&(i as u32).to_le_bytes());
+            h.update(&salts.0[i]);
             h.update(&g_i.to_le_bytes());
             if !crate::keccak::ct_eq_32(&commits[i], &h.finalize()) {
                 return Err(MpcError::InconsistentShares);
@@ -817,6 +834,50 @@ impl Drop for BeaverTriple {
     }
 }
 
+/// Move-only typestate wrapper proving a [`BeaverTriple`] has passed randomized Beaver sacrifice
+/// verification (`C-09` / `M-09`). Cannot be constructed outside [`BeaverPool::verify_sacrifice_triple`],
+/// cannot be cloned, and is consumed by value in [`mpc_mul`] (preventing both unsacrificed triple
+/// usage and repeated sacrifice mask leakage).
+#[must_use = "SacrificedBeaverTriple is single-use and must be consumed by mpc_mul"]
+pub struct SacrificedBeaverTriple {
+    inner: BeaverTriple,
+}
+
+impl SacrificedBeaverTriple {
+    /// Shamir threshold `t` under which this sacrificed triple was verified.
+    #[inline]
+    pub fn threshold(&self) -> usize {
+        self.inner.threshold
+    }
+
+    /// Shares of `a`.
+    #[inline]
+    pub fn a(&self) -> &[u128] {
+        &self.inner.a
+    }
+
+    /// Shares of `b`.
+    #[inline]
+    pub fn b(&self) -> &[u128] {
+        &self.inner.b
+    }
+
+    /// Shares of `c = a * b (mod p)`.
+    #[inline]
+    pub fn c(&self) -> &[u128] {
+        &self.inner.c
+    }
+}
+
+impl fmt::Debug for SacrificedBeaverTriple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SacrificedBeaverTriple")
+            .field("validators", &self.inner.a.len())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Offline factory and pool of single-use Shamir-shared Beaver triples.
 ///
 /// Automatically zeroizes all unused triples when dropped.
@@ -932,16 +993,17 @@ impl BeaverPool {
     /// Verify that `t1` satisfies `c1 == a1 * b1 (mod P)` via randomized Beaver sacrifice against
     /// a single-use partner triple `t2` without exposing `a1`, `b1`, or `c1` (`HIGH-10`, `C-09`).
     ///
-    /// **C-09 Soundness Fix:** Commits to `(t1, t2)` shares, samples a fresh post-input non-zero
-    /// challenge scalar `t_chal in F_p^*` via commit-then-reveal, opens masked differences
-    /// `rho = t_chal * a1 - a2` and `sigma = b1 - b2`, and verifies
-    /// `t_chal * c1 - c2 - rho * b2 - sigma * a2 - rho * sigma == 0 (mod P)` (evaluates to
-    /// `t_chal * Delta_1 - Delta_2`, eliminating deterministic `Delta_1 == Delta_2` cancellation!).
+    /// **C-09 / M-09 Soundness Fix:** Consumes BOTH `t1` and `t2` by value (preventing repeated
+    /// sacrifice mask leakage on `&t1`), commits to `(t1, t2)` shares, samples a fresh post-input
+    /// non-zero challenge scalar `t_chal in F_p^*` via salted commit-then-reveal, opens masked
+    /// differences `rho = t_chal * a1 - a2` and `sigma = b1 - b2`, and verifies
+    /// `t_chal * c1 - c2 - rho * b2 - sigma * a2 - rho * sigma == 0 (mod P)`. Returns a move-only
+    /// [`SacrificedBeaverTriple`] on success; drops and zeroizes both triples on any error.
     pub fn verify_sacrifice_triple(
-        t1: &BeaverTriple,
+        t1: BeaverTriple,
         t2: BeaverTriple,
         cache: &LagrangeCache,
-    ) -> Result<(), MpcError> {
+    ) -> Result<SacrificedBeaverTriple, MpcError> {
         let n = cache.num_validators();
         if t1.threshold != cache.threshold() || t2.threshold != cache.threshold() {
             return Err(MpcError::InvalidParameters(
@@ -1014,22 +1076,25 @@ impl BeaverPool {
         if !ct_eq_u128(opened, 0) {
             return Err(MpcError::InconsistentShares);
         }
-        Ok(())
+        Ok(SacrificedBeaverTriple { inner: t1 })
     }
 
-    /// Pop a single-use Beaver triple from the pool. Returns [`MpcError::BeaverPoolExhausted`]
-    /// when empty.
-    #[inline]
-    pub fn pop(&mut self) -> Result<BeaverTriple, MpcError> {
+    /// Test-only raw unsacrificed triple extraction for adversarial sacrifice tests (`M-09`).
+    /// Production callers MUST use [`Self::pop_sacrificed`].
+    #[cfg(test)]
+    pub(crate) fn pop_unverified_for_test(&mut self) -> Result<BeaverTriple, MpcError> {
         self.triples.pop().ok_or(MpcError::BeaverPoolExhausted {
             needed: 1,
             available: 0,
         })
     }
 
-    /// Pop TWO triples and return the first ONLY AFTER verifying committee parameter alignment
-    /// (`H-05`) and randomized Beaver sacrifice (`C-09`) against the second triple.
-    pub fn pop_sacrificed(&mut self, cache: &LagrangeCache) -> Result<BeaverTriple, MpcError> {
+    /// Pop TWO triples and return a move-only [`SacrificedBeaverTriple`] ONLY AFTER verifying
+    /// committee parameter alignment (`H-05`) and randomized Beaver sacrifice (`C-09` / `M-09`).
+    pub fn pop_sacrificed(
+        &mut self,
+        cache: &LagrangeCache,
+    ) -> Result<SacrificedBeaverTriple, MpcError> {
         if self.threshold != cache.threshold() || self.num_validators != cache.num_validators() {
             return Err(MpcError::InvalidParameters(
                 "H-05: BeaverPool committee parameters do not match LagrangeCache",
@@ -1043,8 +1108,7 @@ impl BeaverPool {
         }
         let t1 = self.triples.pop().unwrap();
         let t2 = self.triples.pop().unwrap();
-        Self::verify_sacrifice_triple(&t1, t2, cache)?;
-        Ok(t1)
+        Self::verify_sacrifice_triple(t1, t2, cache)
     }
 
     /// Number of remaining unused triples in the pool.
@@ -1168,17 +1232,19 @@ pub fn mpc_sub_const(x: &[u128], constant: u128) -> Result<Vec<u128>, MpcError> 
     Ok(out)
 }
 
-/// Online Beaver multiplication `[x * y]` consuming a single-use [`BeaverTriple`].
+/// Online Beaver multiplication `[x * y]` consuming a single-use, sacrifice-verified
+/// [`SacrificedBeaverTriple`] (`M-09`).
 ///
 /// Opens only the one-time-pad-masked differences `d = x - a` and `e = y - b` via
-/// [`LagrangeCache::reconstruct_and_verify`], verifying degree-`(t - 1)` consistency of both
+/// [`LagrangeCache::commit_then_reveal_reconstruct`], verifying degree-`(t - 1)` consistency of both
 /// inputs without leaking `x` or `y`, and producing a degree-`(t - 1)` sharing of `x * y`.
 pub fn mpc_mul(
     x: &[u128],
     y: &[u128],
-    triple: BeaverTriple,
+    triple: SacrificedBeaverTriple,
     cache: &LagrangeCache,
 ) -> Result<Vec<u128>, MpcError> {
+    let triple = triple.inner;
     let n = cache.num_validators();
     if triple.threshold != cache.threshold() {
         return Err(MpcError::InvalidParameters(
@@ -1852,53 +1918,47 @@ impl ShardedPrivateLedger {
         mpc_mul(bit_shares, &bit_minus_one, triple, &self.cache)
     }
 
-    /// Sample a non-zero RLC challenge `gamma` via N-party commit-then-reveal joint randomness
-    /// (HIGH-10: eliminates single-party rushing bias on `gamma`!).
-    fn joint_commit_then_reveal_gamma(&self) -> Result<u128, MpcError> {
-        let n = self.cache.num_validators();
-        loop {
-            let mut shares = Vec::with_capacity(n);
-            let mut commits = Vec::with_capacity(n);
-            for i in 0..n {
-                let g_i = random_field_elem();
-                let mut h = crate::keccak::Sha3_256::new();
-                h.update(b"VRNM_SHARDED_GAMMA_COMMIT_V1");
-                h.update(&(i as u32).to_le_bytes());
-                h.update(&g_i.to_le_bytes());
-                commits.push(h.finalize());
-                shares.push(g_i);
-            }
-            let mut acc = 0u128;
-            for (i, &g_i) in shares.iter().enumerate() {
-                let mut h = crate::keccak::Sha3_256::new();
-                h.update(b"VRNM_SHARDED_GAMMA_COMMIT_V1");
-                h.update(&(i as u32).to_le_bytes());
-                h.update(&g_i.to_le_bytes());
-                if !crate::keccak::ct_eq_32(&commits[i], &h.finalize()) {
-                    zeroize_u128_slice(&mut shares);
-                    return Err(MpcError::InconsistentShares);
-                }
-                acc = add_mod(acc, g_i);
-            }
-            zeroize_u128_slice(&mut shares);
-            if acc != 0 {
-                return Ok(acc);
-            }
-        }
+    /// Sample a non-zero RLC challenge `gamma` via N-party salted commit-then-reveal joint
+    /// randomness cryptographically bound to `transcript_commit` (`HIGH-10` / `M-10`).
+    fn joint_commit_then_reveal_gamma(
+        &self,
+        transcript_commit: &[u8; 32],
+    ) -> Result<u128, MpcError> {
+        joint_commit_then_reveal_challenge(
+            self.cache.num_validators(),
+            b"VRNM_SHARDED_GAMMA_COMMIT_V2",
+            transcript_commit,
+        )
     }
 
     /// Fold a slice of secret-shared zero-residuals into a Schwartz-Zippel RLC `[Z]` and verify
     /// BOTH `[rho * rho_inv] == 1` (proving `[rho] != 0` in zero knowledge!) AND `[rho * Z] == 0`
-    /// under a commit-then-reveal joint challenge `gamma` (HIGH-10: zero rushing bias, zero
-    /// `[rho] == 0` bypass, zero bit leakage on failure!).
+    /// under a salted, transcript-bound commit-then-reveal joint challenge `gamma` (`HIGH-10` / `M-10`).
     fn verify_blinded_rlc_group(
         &self,
         residuals: &[Vec<u128>],
+        req: &ConfidentialTransferRequest,
         pool: &mut BeaverPool,
         fail_err: MpcError,
     ) -> Result<(), MpcError> {
         let n = self.cache.num_validators();
-        let gamma = ZeroizeU128Guard(self.joint_commit_then_reveal_gamma()?);
+        // M-10: Bind epoch, request context, and every residual share into the gamma commitment transcript.
+        let mut h_tx = crate::keccak::Sha3_256::new();
+        h_tx.update(b"VRNM_SHARDED_RLC_TRANSCRIPT_V2");
+        h_tx.update(&self.epoch.to_le_bytes());
+        h_tx.update(&(req.sender as u64).to_le_bytes());
+        h_tx.update(&(req.recipient_bucket as u64).to_le_bytes());
+        h_tx.update(&req.tx_nonce.to_le_bytes());
+        h_tx.update(&req.sender_auth_tag);
+        h_tx.update(&(residuals.len() as u64).to_le_bytes());
+        for r_vec in residuals {
+            h_tx.update(&(r_vec.len() as u64).to_le_bytes());
+            for &r in r_vec {
+                h_tx.update(&r.to_le_bytes());
+            }
+        }
+        let transcript_commit = h_tx.finalize();
+        let gamma = ZeroizeU128Guard(self.joint_commit_then_reveal_gamma(&transcript_commit)?);
         let mut power = ZeroizeU128Guard(1u128);
         let mut z = ZeroizeVecGuard(vec![0u128; n]);
         for r_vec in residuals {
@@ -2050,7 +2110,7 @@ impl ShardedPrivateLedger {
         drop(sum_s_guard);
 
         // Single blinded `[rho * Z]` check covering all range, balance, and selector checks.
-        self.verify_blinded_rlc_group(&all_residuals.0, pool, MpcError::BalanceCheckFailed)?;
+        self.verify_blinded_rlc_group(&all_residuals.0, req, pool, MpcError::BalanceCheckFailed)?;
         drop(all_residuals);
 
         // 5. Blinded credit [s_k * v] for EVERY member k in recipient_bucket (O(bucket_size)).
@@ -2670,22 +2730,22 @@ mod tests {
     #[test]
     fn test_beaver_pool_single_use_and_mpc_mul() {
         let cache = LagrangeCache::new_2_of_4();
-        let mut pool = BeaverPool::new_3_of_4(4);
-        assert_eq!(pool.len(), 4);
+        let mut pool = BeaverPool::new_3_of_4(8);
+        assert_eq!(pool.len(), 8);
 
         for &(x, y) in &[(0u128, 99), (1, 1), (12_345, 54_321), (PRIME_P - 1, 7)] {
             let xs = split_secret(x, 2, 4).unwrap();
             let ys = split_secret(y, 2, 4).unwrap();
-            let triple = pool.pop().unwrap();
+            let triple = pool.pop_sacrificed(&cache).unwrap();
             let zs = mpc_mul(&xs, &ys, triple, &cache).unwrap();
             assert_eq!(cache.reconstruct_and_verify(&zs).unwrap(), mul_mod(x, y));
         }
 
         assert!(pool.is_empty());
         assert_eq!(
-            pool.pop().unwrap_err(),
+            pool.pop_sacrificed(&cache).unwrap_err(),
             MpcError::BeaverPoolExhausted {
-                needed: 1,
+                needed: 2,
                 available: 0
             }
         );
@@ -3130,8 +3190,8 @@ mod tests {
         assert_eq!(ledger.reconstruct_balance(1).unwrap(), 25_535);
 
         // L-1: Redacted Debug output on secret-holding types.
-        let mut pool = BeaverPool::new_3_of_4(1);
-        let triple = pool.pop().unwrap();
+        let mut pool = BeaverPool::new_3_of_4(2);
+        let triple = pool.pop_sacrificed(&LagrangeCache::new_3_of_4()).unwrap();
         let triple_dbg = format!("{triple:?}");
         assert!(triple_dbg.contains("<redacted>"));
         let (k_tx, _k_rx) = CoverFrameKey::generate_pair();
@@ -3169,13 +3229,13 @@ mod tests {
                     Err(MpcError::FieldElementOutOfRange)
                 );
                 let valid = split_secret(7, 2, 4).unwrap();
-                let mut pool = BeaverPool::new_3_of_4(2);
+                let mut pool = BeaverPool::new_3_of_4(4);
                 assert_eq!(
-                    mpc_mul(&shares, &valid, pool.pop().unwrap(), &cache),
+                    mpc_mul(&shares, &valid, pool.pop_sacrificed(&cache).unwrap(), &cache),
                     Err(MpcError::FieldElementOutOfRange)
                 );
                 assert_eq!(
-                    mpc_mul(&valid, &shares, pool.pop().unwrap(), &cache),
+                    mpc_mul(&valid, &shares, pool.pop_sacrificed(&cache).unwrap(), &cache),
                     Err(MpcError::FieldElementOutOfRange)
                 );
                 shares[pos] = saved;
@@ -3411,8 +3471,8 @@ mod tests {
         // C-09: Identical error Delta_1 == Delta_2 != 0 injected into paired Beaver triples MUST
         // be caught by randomized `t_chal` sacrifice (previously bypassed 100% deterministically!).
         let mut pool = BeaverPool::new_3_of_4(4);
-        let mut t1 = pool.pop().unwrap();
-        let mut t2 = pool.pop().unwrap();
+        let mut t1 = pool.pop_unverified_for_test().unwrap();
+        let mut t2 = pool.pop_unverified_for_test().unwrap();
         let delta_err = 99_999u128;
         let delta_shares = split_secret(delta_err, 2, 4).unwrap();
         for i in 0..4 {
@@ -3420,18 +3480,18 @@ mod tests {
             t2.c[i] = add_mod(t2.c[i], delta_shares[i]);
         }
         assert_eq!(
-            BeaverPool::verify_sacrifice_triple(&t1, t2, &cache),
-            Err(MpcError::InconsistentShares),
+            BeaverPool::verify_sacrifice_triple(t1, t2, &cache).unwrap_err(),
+            MpcError::InconsistentShares,
             "C-09: identical error Delta_1 == Delta_2 MUST fail randomized Beaver sacrifice!"
         );
 
         // C-09: Non-canonical t1.c >= PRIME_P MUST be rejected!
-        let mut t_bad_c = pool.pop().unwrap();
-        let t_ok = pool.pop().unwrap();
+        let mut t_bad_c = pool.pop_unverified_for_test().unwrap();
+        let t_ok = pool.pop_unverified_for_test().unwrap();
         t_bad_c.c[0] = PRIME_P;
         assert_eq!(
-            BeaverPool::verify_sacrifice_triple(&t_bad_c, t_ok, &cache),
-            Err(MpcError::FieldElementOutOfRange)
+            BeaverPool::verify_sacrifice_triple(t_bad_c, t_ok, &cache).unwrap_err(),
+            MpcError::FieldElementOutOfRange
         );
 
         // H-05: threshold = 1 or under-redundant BeaverPool MUST be rejected at construction, AND
@@ -3439,12 +3499,14 @@ mod tests {
         assert!(BeaverPool::new(1, 4, 4).is_err());
         assert!(BeaverPool::new(3, 4, 4).is_err());
         let mut pool_2_5 = BeaverPool::new(2, 5, 4).unwrap();
+        let cache_2_5 = LagrangeCache::new(2, 5).unwrap();
         let cache_3_5 = LagrangeCache::new(3, 5).unwrap();
         let x5 = split_secret(7, 3, 5).unwrap();
         let y5 = split_secret(9, 3, 5).unwrap();
+        let sac_2_5 = pool_2_5.pop_sacrificed(&cache_2_5).unwrap();
         assert!(
-            mpc_mul(&x5, &y5, pool_2_5.pop().unwrap(), &cache_3_5).is_err(),
-            "H-05: mpc_mul must reject threshold-downgraded BeaverTriple (t=2 on t=3 cache)!"
+            mpc_mul(&x5, &y5, sac_2_5, &cache_3_5).is_err(),
+            "H-05: mpc_mul must reject threshold-downgraded SacrificedBeaverTriple (t=2 on t=3 cache)!"
         );
         assert!(
             pool_2_5.pop_sacrificed(&cache_3_5).is_err(),
@@ -3475,5 +3537,40 @@ mod tests {
             "H-06: execute_anonymous_bucket_round must fail closed for unregistered accounts!"
         );
         assert_eq!(transfer_pool.len(), before_pool_len);
+    }
+
+    #[test]
+    fn test_r14_m09_m10_sacrificed_beaver_typestate_and_salted_transcript_gamma() {
+        let cache = LagrangeCache::new_2_of_4();
+        let mut pool = BeaverPool::new_3_of_4(8);
+
+        // M-09: verify_sacrifice_triple consumes BOTH t1 and t2 by value and returns move-only
+        // SacrificedBeaverTriple; corrupted c fails and drops both triples.
+        let t1 = pool.pop_unverified_for_test().unwrap();
+        let t2 = pool.pop_unverified_for_test().unwrap();
+        let sac: SacrificedBeaverTriple =
+            BeaverPool::verify_sacrifice_triple(t1, t2, &cache).unwrap();
+        let xs = split_secret(13, 2, 4).unwrap();
+        let ys = split_secret(29, 2, 4).unwrap();
+        let zs = mpc_mul(&xs, &ys, sac, &cache).unwrap();
+        assert_eq!(cache.reconstruct_and_verify(&zs).unwrap(), 13 * 29);
+
+        // Corrupted t_bad.c fails sacrifice immediately.
+        let mut t_bad = pool.pop_unverified_for_test().unwrap();
+        let t_check = pool.pop_unverified_for_test().unwrap();
+        t_bad.c[0] = add_mod(t_bad.c[0], 1);
+        assert_eq!(
+            BeaverPool::verify_sacrifice_triple(t_bad, t_check, &cache).unwrap_err(),
+            MpcError::InconsistentShares
+        );
+
+        // M-10: Salted transcript-bound coin flip produces fresh non-zero challenges even for
+        // identical transcript commits across repeated calls (proving 256-bit OS-random salting).
+        let tc = [0x42u8; 32];
+        let g1 = joint_commit_then_reveal_challenge(4, b"VRNM_TEST_SALT_V2", &tc).unwrap();
+        let g2 = joint_commit_then_reveal_challenge(4, b"VRNM_TEST_SALT_V2", &tc).unwrap();
+        assert!(g1 != 0 && g1 < PRIME_P);
+        assert!(g2 != 0 && g2 < PRIME_P);
+        assert_ne!(g1, g2);
     }
 }
