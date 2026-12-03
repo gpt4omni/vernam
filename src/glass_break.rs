@@ -602,8 +602,10 @@ impl UniversalFraudCert {
                 "EquivocationProof headers must belong to the same epoch".into(),
             ));
         }
-        let digest_a = proof.header_a.header_hash();
-        let digest_b = proof.header_b.header_hash();
+        // H-07: Bind EQP2/EQPF digest_a and digest_b to `full_header_hash()` so even same-view
+        // equivocations differing only in proposer_id/timestamp_secs have distinct digests.
+        let digest_a = proof.header_a.full_header_hash();
+        let digest_b = proof.header_b.full_header_hash();
         let evidence = proof
             .to_compact_bytes()
             .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
@@ -783,8 +785,8 @@ impl UniversalFraudCert {
                         || self.shard_id != eq.header_b.shard_id
                         || self.epoch != eq.header_a.epoch
                         || self.epoch != eq.header_b.epoch
-                        || self.digest_a != eq.header_a.header_hash()
-                        || self.digest_b != eq.header_b.header_hash()
+                        || self.digest_a != eq.header_a.full_header_hash()
+                        || self.digest_b != eq.header_b.full_header_hash()
                     {
                         return Err(GlassBreakError::InvalidProof(
                             "EQPF proof metadata (shard/epoch/height/digests) mismatches UniversalFraudCert"
@@ -2271,9 +2273,27 @@ impl GlassBreakCoordinator {
             return Ok((0, self.is_frozen()));
         }
 
-        // H-13: Pre-compute whether this cert will prove a new active offender, slash any bond, or
-        // add distinct offense keys for an already-proven active offender, and check storage
-        // capacity BEFORE mutating `proven_offenders` or `tokenomics`!
+        // C-05: Reject multi-offender StateFraud / ShardDeltaFraud certs containing any non-committee
+        // signer so an active offender can never piggyback unbonded/outsider keys into
+        // `active_recovery_offenders`, grind `recovery_seed`, or brick FinalityGuard/LightClient.
+        if matches!(
+            cert.kind,
+            UniversalFraudKind::StateFraud | UniversalFraudKind::ShardDeltaFraud
+        ) && !self.active_committee.is_empty()
+            && cert
+                .offenders
+                .iter()
+                .any(|vid| !self.active_committee.contains(vid))
+        {
+            return Err(GlassBreakError::InvalidProof(
+                "C-05: StateFraud/ShardDeltaFraud offenders must all belong to active_committee"
+                    .into(),
+            ));
+        }
+
+        // H-13 & C-05: Pre-compute whether this cert proves a new active-committee offender,
+        // slashes a bonded validator, or adds a secondary active-committee offense key, and check
+        // storage capacity BEFORE mutating `proven_offenders` or `tokenomics`!
         let will_prove_new_active = cert
             .offenders
             .iter()
@@ -2287,7 +2307,8 @@ impl GlassBreakCoordinator {
             .offenders
             .iter()
             .any(|vid| self.active_committee.contains(vid));
-        let will_store_primary = will_prove_new_active || will_slash_bond;
+        let will_store_primary =
+            will_prove_new_active || (will_slash_bond && touches_active_committee);
         if will_store_primary && self.fraud_certs.len() >= MAX_STORED_FRAUD_CERTS {
             return Err(GlassBreakError::InvalidProof(
                 "fraud_certs storage capacity reached".into(),
@@ -2302,13 +2323,11 @@ impl GlassBreakCoordinator {
             && touches_active_committee
             && self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS / 2;
 
-        // C-03: Gate ALL state mutation (including `proven_offenders` and
-        // `active_recovery_offenders`) strictly behind `will_store_primary || will_store_secondary`.
-        // Zero-bond / already-ejected non-committee outsider certs are rejected as no-ops before
-        // touching `proven_offenders` so they can NEVER diverge `slashed_offenders` from
-        // `fraud_bundle_root`, split honest recovery partitions, grind `recovery_seed`, or grow
-        // `proven_offenders` unboundedly!
-        if !will_store_primary && !will_store_secondary {
+        // C-03 & C-05: Gate ALL state mutation strictly behind primary active/bond slashing or
+        // secondary active-committee cert storage. Zero-bond / already-ejected non-committee
+        // outsider certs are rejected as no-ops before touching `proven_offenders` or
+        // `active_recovery_offenders`.
+        if !will_store_primary && !will_slash_bond && !will_store_secondary {
             return Ok((0, self.is_frozen()));
         }
 
@@ -2322,26 +2341,47 @@ impl GlassBreakCoordinator {
             }
         }
         let mut total_slashed = 0u64;
+        let mut slashed_vids = BTreeSet::new();
         for &vid in &cert.offenders {
             if let Ok(rcpt) = tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
                 total_slashed = total_slashed.saturating_add(rcpt.slashed_amount);
+                if rcpt.slashed_amount > 0 {
+                    slashed_vids.insert(vid);
+                }
             }
         }
 
         let active_recovery_offenders_before = self.active_recovery_offenders.len();
-        // C-03, C-07, H-16 & H-13: Record offenders, per-`(offender_vid, offense)` keys, and the
-        // backing cert atomically ONLY when the cert is actually stored so `active_recovery_offenders`,
-        // `proven_offense_keys`, and `fraud_certs` remain 100% consistent!
-        if newly_proven_active_offenders > 0 || total_slashed > 0 || will_store_secondary {
+        // C-03, C-05, C-07, H-16 & H-13:
+        // - Only `self.active_committee` offenders may enter `active_recovery_offenders`,
+        //   `proven_offense_keys`, and `fraud_certs` (matching FinalityGuard and ValidatorRegistry
+        //   so outsiders can never poison `plan.slashed_offenders`, grind `recovery_seed`, or
+        //   grief `Reconstituting`).
+        // - Bonded non-committee outsiders are still slashed in `tokenomics` and permanently
+        //   banned in `self.proven_offenders` (preventing Outer Pool promotion), without polluting
+        //   `active_recovery_offenders` or `fraud_certs`!
+        let store_active_recovery_cert =
+            newly_proven_active_offenders > 0
+                || (total_slashed > 0 && touches_active_committee)
+                || will_store_secondary;
+        if store_active_recovery_cert {
             for &vid in &cert.offenders {
-                self.proven_offenders.insert(vid);
-                self.active_recovery_offenders.insert(vid);
+                if self.active_committee.contains(&vid) {
+                    self.proven_offenders.insert(vid);
+                    self.active_recovery_offenders.insert(vid);
+                } else if slashed_vids.contains(&vid) {
+                    self.proven_offenders.insert(vid);
+                }
             }
             for k in per_offender_keys {
                 self.proven_offense_keys.insert(k);
             }
             if self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS {
                 self.fraud_certs.insert(offense_key, cert);
+            }
+        } else if !slashed_vids.is_empty() {
+            for &vid in &slashed_vids {
+                self.proven_offenders.insert(vid);
             }
         }
         let active_recovery_offenders_changed =
@@ -4305,19 +4345,36 @@ mod tests {
         );
         assert!(matches!(coord.state(), GlassBreakState::Reconstituting { .. }));
 
-        // H-01 (b): A newly slashed bonded non-reconstituted validator (vid = 12) during
-        // Reconstituting MUST revert state to Frozen so propose_reconstitution() can re-run!
+        // C-05 Path B: A bonded non-committee, non-reconstituted outsider (vid = 12) self-equivocating
+        // during Reconstituting MUST have its bond slashed and be permanently banned, MUST NOT enter
+        // active_recovery_offenders/fraud_certs, and MUST NOT revert Reconstituting -> Frozen!
         assert!(!plan.reconstituted_committee.contains(&12));
-        let mut coord_revert = coord.clone();
-        let mut tok_revert = tok.clone();
+        let mut coord_outsider = coord.clone();
+        let mut tok_outsider = tok.clone();
         let outsider_cert = make_eq_cert(12, 13, 0xD0, &keys, &auth);
-        let (slashed_out, _) = coord_revert
-            .ingest_fraud_cert(outsider_cert, &auth, &mut tok_revert)
+        let (slashed_out, _) = coord_outsider
+            .ingest_fraud_cert(outsider_cert, &auth, &mut tok_outsider)
             .unwrap();
         assert!(slashed_out > 0);
+        assert!(coord_outsider.proven_offenders().contains(&12));
+        assert_eq!(coord_outsider.fraud_cert_count(), certs_before);
+        assert!(
+            matches!(coord_outsider.state(), GlassBreakState::Reconstituting { .. }),
+            "C-05: non-committee non-reconstituted outsider MUST NOT revert Reconstituting -> Frozen"
+        );
+
+        // R12 H-01 (b): A newly slashed active-committee member (vid = 2) during Reconstituting
+        // MUST revert Reconstituting -> Frozen so propose_reconstitution() can re-run cleanly!
+        let mut coord_revert = coord.clone();
+        let mut tok_revert = tok.clone();
+        let active_new_cert = make_eq_cert(2, 13, 0xD4, &keys, &auth);
+        let (slashed_act, _) = coord_revert
+            .ingest_fraud_cert(active_new_cert, &auth, &mut tok_revert)
+            .unwrap();
+        assert!(slashed_act > 0);
         assert!(
             matches!(coord_revert.state(), GlassBreakState::Frozen { .. }),
-            "R12 H-01: newly slashed bonded validator during Reconstituting MUST revert Reconstituting -> Frozen"
+            "R12 H-01: newly slashed active committee member during Reconstituting MUST revert Reconstituting -> Frozen"
         );
         let _reproposed = coord_revert
             .propose_reconstitution(&candidates, 4)
@@ -4970,5 +5027,209 @@ mod tests {
             .is_err(),
             "HIGH-10 soundness: valid post-recovery epoch-2 block MUST NOT verify as SupplyInflation"
         );
+    }
+
+    #[test]
+    fn test_r14_c05_outsider_piggybacking_and_mid_reconstituting_grief_blocked() {
+        use crate::protocol_bridge::{Sha3StateHash256, bridge_state_fraud_to_universal_cert};
+        use crate::safety_finality::{
+            BlockHeader, FinalityGuard, GENESIS_HEADER_HASH, HashOtsValidatorKey,
+            ValidatorAuthRegistry, VotePhase,
+        };
+        use crate::state_validity::{
+            BlockValidityHeader, DeterministicStateEngine, SupplySnapshot, TxKind, ValidatedTx,
+            compute_merkle_root,
+        };
+        use crate::tokenomics::{DEFAULT_REQUIRED_BOND, VERN_PER_VRNM};
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..10u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 50) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        // Unbonded outsider key (vid = 99, never registered in TokenomicsEngine or active_committee)
+        let k_outsider = HashOtsValidatorKey::from_seed_with_height(99, [0xF9; 32], 5);
+        auth.register_public_key(k_outsider.public_key());
+
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 0..10u64 {
+            tok.register_validator(vid, DEFAULT_REQUIRED_BOND).unwrap();
+        }
+
+        let cp = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: GENESIS_HEADER_HASH,
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut coord = GlassBreakCoordinator::new(
+            0,
+            0,
+            vec![0, 1, 2, 3],
+            cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+
+        // Path A (C-05): Active offender 0 co-signs an invalid StateFraud header with unbonded
+        // non-committee outsider 99 -> MUST be rejected (no outsider piggybacking into
+        // active_recovery_offenders or recovery_seed!).
+        let eng = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let bad_mint = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: [0xAA; 32],
+            amount: crate::tokenomics::smooth_epoch_reward(0) + 1,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let bad_vhdr = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: eng.tip_header().header_hash::<Sha3StateHash256>(),
+            state_root: eng.tip_header().state_root,
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&[
+                bad_mint.leaf_hash::<Sha3StateHash256>(),
+            ]),
+            nullifier_root: eng.tip_header().nullifier_root,
+            supply: SupplySnapshot {
+                total_minted: bad_mint.amount,
+                circulating_supply: bad_mint.amount,
+                liquid_supply: bad_mint.amount,
+                express_balances_sum: bad_mint.amount,
+                minted_in_current_epoch: bad_mint.amount,
+                ..SupplySnapshot::default()
+            },
+        };
+        let pub_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(1, 1);
+        let sfp = eng
+            .audit_proposed_block(&bad_vhdr, &[bad_mint], &pub_v)
+            .unwrap_err();
+        let bad_bhdr = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: bad_vhdr.tx_root,
+            state_root: bad_vhdr.consensus_state_root(),
+            validator_set_root: [0x33; 32],
+            nullifier_root: bad_vhdr.nullifier_root,
+            total_minted: bad_vhdr.supply.total_minted,
+            total_burned: 0,
+            circulating_supply: bad_vhdr.supply.circulating_supply,
+            timestamp_secs: 100,
+        };
+        let vote_msg = bad_bhdr.vote_sign_bytes(VotePhase::Commit);
+        let piggyback_sigs = vec![
+            keys[0].sign_message(&vote_msg),
+            k_outsider.sign_message(&vote_msg),
+        ];
+        let piggyback_cert = bridge_state_fraud_to_universal_cert(
+            &sfp,
+            None,
+            &bad_bhdr,
+            VotePhase::Commit,
+            1,
+            &piggyback_sigs,
+            &auth,
+            None,
+        )
+        .unwrap();
+        assert!(
+            coord
+                .ingest_fraud_cert(piggyback_cert, &auth, &mut tok)
+                .is_err(),
+            "C-05 Path A: StateFraud cert carrying non-committee outsider MUST be rejected"
+        );
+        assert!(coord.proven_offenders().is_empty());
+        assert_eq!(coord.fraud_cert_count(), 0);
+
+        // Now legitimately slash active offenders {0, 1} (> f = 1) -> Frozen -> Reconstituting!
+        let make_eq = |vid: u64, h: u64, salt: u8| {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: h,
+                epoch: 0,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [salt; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                nullifier_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 100 + h,
+            };
+            let mut hb = ha.clone();
+            hb.tx_root = [salt.wrapping_add(1); 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: h,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[vid as usize].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[vid as usize].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            (eq.clone(), UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap())
+        };
+        let (eq0, cert0) = make_eq(0, 1, 0x10);
+        let (eq1, cert1) = make_eq(1, 1, 0x20);
+        coord.ingest_fraud_cert(cert0, &auth, &mut tok).unwrap();
+        coord.ingest_fraud_cert(cert1, &auth, &mut tok).unwrap();
+        assert!(coord.is_frozen());
+
+        let candidates: Vec<_> = (2..8u64)
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                diversity: QuorumDiversityProfile {
+                    os_family: (vid % 4) as u8,
+                    cpu_isa: (vid % 4) as u8,
+                    compiler_lineage: (vid % 4) as u8,
+                    asn: 65_100 + vid as u32,
+                    geo_cell_id: vid as u16,
+                },
+                verified_pop_epochs: 3,
+                was_honest_core_survivor: vid <= 3,
+            })
+            .collect();
+        let plan = coord.propose_reconstitution(&candidates, 4).unwrap();
+        assert_eq!(plan.slashed_offenders, vec![0, 1]);
+
+        // Path B (C-05): Bonded non-committee outsider (vid = 9, not in active or reconstituted)
+        // self-equivocates during Reconstituting -> slashed & banned, MUST NOT poison
+        // active_recovery_offenders, MUST NOT revert Reconstituting -> Frozen, and FinalityGuard
+        // recovery MUST still succeed cleanly!
+        let (_eq9, cert9) = make_eq(9, 2, 0x90);
+        let (slashed9, _) = coord.ingest_fraud_cert(cert9, &auth, &mut tok).unwrap();
+        assert!(slashed9 > 0);
+        assert!(coord.proven_offenders().contains(&9));
+        assert!(matches!(coord.state(), GlassBreakState::Reconstituting { .. }));
+
+        let mut rec_hdr = plan.build_genesis_header();
+        let rec_msg = rec_hdr.sign_bytes();
+        for &vid in &plan.reconstituted_committee {
+            rec_hdr.signatures.push(keys[vid as usize].sign_message(&rec_msg));
+        }
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_active_committee([0, 1, 2, 3].into_iter().collect());
+        fg.submit_fraud_proof(crate::safety_finality::FraudProof::Equivocation(eq0), &auth)
+            .unwrap();
+        fg.submit_fraud_proof(crate::safety_finality::FraudProof::Equivocation(eq1), &auth)
+            .unwrap();
+        fg.pin_recovery_plan(&plan);
+        fg.apply_glass_break_recovery(&rec_hdr, &auth, &plan.reconstituted_committee)
+            .expect("C-05: FinalityGuard recovery MUST succeed when outsider equivocated mid-recovery");
     }
 }

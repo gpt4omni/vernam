@@ -1786,35 +1786,70 @@ impl BftValidator {
         self.broadcast_vote(online_peers, &prepare_vote)
     }
 
+    /// Record a detected equivocation with `(validator_id, height, view, phase)` deduplication
+    /// and a hard FIFO capacity cap (`MAX_DETECTED_EQUIVOCATIONS = 1_024`, M-05).
+    fn record_detected_equivocation(&mut self, rec: BftEquivocationRecord) {
+        const MAX_DETECTED_EQUIVOCATIONS: usize = 1_024;
+        if self.detected_equivocations.iter().any(|e| {
+            e.validator_id == rec.validator_id
+                && e.height == rec.height
+                && e.view == rec.view
+                && e.phase == rec.phase
+        }) {
+            return;
+        }
+        if self.detected_equivocations.len() >= MAX_DETECTED_EQUIVOCATIONS {
+            let excess = self.detected_equivocations.len() + 1 - MAX_DETECTED_EQUIVOCATIONS;
+            self.detected_equivocations.drain(..excess);
+        }
+        self.detected_equivocations.push(rec);
+    }
+
     /// **Phase 1 (Prepare):** Ingest an inbound OTP+CW authenticated `Prepare` frame.
     /// Enforces flat 1-validator = 1-equal-vote deduplication and rejects equivocating votes
     /// for two different `block_tag`s in the same `(height, view, Prepare)`.
     pub fn on_prepare_frame(&mut self, frame: &WireFrame) -> Result<(), BftError> {
+        self.on_prepare_frame_with_evidence(frame)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Variant of [`Self::on_prepare_frame`] that immediately returns the structured
+    /// [`BftEquivocationRecord`] if a conflicting `Prepare` vote was detected.
+    pub fn on_prepare_frame_with_evidence(
+        &mut self,
+        frame: &WireFrame,
+    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
         if !self.online {
-            return Err(BftError::ValidatorOffline(self.id));
+            return Err((BftError::ValidatorOffline(self.id), None));
         }
-        let vote = self.recv_vote_frame(frame.from, frame)?;
+        let vote = self
+            .recv_vote_frame(frame.from, frame)
+            .map_err(|e| (e, None))?;
         if vote.kind != MsgKind::Prepare
             || vote.voter_id != frame.from
             || vote.height != self.next_height()
             || vote.view != self.current_view
             || !ct_eq_16(&vote.prev_tag, &self.ledger.tip_tag)
         {
-            return Err(BftError::InvalidEncoding("mismatched Prepare vote"));
+            return Err((BftError::InvalidEncoding("mismatched Prepare vote"), None));
         }
 
         if let Some(prev_tag) = self.round.prepare_voter_tag.get(&vote.voter_id) {
             if !ct_eq_16(prev_tag, &vote.block_tag) {
-                self.detected_equivocations.push(BftEquivocationRecord {
+                let rec = BftEquivocationRecord {
                     validator_id: vote.voter_id,
                     height: vote.height,
                     view: vote.view,
                     phase: VotePhase::Prepare,
                     tag_a: *prev_tag,
                     tag_b: vote.block_tag,
-                });
-                return Err(BftError::InvalidEncoding(
-                    "equivocating Prepare vote for conflicting block_tag",
+                };
+                self.record_detected_equivocation(rec.clone());
+                return Err((
+                    BftError::InvalidEncoding(
+                        "equivocating Prepare vote for conflicting block_tag",
+                    ),
+                    Some(rec),
                 ));
             }
             return Ok(());
@@ -1828,23 +1863,6 @@ impl BftValidator {
             .or_default()
             .insert(vote.voter_id);
         Ok(())
-    }
-
-    /// Variant of [`Self::on_prepare_frame`] that immediately returns the structured
-    /// [`BftEquivocationRecord`] if a conflicting `Prepare` vote was detected.
-    pub fn on_prepare_frame_with_evidence(
-        &mut self,
-        frame: &WireFrame,
-    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
-        let before = self.detected_equivocations.len();
-        self.on_prepare_frame(frame).map_err(|err| {
-            let ev = if self.detected_equivocations.len() > before {
-                self.detected_equivocations.last().cloned()
-            } else {
-                None
-            };
-            (err, ev)
-        })
     }
 
     /// Construct the canonical `VotePhase::Prepare` [`BlockHeader`] for `block` used in
@@ -1918,7 +1936,9 @@ impl BftValidator {
         let hdr = Self::build_prepare_qc_header(block);
         let hdr_hash = hdr.header_hash();
         let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
-        if !verifier.verify_validator_vote(sig.validator_id, &msg, &sig) {
+        // H-09: Transferable Prepare QC votes are pure WOTS+ signatures (`uss_tag: None`), so
+        // verification must use `verify_validator_vote_non_repudiable` under Hybrid-Dual mode.
+        if !verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, &sig) {
             return Err(BftError::InvalidMac);
         }
         // H-11: Key strictly by authenticated `hdr_hash` and allow at most one Prepare QC
@@ -2038,31 +2058,47 @@ impl BftValidator {
     /// **Phase 2 (Commit):** Ingest an inbound OTP+CW authenticated `Commit` frame, rejecting
     /// equivocating Commit votes for conflicting `block_tag`s in the same `(height, view)`.
     pub fn on_commit_frame(&mut self, frame: &WireFrame) -> Result<(), BftError> {
+        self.on_commit_frame_with_evidence(frame)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Variant of [`Self::on_commit_frame`] that immediately returns the structured
+    /// [`BftEquivocationRecord`] if a conflicting `Commit` vote was detected.
+    pub fn on_commit_frame_with_evidence(
+        &mut self,
+        frame: &WireFrame,
+    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
         if !self.online {
-            return Err(BftError::ValidatorOffline(self.id));
+            return Err((BftError::ValidatorOffline(self.id), None));
         }
-        let vote = self.recv_vote_frame(frame.from, frame)?;
+        let vote = self
+            .recv_vote_frame(frame.from, frame)
+            .map_err(|e| (e, None))?;
         if vote.kind != MsgKind::Commit
             || vote.voter_id != frame.from
             || vote.height != self.next_height()
             || vote.view != self.current_view
             || !ct_eq_16(&vote.prev_tag, &self.ledger.tip_tag)
         {
-            return Err(BftError::InvalidEncoding("mismatched Commit vote"));
+            return Err((BftError::InvalidEncoding("mismatched Commit vote"), None));
         }
 
         if let Some(prev_tag) = self.round.commit_voter_tag.get(&vote.voter_id) {
             if !ct_eq_16(prev_tag, &vote.block_tag) {
-                self.detected_equivocations.push(BftEquivocationRecord {
+                let rec = BftEquivocationRecord {
                     validator_id: vote.voter_id,
                     height: vote.height,
                     view: vote.view,
                     phase: VotePhase::Commit,
                     tag_a: *prev_tag,
                     tag_b: vote.block_tag,
-                });
-                return Err(BftError::InvalidEncoding(
-                    "equivocating Commit vote for conflicting block_tag",
+                };
+                self.record_detected_equivocation(rec.clone());
+                return Err((
+                    BftError::InvalidEncoding(
+                        "equivocating Commit vote for conflicting block_tag",
+                    ),
+                    Some(rec),
                 ));
             }
             return Ok(());
@@ -2076,23 +2112,6 @@ impl BftValidator {
             .or_default()
             .insert(vote.voter_id);
         Ok(())
-    }
-
-    /// Variant of [`Self::on_commit_frame`] that immediately returns the structured
-    /// [`BftEquivocationRecord`] if a conflicting `Commit` vote was detected.
-    pub fn on_commit_frame_with_evidence(
-        &mut self,
-        frame: &WireFrame,
-    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
-        let before = self.detected_equivocations.len();
-        self.on_commit_frame(frame).map_err(|err| {
-            let ev = if self.detected_equivocations.len() > before {
-                self.detected_equivocations.last().cloned()
-            } else {
-                None
-            };
-            (err, ev)
-        })
     }
 
     /// Finalize the prepared block if `>= 2f + 1` equal `Commit` votes have been verified.
@@ -2342,24 +2361,23 @@ impl BftValidator {
         // H-10: Retain strictly the single highest-view verified Prepare QC per `target_view`.
         // Fast-ignore any duplicate or lower/equal-view QC BEFORE WOTS+ verification so stale
         // historical Prepare QCs can NEVER saturate a cache or block a strictly higher-view lock!
-        if let Some(view_locks) = self.round.certified_view_change_locks.get(&target_view) {
-            if view_locks.contains_key(&hdr_hash) {
-                return Ok(());
-            }
-            if let Some(((existing_view, _, _), _, _)) = view_locks.values().next()
-                && prepared_header.view <= *existing_view
-            {
-                return Ok(());
-            }
+        if let Some(view_locks) = self.round.certified_view_change_locks.get(&target_view)
+            && let Some(((existing_view, _, _), _, _)) = view_locks.values().next()
+            && prepared_header.view <= *existing_view
+        {
+            return Ok(());
         }
         let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
+        // H-09: Transferable Prepare QC verification must use non-repudiable public WOTS+
+        // verification so Hybrid-Dual mode does not deadlock single-locked-survivor ViewChange.
         prepare_qc
-            .verify(
+            .verify_non_repudiable(
                 prepared_header,
                 self.config.quorum(),
                 Some(&committee),
                 &BTreeSet::new(),
                 verifier,
+                false,
             )
             .map_err(|_| BftError::InvalidEncoding("ViewChange Prepare QC failed verification"))?;
         let view_locks = self
@@ -5923,6 +5941,90 @@ mod tests {
         assert!(
             cluster.build_transferable_prepare_qc(&blk2, &[0, 1, 2]).is_some(),
             "R12 M-02: transferable Prepare QC must remain available after rotation"
+        );
+    }
+
+    #[test]
+    fn test_r14_h09_m05_hybrid_dual_prepare_qc_view_change_and_bounded_equivocation_log() {
+        // 1. H-09: Under Hybrid-Dual mode (`require_hybrid_dual = true`, ZERO local IT shares),
+        //    `on_prepare_qc_signature` and `on_certified_view_change_lock` MUST verify transferable
+        //    pure-WOTS+ Prepare QC signatures (`uss_tag: None`) without deadlocking ViewChange!
+        let mut init = BTreeMap::new();
+        for i in 0..4u32 {
+            init.insert(i, 1_000);
+        }
+        let mut cluster = BftCluster::new(BftConfig::new(4, 32).unwrap(), init, 128, 32, 8);
+        cluster.consensus_auth.require_hybrid_dual = true;
+
+        let blk = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id: cluster.validators[0].config.leader_for(1, 0),
+            prev_tag: cluster.validators[0].ledger.tip_tag,
+            txs: Vec::new(),
+            block_tag: [0x55; 16],
+        };
+        for voter in 0..3usize {
+            let sig = BftValidator::sign_prepare_qc_vote(&blk, &cluster.consensus_keys[voter])
+                .expect("sign transferable Prepare QC vote");
+            assert!(sig.uss_tag.is_none());
+            cluster.validators[0]
+                .on_prepare_qc_signature(&blk, sig, &cluster.consensus_auth)
+                .expect("H-09: on_prepare_qc_signature MUST succeed in Hybrid-Dual mode");
+        }
+        let (prep_hdr, prep_qc) = cluster
+            .build_transferable_prepare_qc(&blk, &[0, 1, 2])
+            .expect("H-09: build_transferable_prepare_qc must succeed");
+        let mut derived_tag = [0u8; 16];
+        derived_tag.copy_from_slice(&prep_hdr.header_hash()[..16]);
+        cluster.validators[3]
+            .on_certified_view_change_lock(
+                1,
+                derived_tag,
+                Some(prep_hdr.tx_root),
+                &prep_hdr,
+                &prep_qc,
+                &cluster.consensus_auth,
+            )
+            .expect("H-09: on_certified_view_change_lock MUST succeed in Hybrid-Dual mode");
+
+        // 2. M-05: detected_equivocations MUST deduplicate by `(validator_id, height, view, phase)`
+        //    AND stay strictly bounded to `<= 1_024` across unbounded rounds/views!
+        let v = &mut cluster.validators[0];
+        for i in 0..5u8 {
+            v.record_detected_equivocation(BftEquivocationRecord {
+                validator_id: 1,
+                height: 1,
+                view: 0,
+                phase: VotePhase::Prepare,
+                tag_a: [0x11; 16],
+                tag_b: [0x20 + i; 16],
+            });
+        }
+        assert_eq!(
+            v.detected_equivocations.len(),
+            1,
+            "M-05: duplicate (validator_id, height, view, phase) equivocations MUST be deduplicated"
+        );
+        for h in 2..1_200u64 {
+            v.record_detected_equivocation(BftEquivocationRecord {
+                validator_id: 1,
+                height: h,
+                view: 0,
+                phase: VotePhase::Commit,
+                tag_a: [0xAA; 16],
+                tag_b: [0xBB; 16],
+            });
+        }
+        assert_eq!(
+            v.detected_equivocations.len(),
+            1_024,
+            "M-05: detected_equivocations MUST be FIFO-capped at 1,024 entries"
+        );
+        assert_eq!(
+            v.detected_equivocations.last().unwrap().height,
+            1_199,
+            "M-05: FIFO eviction MUST retain newest equivocation records"
         );
     }
 }

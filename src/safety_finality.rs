@@ -26,7 +26,7 @@
 //!    [`SubjectiveCheckpoint`]s, unconditionally rejecting deep history rewrites even when
 //!    backed by 99.9% of validator signatures.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::Mutex;
@@ -319,19 +319,31 @@ impl BlockHeader {
         }
     }
 
-    /// Domain-separated 256-bit commitment hash of this header.
+    /// Domain-separated 256-bit view-independent canonical commitment hash of this header (H-07).
+    ///
+    /// Anchors `prev_header_hash`, finality locks, and `BrokenChainLink` verification to
+    /// [`Self::content_commitment_hash`] so legitimate BFT cross-view re-commitment of identical
+    /// block content (`C-19`) never partitions honest nodes or triggers false `BrokenChainLink`
+    /// slashing. Full per-view metadata (`view`, `proposer_id`, `timestamp_secs`) remains
+    /// cryptographically bound in [`Self::full_header_hash`] and [`Self::vote_sign_bytes`].
     pub fn header_hash(&self) -> Digest32 {
+        self.content_commitment_hash()
+    }
+
+    /// Full 226-byte domain-separated 256-bit hash binding all header fields including
+    /// `view`, `proposer_id`, and `timestamp_secs` (H-07).
+    pub fn full_header_hash(&self) -> Digest32 {
         let raw = self.to_bytes();
         domain_digest_256(b"VRNM_BLOCK_HEADER_V2", &[&raw])
     }
 
     /// View-independent 256-bit content/state commitment hash covering shard, height, epoch,
     /// parent link, tx/state/validator/nullifier roots, and supply totals while excluding
-    /// view, proposer_id, and timestamp_secs (C-19).
+    /// view, proposer_id, and timestamp_secs (C-19, H-07).
     ///
-    /// Used by `EquivocationProof::verify` for cross-view `Commit`/`HeaderFinality` checks so
-    /// legitimate BFT re-commitment of the identical locked block at a higher view is never
-    /// falsely flagged as equivocation.
+    /// Used by `header_hash()` and `EquivocationProof::verify` for cross-view
+    /// `Commit`/`HeaderFinality` checks so legitimate BFT re-commitment of the identical locked
+    /// block at a higher view is never falsely flagged as equivocation or `BrokenChainLink`.
     pub fn content_commitment_hash(&self) -> Digest32 {
         let mut buf = [0u8; 202];
         buf[0..2].copy_from_slice(&self.shard_id.to_le_bytes());
@@ -349,9 +361,10 @@ impl BlockHeader {
     }
 
     /// Canonical message signed by validators when voting on this header in `phase`.
-    /// Binds `shard_id`, `phase`, `height`, `view`, `epoch`, and `header_hash` (M-19).
+    /// Binds `shard_id`, `phase`, `height`, `view`, `epoch`, and `full_header_hash`
+    /// (covering `view`, `proposer_id`, and `timestamp_secs`, M-19, H-07).
     pub fn vote_sign_bytes(&self, phase: VotePhase) -> Vec<u8> {
-        let h = self.header_hash();
+        let h = self.full_header_hash();
         let mut out = Vec::with_capacity(67);
         out.extend_from_slice(b"VRNM_VOTE_V2");
         out.extend_from_slice(&self.shard_id.to_le_bytes());
@@ -656,6 +669,11 @@ pub trait ConsensusAuthVerifier: Send + Sync {
         sig: &ValidatorVoteSig,
     ) -> bool {
         self.verify_validator_vote(validator_id, msg, sig)
+    }
+
+    /// Return the registered canonical 32-byte OTS public key root for `validator_id`, if known (M-04).
+    fn validator_key_root(&self, _validator_id: ValidatorId) -> Option<Digest32> {
+        None
     }
 }
 
@@ -1160,6 +1178,8 @@ struct ValidatorItAuthState {
     /// Verified `(validator_id, msg_hash) -> tag` cache for idempotent re-verification of the
     /// exact same message after its one-time `(r, s)` share has been burned.
     verified_it_msgs: BTreeMap<(ValidatorId, Digest32), [u8; 16]>,
+    /// FIFO insertion order for fair eviction when `verified_it_msgs` hits `MAX_VERIFIED_IT_MSGS` (L-02).
+    verified_it_order: VecDeque<(ValidatorId, Digest32)>,
 }
 
 impl fmt::Debug for ValidatorItAuthState {
@@ -1264,6 +1284,10 @@ impl ValidatorAuthRegistry {
 }
 
 impl ConsensusAuthVerifier for ValidatorAuthRegistry {
+    fn validator_key_root(&self, validator_id: ValidatorId) -> Option<Digest32> {
+        self.ots_keys.get(&validator_id).map(HashOtsPublicKey::key_root)
+    }
+
     fn verify_validator_vote_non_repudiable(
         &self,
         validator_id: ValidatorId,
@@ -1317,10 +1341,16 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
                 zeroize_u128(&mut burned_r);
                 zeroize_u128(&mut burned_s);
             }
-            if st.verified_it_msgs.len() >= MAX_VERIFIED_IT_MSGS {
-                if let Some(first_key) = st.verified_it_msgs.keys().next().copied() {
-                    st.verified_it_msgs.remove(&first_key);
+            // L-02: Fair FIFO eviction prevents low ValidatorIds from being deterministically evicted.
+            if !st.verified_it_msgs.contains_key(&(validator_id, msg_hash)) {
+                while st.verified_it_msgs.len() >= MAX_VERIFIED_IT_MSGS {
+                    if let Some(evicted) = st.verified_it_order.pop_front() {
+                        st.verified_it_msgs.remove(&evicted);
+                    } else {
+                        break;
+                    }
                 }
+                st.verified_it_order.push_back((validator_id, msg_hash));
             }
             st.verified_it_msgs.insert((validator_id, msg_hash), *tag);
             true
@@ -1393,16 +1423,17 @@ impl EquivocationProof {
                 "non-finality equivocation must share the same (phase, height, view)".to_string(),
             ));
         }
-        let hash_a = self.header_a.header_hash();
-        let hash_b = self.header_b.header_hash();
-        if ct_eq_32(&hash_a, &hash_b) {
+        let full_hash_a = self.header_a.full_header_hash();
+        let full_hash_b = self.header_b.full_header_hash();
+        if ct_eq_32(&full_hash_a, &full_hash_b) {
             return Err(FinalityError::InvalidFraudProof(
                 "headers are identical - not an equivocation".to_string(),
             ));
         }
-        // C-19: When view_a != view_b (cross-view Commit / HeaderFinality), legitimate BFT lock
-        // safety requires honest validators to re-commit the exact same locked block content under
-        // a higher view and new leader. Only conflicting block/state content is cross-view equivocation!
+        // C-19 & H-07: When view_a != view_b (cross-view Commit / HeaderFinality), legitimate BFT
+        // lock safety requires honest validators to re-commit the exact same locked block content
+        // under a higher view and new leader. Only conflicting block/state content is cross-view
+        // equivocation!
         if self.view_a != self.view_b {
             let content_a = self.header_a.content_commitment_hash();
             let content_b = self.header_b.content_commitment_hash();
@@ -1587,6 +1618,20 @@ fn compute_prior_minted_in_epoch(
             _ => break,
         }
     }
+    // M-02: If `earliest_same_epoch_h` itself is a pinned same-epoch checkpoint (e.g.
+    // `parent_height == cp.height` with no earlier locked header), anchor directly to
+    // `checkpoint_supply[earliest_same_epoch_h]` + `checkpoint_epoch_minted[earliest_same_epoch_h]`.
+    if let Some(&(cp_ep, cp_minted)) =
+        checkpoint_supply.and_then(|m| m.get(&earliest_same_epoch_h))
+        && cp_ep == target_epoch
+    {
+        let extra_cp = checkpoint_epoch_minted
+            .and_then(|m| m.get(&earliest_same_epoch_h).copied())
+            .unwrap_or(0);
+        return parent_total_minted
+            .saturating_sub(cp_minted)
+            .saturating_add(extra_cp);
+    }
     let base_h = earliest_same_epoch_h - 1;
     let mut extra_cp_epoch_minted = 0u64;
     let epoch_base_minted = if base_h == 0 {
@@ -1764,6 +1809,38 @@ impl InvalidStateFraudProof {
         locked_headers: &BTreeMap<u64, BlockHeader>,
         checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
         checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+        recovery_parent_anchors: Option<&BTreeMap<u64, RecoveryParentAnchor>>,
+        recovery_boundaries: Option<&[(u64, u64)]>,
+        active_committee: Option<&BTreeSet<ValidatorId>>,
+        committees_by_epoch: Option<&BTreeMap<u64, BTreeSet<ValidatorId>>>,
+        chain_id: u64,
+        tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
+    ) -> Result<Vec<ValidatorId>, FinalityError> {
+        self.verify_with_recovery_anchors_boundaries_and_epoch_minted(
+            verifier,
+            locked_headers,
+            checkpoints,
+            checkpoint_supply,
+            None,
+            recovery_parent_anchors,
+            recovery_boundaries,
+            active_committee,
+            committees_by_epoch,
+            chain_id,
+            tx_verifier,
+        )
+    }
+
+    /// Full verifier including `checkpoint_epoch_minted` so multi-block same-epoch supply
+    /// inflation after a mid-epoch checkpoint is provable via header-only fraud proofs (M-02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_recovery_anchors_boundaries_and_epoch_minted(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        locked_headers: &BTreeMap<u64, BlockHeader>,
+        checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
+        checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+        checkpoint_epoch_minted: Option<&BTreeMap<u64, u64>>,
         recovery_parent_anchors: Option<&BTreeMap<u64, RecoveryParentAnchor>>,
         recovery_boundaries: Option<&[(u64, u64)]>,
         active_committee: Option<&BTreeSet<ValidatorId>>,
@@ -2043,7 +2120,7 @@ impl InvalidStateFraudProof {
                         self.parent_header.total_minted,
                         locked_headers,
                         checkpoint_supply,
-                        None,
+                        checkpoint_epoch_minted,
                     )
                 } else {
                     0
@@ -2937,6 +3014,21 @@ impl FinalityGuard {
             ));
         }
 
+        // H-06: Compute retained surviving honest Core validators and require >= 1 valid
+        // surviving-Core endorsement whenever non-empty (matching GlassBreakCoordinator and
+        // ValidatorRegistry so rogue Outer-Pool headers cannot split-brain FinalityGuard/LightClient).
+        let retained_surviving_core: BTreeSet<ValidatorId> = self
+            .active_committee
+            .as_ref()
+            .map(|committee| {
+                committee
+                    .iter()
+                    .copied()
+                    .filter(|vid| !self.slashed_equivocators.contains(vid) && new_set.contains(vid))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // L-09: Bound signature list to new_set.len() and reject duplicate signers BEFORE WOTS+ verify.
         if header.signatures.len() > new_set.len() {
             return Err(FinalityError::InvalidQuorumCertificate(format!(
@@ -2949,6 +3041,7 @@ impl FinalityGuard {
         let msg = header.sign_bytes();
         let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
+        let mut valid_surviving_core_signers = BTreeSet::new();
         for sig in &header.signatures {
             if !seen_signers.insert(sig.validator_id) {
                 return Err(FinalityError::InvalidQuorumCertificate(format!(
@@ -2960,12 +3053,22 @@ impl FinalityGuard {
                 && verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig)
             {
                 valid_signers.insert(sig.validator_id);
+                if retained_surviving_core.contains(&sig.validator_id) {
+                    valid_surviving_core_signers.insert(sig.validator_id);
+                }
             }
         }
         if valid_signers.len() < q_new {
             return Err(FinalityError::InvalidQuorumCertificate(format!(
                 "Glass-Break recovery header has {} valid sigs, need >= {q_new}",
                 valid_signers.len()
+            )));
+        }
+        let min_core_anchors = usize::from(!retained_surviving_core.is_empty());
+        if valid_surviving_core_signers.len() < min_core_anchors {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "Glass-Break recovery header has {} surviving Core sigs, need >= {min_core_anchors}",
+                valid_surviving_core_signers.len()
             )));
         }
         let cp = header.to_subjective_checkpoint();
@@ -3105,8 +3208,14 @@ impl FinalityGuard {
         let mut is_permitted_reorg = false;
         if let Some(existing) = self.locked_headers.get(&header.height).cloned() {
             let locked_hash = existing.header_hash();
-            if ct_eq_32(&locked_hash, &incoming_hash) {
-                return Ok(()); // Idempotent duplicate.
+            // H-07: Identical content across views (`existing.view != header.view`) is legitimate
+            // BFT re-commitment (`C-19`), so accept idempotently; same-view differing metadata
+            // (`proposer_id`/`timestamp_secs`) remains a same-view equivocation.
+            if ct_eq_32(&locked_hash, &incoming_hash)
+                && (existing.view != header.view
+                    || ct_eq_32(&existing.full_header_hash(), &header.full_header_hash()))
+            {
+                return Ok(()); // Idempotent duplicate or cross-view identical content re-commit.
             }
 
             // Detect and automatically prove equivocation by intersecting signers!
@@ -3515,14 +3624,16 @@ impl FinalityGuard {
                 {
                     return Ok(FraudAction::AlreadyProcessed);
                 }
-                // C-01, C-08, M-20 & R12 C-02: Pass `checkpoint_supply`, epoch-aware
-                // `recovery_parent_anchors`, AND `recovery_boundaries` so 1-of-N fraud proofs
-                // post-Glass-Break verify cleanly without falsely slashing honest survivors!
-                let signers = sf.verify_with_recovery_anchors_and_boundaries(
+                // C-01, C-08, M-20, R12 C-02 & M-02: Pass `checkpoint_supply`,
+                // `checkpoint_epoch_minted`, epoch-aware `recovery_parent_anchors`, AND
+                // `recovery_boundaries` so 1-of-N fraud proofs post-Glass-Break and post-checkpoint
+                // verify cleanly without falsely slashing honest survivors!
+                let signers = sf.verify_with_recovery_anchors_boundaries_and_epoch_minted(
                     verifier,
                     &self.locked_headers,
                     &self.checkpoints,
                     Some(&self.checkpoint_supply),
+                    Some(&self.checkpoint_epoch_minted),
                     Some(&self.recovery_parent_anchors),
                     Some(&self.recovery_boundaries),
                     self.active_committee.as_ref(),
@@ -3613,7 +3724,12 @@ pub fn extract_equivocation_proofs(
 ) -> Vec<EquivocationProof> {
     if header_a.height != header_b.height
         || header_a.shard_id != header_b.shard_id
-        || ct_eq_32(&header_a.header_hash(), &header_b.header_hash())
+        || ct_eq_32(&header_a.full_header_hash(), &header_b.full_header_hash())
+        || (header_a.view != header_b.view
+            && ct_eq_32(
+                &header_a.content_commitment_hash(),
+                &header_b.content_commitment_hash(),
+            ))
     {
         return Vec::new();
     }
@@ -4130,7 +4246,8 @@ mod tests {
         h_v1_same.view = 1;
         h_v1_same.proposer_id = 2;
         h_v1_same.timestamp_secs += 3;
-        assert_ne!(h_v0.header_hash(), h_v1_same.header_hash());
+        assert_eq!(h_v0.header_hash(), h_v1_same.header_hash());
+        assert_ne!(h_v0.full_header_hash(), h_v1_same.full_header_hash());
         assert_eq!(
             h_v0.content_commitment_hash(),
             h_v1_same.content_commitment_hash()
@@ -6081,5 +6198,256 @@ mod tests {
         lc_sup
             .verify_and_accept_header(&ok_next_ep, &qc_ok_next, &reg)
             .expect("MED-08: valid next-epoch block from supply-anchored checkpoint MUST succeed");
+    }
+
+    #[test]
+    fn test_r14_h06_h07_m02_l02_safety_finality_adversarial_regressions() {
+        // 1. H-07: Cross-view identical-content re-commitment (view 0 -> view 2, new proposer &
+        //    timestamp) MUST share identical view-independent `header_hash()`, allow Node A to
+        //    accept B_{H+1} seamlessly, and REJECT `BrokenChainLink` false slashing of honest committee!
+        let (keys, mut reg) = make_committee(10);
+        let all4: Vec<&HashOtsValidatorKey> = keys[0..4].iter().collect();
+        let mut node_a = FinalityGuard::new(4, 0).unwrap();
+        node_a.set_active_committee((0..4).collect());
+
+        let mut h1_v0 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1_v0.view = 0;
+        h1_v0.proposer_id = 0;
+        h1_v0.timestamp_secs = 1_700_000_001;
+        let qc1_v0 = sign_header(&h1_v0, VotePhase::Commit, &all4);
+        node_a.check_and_lock_header(&h1_v0, &qc1_v0, &reg).unwrap();
+
+        // Network re-commits exact same content at view 2 with proposer 2 and newer timestamp.
+        let mut h1_v2 = h1_v0.clone();
+        h1_v2.view = 2;
+        h1_v2.proposer_id = 2;
+        h1_v2.timestamp_secs = 1_700_000_009;
+        assert_eq!(h1_v0.header_hash(), h1_v2.header_hash());
+        assert_ne!(h1_v0.full_header_hash(), h1_v2.full_header_hash());
+        assert_ne!(
+            h1_v0.vote_sign_bytes(VotePhase::Commit),
+            h1_v2.vote_sign_bytes(VotePhase::Commit)
+        );
+        // Relayer mutating proposer_id/timestamp_secs breaks QC signature verification!
+        let mut tampered_meta = h1_v0.clone();
+        tampered_meta.timestamp_secs += 99;
+        assert!(
+            qc1_v0
+                .verify(&tampered_meta, 3, None, &BTreeSet::new(), &reg)
+                .is_err(),
+            "H-07: vote_sign_bytes MUST still authenticate proposer_id & timestamp_secs"
+        );
+        // Node A accepts cross-view identical-content H_v2 idempotently!
+        let qc1_v2 = sign_header(&h1_v2, VotePhase::Commit, &all4);
+        node_a
+            .check_and_lock_header(&h1_v2, &qc1_v2, &reg)
+            .expect("H-07: cross-view re-commitment of identical content MUST NOT partition Node A");
+
+        // Network builds honest B_2 linking prev_header_hash = h1_v2.header_hash().
+        let h2 = sample_header(2, h1_v2.header_hash(), 0x22);
+        let qc2 = sign_header(&h2, VotePhase::Commit, &all4);
+        // Attacker attempts BrokenChainLink pairing (h1_v0, h2) on Node A -> MUST BE REJECTED!
+        let false_broken = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: h1_v0.clone(),
+            offending_header: h2.clone(),
+            offending_qc: qc2.clone(),
+            violation: StateViolationKind::BrokenChainLink,
+            details: "H-07 cross-view BrokenChainLink attack".into(),
+            witness_bytes: Vec::new(),
+        });
+        assert!(
+            node_a.submit_fraud_proof(false_broken, &reg).is_err(),
+            "H-07: cross-view honest child block MUST NOT trigger BrokenChainLink false slashing"
+        );
+        assert!(!node_a.is_safety_frozen());
+        node_a
+            .check_and_lock_header(&h2, &qc2, &reg)
+            .expect("H-07: Node A MUST accept honest B_2 after cross-view re-commitment");
+
+        // 2. H-06: Rogue Outer-Pool RecoveryGenesisHeader with q_new=5 Outer-Pool sigs and ZERO
+        //    surviving-Core signatures MUST be rejected by BOTH FinalityGuard and LightClient!
+        let mut lc = LightClient::new_with_committee(0..4u64).unwrap();
+        lc.verify_and_accept_header(&h1_v0, &qc1_v0, &reg).unwrap();
+        // Slash 3 of 4 Core validators {0, 1, 2}, leaving surviving Core validator {3}.
+        for evil in 0..3u64 {
+            let ha = sample_header(2, h1_v0.header_hash(), 0x30 + evil as u8);
+            let hb = sample_header(2, h1_v0.header_hash(), 0x60 + evil as u8);
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil as usize].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[evil as usize].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            lc.apply_fraud_proof(FraudProof::Equivocation(eq), &reg)
+                .unwrap();
+        }
+        assert!(lc.is_safety_frozen());
+        // New committee = [3 (surviving Core), 4, 5, 6, 7, 8, 9] (N = 7, q_new = 5).
+        let new_comm: Vec<ValidatorId> = vec![3, 4, 5, 6, 7, 8, 9];
+        let mut raw_ids = Vec::new();
+        for &vid in &new_comm {
+            raw_ids.extend_from_slice(&vid.to_le_bytes());
+        }
+        let valset_root = domain_digest_256(
+            b"VRNM_RECOVERY_VALSET_ROOT_V1",
+            &[&0u16.to_le_bytes(), &1u64.to_le_bytes(), &raw_ids],
+        );
+        let mut off_raw = Vec::new();
+        for vid in 0..3u64 {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let off_root = domain_digest_256(b"VRNM_SLASHED_OFFENDERS_V1", &[&off_raw]);
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: SubjectiveCheckpoint {
+                height: 1,
+                header_hash: h1_v0.header_hash(),
+                state_root: h1_v0.state_root,
+                validator_set_root: h1_v0.validator_set_root,
+            },
+            slashed_offenders: vec![0, 1, 2],
+            reconstituted_committee: new_comm.clone(),
+            recovery_seed: [0x55; 32],
+            fraud_bundle_root: [0xAA; 32],
+        };
+        lc.pin_recovery_plan(&plan);
+
+        // Rogue header signed by 5 Outer-Pool validators {4, 5, 6, 7, 8} with ZERO sig from {3}!
+        let mut rogue_hdr = crate::glass_break::RecoveryGenesisHeader {
+            shard_id: 0,
+            recovery_epoch: 1,
+            parent_checkpoint_height: 1,
+            parent_checkpoint_hash: h1_v0.header_hash(),
+            parent_state_root: h1_v0.state_root,
+            slashed_offenders_root: off_root,
+            new_validator_set_root: valset_root,
+            fraud_bundle_root: [0xEE; 32],
+            signatures: Vec::new(),
+        };
+        let rogue_msg = rogue_hdr.sign_bytes();
+        for vid in 4..=8u64 {
+            rogue_hdr
+                .signatures
+                .push(keys[vid as usize].sign_message(&rogue_msg));
+        }
+        assert!(
+            lc.apply_glass_break_recovery(&rogue_hdr, &reg, &new_comm)
+                .is_err(),
+            "H-06: LightClient/FinalityGuard MUST reject RecoveryGenesisHeader lacking surviving-Core signature"
+        );
+        // Adding surviving Core validator 3's signature MUST succeed!
+        rogue_hdr.signatures.push(keys[3].sign_message(&rogue_msg));
+        lc.apply_glass_break_recovery(&rogue_hdr, &reg, &new_comm)
+            .expect("H-06: RecoveryGenesisHeader with surviving-Core endorsement MUST succeed");
+
+        // 3. M-02: Header-only InvalidStateFraudProof(SupplyInflation) MUST account for
+        //    `checkpoint_epoch_minted` after a mid-epoch checkpoint!
+        let ep_cap = crate::tokenomics::smooth_epoch_reward(2);
+        let cp_hdr = sample_header(5, [0x44; 32], 0x50);
+        let cp5 = SubjectiveCheckpoint {
+            height: 5,
+            header_hash: cp_hdr.header_hash(),
+            state_root: cp_hdr.state_root,
+            validator_set_root: cp_hdr.validator_set_root,
+        };
+        let mut fg_m02 = FinalityGuard::new(4, 0).unwrap();
+        fg_m02.set_active_committee((0..4).collect());
+        fg_m02
+            .pin_checkpoint_with_supply_and_epoch_minted(
+                cp5.clone(),
+                2,
+                ep_cap - 10,
+                ep_cap - 10,
+            )
+            .unwrap();
+        let mut parent_cp_hdr = cp_hdr.clone();
+        parent_cp_hdr.epoch = 2;
+        parent_cp_hdr.total_minted = ep_cap - 10;
+        parent_cp_hdr.total_burned = 0;
+        parent_cp_hdr.circulating_supply = ep_cap - 10;
+        // Re-pin with matching parent_cp_hdr hash/state_root.
+        let cp5_exact = SubjectiveCheckpoint {
+            height: 5,
+            header_hash: parent_cp_hdr.header_hash(),
+            state_root: parent_cp_hdr.state_root,
+            validator_set_root: parent_cp_hdr.validator_set_root,
+        };
+        let mut fg_m02 = FinalityGuard::new(4, 0).unwrap();
+        fg_m02.set_active_committee((0..4).collect());
+        fg_m02
+            .pin_checkpoint_with_supply_and_epoch_minted(
+                cp5_exact.clone(),
+                2,
+                ep_cap - 10,
+                ep_cap - 10,
+            )
+            .unwrap();
+        // Offending block at height 6 in epoch 2 mints +20 (cumulative = ep_cap + 10 > ep_cap!).
+        let mut h6_inf = sample_header(6, cp5_exact.header_hash, 0x66);
+        h6_inf.epoch = 2;
+        h6_inf.total_minted = ep_cap + 10;
+        h6_inf.total_burned = 0;
+        h6_inf.circulating_supply = ep_cap + 10;
+        let qc6_inf = sign_header(&h6_inf, VotePhase::Commit, &all4);
+        let inf_proof = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: parent_cp_hdr,
+            offending_header: h6_inf,
+            offending_qc: qc6_inf,
+            violation: StateViolationKind::SupplyInflation,
+            details: "M-02 mid-epoch checkpoint supply inflation".into(),
+            witness_bytes: Vec::new(),
+        });
+        let action = fg_m02
+            .submit_fraud_proof(inf_proof, &reg)
+            .expect("M-02: header-only SupplyInflation MUST account for checkpoint_epoch_minted");
+        assert!(matches!(action, FraudAction::SlashAndSafetyFreeze { .. }));
+        assert!(fg_m02.is_safety_frozen());
+
+        // 4. L-02: FIFO eviction in ValidatorAuthRegistry::verified_it_msgs MUST NOT starve ValidatorId 0!
+        //    Plus M-04: validator_key_root() returns exact HashOtsPublicKey::key_root().
+        assert_eq!(reg.validator_key_root(0), Some(keys[0].public_key().key_root()));
+        assert_eq!(reg.validator_key_root(999), None);
+        reg.require_hybrid_dual = true;
+        reg.register_local_it_share(0, 777, 888).unwrap();
+        let oldest_key = (999_999u64, [0xAA; 32]);
+        let low_id_recent_key = (0u64, [0xBB; 32]);
+        {
+            let mut st = reg.it_state.lock().unwrap();
+            st.verified_it_msgs.insert(oldest_key, [0x01; 16]);
+            st.verified_it_order.push_back(oldest_key);
+            for i in 1..(MAX_VERIFIED_IT_MSGS - 1) {
+                let mut d = [0u8; 32];
+                d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let k = (500u64, d);
+                st.verified_it_msgs.insert(k, [0x02; 16]);
+                st.verified_it_order.push_back(k);
+            }
+            st.verified_it_msgs.insert(low_id_recent_key, [0x03; 16]);
+            st.verified_it_order.push_back(low_id_recent_key);
+            assert_eq!(st.verified_it_msgs.len(), MAX_VERIFIED_IT_MSGS);
+        }
+        let fresh_msg = b"l02-fifo-trigger";
+        let mut fresh_sig = keys[0].sign_message(fresh_msg);
+        fresh_sig.uss_tag = Some(cw_vote_tag_it(777, 888, fresh_msg));
+        assert!(reg.verify_validator_vote(0, fresh_msg, &fresh_sig));
+        {
+            let st = reg.it_state.lock().unwrap();
+            assert!(
+                !st.verified_it_msgs.contains_key(&oldest_key),
+                "L-02: oldest entry MUST be evicted FIFO"
+            );
+            assert!(
+                st.verified_it_msgs.contains_key(&low_id_recent_key),
+                "L-02: recent ValidatorId 0 entry MUST NOT be evicted by biased BTreeMap order"
+            );
+        }
     }
 }

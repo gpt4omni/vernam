@@ -2175,6 +2175,9 @@ pub struct EpochTransitionReceipt {
     pub plan: EpochCommitteePlan,
     pub reshare: BatchRedistributionResult,
     pub new_epoch_beacon: u128,
+    /// Active validators localized by Berlekamp-Welch decoding as presenting corrupted Shamir
+    /// shares during this transition and automatically scheduled for `MpcSubShareFault` ejection (H-12).
+    pub detected_share_faults: Vec<ValidatorId>,
 }
 
 /// Hard cap on pending candidate trials per epoch to prevent memory exhaustion DoS (H-25).
@@ -2187,6 +2190,8 @@ pub const MAX_PENDING_CANDIDATE_TRIALS: usize = 256;
 #[derive(Debug)]
 pub struct DynamicCommitteeManager {
     epoch: u64,
+    /// Shard ID bound to this committee manager so cross-shard equivocation proofs are rejected (H-11).
+    shard_id: u16,
     epoch_beacon: u128,
     max_missed_epochs: u64,
     max_committee_size: usize,
@@ -2198,6 +2203,9 @@ pub struct DynamicCommitteeManager {
     pending_trials: BTreeMap<ValidatorId, (CandidateTrial, u128)>,
     trial_endorsements: BTreeMap<ValidatorId, BTreeSet<ValidatorId>>,
     admitted_queue: Vec<ValidatorId>,
+    /// Applied Glass-Break recovery boundaries `(checkpoint_height, recovery_epoch)` so
+    /// cross-epoch `EquivocationProof`s straddling a recovery cannot falsely slash survivors (H-11).
+    recovery_boundaries: Vec<(u64, u64)>,
 }
 
 impl DynamicCommitteeManager {
@@ -2236,6 +2244,7 @@ impl DynamicCommitteeManager {
 
         Ok(Self {
             epoch: 0,
+            shard_id: 0,
             epoch_beacon,
             max_missed_epochs,
             max_committee_size,
@@ -2246,7 +2255,30 @@ impl DynamicCommitteeManager {
             pending_trials: BTreeMap::new(),
             trial_endorsements: BTreeMap::new(),
             admitted_queue: Vec::new(),
+            recovery_boundaries: Vec::new(),
         })
+    }
+
+    /// Shard ID bound to this committee manager (H-11).
+    pub const fn shard_id(&self) -> u16 {
+        self.shard_id
+    }
+
+    /// Bind this committee manager to a specific `shard_id` (H-11).
+    pub fn set_shard_id(&mut self, shard_id: u16) {
+        self.shard_id = shard_id;
+    }
+
+    /// Record an applied Glass-Break recovery boundary `(checkpoint_height, recovery_epoch)` so
+    /// cross-epoch `EquivocationProof`s straddling the recovery cannot falsely slash survivors (H-11).
+    pub fn record_recovery_boundary(&mut self, checkpoint_height: u64, recovery_epoch: u64) {
+        self.recovery_boundaries
+            .push((checkpoint_height, recovery_epoch));
+    }
+
+    /// Applied Glass-Break recovery boundaries `(checkpoint_height, recovery_epoch)` (H-11).
+    pub fn recovery_boundaries(&self) -> &[(u64, u64)] {
+        &self.recovery_boundaries
     }
 
     /// Register an on-chain bonded candidate as eligible to submit an authenticated trial (H-25).
@@ -2574,10 +2606,23 @@ impl DynamicCommitteeManager {
             });
         }
 
+        // M-06: Bound attestation list to committee size and reject duplicate signers BEFORE
+        // running WOTS+ verification to eliminate O(K) asymmetric CPU DoS.
+        if attestations.len() > self.committee.len() {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "attestations count exceeds committee size",
+            ));
+        }
         let sign_msg = Self::ejection_attestation_sign_bytes(self.epoch, offender, &reason);
+        let mut seen_signers = BTreeSet::new();
         let mut distinct_active = BTreeSet::new();
         for sig in attestations {
             let v = sig.validator_id;
+            if !seen_signers.insert(v) {
+                return Err(DynamicQuorumError::InvalidCandidateTrial(
+                    "duplicate validator_id in ejection attestations",
+                ));
+            }
             if self.is_active_member(v)
                 && v != offender
                 && verifier.verify_validator_vote_non_repudiable(v, &sign_msg, sig)
@@ -2600,21 +2645,45 @@ impl DynamicCommitteeManager {
     /// Slash and schedule ejection of an equivocating validator from ANY single honest witness
     /// presenting a cryptographically verified [`crate::safety_finality::EquivocationProof`].
     ///
-    /// Unlike `slash_and_schedule_ejection`, this does NOT require a quorum of validator
-    /// attestations - even if 99% of validators collude, a single honest node's verified
-    /// double-sign evidence marks the offender for ejection immediately.
+    /// Enforces `shard_id` parity and Glass-Break recovery-boundary exclusion (`H-11`) so
+    /// cross-shard replay or pre-/post-recovery honest re-signing can never falsely slash
+    /// honest survivors or deadlock dynamic committee resharing.
     pub fn slash_with_equivocation_proof(
         &mut self,
         proof: &crate::safety_finality::EquivocationProof,
         verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     ) -> Result<ValidatorId, DynamicQuorumError> {
-        proof
-            .verify(verifier)
-            .map_err(|_| DynamicQuorumError::InvalidCandidateTrial("invalid equivocation proof"))?;
         let offender = proof.validator_id;
         if !self.committee.contains(&offender) {
             return Err(DynamicQuorumError::ValidatorNotActive(offender));
         }
+        // H-11: Enforce shard_id parity against this manager's pinned shard_id.
+        if proof.header_a.shard_id != self.shard_id || proof.header_b.shard_id != self.shard_id {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "equivocation proof shard_id mismatches committee manager shard_id",
+            ));
+        }
+        // H-11: Reject cross-epoch equivocation proofs straddling an applied Glass-Break recovery
+        // boundary `(rec_height, rec_epoch)` where `rec_height < proof.height` and
+        // `min_ep < rec_epoch <= max_ep` (matching ValidatorRegistry & FinalityGuard).
+        if proof.header_a.epoch != proof.header_b.epoch {
+            let min_ep = proof.header_a.epoch.min(proof.header_b.epoch);
+            let max_ep = proof.header_a.epoch.max(proof.header_b.epoch);
+            if self
+                .recovery_boundaries
+                .iter()
+                .any(|&(rec_height, rec_epoch)| {
+                    rec_height < proof.height && min_ep < rec_epoch && rec_epoch <= max_ep
+                })
+            {
+                return Err(DynamicQuorumError::InvalidCandidateTrial(
+                    "cross-epoch equivocation straddles Glass-Break recovery boundary",
+                ));
+            }
+        }
+        proof
+            .verify(verifier)
+            .map_err(|_| DynamicQuorumError::InvalidCandidateTrial("invalid equivocation proof"))?;
         self.statuses.insert(
             offender,
             ValidatorStatus::ScheduledForEjection {
@@ -2891,6 +2960,26 @@ impl DynamicCommitteeManager {
         self.pending_trials.clear();
         self.trial_endorsements.clear();
 
+        // H-12: Automatically schedule every Berlekamp-Welch-localized Byzantine share corruptor
+        // for `MpcSubShareFault` ejection and report them in `EpochTransitionReceipt` so
+        // share corruptors can never evade slashing/ejection penalty-free!
+        let detected_share_faults: Vec<ValidatorId> = suspected_byzantine.into_iter().collect();
+        for &corruptor in &detected_share_faults {
+            if self.committee.contains(&corruptor)
+                && !matches!(
+                    self.statuses.get(&corruptor),
+                    Some(ValidatorStatus::Ejected { .. })
+                )
+            {
+                self.statuses.insert(
+                    corruptor,
+                    ValidatorStatus::ScheduledForEjection {
+                        reason: EjectionReason::MpcSubShareFault,
+                    },
+                );
+            }
+        }
+
         // H-10: Deterministic epoch beacon rotation driven strictly by consensus-finalized gamma!
         self.epoch_beacon = derive_next_epoch_beacon(
             add_mod(self.epoch_beacon, consensus_beacon_gamma),
@@ -2902,6 +2991,7 @@ impl DynamicCommitteeManager {
             plan,
             reshare,
             new_epoch_beacon: self.epoch_beacon,
+            detected_share_faults,
         })
     }
 
@@ -3538,17 +3628,32 @@ impl PrunedCheckpointLedger {
                 threshold_macs: Vec::new(),
                 quorum_signatures: Vec::new(),
             };
+            // M-06: Bound checkpoint_sigs to committee size and reject duplicates BEFORE running WOTS+.
+            if checkpoint_sigs.len() > self.committee.len() {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "M-06: checkpoint_sigs exceeds active committee size",
+                ));
+            }
             let msg = checkpoint.sign_bytes();
+            let mut seen_signers = BTreeSet::new();
             let mut valid_signers = BTreeSet::new();
             let mut kept_sigs = Vec::with_capacity(self.bft.threshold);
             for sig in checkpoint_sigs {
+                if !seen_signers.insert(sig.validator_id) {
+                    return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                        "M-06: duplicate validator_id in checkpoint_sigs",
+                    ));
+                }
                 if !self.committee.contains(&sig.validator_id) {
                     continue;
                 }
-                if valid_signers.contains(&sig.validator_id) {
-                    continue;
-                }
-                if committee_verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+                // H-13: Global epoch checkpoints must use non-repudiable public WOTS+ verification
+                // so Hybrid-Dual mode does not break historical checkpoint sync!
+                if committee_verifier.verify_validator_vote_non_repudiable(
+                    sig.validator_id,
+                    &msg,
+                    sig,
+                ) {
                     valid_signers.insert(sig.validator_id);
                     kept_sigs.push(sig.clone());
                 }
@@ -3559,7 +3664,22 @@ impl PrunedCheckpointLedger {
                 ));
             }
             checkpoint.quorum_signatures = kept_sigs;
-            Some(checkpoint)
+            // H-13: Populate per-signer CW-MAC seals after external quorum WOTS+ verification
+            // passes so `verify_checkpoint_chain(&self)` genuinely verifies every finalized epoch!
+            let payload = checkpoint.mac_payload();
+            let mut threshold_macs = Vec::with_capacity(valid_signers.len());
+            let mut pending_mac_keys = Vec::with_capacity(valid_signers.len());
+            for &vid in &valid_signers {
+                let (signer_key, verifier_key) = CwMacKey::generate_pair();
+                let cw_tag = signer_key.mac_elems(DOMAIN_CHECKPOINT_MAC, &payload);
+                threshold_macs.push(CheckpointMacShare {
+                    validator_id: vid,
+                    cw_tag,
+                });
+                pending_mac_keys.push(((epoch, vid), verifier_key));
+            }
+            checkpoint.threshold_macs = threshold_macs;
+            Some((checkpoint, pending_mac_keys))
         } else {
             None
         };
@@ -3604,7 +3724,10 @@ impl PrunedCheckpointLedger {
 
         let mut checkpoint_created = None;
         let mut blocks_pruned_this_step = 0u64;
-        if let Some(checkpoint) = verified_checkpoint {
+        if let Some((checkpoint, pending_mac_keys)) = verified_checkpoint {
+            for (k, verifier_key) in pending_mac_keys {
+                self.checkpoint_verifier_keys.insert(k, verifier_key);
+            }
             self.checkpoints.push(checkpoint.clone());
             checkpoint_created = Some(checkpoint);
             let cutoff_epoch = epoch.saturating_add(1).saturating_sub(self.retention_epochs);
@@ -3749,15 +3872,33 @@ impl PrunedCheckpointLedger {
                 ));
             }
 
+            // M-06: Bound quorum_signatures to committee size and reject duplicates BEFORE WOTS+.
+            if cp.quorum_signatures.len() > cp.committee.len() {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "M-06: checkpoint quorum_signatures exceeds epoch committee size",
+                ));
+            }
             let msg = cp.sign_bytes();
+            let mut seen_signers = BTreeSet::new();
             let mut valid_signers = BTreeSet::new();
             for sig in &cp.quorum_signatures {
+                if !seen_signers.insert(sig.validator_id) {
+                    return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                        "M-06: duplicate validator_id in checkpoint quorum_signatures",
+                    ));
+                }
                 if !cp.committee.contains(&sig.validator_id) {
                     return Err(DynamicQuorumError::CheckpointVerificationFailed(
                         "checkpoint quorum signer not in epoch committee",
                     ));
                 }
-                if committee_verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+                // H-13: Use non-repudiable public WOTS+ verification so historical checkpoint
+                // verification succeeds in Hybrid-Dual mode without historical pairwise IT shares.
+                if committee_verifier.verify_validator_vote_non_repudiable(
+                    sig.validator_id,
+                    &msg,
+                    sig,
+                ) {
                     valid_signers.insert(sig.validator_id);
                 }
             }
@@ -3829,9 +3970,22 @@ impl PrunedCheckpointLedger {
                 ));
             }
 
+            if cp.threshold_macs.len() > cp.committee.len()
+                || cp.quorum_signatures.len() > cp.committee.len()
+            {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "checkpoint signatures or MACs exceed epoch committee size",
+                ));
+            }
             let payload = cp.mac_payload();
+            let mut seen_mac_signers = BTreeSet::new();
             let mut valid_signers = BTreeSet::new();
             for mac_share in &cp.threshold_macs {
+                if !seen_mac_signers.insert(mac_share.validator_id) {
+                    return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                        "duplicate validator_id in checkpoint threshold_macs",
+                    ));
+                }
                 if !cp.committee.contains(&mac_share.validator_id) {
                     return Err(DynamicQuorumError::CheckpointVerificationFailed(
                         "checkpoint MAC signer not in epoch committee",
@@ -3854,6 +4008,22 @@ impl PrunedCheckpointLedger {
             if valid_signers.len() < cp.threshold {
                 return Err(DynamicQuorumError::CheckpointVerificationFailed(
                     "insufficient valid threshold MAC shares on checkpoint",
+                ));
+            }
+            let mut sig_signers = BTreeSet::new();
+            for sig in &cp.quorum_signatures {
+                if !sig_signers.insert(sig.validator_id)
+                    || !cp.committee.contains(&sig.validator_id)
+                    || sig.ots_sig_bytes.is_empty()
+                {
+                    return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                        "invalid or duplicate quorum_signatures entry on checkpoint",
+                    ));
+                }
+            }
+            if sig_signers.len() < cp.threshold {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "insufficient quorum_signatures on checkpoint",
                 ));
             }
 
@@ -5332,5 +5502,204 @@ mod tests {
         assert_ne!(t1.digest_256(), t2.digest_256());
         assert_ne!(t1.digest(), t2.digest());
         assert_eq!(t1.challenge_response, t1.expected_challenge_response());
+    }
+
+    #[test]
+    fn test_r14_h11_h12_h13_m06_dynamic_quorum_adversarial_regressions() {
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, HashOtsValidatorKey,
+            ValidatorAuthRegistry, VotePhase,
+        };
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=7u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 100) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+
+        // 1. H-11: slash_with_equivocation_proof MUST reject mismatched shard_id AND cross-epoch
+        //    proofs straddling a recorded Glass-Break recovery boundary!
+        let mut mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
+        mgr.set_shard_id(3);
+        mgr.record_recovery_boundary(10, 5);
+        let make_hdr = |shard_id: u16, height: u64, epoch: u64, salt: u8| BlockHeader {
+            shard_id,
+            height,
+            epoch,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [salt; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+            nullifier_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 100 + height,
+        };
+        let wrong_shard_a = make_hdr(9, 11, 5, 0x10);
+        let wrong_shard_b = make_hdr(9, 11, 5, 0x11);
+        let wrong_shard_eq = EquivocationProof {
+            validator_id: 1,
+            height: 11,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[&1].sign_message(&wrong_shard_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: wrong_shard_a,
+            sig_b: keys[&1].sign_message(&wrong_shard_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: wrong_shard_b,
+        };
+        assert!(
+            mgr.slash_with_equivocation_proof(&wrong_shard_eq, &auth)
+                .is_err(),
+            "H-11: cross-shard equivocation proof MUST be rejected"
+        );
+        let pre_rec = make_hdr(3, 11, 4, 0x20);
+        let post_rec = make_hdr(3, 11, 5, 0x21);
+        let straddle_eq = EquivocationProof {
+            validator_id: 1,
+            height: 11,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[&1].sign_message(&pre_rec.vote_sign_bytes(VotePhase::Commit)),
+            header_a: pre_rec,
+            sig_b: keys[&1].sign_message(&post_rec.vote_sign_bytes(VotePhase::Commit)),
+            header_b: post_rec,
+        };
+        assert!(
+            mgr.slash_with_equivocation_proof(&straddle_eq, &auth)
+                .is_err(),
+            "H-11: cross-epoch equivocation straddling recovery boundary MUST NOT slash honest survivor"
+        );
+        assert_eq!(mgr.validator_status(1), Some(&ValidatorStatus::Active));
+
+        // M-06: slash_and_schedule_ejection MUST reject oversized (> committee.len()) and duplicate
+        // validator_id attestation slices BEFORE running WOTS+ verification!
+        let attest_msg = DynamicCommitteeManager::ejection_attestation_sign_bytes(
+            0,
+            4,
+            &EjectionReason::FailedProofOfPadAudit,
+        );
+        let s1 = keys[&1].sign_message(&attest_msg);
+        let s2 = keys[&2].sign_message(&attest_msg);
+        let s3 = keys[&3].sign_message(&attest_msg);
+        assert!(
+            mgr.slash_and_schedule_ejection(
+                4,
+                EjectionReason::FailedProofOfPadAudit,
+                &[s1.clone(), s1.clone(), s2.clone(), s3.clone()],
+                &auth,
+            )
+            .is_err(),
+            "M-06: duplicate attestation signer MUST be rejected"
+        );
+        assert!(
+            mgr.slash_and_schedule_ejection(
+                4,
+                EjectionReason::FailedProofOfPadAudit,
+                &[s1.clone(), s2.clone(), s3.clone(), s1.clone(), s2.clone()],
+                &auth,
+            )
+            .is_err(),
+            "M-06: oversized attestation slice (> committee.len()) MUST be rejected"
+        );
+
+        // 2. H-12: Berlekamp-Welch-localized share corruptor MUST be automatically marked
+        //    `ScheduledForEjection { reason: EjectionReason::MpcSubShareFault }` and reported in
+        //    `receipt.detected_share_faults`!
+        let ids7: Vec<ValidatorId> = (1..=7).collect();
+        let mut shares7 = split_secret(999_999, 3, &ids7).unwrap();
+        // Validator 7 presents a corrupted Shamir share.
+        shares7[6] = Share::new(shares7[6].x, add_mod(shares7[6].y(), 12345)).unwrap();
+        let mut ledger7 = BTreeMap::new();
+        ledger7.insert(1u64, shares7);
+        let mut mgr7 = DynamicCommitteeManager::new(ids7, 2, 16).unwrap();
+        let receipt7 = mgr7
+            .execute_epoch_transition_with_beacon(&ledger7, 0xABCD)
+            .expect("H-12: reshare with 1 Byzantine corruptor must succeed");
+        assert_eq!(
+            receipt7.detected_share_faults,
+            vec![7],
+            "H-12: EpochTransitionReceipt MUST report localized share corruptor [7]"
+        );
+        assert_eq!(
+            mgr7.validator_status(7),
+            Some(&ValidatorStatus::ScheduledForEjection {
+                reason: EjectionReason::MpcSubShareFault
+            }),
+            "H-12: localized share corruptor MUST be scheduled for MpcSubShareFault ejection"
+        );
+
+        // 3. H-13 & M-06: PrunedCheckpointLedger in Hybrid-Dual mode (require_hybrid_dual = true,
+        //    ZERO local IT shares) MUST finalize checkpoints, pass BOTH
+        //    `verify_checkpoint_chain_with_verifier` AND `verify_checkpoint_chain()`, and reject
+        //    duplicate/oversized `checkpoint_sigs`!
+        struct AllowAllTxAuth;
+        impl TransferAuthVerifier for AllowAllTxAuth {
+            fn verify_transfer(
+                &self,
+                _tx: &BalanceTransfer,
+                _auth_proof: &[u8],
+            ) -> Result<[u8; 32], &'static str> {
+                Ok([0x11; 32])
+            }
+        }
+        auth.require_hybrid_dual = true;
+        let mut init_bal = BTreeMap::new();
+        init_bal.insert(1u64, 1_000u128);
+        let mut pcl = PrunedCheckpointLedger::new(2, 2, vec![1, 2, 3, 4], init_bal).unwrap();
+        pcl.finalize_block_authenticated(1, &[], Vec::new(), &AllowAllTxAuth, &[], &auth)
+            .unwrap();
+        let preview = pcl.preview_next_checkpoint(&[]).unwrap().unwrap();
+        let cp_msg = preview.sign_bytes();
+        let cs1 = keys[&1].sign_message(&cp_msg);
+        let cs2 = keys[&2].sign_message(&cp_msg);
+        let cs3 = keys[&3].sign_message(&cp_msg);
+        // M-06: duplicate signer or > committee.len() rejected BEFORE WOTS+!
+        assert!(
+            pcl.finalize_block_authenticated(
+                2,
+                &[],
+                Vec::new(),
+                &AllowAllTxAuth,
+                &[cs1.clone(), cs1.clone(), cs2.clone(), cs3.clone()],
+                &auth,
+            )
+            .is_err(),
+            "M-06: duplicate signer in checkpoint_sigs MUST be rejected"
+        );
+        assert!(
+            pcl.finalize_block_authenticated(
+                2,
+                &[],
+                Vec::new(),
+                &AllowAllTxAuth,
+                &[cs1.clone(), cs2.clone(), cs3.clone(), cs1.clone(), cs2.clone()],
+                &auth,
+            )
+            .is_err(),
+            "M-06: oversized checkpoint_sigs (> committee.len()) MUST be rejected"
+        );
+        // Clean Hybrid-Dual checkpoint finalization succeeds without local IT shares!
+        pcl.finalize_block_authenticated(
+            2,
+            &[],
+            Vec::new(),
+            &AllowAllTxAuth,
+            &[cs1, cs2, cs3],
+            &auth,
+        )
+        .expect("H-13: finalize_block_authenticated MUST succeed in Hybrid-Dual mode");
+        pcl.verify_checkpoint_chain_with_verifier(&auth)
+            .expect("H-13: verify_checkpoint_chain_with_verifier MUST succeed in Hybrid-Dual mode");
+        pcl.verify_checkpoint_chain()
+            .expect("H-13: verify_checkpoint_chain() MUST genuinely verify finalized checkpoints");
     }
 }

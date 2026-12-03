@@ -303,6 +303,10 @@ pub struct ValidatorRegistry {
     /// Pre-ejection `ActiveCore` committee snapshot for `current_epoch` so slashing via
     /// `apply_equivocation_proof` before `reconstitute_after_glass_break` never deadlocks (H-19).
     epoch_core_committee: BTreeSet<ValidatorId>,
+    /// ActiveCore validators who initiated voluntary unbonding during `current_epoch` (C-06).
+    /// Non-offending voluntary exits are excluded from `compromised_core`, while equivocating
+    /// exits remain counted so Byzantine unbonding can never deadlock Glass-Break reconstitution.
+    voluntarily_unbonded_this_epoch: BTreeSet<ValidatorId>,
     /// Verified safe checkpoints anchored locally for Glass-Break recovery seed binding (H-20).
     anchored_checkpoints: BTreeMap<u64, crate::safety_finality::SubjectiveCheckpoint>,
     bond_policy: CoreBondPolicy,
@@ -404,6 +408,7 @@ impl ValidatorRegistry {
             current_epoch: 0,
             last_epoch_beacon_gamma: 0,
             epoch_core_committee,
+            voluntarily_unbonded_this_epoch: BTreeSet::new(),
             anchored_checkpoints: BTreeMap::new(),
             bond_policy: cfg.bond_policy,
             diversity_policy: cfg.diversity_policy,
@@ -575,6 +580,15 @@ impl ValidatorRegistry {
             return Err(RegistryError::InvalidSignature(
                 "BondValidatorTx signature validator_id mismatch".into(),
             ));
+        }
+        // M-04: Verify `tx.identity.ots_merkle_root` matches the verifier's registered key root
+        // so candidates can never spoof `validator_set_root()` or bypass key-reuse deduplication.
+        if let Some(expected_key_root) = verifier.validator_key_root(vid)
+            && !crate::keccak::ct_eq_32(&tx.identity.ots_merkle_root, &expected_key_root)
+        {
+            return Err(RegistryError::InvalidSignature(format!(
+                "M-04: BondValidatorTx ots_merkle_root mismatches registered verifier key root for validator {vid}"
+            )));
         }
         let msg = tx.sign_bytes();
         // R12 H-03: Globally broadcast BondValidatorTx uses non-repudiable public WOTS+
@@ -759,10 +773,12 @@ impl ValidatorRegistry {
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
         if is_active_core {
             self.recent_exits.push((self.current_epoch, 1));
-            // HIGH-12: Remove voluntarily unbonded ActiveCore validators from `epoch_core_committee`
-            // so `3k + 1 -> 3k` shrinks lower `f` consistently with `GlassBreakCoordinator` and
-            // never deadlock Glass-Break reconstitution.
-            self.epoch_core_committee.remove(&tx.validator_id);
+            // C-06: Keep voluntarily unbonded ActiveCore validators in `epoch_core_committee` and
+            // record them in `voluntarily_unbonded_this_epoch`. During Glass-Break reconstitution,
+            // only NON-OFFENDING voluntary exits are excluded from `compromised_core`, preserving
+            // honest `3k + 1 -> 3k` shrink compatibility while preventing equivocators from
+            // unbonding to deadlock Glass-Break recovery!
+            self.voluntarily_unbonded_this_epoch.insert(tx.validator_id);
         }
         let rec = self
             .records
@@ -1197,6 +1213,7 @@ impl ValidatorRegistry {
 
         let active_core = self.active_core_ids();
         self.epoch_core_committee = active_core.iter().copied().collect();
+        self.voluntarily_unbonded_this_epoch.clear();
         let validator_set_root = self.validator_set_root();
         Ok(CommitteeRotationReceipt {
             epoch,
@@ -1389,6 +1406,17 @@ impl ValidatorRegistry {
             ));
         }
 
+        // H-19, C-06 & H-08: Precompute the epoch's compromised core universe BEFORE ingesting
+        // `fraud_certs` so already-ejected historical validators, zero-bond `Exited` validators,
+        // and non-core outsiders are rejected before they can pollute `proven_offenders` or
+        // enable `2^k` `recovery_seed` grinding!
+        let active_core = self.active_core_set();
+        let epoch_core_universe: BTreeSet<ValidatorId> = self
+            .epoch_core_committee
+            .union(&active_core)
+            .copied()
+            .collect();
+
         let mut proven_offenders = BTreeSet::new();
         let mut verified_cert_keys = BTreeSet::new();
         for cert in fraud_certs {
@@ -1411,6 +1439,30 @@ impl ValidatorRegistry {
                     "non-consensus fraud cert cannot authorize Glass-Break reconstitution".into(),
                 ));
             }
+            // H-08: Reject any cert referencing non-core outsiders, Exited validators, or
+            // validators already ejected in a strictly earlier epoch (preventing 2^k seed grinding).
+            for &vid in &cert.offenders {
+                if !epoch_core_universe.contains(&vid) {
+                    return Err(RegistryError::InvalidSignature(format!(
+                        "H-08: fraud cert offender {vid} is not in epoch compromised core committee"
+                    )));
+                }
+                match self.records.get(&vid).map(|r| r.lifecycle) {
+                    Some(ValidatorLifecycle::Exited { .. }) | None => {
+                        return Err(RegistryError::InvalidSignature(format!(
+                            "H-08: fraud cert offender {vid} is exited or unregistered"
+                        )));
+                    }
+                    Some(ValidatorLifecycle::Ejected { slashed_epoch })
+                        if slashed_epoch < self.current_epoch =>
+                    {
+                        return Err(RegistryError::InvalidSignature(format!(
+                            "H-08: fraud cert offender {vid} was already ejected in prior epoch {slashed_epoch}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             cert.verify_with_context(verifier, fraud_ctx)
                 .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
             for &vid in &cert.offenders {
@@ -1427,14 +1479,18 @@ impl ValidatorRegistry {
                     .into(),
             ));
         }
-        // H-19: Evaluate compromised ActiveCore offenders against the epoch's pre-ejection
-        // committee snapshot (`epoch_core_committee | active_core`) so equivocators already
-        // slashed via `apply_equivocation_proof` NEVER deadlock Glass-Break reconstitution!
-        let active_core = self.active_core_set();
-        let compromised_core: BTreeSet<ValidatorId> = self
-            .epoch_core_committee
-            .union(&active_core)
+        // H-19 & C-06: Evaluate compromised ActiveCore offenders against `epoch_core_universe`
+        // excluding ONLY *non-offending* voluntary exits (`voluntarily_unbonded_this_epoch \ proven_offenders`).
+        // This preserves honest `3k + 1 -> 3k` shrink compatibility while ensuring Byzantine
+        // equivocators who voluntarily unbond in the same epoch remain counted and cannot deadlock
+        // Glass-Break reconstitution!
+        let compromised_core: BTreeSet<ValidatorId> = epoch_core_universe
+            .iter()
             .copied()
+            .filter(|vid| {
+                !self.voluntarily_unbonded_this_epoch.contains(vid)
+                    || proven_offenders.contains(vid)
+            })
             .collect();
         let active_core_offenders = proven_offenders
             .iter()
@@ -1808,10 +1864,14 @@ impl ValidatorRegistry {
         for &offender in &plan.slashed_offenders {
             if let Some(rec) = self.records.get_mut(&offender) {
                 rec.bond_locked = 0;
-                rec.slashing_count = rec.slashing_count.saturating_add(1);
-                rec.lifecycle = ValidatorLifecycle::Ejected {
-                    slashed_epoch: recovery_epoch,
-                };
+                // H-08: Do not double-increment `slashing_count` or overwrite `slashed_epoch`
+                // on a validator already marked Ejected earlier in the current epoch.
+                if !matches!(rec.lifecycle, ValidatorLifecycle::Ejected { .. }) {
+                    rec.slashing_count = rec.slashing_count.saturating_add(1);
+                    rec.lifecycle = ValidatorLifecycle::Ejected {
+                        slashed_epoch: recovery_epoch,
+                    };
+                }
             }
         }
         for &vid in &stale_non_target_core {
@@ -1880,6 +1940,7 @@ impl ValidatorRegistry {
         debug_assert_eq!(self.active_core_set(), target_set);
         self.current_epoch = recovery_epoch;
         self.epoch_core_committee = target_set;
+        self.voluntarily_unbonded_this_epoch.clear();
         // CRIT-16: Record applied Glass-Break recovery boundary `(cp.height, recovery_epoch)` so
         // pre-recovery vs post-recovery votes at heights `> cp.height` never falsely slash survivors.
         self.recovery_boundaries
@@ -4030,7 +4091,7 @@ mod tests {
             .map(|id| ValidatorIdentity {
                 validator_id: id,
                 node_id: derive_node_id(b"r13_val", id),
-                ots_merkle_root: derive_node_id(b"r13_ots", id),
+                ots_merkle_root: keys[&id].public_key().key_root(),
                 uss_commitment: None,
                 diversity: diverse_profile((id - 1) as usize),
             })
@@ -4057,7 +4118,7 @@ mod tests {
             let ident = ValidatorIdentity {
                 validator_id: vid,
                 node_id: derive_node_id(b"r13_val", vid),
-                ots_merkle_root: derive_node_id(b"r13_ots", vid),
+                ots_merkle_root: keys[&vid].public_key().key_root(),
                 uss_commitment: None,
                 diversity: diverse_profile((vid - 1) as usize),
             };
@@ -4237,5 +4298,239 @@ mod tests {
             reg.record(2).unwrap().lifecycle,
             ValidatorLifecycle::Ejected { .. }
         ));
+    }
+
+    #[test]
+    fn test_r14_c06_h08_m04_unbond_deadlock_outsider_grinding_and_key_root_binding() {
+        use crate::glass_break::{
+            GlassBreakCoordinator, UniversalFraudCert, UniversalFraudVerifyContext,
+        };
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, SubjectiveCheckpoint, VotePhase,
+        };
+
+        // 1. C-06 (N = 5, f = 1): Offenders {4, 5} equivocate (> f=1), then offender 5 voluntarily
+        //    unbonds (5 -> 4). Reconstitution MUST STILL SUCCEED (no voluntary-unbond deadlock)!
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=12u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 80) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let gen_vals: Vec<ValidatorIdentity> = (1..=5u64)
+            .map(|id| ValidatorIdentity {
+                validator_id: id,
+                node_id: derive_node_id(b"r14_c06_val", id),
+                ots_merkle_root: keys[&id].public_key().key_root(),
+                uss_commitment: None,
+                diversity: diverse_profile((id - 1) as usize),
+            })
+            .collect();
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        bond_policy.outer_pool_probation_epochs = 1;
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-r14-c06".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: gen_vals,
+                bond_policy: bond_policy.clone(),
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 12,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // M-04: Spoofed ots_merkle_root MUST be rejected by submit_bond_tx!
+        let spoofed_ident = ValidatorIdentity {
+            validator_id: 6,
+            node_id: derive_node_id(b"r14_c06_val", 6),
+            ots_merkle_root: [0xFE; 32], // does NOT match keys[&6].public_key().key_root()!
+            uss_commitment: None,
+            diversity: diverse_profile(5),
+        };
+        let mut bad_btx = BondValidatorTx {
+            chain_id: "vernam-r14-c06".into(),
+            identity: spoofed_ident,
+            bond_amount: DEFAULT_REQUIRED_BOND,
+            epoch: 0,
+            sig: keys[&6].sign_message(&[0u8]),
+        };
+        bad_btx.sig = keys[&6].sign_message(&bad_btx.sign_bytes());
+        assert!(
+            reg.submit_bond_tx(&bad_btx, &auth, &mut tok).is_err(),
+            "M-04: submit_bond_tx MUST reject spoofed ots_merkle_root mismatching verifier key root"
+        );
+
+        // Bond honest OuterPool candidates 6, 7, 8, 9 with exact verifier key roots.
+        for vid in 6..=9u64 {
+            let ident = ValidatorIdentity {
+                validator_id: vid,
+                node_id: derive_node_id(b"r14_c06_val", vid),
+                ots_merkle_root: keys[&vid].public_key().key_root(),
+                uss_commitment: None,
+                diversity: diverse_profile((vid - 1) as usize),
+            };
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-r14-c06".into(),
+                identity: ident,
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: keys[&vid].sign_message(&[0u8]),
+            };
+            btx.sig = keys[&vid].sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(vid, 0, PopTransportProvenance::SimulatedDevnet)
+                .unwrap();
+        }
+
+        // Offender 5 voluntarily unbonds in the same epoch after equivocating!
+        let mut utx5 = UnbondValidatorTx {
+            chain_id: "vernam-r14-c06".into(),
+            validator_id: 5,
+            epoch: 0,
+            sig: keys[&5].sign_message(&[0u8]),
+        };
+        utx5.sig = keys[&5].sign_message(&utx5.sign_bytes());
+        reg.submit_unbond_tx(&utx5, &auth, &mut tok).unwrap();
+
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: reg.validator_set_root(),
+        };
+        reg.record_safe_checkpoint(cp1.clone());
+
+        let make_eq_cert = |vid: u64, h: u64, salt: u8| {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: h,
+                epoch: 0,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: cp1.header_hash,
+                tx_root: [salt; 32],
+                state_root: [0x22; 32],
+                validator_set_root: cp1.validator_set_root,
+                nullifier_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 100 + h,
+            };
+            let mut hb = ha.clone();
+            hb.tx_root = [salt.wrapping_add(1); 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: h,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[&vid].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[&vid].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap()
+        };
+
+        let cert4 = make_eq_cert(4, 2, 0x40);
+        let cert5 = make_eq_cert(5, 2, 0x50);
+        // Build GlassBreak plan over the pre-unbond epoch committee {1, 2, 3, 4, 5}.
+        let mut gb = GlassBreakCoordinator::new_with_bond_policy(
+            0,
+            0,
+            vec![1, 2, 3, 4, 5],
+            cp1.clone(),
+            QuorumDiversityPolicy::default(),
+            &bond_policy,
+        )
+        .unwrap();
+        let mut tok_gb = tok.clone();
+        gb.ingest_fraud_cert(cert4.clone(), &auth, &mut tok_gb)
+            .unwrap();
+        gb.ingest_fraud_cert(cert5.clone(), &auth, &mut tok_gb)
+            .unwrap();
+        let cands = reg.recovery_candidates(&tok);
+        let plan = gb.propose_reconstitution(&cands, 12).unwrap();
+        let mut rec_hdr = plan.build_genesis_header();
+        let rec_msg = rec_hdr.sign_bytes();
+        for &vid in &plan.reconstituted_committee {
+            rec_hdr.signatures.push(keys[&vid].sign_message(&rec_msg));
+        }
+
+        // H-08: Injecting a non-core OuterPool/outsider fraud cert (vid = 9 or unregistered 12)
+        // to grind recovery_seed MUST be rejected by reconstitute_after_glass_break!
+        let cert_outsider = make_eq_cert(12, 2, 0xC0);
+        let cert_outer = make_eq_cert(9, 2, 0x90);
+        let fraud_ctx = UniversalFraudVerifyContext::default();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &plan,
+                &rec_hdr,
+                &[cert4.clone(), cert5.clone(), cert_outsider],
+                &fraud_ctx,
+                &auth,
+                &mut tok.clone(),
+            )
+            .is_err(),
+            "H-08: unregistered outsider fraud cert MUST be rejected in reconstitute_after_glass_break"
+        );
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &plan,
+                &rec_hdr,
+                &[cert4.clone(), cert5.clone(), cert_outer],
+                &fraud_ctx,
+                &auth,
+                &mut tok.clone(),
+            )
+            .is_err(),
+            "H-08: non-core OuterPool fraud cert MUST be rejected in reconstitute_after_glass_break"
+        );
+
+        // C-06: Clean reconstitution with {cert4, cert5} MUST SUCCEED even though offender 5 unbonded!
+        let activated = reg
+            .reconstitute_after_glass_break(
+                &plan,
+                &rec_hdr,
+                &[cert4, cert5],
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .expect("C-06: voluntary unbond by equivocator 5 MUST NOT deadlock Glass-Break reconstitution");
+        assert!(activated.len() >= 4);
+        assert!(matches!(
+            reg.record(4).unwrap().lifecycle,
+            ValidatorLifecycle::Ejected { .. }
+        ));
+        assert!(matches!(
+            reg.record(5).unwrap().lifecycle,
+            ValidatorLifecycle::Ejected { .. }
+        ));
+
+        // H-08 (prior-epoch ejected): Replaying cert4 from epoch 0 in epoch 1 MUST be rejected!
+        let _ = GENESIS_HEADER_HASH;
+        let cert4_stale = make_eq_cert(4, 3, 0x44);
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &plan,
+                &rec_hdr,
+                &[cert4_stale],
+                &fraud_ctx,
+                &auth,
+                &mut tok.clone(),
+            )
+            .is_err(),
+            "H-08: already-ejected prior-epoch validator cert MUST be rejected"
+        );
     }
 }
