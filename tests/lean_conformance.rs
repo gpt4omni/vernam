@@ -2153,8 +2153,9 @@ fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
                     vec.get("full_init_rejected").as_bool()
                 );
                 assert_eq!(
-                    t.record_refund_sequenced(0, 100).is_ok(),
-                    vec.get("seq_refund_while_full_ok").as_bool()
+                    t.record_refund_sequenced(0, 100)
+                        == Err(MultiAssetTurnstileError::ReplayModeMismatch),
+                    vec.get("seq_refund_on_hash_full_rejected").as_bool()
                 );
                 let pruned = t.prune_expired_nullifiers(1_601);
                 assert_eq!(pruned, 2);
@@ -2191,17 +2192,42 @@ fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
                     vec.get("drain_refund_ok").as_bool()
                 );
                 assert_eq!(
-                    t.record_refund_sequenced(1, 498).is_ok(),
-                    vec.get("drain_seq_ok").as_bool()
+                    t.record_refund_sequenced(1, 598)
+                        == Err(MultiAssetTurnstileError::ReplayModeMismatch),
+                    vec.get("drain_seq_on_hash_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.record_refund(nf_ref(107, 1_700), 598, 1_700).is_ok(),
+                    vec.get("drain_refund2_ok").as_bool()
                 );
                 assert_eq!(t.escrowed_balance(), vec.get("final_escrowed").as_u64());
                 assert_eq!(t.cum_refunded(), vec.get("final_cum_refunded").as_u64());
+                assert_eq!(t.prune_expired_nullifiers(2_301), 2);
                 assert_eq!(
-                    t.record_refund_sequenced(2, 1)
+                    t.record_refund(nf_ref(108, 2_400), 1, 2_400)
                         == Err(MultiAssetTurnstileError::TurnstileOverdraw),
                     vec.get("drain_overdraw_rejected").as_bool()
                 );
                 assert!(t.check_invariants());
+
+                let mut ts = SubnetAssetTurnstile::<4, 2>::new_with_retention(7, asset, 60, 600);
+                ts.deposit(500).unwrap();
+                ts.freeze_subnet();
+                assert_eq!(
+                    ts.record_refund_sequenced(0, 200).is_ok(),
+                    vec.get("unset_drain_seq_ok").as_bool()
+                );
+                assert_eq!(
+                    ts.record_refund(nf_ref(109, 1_700), 100, 1_700)
+                        == Err(MultiAssetTurnstileError::ReplayModeMismatch),
+                    vec.get("unset_drain_hash_after_seq_rejected").as_bool()
+                );
+                ts.record_refund_sequenced(1, 300).unwrap();
+                assert_eq!(
+                    ts.escrowed_balance(),
+                    vec.get("unset_drain_final_escrowed").as_u64()
+                );
+                assert!(ts.check_invariants());
             }
             other => panic!("unknown sovereign_modular case: {}", other),
         }

@@ -67,6 +67,8 @@ pub enum MultiAssetTurnstileError {
     },
     /// Teleport nullifier was already spent or is already pending.
     DuplicateNullifier,
+    /// Legacy unbound teleport nullifier (`issued_secs == None`) rejected on strict timestamped paths (`MED-A02`).
+    UnboundNullifier,
     /// Timestamp-bound teleport nullifier does not match the presented exit/refund timestamp (`SLICE-A-01`).
     NullifierTimestampMismatch {
         bound_secs: u64,
@@ -140,9 +142,9 @@ pub enum TurnstileReplayMode {
     /// No exit or refund has locked the turnstile's anti-replay regime yet.
     Unset = 0,
     /// Hash-nullifier regime (`initiate_exit`/`finalize_exit`/`record_refund*`).
-    /// `finalize_exit_sequenced` is permanently forbidden; `record_refund_sequenced` is
-    /// permitted strictly as an L1 escape hatch when `DrainOnly` or when `spent_nullifiers`
-    /// is saturated (`spent_count + pending_count >= MAX_NULLIFIERS`).
+    /// Both `finalize_exit_sequenced` and `record_refund_sequenced` are permanently forbidden
+    /// (including in `DrainOnly` and saturated states) to prevent cross-path namespace mixing
+    /// (`SLICE-A-01`, `LOW-A01`).
     HashNullifier = 1,
     /// Monotonic sliding-sequence regime (`finalize_exit_sequenced`/`record_refund_sequenced`).
     /// Hash-nullifier exit and refund paths are permanently forbidden.
@@ -330,7 +332,13 @@ impl ImmutableAssetRecord {
         if self.allowlist_len >= DEFAULT_MAX_ASSET_ALLOWLIST {
             return Err(MultiAssetTurnstileError::AllowlistFull);
         }
-        self.allowlist[self.allowlist_len] = account;
+        // Maintain canonical ascending lexicographical order (zero-alloc insertion, `MED-A01`).
+        let mut pos = self.allowlist_len;
+        while pos > 0 && self.allowlist[pos - 1] > account {
+            self.allowlist[pos] = self.allowlist[pos - 1];
+            pos -= 1;
+        }
+        self.allowlist[pos] = account;
         self.allowlist_len += 1;
         Ok(())
     }
@@ -342,11 +350,15 @@ impl ImmutableAssetRecord {
         let mut i = 0usize;
         while i < self.allowlist_len {
             if ct_eq_32(&self.allowlist[i], account) {
-                self.allowlist_len -= 1;
-                if i < self.allowlist_len {
-                    self.allowlist[i] = self.allowlist[self.allowlist_len];
+                // Shift-remove preserves canonical ascending order (`MED-A01`).
+                let last = self.allowlist_len - 1;
+                let mut j = i;
+                while j < last {
+                    self.allowlist[j] = self.allowlist[j + 1];
+                    j += 1;
                 }
-                self.allowlist[self.allowlist_len] = [0u8; 32];
+                self.allowlist[last] = [0u8; 32];
+                self.allowlist_len = last;
                 return Ok(());
             }
             i += 1;
@@ -669,14 +681,50 @@ impl<const MAX_ASSETS: usize> AssetPolicyRegistry<MAX_ASSETS> {
         seen == self.count
     }
 
-    /// Deterministic SHA3-256 commitment root over all registered asset policy records.
+    /// Canonical SHA3-256 commitment root over all registered asset policy records (`MED-A01`).
+    ///
+    /// Performs zero-allocation `#![no_std]` insertion-sorts of occupied `entries` by `asset_id`
+    /// and of each record's `allowlist` lexicographically so `state_root()` is 100% independent
+    /// of asset registration order and allowlist add/remove history.
     pub fn state_root(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(b"VRNM-ASSET-POLICY-REGISTRY-V6");
         h.update(&(self.count as u64).to_le_bytes());
+
+        // Collect and insertion-sort occupied entry slots by `asset_id` ascending.
+        let mut e_indices = [0usize; MAX_ASSETS];
+        let mut e_len = 0usize;
         let mut i = 0usize;
         while i < MAX_ASSETS {
-            if let Some(rec) = &self.entries[i] {
+            if self.entries[i].is_some() {
+                e_indices[e_len] = i;
+                e_len += 1;
+            }
+            i += 1;
+        }
+        let mut ea = 1usize;
+        while ea < e_len {
+            let key_idx = e_indices[ea];
+            let mut eb = ea;
+            while eb > 0 {
+                let prev_idx = e_indices[eb - 1];
+                let swap = match (&self.entries[prev_idx], &self.entries[key_idx]) {
+                    (Some(prev), Some(curr)) => prev.asset_id > curr.asset_id,
+                    _ => false,
+                };
+                if !swap {
+                    break;
+                }
+                e_indices[eb] = prev_idx;
+                eb -= 1;
+            }
+            e_indices[eb] = key_idx;
+            ea += 1;
+        }
+
+        let mut ei = 0usize;
+        while ei < e_len {
+            if let Some(rec) = &self.entries[e_indices[ei]] {
                 h.update(&rec.asset_id);
                 h.update(&rec.flags.bits().to_le_bytes());
                 h.update(&rec.max_supply.to_le_bytes());
@@ -685,13 +733,41 @@ impl<const MAX_ASSETS: usize> AssetPolicyRegistry<MAX_ASSETS> {
                 h.update(&rec.circulating.to_le_bytes());
                 h.update(&[u8::from(rec.paused)]);
                 h.update(&(rec.allowlist_len as u32).to_le_bytes());
-                let mut a = 0usize;
-                while a < rec.allowlist_len {
-                    h.update(&rec.allowlist[a]);
-                    a += 1;
+
+                // Defense-in-depth canonical insertion-sort of `allowlist[0..allowlist_len]`.
+                let al_len = if rec.allowlist_len <= DEFAULT_MAX_ASSET_ALLOWLIST {
+                    rec.allowlist_len
+                } else {
+                    DEFAULT_MAX_ASSET_ALLOWLIST
+                };
+                let mut a_indices = [0usize; DEFAULT_MAX_ASSET_ALLOWLIST];
+                let mut ai = 0usize;
+                while ai < al_len {
+                    a_indices[ai] = ai;
+                    ai += 1;
+                }
+                let mut aa = 1usize;
+                while aa < al_len {
+                    let key_idx = a_indices[aa];
+                    let mut ab = aa;
+                    while ab > 0 {
+                        let prev_idx = a_indices[ab - 1];
+                        if rec.allowlist[prev_idx] <= rec.allowlist[key_idx] {
+                            break;
+                        }
+                        a_indices[ab] = prev_idx;
+                        ab -= 1;
+                    }
+                    a_indices[ab] = key_idx;
+                    aa += 1;
+                }
+                let mut ak = 0usize;
+                while ak < al_len {
+                    h.update(&rec.allowlist[a_indices[ak]]);
+                    ak += 1;
                 }
             }
-            i += 1;
+            ei += 1;
         }
         h.finalize()
     }
@@ -778,10 +854,14 @@ impl TeleportNullifier {
 
     /// Deterministically derive a legacy unbound [`TeleportNullifier`] using `SHA3-256`.
     ///
-    /// Preserved for callers that maintain an external permanent replay bitmap. Inside
-    /// [`SubnetAssetTurnstile`], unbound nullifiers (`issued_secs == None`) are NEVER evicted
-    /// by [`SubnetAssetTurnstile::prune_expired_nullifiers`] so they remain permanently
-    /// immune to cross-prune replay (`SLICE-A-01`).
+    /// Preserved for callers that maintain an external permanent replay bitmap or per-channel
+    /// settlement ledger (such as `vernam-subnet-kit`). Inside [`SubnetAssetTurnstile`]:
+    /// - `initiate_exit` automatically binds `issued_secs = Some(initiated_secs)` on the stored
+    ///   entry so NO un-evictable `None` entry can ever permanently wedge `spent_nullifiers`
+    ///   (`MED-A02`, 1:1 parity with Lean 4 Theorem 8).
+    /// - `initiate_exit_timestamped`, `record_refund`, and `record_refund_at` strictly require
+    ///   a pre-bound nullifier (`issued_secs == Some(_)`) and reject `None` with
+    ///   [`MultiAssetTurnstileError::UnboundNullifier`].
     pub fn derive(
         chain_id: u64,
         subnet_id: u32,
@@ -1039,20 +1119,63 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         self.exit_seq_window
     }
 
-    /// Verify all core containment, bounded-capacity, and sliding-window invariants in `O(1)`.
+    /// Verify all core containment, bounded-capacity, timestamp-binding, and sliding-window
+    /// invariants in exact parity with Lean `SubnetAssetTurnstile.Valid` (`MED-A02`).
     #[inline]
     pub const fn check_invariants(&self) -> bool {
         let seq_win_ok = (self.exit_seq_window == 0 && self.exit_seq_hwm == 0)
             || (self.exit_seq_window != 0 && (self.exit_seq_window & 1) == 1);
         let retention_ok = self.retention_secs > self.maturity_secs || self.maturity_secs == u64::MAX;
-        self.gross_withdrawn <= self.gross_deposited
+        if !(self.gross_withdrawn <= self.gross_deposited
             && self.escrowed_balance == self.gross_deposited - self.gross_withdrawn
             && self.pending_reserved <= self.escrowed_balance
             && self.cum_refunded <= self.gross_withdrawn
             && self.spent_count + self.pending_count <= MAX_NULLIFIERS
             && self.pending_count <= MAX_PENDING
             && seq_win_ok
-            && retention_ok
+            && retention_ok)
+        {
+            return false;
+        }
+        // Every pending exit must carry a bound timestamp equal to `initiated_secs`.
+        let mut pi = 0usize;
+        let mut p_seen = 0usize;
+        let mut p_sum = 0u64;
+        while pi < MAX_PENDING {
+            if let Some(p) = self.pending_exits[pi] {
+                match p.nullifier.issued_secs() {
+                    Some(ts) if ts == p.initiated_secs => {}
+                    _ => return false,
+                }
+                match p_sum.checked_add(p.amount) {
+                    Some(next) => p_sum = next,
+                    None => return false,
+                }
+                p_seen += 1;
+            }
+            pi += 1;
+        }
+        if p_seen != self.pending_count || p_sum != self.pending_reserved {
+            return false;
+        }
+        // Every spent nullifier must carry a bound timestamp `<= recorded_secs` and
+        // `recorded_secs >= min_accepted_secs` (guaranteeing 100% watermark evictability).
+        let mut si = 0usize;
+        let mut s_seen = 0usize;
+        while si < MAX_NULLIFIERS {
+            if let Some(e) = self.spent_nullifiers[si] {
+                if e.recorded_secs < self.min_accepted_secs {
+                    return false;
+                }
+                match e.nullifier.issued_secs() {
+                    Some(ts) if ts <= e.recorded_secs => {}
+                    _ => return false,
+                }
+                s_seen += 1;
+            }
+            si += 1;
+        }
+        s_seen == self.spent_count
     }
 
     /// Check whether `nullifier` has already been spent (retained in the active window).
@@ -1123,9 +1246,10 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
 
     /// Determine whether a spent nullifier entry is safely evictable at `new_min_accepted_secs`.
     ///
-    /// Only timestamp-bound nullifiers (`issued_secs == Some(bound_ts)`) whose `recorded_secs`
-    /// AND `bound_ts` are BOTH strictly below `new_min_accepted_secs` may be evicted (`SLICE-A-01`).
-    /// Legacy unbound nullifiers (`issued_secs == None`) are NEVER evicted.
+    /// Every stored entry carries a bound timestamp (`issued_secs == Some(bound_ts)` with
+    /// `bound_ts <= recorded_secs`, enforced by `initiate_exit` and `record_refund_inner` per
+    /// `MED-A02`) and is evicted once both `recorded_secs` and `bound_ts` fall strictly below
+    /// `new_min_accepted_secs`.
     #[inline]
     const fn is_entry_evictable_at(
         entry: &SpentNullifierEntry,
@@ -1183,15 +1307,16 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
     }
 
     /// Monotonically advance `min_accepted_secs` to `now_secs.saturating_sub(retention_secs)`
-    /// and evict all timestamp-bound spent nullifiers strictly older than `min_accepted_secs`
-    /// (`F-02`, `SLICE-A-01`).
+    /// and evict all spent nullifiers strictly older than `min_accepted_secs` (`F-02`,
+    /// `SLICE-A-01`, `MED-A02`).
     ///
-    /// Guarantees:
-    /// - Timestamp-bound dust exits can NEVER permanently exhaust the bounded nullifier table.
+    /// Guarantees (in 1:1 parity with Lean 4 Theorem 8):
+    /// - Because every stored entry is timestamp-bound (`issued_secs == Some(ts)` with
+    ///   `ts <= recorded_secs`), dust exits can NEVER permanently wedge `spent_nullifiers`:
+    ///   once `now_secs` advances past `retention_secs` beyond all entries, 100% are evicted.
     /// - Any replay of an evicted timestamp-bound nullifier fails either `ExpiredExitWindow`
     ///   (with its original `issued_secs < min_accepted_secs`) or `NullifierTimestampMismatch`
     ///   (with any forged newer timestamp).
-    /// - Unbound legacy nullifiers (`issued_secs == None`) are never evicted.
     pub fn prune_expired_nullifiers(&mut self, now_secs: u64) -> usize {
         let cutoff = now_secs.saturating_sub(self.retention_secs);
         if cutoff <= self.min_accepted_secs {
@@ -1300,11 +1425,31 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         Ok(self.escrowed_balance)
     }
 
+    /// Queue a [`PendingExit`] strictly requiring a pre-bound timestamped [`TeleportNullifier`]
+    /// (`issued_secs == Some(initiated_secs)`) (`MED-A02`).
+    ///
+    /// Rejects legacy unbound nullifiers (`issued_secs == None`) with
+    /// [`MultiAssetTurnstileError::UnboundNullifier`].
+    pub fn initiate_exit_timestamped(
+        &mut self,
+        nullifier: TeleportNullifier,
+        amount: u64,
+        initiated_secs: u64,
+    ) -> Result<PendingExit, MultiAssetTurnstileError> {
+        if nullifier.issued_secs().is_none() {
+            return Err(MultiAssetTurnstileError::UnboundNullifier);
+        }
+        self.initiate_exit(nullifier, amount, initiated_secs)
+    }
+
     /// Queue a [`PendingExit`] subject to `T_maturity` challenge window, timestamp-bound
     /// nullifier authentication, monotonic watermark floor, reserved nullifier-slot budget,
     /// escrow reservation, and strict [`TeleportNullifier`] deduplication (`F-02`, `SLICE-A-01`,
-    /// `SLICE-A-02`).
+    /// `SLICE-A-02`, `MED-A02`).
     ///
+    /// Legacy callers passing an unbound [`TeleportNullifier::derive`] (`issued_secs == None`)
+    /// have `issued_secs` bound to `Some(initiated_secs)` on the stored entry so no un-evictable
+    /// `None` entry can ever permanently wedge `spent_nullifiers` (1:1 parity with Lean Theorem 8).
     /// Strictly transactional: any failing call leaves `self` completely unmodified.
     pub fn initiate_exit(
         &mut self,
@@ -1321,14 +1466,21 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         if amount == 0 {
             return Err(MultiAssetTurnstileError::ZeroAmount);
         }
-        if let Some(bound_secs) = nullifier.issued_secs() {
-            if bound_secs != initiated_secs {
-                return Err(MultiAssetTurnstileError::NullifierTimestampMismatch {
-                    bound_secs,
-                    presented_secs: initiated_secs,
-                });
+        let bound_nullifier = match nullifier.issued_secs() {
+            Some(bound_secs) => {
+                if bound_secs != initiated_secs {
+                    return Err(MultiAssetTurnstileError::NullifierTimestampMismatch {
+                        bound_secs,
+                        presented_secs: initiated_secs,
+                    });
+                }
+                nullifier
             }
-        }
+            None => TeleportNullifier {
+                digest: nullifier.digest,
+                issued_secs: Some(initiated_secs),
+            },
+        };
         if initiated_secs < self.min_accepted_secs {
             return Err(MultiAssetTurnstileError::ExpiredExitWindow {
                 initiated_secs,
@@ -1338,8 +1490,8 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         if initiated_secs.checked_add(self.maturity_secs).is_none() {
             return Err(MultiAssetTurnstileError::ArithmeticOverflow);
         }
-        if self.is_nullifier_spent_after_prune(&nullifier, initiated_secs)
-            || self.is_nullifier_pending(&nullifier)
+        if self.is_nullifier_spent_after_prune(&bound_nullifier, initiated_secs)
+            || self.is_nullifier_pending(&bound_nullifier)
         {
             return Err(MultiAssetTurnstileError::DuplicateNullifier);
         }
@@ -1362,7 +1514,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         let _ = self.prune_expired_nullifiers(initiated_secs);
         self.replay_mode = TurnstileReplayMode::HashNullifier;
         let exit = PendingExit {
-            nullifier,
+            nullifier: bound_nullifier,
             subnet_id: self.subnet_id,
             asset_id: self.asset_id,
             amount,
@@ -1640,13 +1792,14 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         if amount == 0 {
             return Err(MultiAssetTurnstileError::ZeroAmount);
         }
-        if let Some(bound_secs) = nullifier.issued_secs() {
-            if bound_secs != refund_secs {
-                return Err(MultiAssetTurnstileError::NullifierTimestampMismatch {
-                    bound_secs,
-                    presented_secs: refund_secs,
-                });
-            }
+        let bound_secs = nullifier
+            .issued_secs()
+            .ok_or(MultiAssetTurnstileError::UnboundNullifier)?;
+        if bound_secs != refund_secs {
+            return Err(MultiAssetTurnstileError::NullifierTimestampMismatch {
+                bound_secs,
+                presented_secs: refund_secs,
+            });
         }
         if refund_secs < self.min_accepted_secs {
             return Err(MultiAssetTurnstileError::ExpiredExitWindow {
@@ -1721,21 +1874,20 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
 
     /// Execute a monotonic L1-verified escape-hatch refund deduplicated via the unbounded
     /// 64-bit sliding sequence bitmap (`exit_seq_hwm`, `exit_seq_window`) (`F-02`, `F-05`,
-    /// `SLICE-A-01`).
+    /// `SLICE-A-01`, `LOW-A01`).
     ///
-    /// - In `Sequenced` or `Unset` mode, operates directly on the unified sequence bitmap.
-    /// - In `HashNullifier` mode, permitted STRICTLY as an L1 escape hatch when `DrainOnly`
-    ///   (frozen subnet) OR when `spent_nullifiers` is saturated (`spent + pending >= MAX_NULLIFIERS`),
-    ///   preventing cross-path mixing during normal active operation.
+    /// Strict replay-mode mutual exclusion:
+    /// - Permanently rejected with [`MultiAssetTurnstileError::ReplayModeMismatch`] whenever
+    ///   `replay_mode == TurnstileReplayMode::HashNullifier` (including under `DrainOnly` or
+    ///   table saturation), eliminating all cross-path anti-replay namespace mixing.
+    /// - Unconditionally latches `replay_mode = TurnstileReplayMode::Sequenced` (including from
+    ///   `Unset` in `DrainOnly` mode) so no subsequent `record_refund*` call can mix namespaces.
     pub fn record_refund_sequenced(
         &mut self,
         exit_seq: u64,
         amount: u64,
     ) -> Result<u64, MultiAssetTurnstileError> {
-        if self.replay_mode == TurnstileReplayMode::HashNullifier
-            && !self.is_drain_only()
-            && self.spent_count.saturating_add(self.pending_count) < MAX_NULLIFIERS
-        {
+        if self.replay_mode == TurnstileReplayMode::HashNullifier {
             return Err(MultiAssetTurnstileError::ReplayModeMismatch);
         }
         if amount == 0 {
@@ -1772,9 +1924,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         {
             return Err(MultiAssetTurnstileError::InvariantViolation);
         }
-        if self.replay_mode == TurnstileReplayMode::Unset && !self.is_drain_only() {
-            self.replay_mode = TurnstileReplayMode::Sequenced;
-        }
+        self.replay_mode = TurnstileReplayMode::Sequenced;
         self.exit_seq_hwm = new_hwm;
         self.exit_seq_window = new_win;
         self.gross_withdrawn = new_gross_withdrawn;
@@ -2239,12 +2389,11 @@ mod tests {
             t.initiate_exit(test_nullifier_ts(200, 1_100), 100, 1_100),
             Err(MultiAssetTurnstileError::NullifierTableFull)
         );
-
-        // Sequenced escape hatch STILL drains immediately even while hash table is saturated!
-        assert_eq!(t.record_refund_sequenced(0, 1_000), Ok(1_000));
+        // LOW-A01: Strict replay-mode mutual exclusion blocks record_refund_sequenced even when
+        // a HashNullifier turnstile is saturated (no cross-path namespace mixing).
         assert_eq!(
-            t.record_refund_sequenced(0, 1),
-            Err(MultiAssetTurnstileError::DuplicateOrExpiredExitSeq)
+            t.record_refund_sequenced(0, 1_000),
+            Err(MultiAssetTurnstileError::ReplayModeMismatch)
         );
 
         // Once retention_secs (600s) elapses past t = 1000 -> at t = 1601, pruning clears all 4 dust slots!
@@ -2272,12 +2421,26 @@ mod tests {
         );
 
         // Honest deposits and exits resume seamlessly with zero permanent lockout!
-        assert_eq!(t.deposit_at(500, 1_700), Ok(9_496));
+        assert_eq!(t.deposit_at(500, 1_700), Ok(10_496));
         let honest_nf = test_nullifier_ts(999, 1_700);
-        t.initiate_exit(honest_nf, 9_496, 1_700).unwrap();
-        assert_eq!(t.finalize_exit(honest_nf, 1_760), Ok(9_496));
+        t.initiate_exit(honest_nf, 10_496, 1_700).unwrap();
+        assert_eq!(t.finalize_exit(honest_nf, 1_760), Ok(10_496));
         assert_eq!(t.escrowed_balance(), 0);
         assert!(t.check_invariants());
+
+        // On a Sequenced/Unset turnstile, record_refund_sequenced drains without nullifier slots!
+        let mut t_seq = SubnetAssetTurnstile::<4, 0>::new_with_retention(8, test_asset(0xBB), 60, 600);
+        // MAX_NULLIFIERS = 0 cannot accept deposits; test with MAX_NULLIFIERS = 1 and active sequenced mode.
+        assert_eq!(t_seq.deposit(100), Err(MultiAssetTurnstileError::NullifierTableFull));
+        let mut t_seq1 = SubnetAssetTurnstile::<4, 1>::new_with_retention(8, test_asset(0xBB), 60, 600);
+        t_seq1.deposit(1_000).unwrap();
+        assert_eq!(t_seq1.record_refund_sequenced(0, 1_000), Ok(1_000));
+        assert_eq!(t_seq1.replay_mode(), TurnstileReplayMode::Sequenced);
+        assert_eq!(
+            t_seq1.record_refund_sequenced(0, 1),
+            Err(MultiAssetTurnstileError::DuplicateOrExpiredExitSeq)
+        );
+        assert!(t_seq1.check_invariants());
     }
 
     #[test]
@@ -2316,9 +2479,18 @@ mod tests {
             t.record_refund(test_refund_nullifier_ts(4, 5_500), 1, 5_500),
             Err(MultiAssetTurnstileError::TurnstileOverdraw)
         );
-        // Cancel stuck pending exit to release 400, then recover exact remaining 400 via sequenced refund.
+        // Cancel stuck pending exit to release 400.
         t.cancel_pending_exit(pending_nf, true).unwrap();
-        assert_eq!(t.record_refund_sequenced(0, 400), Ok(1_000));
+        // LOW-A01: HashNullifier turnstile in DrainOnly still rejects record_refund_sequenced!
+        assert_eq!(
+            t.record_refund_sequenced(0, 400),
+            Err(MultiAssetTurnstileError::ReplayModeMismatch)
+        );
+        // Recover exact remaining 400 via timestamp-bound record_refund in HashNullifier mode.
+        assert_eq!(
+            t.record_refund(test_refund_nullifier_ts(5, 5_500), 400, 5_500),
+            Ok(1_000)
+        );
         assert_eq!(t.escrowed_balance(), 0);
         assert_eq!(t.gross_withdrawn(), 1_000);
         assert_eq!(t.cum_refunded(), 1_000);
@@ -2326,7 +2498,7 @@ mod tests {
 
         // Attempting 1 additional unit fails with TurnstileOverdraw (zero escape inflation).
         assert_eq!(
-            t.record_refund_sequenced(1, 1),
+            t.record_refund(test_refund_nullifier_ts(6, 5_500), 1, 5_500),
             Err(MultiAssetTurnstileError::TurnstileOverdraw)
         );
     }
@@ -2595,16 +2767,36 @@ mod tests {
             })
         );
 
-        // 4. Legacy unbound nullifiers are NEVER evicted across pruning (no cross-prune replay).
+        // 4. MED-A02: Legacy unbound nullifiers passed to initiate_exit are automatically bound
+        //    to `Some(initiated_secs)` so they are 100% evictable after `retention_secs` (never
+        //    permanently wedging `spent_nullifiers`), while strict timestamped APIs reject `None`.
         let nf_legacy = test_nullifier(99);
-        t.initiate_exit(nf_legacy, 100, 1_200).unwrap();
-        t.finalize_exit(nf_legacy, 1_260).unwrap();
-        assert_eq!(t.prune_expired_nullifiers(10_000), 0);
-        assert!(t.is_nullifier_spent(&nf_legacy));
         assert_eq!(
-            t.initiate_exit(nf_legacy, 100, 10_000),
+            t.initiate_exit_timestamped(nf_legacy, 100, 1_200),
+            Err(MultiAssetTurnstileError::UnboundNullifier)
+        );
+        assert_eq!(
+            t.record_refund(nf_legacy, 100, 1_200),
+            Err(MultiAssetTurnstileError::UnboundNullifier)
+        );
+        assert_eq!(
+            t.record_refund_at(nf_legacy, 100, 1_200),
+            Err(MultiAssetTurnstileError::UnboundNullifier)
+        );
+        let p_legacy = t.initiate_exit(nf_legacy, 100, 1_200).unwrap();
+        assert_eq!(p_legacy.nullifier.issued_secs(), Some(1_200));
+        t.finalize_exit(nf_legacy, 1_260).unwrap();
+        assert!(t.is_nullifier_spent(&nf_legacy));
+        assert!(t.check_invariants());
+        // Within retention window, replay is rejected as DuplicateNullifier.
+        assert_eq!(
+            t.initiate_exit(nf_legacy, 100, 1_260),
             Err(MultiAssetTurnstileError::DuplicateNullifier)
         );
+        // Past retention window, pruning evicts 100% of entries (Lean Theorem 8 parity).
+        assert_eq!(t.prune_expired_nullifiers(10_000), 1);
+        assert_eq!(t.spent_nullifier_count(), 0);
+        assert!(t.check_invariants());
 
         // 5. Cross-path double-spend between HashNullifier and Sequenced modes is blocked.
         assert_eq!(
@@ -2771,5 +2963,117 @@ mod tests {
         );
         assert_eq!(reg.get(&asset).unwrap().minted(), 100);
         assert!(reg.check_all_invariants());
+    }
+
+    #[test]
+    fn test_med_a01_asset_policy_registry_state_root_canonical() {
+        let flags_al = AssetPolicyFlags::from_bits(
+            AssetPolicyFlags::FIXED_CAP
+                | AssetPolicyFlags::ALLOWLIST_ONLY
+                | AssetPolicyFlags::PAUSABLE,
+        )
+        .unwrap();
+        let flags_plain = AssetPolicyFlags::from_bits(AssetPolicyFlags::MINTABLE).unwrap();
+
+        let asset_a = test_asset(0x10);
+        let asset_b = test_asset(0x20);
+        let asset_c = test_asset(0x30);
+        let acct_a = [0x01u8; 32];
+        let acct_b = [0x02u8; 32];
+        let acct_c = [0x03u8; 32];
+
+        // 1. Registration order independence: (A, B, C) vs (C, A, B).
+        let mut r1 = AssetPolicyRegistry::<8>::new();
+        let mut r2 = AssetPolicyRegistry::<8>::new();
+        r1.register(asset_a, flags_al, 1_000, 500).unwrap();
+        r1.register(asset_b, flags_plain, 0, 100).unwrap();
+        r1.register(asset_c, flags_al, 2_000, 200).unwrap();
+
+        r2.register(asset_c, flags_al, 2_000, 200).unwrap();
+        r2.register(asset_a, flags_al, 1_000, 500).unwrap();
+        r2.register(asset_b, flags_plain, 0, 100).unwrap();
+        assert_eq!(r1.state_root(), r2.state_root());
+
+        // 2. Allowlist add/remove history independence:
+        //    add(A), add(B), add(C), remove(A) vs add(C), add(B).
+        r1.allowlist_add(&asset_a, acct_a).unwrap();
+        r1.allowlist_add(&asset_a, acct_b).unwrap();
+        r1.allowlist_add(&asset_a, acct_c).unwrap();
+        r1.allowlist_remove(&asset_a, &acct_a).unwrap();
+
+        r2.allowlist_add(&asset_a, acct_c).unwrap();
+        r2.allowlist_add(&asset_a, acct_b).unwrap();
+
+        assert_eq!(r1.get(&asset_a), r2.get(&asset_a));
+        assert_eq!(r1.state_root(), r2.state_root());
+
+        // 3. Distinct allowlist membership still produces distinct roots.
+        r2.allowlist_add(&asset_a, acct_a).unwrap();
+        assert_ne!(r1.state_root(), r2.state_root());
+        assert!(r1.check_all_invariants());
+        assert!(r2.check_all_invariants());
+    }
+
+    #[test]
+    fn test_med_a02_legacy_unbound_dust_exits_never_permanently_wedge_table() {
+        let mut t = SubnetAssetTurnstile::<4, 4>::new_with_retention(7, test_asset(0xAA), 60, 600);
+        t.deposit(10_000).unwrap();
+
+        // Fill all 4 slots with legacy `TeleportNullifier::derive` (`issued_secs: None`) exits.
+        for i in 0..4u64 {
+            let nf = test_nullifier(500 + i);
+            assert!(nf.issued_secs().is_none());
+            let pending = t.initiate_exit(nf, 1, 1_000).unwrap();
+            assert_eq!(pending.nullifier.issued_secs(), Some(1_000));
+            t.finalize_exit(nf, 1_060).unwrap();
+        }
+        assert_eq!(t.spent_nullifier_count(), 4);
+        assert!(t.check_invariants());
+        assert_eq!(t.deposit(1), Err(MultiAssetTurnstileError::NullifierTableFull));
+
+        // Once retention elapses (t = 1601), 100% of legacy entries are evicted (Lean Theorem 8 parity).
+        assert_eq!(t.prune_expired_nullifiers(1_601), 4);
+        assert_eq!(t.spent_nullifier_count(), 0);
+        assert_eq!(t.deposit_at(100, 1_700), Ok(10_096));
+        assert!(t.check_invariants());
+
+        // Strict timestamped refund paths unconditionally reject unbound nullifiers.
+        assert_eq!(
+            t.record_refund(test_nullifier(999), 10, 1_700),
+            Err(MultiAssetTurnstileError::UnboundNullifier)
+        );
+        assert_eq!(
+            t.record_refund_at(test_nullifier(999), 10, 1_700),
+            Err(MultiAssetTurnstileError::UnboundNullifier)
+        );
+    }
+
+    #[test]
+    fn test_low_a01_drain_only_unset_latches_sequenced_and_blocks_hash_mixing() {
+        // Fresh Unset turnstile frozen directly into DrainOnly.
+        let mut t = SubnetAssetTurnstile::<4, 4>::new_with_retention(9, test_asset(0xDD), 60, 600);
+        t.deposit(1_000).unwrap();
+        assert_eq!(t.replay_mode(), TurnstileReplayMode::Unset);
+        t.freeze_subnet();
+        assert!(t.is_drain_only());
+
+        // First sequenced refund in DrainOnly MUST latch replay_mode = Sequenced.
+        assert_eq!(t.record_refund_sequenced(0, 400), Ok(400));
+        assert_eq!(t.replay_mode(), TurnstileReplayMode::Sequenced);
+
+        // Subsequent hash-nullifier refunds MUST be rejected with ReplayModeMismatch.
+        assert_eq!(
+            t.record_refund(test_refund_nullifier_ts(1, 2_000), 100, 2_000),
+            Err(MultiAssetTurnstileError::ReplayModeMismatch)
+        );
+        assert_eq!(
+            t.record_refund_at(test_refund_nullifier_ts(1, 2_000), 100, 2_000),
+            Err(MultiAssetTurnstileError::ReplayModeMismatch)
+        );
+
+        // Remaining balance drains cleanly via Sequenced path.
+        assert_eq!(t.record_refund_sequenced(1, 600), Ok(1_000));
+        assert_eq!(t.escrowed_balance(), 0);
+        assert!(t.check_invariants());
     }
 }

@@ -15,10 +15,11 @@ Machine-checked formalization of Vernam v6.0 / v6.1 Ring-0/Ring-1 modular primit
    containment (`gross_withdrawn <= gross_deposited`, `escrowed == gross_deposited - gross_withdrawn`),
    bounded nullifier capacity (`spent + pending <= maxNullifiers`), monotonic `cum_refunded`,
    and strict cross-subnet / L1 isolation under arbitrary valid or invalid action traces.
-4. `nullifier_watermark_pruning_prevents_lockout` (`F-02`): watermark-based nullifier pruning
-   past `retentionSecs` restores bounded-table capacity while rejecting stale re-initiations,
-   and `recordRefundSequenced` drains safely via the monotonic `OtsWindow` sequence bitmap even
-   when `spentNullifiers` is saturated.
+4. `nullifier_watermark_pruning_prevents_lockout` (`F-02`, `LOW-A01`): watermark-based nullifier
+   pruning past `retentionSecs` restores bounded-table capacity while rejecting stale
+   re-initiations, strict replay-mode mutual exclusion blocks cross-path namespace mixing even
+   under `DrainOnly` or table saturation, and `recordRefundSequenced` drains safely via the
+   monotonic `OtsWindow` sequence bitmap for non-`hashNullifier` turnstiles.
 5. `subnet_freeze_isolated_from_l1` & `frozen_subnet_drain_only_recovery_conserved` (`F-05`):
    freezing a misbehaving custom subnet transitions ONLY that subnet into `TurnstileStatus.drainOnly`,
    leaving `L1.l1FreezeState == .active` and every other subnet untouched, permanently blocking new
@@ -1104,14 +1105,13 @@ def SubnetAssetTurnstile.recordRefund (t : SubnetAssetTurnstile)
         spentNullifiers := { nullifier := nf, recordedSecs := refundSecs } :: t.spentNullifiers }
 
 /-- Execute a monotonic L1-verified escape-hatch refund authenticated via the unbounded
-    64-bit sliding sequence bitmap (`exitSeqWindow`). In `hashNullifier` mode, permitted
-    strictly as an escape hatch when `.drainOnly` or when `spentNullifiers` is saturated
-    (`F-02`, `F-05`, `SLICE-A-01`). -/
+    64-bit sliding sequence bitmap (`exitSeqWindow`). Enforces strict replay-mode mutual
+    exclusion (`LOW-A01`): unconditionally rejected in `hashNullifier` mode (including under
+    `.drainOnly` or saturated table) and unconditionally latches `replayMode := .sequenced`
+    (including from `.unset` in `.drainOnly` mode) (`F-02`, `F-05`, `SLICE-A-01`, `LOW-A01`). -/
 def SubnetAssetTurnstile.recordRefundSequenced (t : SubnetAssetTurnstile)
     (exitSeq amt : Nat) : Option SubnetAssetTurnstile :=
-  if t.replayMode = .hashNullifier ∧ t.status ≠ .drainOnly ∧
-      t.spentNullifiers.length + t.pendingExits.length < t.maxNullifiers then none
-  else if amt = 0 then none
+  if t.replayMode = .hashNullifier ∨ amt = 0 then none
   else
     match t.exitSeqWindow.consumeLeaf exitSeq with
     | none => none
@@ -1119,11 +1119,9 @@ def SubnetAssetTurnstile.recordRefundSequenced (t : SubnetAssetTurnstile)
       if sumPending t.pendingExits + amt > t.escrowedBalance then none
       else if t.grossWithdrawn + amt > t.grossDeposited then none
       else
-        let nextMode :=
-          if t.replayMode = .unset ∧ t.status ≠ .drainOnly then .sequenced else t.replayMode
         some
           { t with
-            replayMode := nextMode
+            replayMode := .sequenced
             escrowedBalance := t.escrowedBalance - amt
             grossWithdrawn := t.grossWithdrawn + amt
             cumRefunded := t.cumRefunded + amt
@@ -1416,25 +1414,23 @@ private theorem turnstile_recordRefundSequenced_preserves_valid
   unfold SubnetAssetTurnstile.recordRefundSequenced at h
   split at h
   · cases h
-  · split at h
-    · cases h
-    · cases hcons : t.exitSeqWindow.consumeLeaf exitSeq with
-      | none => simp [hcons] at h
-      | some win' =>
-        rw [hcons] at h
-        dsimp only at h
-        split at h
+  · cases hcons : t.exitSeqWindow.consumeLeaf exitSeq with
+    | none => simp [hcons] at h
+    | some win' =>
+      rw [hcons] at h
+      dsimp only at h
+      split at h
+      · cases h
+      · split at h
         · cases h
-        · split at h
-          · cases h
-          · injection h with hEq
-            subst hEq
-            rcases hv with ⟨hwd, hesc, hpend, href, hcap, ⟨spent, htracks⟩, hwm, hpbind, hret⟩
-            have hwin' : ∃ spent', win'.Tracks spent' :=
-              ⟨exitSeq :: spent, (ots_sliding_window_sound.2.1 t.exitSeqWindow win' spent exitSeq htracks hcons).2⟩
-            unfold SubnetAssetTurnstile.Valid
-            dsimp only
-            refine ⟨⟨?_, ?_, ?_, ?_, hcap, hwin', hwm, hpbind, hret⟩, rfl, ?_⟩ <;> omega
+        · injection h with hEq
+          subst hEq
+          rcases hv with ⟨hwd, hesc, hpend, href, hcap, ⟨spent, htracks⟩, hwm, hpbind, hret⟩
+          have hwin' : ∃ spent', win'.Tracks spent' :=
+            ⟨exitSeq :: spent, (ots_sliding_window_sound.2.1 t.exitSeqWindow win' spent exitSeq htracks hcons).2⟩
+          unfold SubnetAssetTurnstile.Valid
+          dsimp only
+          refine ⟨⟨?_, ?_, ?_, ?_, hcap, hwin', hwm, hpbind, hret⟩, rfl, ?_⟩ <;> omega
 
 private theorem turnstile_cancelPendingExit_preserves_valid
     (t t' : SubnetAssetTurnstile) (nf : Nullifier) (burnNullifier : Bool)
@@ -1746,7 +1742,7 @@ theorem maturity_window_blocks_premature_exit
   unfold stepModularBridge
   simp [hfin]
 
-/-- **Theorem 8 (`nullifier_watermark_pruning_prevents_lockout`, `F-02`, `SLICE-A-01`):**
+/-- **Theorem 8 (`nullifier_watermark_pruning_prevents_lockout`, `F-02`, `SLICE-A-01`, `LOW-A01`):**
     1. Once `nowSecs` advances past `retentionSecs` beyond every retained spent nullifier and
        `minAcceptedSecs`, `pruneExpiredNullifiers` evicts 100% of expired dust nullifiers
        (`spentNullifiers = []`), preserves `Valid`, and advances `minAcceptedSecs`.
@@ -1755,12 +1751,14 @@ theorem maturity_window_blocks_premature_exit
        replaying `e.nullifier` with ANY `amt'` and ANY `ts'` (including a forged fresh
        `ts' >= t'.minAcceptedSecs`) is unconditionally rejected (`none`) on BOTH `initiateExit`
        AND `recordRefund`!
-    3. **Replay-Mode Mutual Exclusion (`SLICE-A-01`):** A `hashNullifier` turnstile unconditionally
-       rejects `finalizeExitSequenced`, and a `sequenced` turnstile unconditionally rejects
-       `initiateExit` and `recordRefund`.
-    4. **Saturated Escape Hatch:** Even when `spentNullifiers.length + pendingExits.length >= maxNullifiers`
-       (saturated table), `recordRefundSequenced` succeeds for any valid unspent `exitSeq` and
-       unreserved `amt`, preserving `Valid`. -/
+    3. **Strict Replay-Mode Mutual Exclusion (`SLICE-A-01`, `LOW-A01`):** A `hashNullifier`
+       turnstile unconditionally rejects BOTH `finalizeExitSequenced` AND `recordRefundSequenced`
+       (even under `DrainOnly` or table saturation), and a `sequenced` turnstile unconditionally
+       rejects `initiateExit` and `recordRefund`.
+    4. **Unbounded Sequenced Escape Hatch (`LOW-A01`):** For any non-`hashNullifier` turnstile,
+       even when `spentNullifiers.length + pendingExits.length >= maxNullifiers`,
+       `recordRefundSequenced` succeeds for any valid unspent `exitSeq` and unreserved `amt`,
+       latches `replayMode = .sequenced` (even under `DrainOnly`), and preserves `Valid`. -/
 theorem nullifier_watermark_pruning_prevents_lockout
     (t : SubnetAssetTurnstile) (hv : t.Valid) :
     (∀ nowSecs,
@@ -1777,17 +1775,20 @@ theorem nullifier_watermark_pruning_prevents_lockout
       (∀ amt' ts', t'.initiateExit e.nullifier amt' ts' = none) ∧
       (∀ amt' ts', t'.recordRefund e.nullifier amt' ts' = none)) ∧
     ((t.replayMode = .hashNullifier →
-        ∀ exitSeq amt initSecs nowSecs, t.finalizeExitSequenced exitSeq amt initSecs nowSecs = none) ∧
+        (∀ exitSeq amt initSecs nowSecs, t.finalizeExitSequenced exitSeq amt initSecs nowSecs = none) ∧
+        (∀ exitSeq amt, t.recordRefundSequenced exitSeq amt = none)) ∧
      (t.replayMode = .sequenced →
         (∀ nf amt initSecs, t.initiateExit nf amt initSecs = none) ∧
         (∀ nf amt refSecs, t.recordRefund nf amt refSecs = none))) ∧
     (∀ exitSeq amt win',
+      t.replayMode ≠ .hashNullifier →
       t.spentNullifiers.length + t.pendingExits.length ≥ t.maxNullifiers →
       0 < amt →
       t.exitSeqWindow.consumeLeaf exitSeq = some win' →
       sumPending t.pendingExits + amt ≤ t.escrowedBalance →
       ∃ t', t.recordRefundSequenced exitSeq amt = some t' ∧
         t'.Valid ∧
+        t'.replayMode = .sequenced ∧
         t'.escrowedBalance = t.escrowedBalance - amt ∧
         t'.cumRefunded = t.cumRefunded + amt) := by
   refine ⟨?_, ?_, ?_, ?_⟩
@@ -1866,9 +1867,14 @@ theorem nullifier_watermark_pruning_prevents_lockout
           hasSpentNullifier_of_mem _ e he_in_t'
         simp [hspent]
   · refine ⟨?_, ?_⟩
-    · intro hmode exitSeq amt initSecs nowSecs
-      unfold SubnetAssetTurnstile.finalizeExitSequenced
-      simp [hmode]
+    · intro hmode
+      refine ⟨?_, ?_⟩
+      · intro exitSeq amt initSecs nowSecs
+        unfold SubnetAssetTurnstile.finalizeExitSequenced
+        simp [hmode]
+      · intro exitSeq amt
+        unfold SubnetAssetTurnstile.recordRefundSequenced
+        simp [hmode]
     · intro hmode
       refine ⟨?_, ?_⟩
       · intro nf amt initSecs
@@ -1877,34 +1883,33 @@ theorem nullifier_watermark_pruning_prevents_lockout
       · intro nf amt refSecs
         unfold SubnetAssetTurnstile.recordRefund
         simp [hmode]
-  · intro exitSeq amt win' hsat hpos hcons hle
+  · intro exitSeq amt win' hmode_ne _hsat hpos hcons hle
     rcases hv with ⟨hwd, hesc, hpend, href, hcap, hwin, hwm, hpbind, hret⟩
     have hne0 : amt ≠ 0 := by omega
-    have hnotlt : ¬(t.spentNullifiers.length + t.pendingExits.length < t.maxNullifiers) := by omega
     have hnotgt1 : ¬(sumPending t.pendingExits + amt > t.escrowedBalance) := by omega
     have hnotgt2 : ¬(t.grossWithdrawn + amt > t.grossDeposited) := by omega
-    let nextMode :=
-      if t.replayMode = .unset ∧ t.status ≠ .drainOnly then .sequenced else t.replayMode
     let t' : SubnetAssetTurnstile :=
       { t with
-        replayMode := nextMode
+        replayMode := .sequenced
         escrowedBalance := t.escrowedBalance - amt
         grossWithdrawn := t.grossWithdrawn + amt
         cumRefunded := t.cumRefunded + amt
         exitSeqWindow := win' }
     have hstep : t.recordRefundSequenced exitSeq amt = some t' := by
       unfold SubnetAssetTurnstile.recordRefundSequenced
-      simp [hnotlt, hne0, hcons, hnotgt1, hnotgt2, t', nextMode]
+      simp [hmode_ne, hne0, hcons, hnotgt1, hnotgt2, t']
     have hv' := (turnstile_recordRefundSequenced_preserves_valid t t' exitSeq amt
       ⟨hwd, hesc, hpend, href, hcap, hwin, hwm, hpbind, hret⟩ hstep).1
-    exact ⟨t', hstep, hv', rfl, rfl⟩
+    exact ⟨t', hstep, hv', rfl, rfl, rfl⟩
 
-/-- **Theorem 9 (`frozen_subnet_drain_only_recovery_conserved`, `F-05`):**
+/-- **Theorem 9 (`frozen_subnet_drain_only_recovery_conserved`, `F-05`, `LOW-A01`):**
     On any `DrainOnly` (frozen) subnet turnstile:
     1. `deposit`, `initiateExit`, `finalizeExit`, and `finalizeExitSequenced` are unconditionally rejected (`none`).
     2. Both timestamp-bound `recordRefund` and `recordRefundSequenced` remain available for honest
-       recovery up to exact unreserved `escrowedBalance`, stay permanently in `DrainOnly`, preserve
-       `Valid`, enforce `grossWithdrawn <= grossDeposited`, and advance `cumRefunded` monotonically. -/
+       recovery up to exact unreserved `escrowedBalance` (each strictly latching its respective
+       `replayMode` so namespaces can never mix even under `DrainOnly`), stay permanently in
+       `DrainOnly`, preserve `Valid`, enforce `grossWithdrawn <= grossDeposited`, and advance
+       `cumRefunded` monotonically. -/
 theorem frozen_subnet_drain_only_recovery_conserved
     (t : SubnetAssetTurnstile) (hv : t.Valid) (hfrozen : t.status = .drainOnly) :
     (∀ amt, t.deposit amt = none) ∧
@@ -1912,10 +1917,10 @@ theorem frozen_subnet_drain_only_recovery_conserved
     (∀ nf nowSecs, t.finalizeExit nf nowSecs = none) ∧
     (∀ exitSeq amt initSecs nowSecs, t.finalizeExitSequenced exitSeq amt initSecs nowSecs = none) ∧
     (∀ nf amt refSecs t', t.recordRefund nf amt refSecs = some t' →
-      t'.status = .drainOnly ∧ t'.Valid ∧
+      t'.status = .drainOnly ∧ t'.replayMode = .hashNullifier ∧ t'.Valid ∧
       t'.grossWithdrawn ≤ t.grossDeposited ∧ t.cumRefunded ≤ t'.cumRefunded) ∧
     (∀ exitSeq amt t', t.recordRefundSequenced exitSeq amt = some t' →
-      t'.status = .drainOnly ∧ t'.Valid ∧
+      t'.status = .drainOnly ∧ t'.replayMode = .sequenced ∧ t'.Valid ∧
       t'.grossWithdrawn ≤ t.grossDeposited ∧ t.cumRefunded ≤ t'.cumRefunded) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro amt; unfold SubnetAssetTurnstile.deposit; simp [hfrozen]
@@ -1924,20 +1929,19 @@ theorem frozen_subnet_drain_only_recovery_conserved
   · intro exitSeq amt initSecs nowSecs; unfold SubnetAssetTurnstile.finalizeExitSequenced; simp [hfrozen]
   · intro nf amt refSecs t' hstep
     rcases turnstile_recordRefund_preserves_valid t t' nf amt refSecs hv hstep with ⟨hv', hdep', href'⟩
-    have hst : t'.status = .drainOnly := by
+    have hst : t'.status = .drainOnly ∧ t'.replayMode = .hashNullifier := by
       unfold SubnetAssetTurnstile.recordRefund at hstep
       split at hstep; · cases hstep
       split at hstep; · cases hstep
       split at hstep; · cases hstep
       split at hstep; · cases hstep
       split at hstep; · cases hstep
-      injection hstep with hEq; subst hEq; exact hfrozen
-    exact ⟨hst, hv', hdep' ▸ hv'.1, href'⟩
+      injection hstep with hEq; subst hEq; exact ⟨hfrozen, rfl⟩
+    exact ⟨hst.1, hst.2, hv', hdep' ▸ hv'.1, href'⟩
   · intro exitSeq amt t' hstep
     rcases turnstile_recordRefundSequenced_preserves_valid t t' exitSeq amt hv hstep with ⟨hv', hdep', href'⟩
-    have hst : t'.status = .drainOnly := by
+    have hst : t'.status = .drainOnly ∧ t'.replayMode = .sequenced := by
       unfold SubnetAssetTurnstile.recordRefundSequenced at hstep
-      split at hstep; · cases hstep
       split at hstep; · cases hstep
       cases hcons : t.exitSeqWindow.consumeLeaf exitSeq with
       | none => simp [hcons] at hstep
@@ -1945,8 +1949,8 @@ theorem frozen_subnet_drain_only_recovery_conserved
         rw [hcons] at hstep; dsimp only at hstep
         split at hstep; · cases hstep
         split at hstep; · cases hstep
-        injection hstep with hEq; subst hEq; exact hfrozen
-    exact ⟨hst, hv', hdep' ▸ hv'.1, href'⟩
+        injection hstep with hEq; subst hEq; exact ⟨hfrozen, rfl⟩
+    exact ⟨hst.1, hst.2, hv', hdep' ▸ hv'.1, href'⟩
 
 -- ============================================================================
 -- 3. Crypto-Agile Suite Registry & Cross-Mode Disjoint Framing (`F-01`)

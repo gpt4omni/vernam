@@ -426,13 +426,17 @@ def genSovereignModularVectors : List String :=
   let pausedRej := (stepMultiAsset l4 (.transfer 1 10 20 100)).isNone
   let l5 := (stepMultiAsset l4 (.setPaused 1 false)).getD l4
   let unpausedOk := (stepMultiAsset l5 (.transfer 1 10 20 100)).isSome
-  -- 3. F-02 & F-05 & SLICE-A-01: Watermark pruning + cross-prune replay immunity + DrainOnly recovery
+  -- 3. F-02 & F-05 & SLICE-A-01 & LOW-A01: Watermark pruning + cross-prune replay immunity +
+  --    strict replay-mode mutual exclusion + DrainOnly recovery
   let nf101 : TeleportNullifier := { payloadId := 101, issuedSecs := 1000 }
   let nf102 : TeleportNullifier := { payloadId := 102, issuedSecs := 1000 }
   let nf103 : TeleportNullifier := { payloadId := 103, issuedSecs := 1100 }
   let nf104 : TeleportNullifier := { payloadId := 104, issuedSecs := 1700 }
   let nf105 : TeleportNullifier := { payloadId := 105, issuedSecs := 1700 }
   let nf106 : TeleportNullifier := { payloadId := 106, issuedSecs := 500 }
+  let nf107 : TeleportNullifier := { payloadId := 107, issuedSecs := 1700 }
+  let nf108 : TeleportNullifier := { payloadId := 108, issuedSecs := 2400 }
+  let nf109 : TeleportNullifier := { payloadId := 109, issuedSecs := 1700 }
   let t0 : SubnetAssetTurnstile :=
     { subnetId := 7, assetId := 1, escrowedBalance := 0, grossDeposited := 0,
       grossWithdrawn := 0, cumRefunded := 0, maturitySecs := 60, retentionSecs := 600,
@@ -446,9 +450,8 @@ def genSovereignModularVectors : List String :=
   let t5 := (t4.finalizeExit nf102 1060).getD t4
   let fullDepRej := (t5.deposit 100).isNone
   let fullInitRej := (t5.initiateExit nf103 10 1100).isNone
-  let seqWhileFullOk := (t5.recordRefundSequenced 0 100).isSome
-  let t6 := (t5.recordRefundSequenced 0 100).getD t5
-  let t7 := t6.pruneExpiredNullifiers 1601
+  let seqOnHashFullRej := (t5.recordRefundSequenced 0 100).isNone
+  let t7 := t5.pruneExpiredNullifiers 1601
   let prunedEmpty := t7.spentNullifiers.isEmpty
   let staleRej := (t7.initiateExit nf101 1 1000).isNone
   let forgedReplayRej := (t7.initiateExit nf101 1 1700).isNone
@@ -458,9 +461,19 @@ def genSovereignModularVectors : List String :=
   let frozenInitRej := (t8.initiateExit nf104 10 1700).isNone
   let drainRefundOk := (t8.recordRefund nf105 400 1700).isSome
   let t9 := (t8.recordRefund nf105 400 1700).getD t8
-  let drainSeqOk := (t9.recordRefundSequenced 1 498).isSome
-  let t10 := (t9.recordRefundSequenced 1 498).getD t9
-  let drainOverdrawRej := (t10.recordRefundSequenced 2 1).isNone
+  let drainSeqOnHashRej := (t9.recordRefundSequenced 1 598).isNone
+  let drainRefund2Ok := (t9.recordRefund nf107 598 1700).isSome
+  let t10 := (t9.recordRefund nf107 598 1700).getD t9
+  let t11 := t10.pruneExpiredNullifiers 2301
+  let drainOverdrawRej := (t11.recordRefund nf108 1 2400).isNone
+  -- Separate Unset turnstile frozen into DrainOnly: recordRefundSequenced latches .sequenced
+  -- and permanently rejects subsequent recordRefund!
+  let ts0 := ((t0.deposit 500).getD t0).freeze
+  let unsetDrainSeqOk := (ts0.recordRefundSequenced 0 200).isSome
+  let ts1 := (ts0.recordRefundSequenced 0 200).getD ts0
+  let unsetDrainHashAfterSeqRej := (ts1.recordRefund nf109 100 1700).isNone
+  let ts2 := (ts1.recordRefundSequenced 1 300).getD ts1
+  let unsetDrainFinalEscrowed := ts2.escrowedBalance
   [ "{" ++
       "\"case\":\"f01_cross_mode_framing\"," ++
       "\"bare_wots_preimage\":" ++ jsonNatList bareWots ++ "," ++
@@ -488,7 +501,7 @@ def genSovereignModularVectors : List String :=
       "\"premature_rejected\":" ++ jsonBool prematureRej ++ "," ++
       "\"full_deposit_rejected\":" ++ jsonBool fullDepRej ++ "," ++
       "\"full_init_rejected\":" ++ jsonBool fullInitRej ++ "," ++
-      "\"seq_refund_while_full_ok\":" ++ jsonBool seqWhileFullOk ++ "," ++
+      "\"seq_refund_on_hash_full_rejected\":" ++ jsonBool seqOnHashFullRej ++ "," ++
       "\"pruned_empty\":" ++ jsonBool prunedEmpty ++ "," ++
       "\"min_accepted_secs\":" ++ toString t7.minAcceptedSecs ++ "," ++
       "\"stale_init_rejected\":" ++ jsonBool staleRej ++ "," ++
@@ -497,10 +510,14 @@ def genSovereignModularVectors : List String :=
       "\"frozen_deposit_rejected\":" ++ jsonBool frozenDepRej ++ "," ++
       "\"frozen_init_rejected\":" ++ jsonBool frozenInitRej ++ "," ++
       "\"drain_refund_ok\":" ++ jsonBool drainRefundOk ++ "," ++
-      "\"drain_seq_ok\":" ++ jsonBool drainSeqOk ++ "," ++
+      "\"drain_seq_on_hash_rejected\":" ++ jsonBool drainSeqOnHashRej ++ "," ++
+      "\"drain_refund2_ok\":" ++ jsonBool drainRefund2Ok ++ "," ++
       "\"final_escrowed\":" ++ toString t10.escrowedBalance ++ "," ++
       "\"final_cum_refunded\":" ++ toString t10.cumRefunded ++ "," ++
-      "\"drain_overdraw_rejected\":" ++ jsonBool drainOverdrawRej ++
+      "\"drain_overdraw_rejected\":" ++ jsonBool drainOverdrawRej ++ "," ++
+      "\"unset_drain_seq_ok\":" ++ jsonBool unsetDrainSeqOk ++ "," ++
+      "\"unset_drain_hash_after_seq_rejected\":" ++ jsonBool unsetDrainHashAfterSeqRej ++ "," ++
+      "\"unset_drain_final_escrowed\":" ++ toString unsetDrainFinalEscrowed ++
     "}" ]
 
 /-- Generate complete canonical JSON conformance bundle distributed across all subsystems. -/
