@@ -14,13 +14,46 @@ pub const CRYPTO_SUITE_PROTOCOL_VERSION: u16 = 1;
 /// Fixed 16-byte ASCII framing magic prefix (`VRNM-SUITE-V6-01`).
 pub const CRYPTO_SUITE_FRAMING_MAGIC: [u8; 16] = *b"VRNM-SUITE-V6-01";
 
-/// Fixed canonical header size in bytes:
-/// `magic(16) + version(2) + suite_id(2) + domain_tag(8) + payload_len(8) = 36`.
-pub const CRYPTO_SUITE_HEADER_BYTES: usize = 36;
+/// Explicit 1-byte framing mode tag for bare `(suite, domain_tag, payload)` digests (`F-01`).
+pub const CRYPTO_SUITE_MODE_BARE: u8 = 0x01;
+
+/// Explicit 1-byte framing mode tag for full `ReplayContext`-bound digests (`F-01`).
+pub const CRYPTO_SUITE_MODE_CONTEXT: u8 = 0x02;
+
+/// Fixed canonical bare header size in bytes:
+/// `magic(16) + version(2) + suite_id(2) + mode_tag(1) + domain_tag(8) + payload_len(8) = 37`.
+pub const CRYPTO_SUITE_HEADER_BYTES: usize = 37;
 
 /// Fixed canonical context-bound header size in bytes:
-/// `magic(16) + version(2) + suite_id(2) + replay_ctx(34) + payload_len(8) = 62`.
-pub const CRYPTO_SUITE_CONTEXT_HEADER_BYTES: usize = 62;
+/// `magic(16) + version(2) + suite_id(2) + mode_tag(1) + replay_ctx(34) + payload_len(8) = 63`.
+pub const CRYPTO_SUITE_CONTEXT_HEADER_BYTES: usize = 63;
+
+/// Explicit 1-byte framing mode discriminator preventing cross-API preimage aliasing (`F-01`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModeTag {
+    /// Bare `(version, suite, domain_tag, payload)` framing (`0x01`).
+    Bare = CRYPTO_SUITE_MODE_BARE,
+    /// Full `(version, suite, replay_ctx, payload)` framing (`0x02`).
+    ContextBound = CRYPTO_SUITE_MODE_CONTEXT,
+}
+
+impl ModeTag {
+    /// Decode a raw 1-byte framing mode discriminator.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Result<Self, CryptoSuiteError> {
+        match raw {
+            CRYPTO_SUITE_MODE_BARE => Ok(Self::Bare),
+            CRYPTO_SUITE_MODE_CONTEXT => Ok(Self::ContextBound),
+            other => Err(CryptoSuiteError::InvalidModeTag(other)),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
 
 /// Errors returned by crypto-suite parsing, downgrade validation, or header decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +76,8 @@ pub enum CryptoSuiteError {
     },
     /// Header magic bytes did not match [`CRYPTO_SUITE_FRAMING_MAGIC`].
     InvalidHeaderMagic,
+    /// Header framing mode byte did not match the expected [`ModeTag`].
+    InvalidModeTag(u8),
     /// Embedded domain tag was invalid or unknown.
     InvalidDomainTag(DomainError),
     /// Policy configuration was invalid (e.g., `min_version == 0` or `min_version > max_version`).
@@ -185,6 +220,45 @@ impl CryptoSuitePolicy {
         self.allowed_suites_mask
     }
 
+    /// Exact canonical serialized byte length of a [`CryptoSuitePolicy`]:
+    /// `min_version(2) + max_version(2) + min_suite(2) + allowed_suites_mask(4) = 10`.
+    pub const CANONICAL_BYTES: usize = 10;
+
+    /// Serialize this policy into 10 canonical little-endian bytes for kernel persistence.
+    pub const fn to_canonical_bytes(&self) -> [u8; Self::CANONICAL_BYTES] {
+        let mut out = [0u8; Self::CANONICAL_BYTES];
+        let min_v = self.min_version.to_le_bytes();
+        let max_v = self.max_version.to_le_bytes();
+        let min_s = self.min_suite.as_u16().to_le_bytes();
+        let mask = self.allowed_suites_mask.to_le_bytes();
+        out[0] = min_v[0];
+        out[1] = min_v[1];
+        out[2] = max_v[0];
+        out[3] = max_v[1];
+        out[4] = min_s[0];
+        out[5] = min_s[1];
+        out[6] = mask[0];
+        out[7] = mask[1];
+        out[8] = mask[2];
+        out[9] = mask[3];
+        out
+    }
+
+    /// Decode and validate a [`CryptoSuitePolicy`] from 10 canonical little-endian bytes.
+    pub const fn from_verified_bytes(
+        bytes: &[u8; Self::CANONICAL_BYTES],
+    ) -> Result<Self, CryptoSuiteError> {
+        let min_version = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let max_version = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let raw_min_suite = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let allowed_suites_mask = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        let min_suite = match CryptoSuiteId::from_u16(raw_min_suite) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        Self::new(min_version, max_version, min_suite, allowed_suites_mask)
+    }
+
     /// Validate a wire `(version, raw_suite)` pair against this policy.
     pub const fn validate(&self, version: u16, raw_suite: u16) -> Result<CryptoSuiteId, CryptoSuiteError> {
         if version < self.min_version || version > self.max_version {
@@ -204,17 +278,28 @@ impl CryptoSuitePolicy {
     }
 }
 
-/// Decoded canonical suite-domain framing header.
+/// Decoded canonical bare suite-domain framing header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuiteDomainHeader {
     pub version: u16,
     pub suite: CryptoSuiteId,
+    pub mode: ModeTag,
     pub domain_tag: DomainTag,
     pub payload_len: u64,
 }
 
-/// Encode the injective 36-byte fixed-width suite-domain framing header:
-/// `magic(16) || version_le(2) || suite_id_le(2) || domain_tag_le(8) || payload_len_le(8)`.
+/// Decoded canonical context-bound suite-domain framing header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuiteContextHeader {
+    pub version: u16,
+    pub suite: CryptoSuiteId,
+    pub mode: ModeTag,
+    pub context: ReplayContext,
+    pub payload_len: u64,
+}
+
+/// Encode the injective 37-byte fixed-width bare suite-domain framing header:
+/// `magic(16) || version_le(2) || suite_id_le(2) || mode_tag(1 = 0x01) || domain_tag_le(8) || payload_len_le(8)`.
 pub const fn encode_suite_domain_header(
     version: u16,
     suite: CryptoSuiteId,
@@ -236,19 +321,21 @@ pub const fn encode_suite_domain_header(
     out[17] = ver[1];
     out[18] = sid[0];
     out[19] = sid[1];
+    out[20] = CRYPTO_SUITE_MODE_BARE;
 
     let mut j = 0usize;
     while j < 8 {
-        out[20 + j] = dom[j];
-        out[28 + j] = plen[j];
+        out[21 + j] = dom[j];
+        out[29 + j] = plen[j];
         j += 1;
     }
     out
 }
 
-/// Decode and validate a 36-byte canonical suite-domain framing header.
+/// Decode and validate a 37-byte canonical bare suite-domain framing header.
 ///
-/// Demonstrates left-invertibility (injectivity) of [`encode_suite_domain_header`].
+/// Demonstrates left-invertibility (injectivity) of [`encode_suite_domain_header`] and
+/// strict rejection of context-bound (`0x02`) or unknown mode tags (`F-01`).
 pub const fn decode_suite_domain_header(
     bytes: &[u8; CRYPTO_SUITE_HEADER_BYTES],
 ) -> Result<SuiteDomainHeader, CryptoSuiteError> {
@@ -268,20 +355,113 @@ pub const fn decode_suite_domain_header(
         Ok(s) => s,
         Err(e) => return Err(e),
     };
+    if bytes[20] != CRYPTO_SUITE_MODE_BARE {
+        return Err(CryptoSuiteError::InvalidModeTag(bytes[20]));
+    }
     let raw_domain = u64::from_le_bytes([
-        bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
+        bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27], bytes[28],
     ]);
     let domain_tag = match DomainTag::from_u64(raw_domain) {
         Ok(d) => d,
         Err(e) => return Err(CryptoSuiteError::InvalidDomainTag(e)),
     };
     let payload_len = u64::from_le_bytes([
-        bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35],
+        bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35], bytes[36],
     ]);
     Ok(SuiteDomainHeader {
         version,
         suite,
+        mode: ModeTag::Bare,
         domain_tag,
+        payload_len,
+    })
+}
+
+/// Encode the injective 63-byte fixed-width context-bound suite-domain framing header:
+/// `magic(16) || version_le(2) || suite_id_le(2) || mode_tag(1 = 0x02) || replay_ctx(34) || payload_len_le(8)`.
+pub const fn encode_suite_context_header(
+    version: u16,
+    suite: CryptoSuiteId,
+    ctx: &ReplayContext,
+    payload_len: u64,
+) -> [u8; CRYPTO_SUITE_CONTEXT_HEADER_BYTES] {
+    let ctx_bytes = ctx.to_canonical_bytes();
+    let ver = version.to_le_bytes();
+    let sid = suite.as_u16().to_le_bytes();
+    let plen = payload_len.to_le_bytes();
+
+    let mut header = [0u8; CRYPTO_SUITE_CONTEXT_HEADER_BYTES];
+    let mut i = 0usize;
+    while i < 16 {
+        header[i] = CRYPTO_SUITE_FRAMING_MAGIC[i];
+        i += 1;
+    }
+    header[16] = ver[0];
+    header[17] = ver[1];
+    header[18] = sid[0];
+    header[19] = sid[1];
+    header[20] = CRYPTO_SUITE_MODE_CONTEXT;
+    let mut j = 0usize;
+    while j < ctx_bytes.len() {
+        header[21 + j] = ctx_bytes[j];
+        j += 1;
+    }
+    let mut k = 0usize;
+    while k < 8 {
+        header[55 + k] = plen[k];
+        k += 1;
+    }
+    header
+}
+
+/// Decode and validate a 63-byte canonical context-bound suite-domain framing header.
+pub const fn decode_suite_context_header(
+    bytes: &[u8; CRYPTO_SUITE_CONTEXT_HEADER_BYTES],
+) -> Result<SuiteContextHeader, CryptoSuiteError> {
+    let mut i = 0usize;
+    while i < 16 {
+        if bytes[i] != CRYPTO_SUITE_FRAMING_MAGIC[i] {
+            return Err(CryptoSuiteError::InvalidHeaderMagic);
+        }
+        i += 1;
+    }
+    let version = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if version == 0 {
+        return Err(CryptoSuiteError::UnsupportedVersion(0));
+    }
+    let raw_suite = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let suite = match CryptoSuiteId::from_u16(raw_suite) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    if bytes[20] != CRYPTO_SUITE_MODE_CONTEXT {
+        return Err(CryptoSuiteError::InvalidModeTag(bytes[20]));
+    }
+    let chain_id = u64::from_le_bytes([
+        bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27], bytes[28],
+    ]);
+    let shard_id = u16::from_le_bytes([bytes[29], bytes[30]]);
+    let epoch = u64::from_le_bytes([
+        bytes[31], bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+    ]);
+    let pool_id = u64::from_le_bytes([
+        bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46],
+    ]);
+    let raw_domain = u64::from_le_bytes([
+        bytes[47], bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54],
+    ]);
+    let domain = match DomainTag::from_u64(raw_domain) {
+        Ok(d) => d,
+        Err(e) => return Err(CryptoSuiteError::InvalidDomainTag(e)),
+    };
+    let payload_len = u64::from_le_bytes([
+        bytes[55], bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62],
+    ]);
+    Ok(SuiteContextHeader {
+        version,
+        suite,
+        mode: ModeTag::ContextBound,
+        context: ReplayContext::new(chain_id, shard_id, epoch, pool_id, domain),
         payload_len,
     })
 }
@@ -290,7 +470,7 @@ pub const fn decode_suite_domain_header(
 /// at [`CRYPTO_SUITE_PROTOCOL_VERSION`].
 ///
 /// Preimage framing:
-/// `VRNM-SUITE-V6-01 || version(2B) || suite_id(2B) || domain_tag(8B) || payload_len(8B) || payload`.
+/// `VRNM-SUITE-V6-01 || version(2B) || suite_id(2B) || mode_tag(1B = 0x01) || domain_tag(8B) || payload_len(8B) || payload`.
 #[inline]
 pub fn suite_domain_digest(
     suite: CryptoSuiteId,
@@ -309,7 +489,7 @@ pub fn suite_domain_digest(
     hasher.finalize()
 }
 
-/// Compute a versioned, policy-checked domain-separated `SHA3-256` digest.
+/// Compute a versioned, policy-checked bare domain-separated `SHA3-256` digest.
 pub fn suite_domain_digest_checked(
     policy: &CryptoSuitePolicy,
     version: u16,
@@ -325,45 +505,42 @@ pub fn suite_domain_digest_checked(
     Ok(hasher.finalize())
 }
 
-/// Compute the full [`ReplayContext`]-bound suite-separated `SHA3-256` digest.
+/// Compute the full [`ReplayContext`]-bound suite-separated `SHA3-256` digest at
+/// [`CRYPTO_SUITE_PROTOCOL_VERSION`].
 ///
-/// Binds `chain_id`, `shard_id`, `epoch`, `pool_id`, `domain`, `suite`, protocol version,
-/// and exact `payload.len()` into a single unambiguous canonical sponge preimage.
+/// Preimage framing:
+/// `VRNM-SUITE-V6-01 || version(2B) || suite_id(2B) || mode_tag(1B = 0x02) || replay_ctx(34B) || payload_len(8B) || payload`.
 pub fn suite_domain_digest_with_context(
     suite: CryptoSuiteId,
     ctx: &ReplayContext,
     payload: &[u8],
 ) -> [u8; SHA3_256_BYTES] {
-    let ctx_bytes = ctx.to_canonical_bytes();
-    let ver = CRYPTO_SUITE_PROTOCOL_VERSION.to_le_bytes();
-    let sid = suite.as_u16().to_le_bytes();
-    let plen = (payload.len() as u64).to_le_bytes();
-
-    let mut header = [0u8; CRYPTO_SUITE_CONTEXT_HEADER_BYTES];
-    let mut i = 0usize;
-    while i < 16 {
-        header[i] = CRYPTO_SUITE_FRAMING_MAGIC[i];
-        i += 1;
-    }
-    header[16] = ver[0];
-    header[17] = ver[1];
-    header[18] = sid[0];
-    header[19] = sid[1];
-    let mut j = 0usize;
-    while j < ctx_bytes.len() {
-        header[20 + j] = ctx_bytes[j];
-        j += 1;
-    }
-    let mut k = 0usize;
-    while k < 8 {
-        header[54 + k] = plen[k];
-        k += 1;
-    }
-
+    let header = encode_suite_context_header(
+        CRYPTO_SUITE_PROTOCOL_VERSION,
+        suite,
+        ctx,
+        payload.len() as u64,
+    );
     let mut hasher = Sha3_256::new();
     hasher.update(&header);
     hasher.update(payload);
     hasher.finalize()
+}
+
+/// Compute a versioned, policy-checked [`ReplayContext`]-bound `SHA3-256` digest (`F-01`).
+pub fn suite_domain_digest_with_context_checked(
+    policy: &CryptoSuitePolicy,
+    version: u16,
+    raw_suite: u16,
+    ctx: &ReplayContext,
+    payload: &[u8],
+) -> Result<[u8; SHA3_256_BYTES], CryptoSuiteError> {
+    let suite = policy.validate(version, raw_suite)?;
+    let header = encode_suite_context_header(version, suite, ctx, payload.len() as u64);
+    let mut hasher = Sha3_256::new();
+    hasher.update(&header);
+    hasher.update(payload);
+    Ok(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -510,5 +687,74 @@ mod tests {
         assert_ne!(h1, h2);
         assert_ne!(h1, h3);
         assert_ne!(h2, h3);
+
+        // Checked context digest matches unchecked digest for protocol v1
+        let pol = CryptoSuitePolicy::default_v6();
+        let h_checked = suite_domain_digest_with_context_checked(
+            &pol,
+            CRYPTO_SUITE_PROTOCOL_VERSION,
+            CryptoSuiteId::HybridWotsUss.as_u16(),
+            &ctx1,
+            p,
+        )
+        .unwrap();
+        assert_eq!(h_checked, h2);
+
+        // Strict policy rejects downgrade on context-bound digest
+        let strict = CryptoSuitePolicy::strict_hybrid_v6();
+        assert!(suite_domain_digest_with_context_checked(
+            &strict,
+            CRYPTO_SUITE_PROTOCOL_VERSION,
+            CryptoSuiteId::WotsSha3_256.as_u16(),
+            &ctx1,
+            p,
+        )
+        .is_err());
+
+        // Context header injective roundtrip and mode tag rejection
+        let chdr = encode_suite_context_header(
+            CRYPTO_SUITE_PROTOCOL_VERSION,
+            CryptoSuiteId::HybridWotsUss,
+            &ctx1,
+            p.len() as u64,
+        );
+        let decoded = decode_suite_context_header(&chdr).unwrap();
+        assert_eq!(decoded.mode, ModeTag::ContextBound);
+        assert_eq!(decoded.suite, CryptoSuiteId::HybridWotsUss);
+        assert_eq!(decoded.context, ctx1);
+        assert_eq!(decoded.payload_len, p.len() as u64);
+
+        let mut bad_mode = chdr;
+        bad_mode[20] = CRYPTO_SUITE_MODE_BARE;
+        assert_eq!(
+            decode_suite_context_header(&bad_mode),
+            Err(CryptoSuiteError::InvalidModeTag(CRYPTO_SUITE_MODE_BARE))
+        );
+    }
+
+    #[test]
+    fn test_f01_cross_mode_preimage_collision_impossible() {
+        // Exact F-01 adversarial vector:
+        // chain_id = 1 (aliases DomainTag::ExpressTxAuth), shard_id = 58, epoch = 0,
+        // payload_b.len() = 32 -> 26 + 32 == 58.
+        let ctx = ReplayContext::new(1, 58, 0, 0xCAFE_BABE, DomainTag::BftHeaderFinality);
+        let payload_b = [0xAAu8; 32];
+        let mut payload_a = [0u8; 58];
+        let ctx_bytes = ctx.to_canonical_bytes();
+        // epoch[6..8] || pool_id(8) || domain(8) || payload_b.len()(8) || payload_b(32)
+        payload_a[0..2].copy_from_slice(&ctx_bytes[16..18]);
+        payload_a[2..10].copy_from_slice(&ctx_bytes[18..26]);
+        payload_a[10..18].copy_from_slice(&ctx_bytes[26..34]);
+        payload_a[18..26].copy_from_slice(&(payload_b.len() as u64).to_le_bytes());
+        payload_a[26..58].copy_from_slice(&payload_b);
+
+        for suite in [CryptoSuiteId::WotsSha3_256, CryptoSuiteId::HybridWotsUss] {
+            let bare = suite_domain_digest(suite, DomainTag::ExpressTxAuth, &payload_a);
+            let with_ctx = suite_domain_digest_with_context(suite, &ctx, &payload_b);
+            assert_ne!(
+                bare, with_ctx,
+                "F-01: bare and context-bound digests MUST be disjoint via ModeTag"
+            );
+        }
     }
 }

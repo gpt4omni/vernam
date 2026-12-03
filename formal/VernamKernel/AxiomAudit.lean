@@ -107,10 +107,14 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.step_commit_gate_swapped_context_never_freezes
 #print axioms VernamKernel.CommitGate.claimed_header_shard_or_committee_mismatch_never_freezes
 
--- SovereignModular (v6.0 Crypto-Agility, Multi-Asset Conservation, Subnet Turnstile Isolation)
+-- SovereignModular (v6.0/v6.1 Crypto-Agility, Multi-Asset Conservation, Subnet Turnstile Isolation)
 #print axioms VernamKernel.SovereignModular.multi_asset_conservation
 #print axioms VernamKernel.SovereignModular.subnet_turnstile_isolation
 #print axioms VernamKernel.SovereignModular.subnet_freeze_isolated_from_l1
 #print axioms VernamKernel.SovereignModular.maturity_window_blocks_premature_exit
 #print axioms VernamKernel.SovereignModular.asset_policy_immutable_after_creation
+#print axioms VernamKernel.SovereignModular.asset_policy_flags_enforced
+#print axioms VernamKernel.SovereignModular.nullifier_watermark_pruning_prevents_lockout
+#print axioms VernamKernel.SovereignModular.frozen_subnet_drain_only_recovery_conserved
 #print axioms VernamKernel.SovereignModular.crypto_suite_domain_separation
+#print axioms VernamKernel.SovereignModular.crypto_suite_cross_mode_domain_separation

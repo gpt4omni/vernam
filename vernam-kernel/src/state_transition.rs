@@ -106,26 +106,19 @@ impl ShieldedPoolLedger {
     }
 
     /// Mint the smooth-decay subsidy (with perpetual 0.5 VRNM tail floor) for `epoch` into the
-    /// Express lane, rejecting duplicate or non-contiguous epoch jumps (`epoch != last + 1`) and
-    /// any claimed subsidy exceeding `epoch_reward(epoch)` or
-    /// `max_cumulative_supply_at_epoch(epoch)` (M-01).
+    /// Express lane, enforcing strict monotonic epoch progression (`epoch > last`, permitting
+    /// skipped unminted epochs matching `SupplyLedger::mint_epoch`, `CommitGate`, and
+    /// `SupplyTurnstile.lean::skipped_epoch_mint_never_bricks`; `F-03`) and rejecting any claimed
+    /// subsidy exceeding `epoch_reward(epoch)` or `max_cumulative_supply_at_epoch(epoch)`.
     pub fn mint_epoch_checked(
         &mut self,
         epoch: u64,
         claimed_subsidy: u64,
     ) -> Result<u64, StateTransitionError> {
-        let expected_epoch = match self.last_minted_epoch {
-            Some(last) => {
-                if epoch <= last {
-                    return Err(StateTransitionError::DuplicateEpochMint);
-                }
-                last.checked_add(1)
-                    .ok_or(StateTransitionError::NonContiguousEpoch)?
+        if let Some(last) = self.last_minted_epoch {
+            if epoch <= last {
+                return Err(StateTransitionError::DuplicateEpochMint);
             }
-            None => 0,
-        };
-        if epoch != expected_epoch {
-            return Err(StateTransitionError::NonContiguousEpoch);
         }
         let scheduled = epoch_reward(epoch);
         if claimed_subsidy > scheduled {
@@ -462,15 +455,36 @@ mod tests {
             Some(SMOOTH_TAIL_REACHED_EPOCH - 1),
         )
         .unwrap();
-        // M-01 regression: non-contiguous epoch jump (including u64::MAX DoS) is rejected.
+        // F-03 regression: skipped unminted epochs never brick subsidy minting!
+        // Fresh ledger skipping epoch 0 and minting epoch 1 succeeds cleanly.
+        let mut skipped_fresh = ShieldedPoolLedger::new();
+        let ep1_reward = epoch_reward(1);
+        assert_eq!(skipped_fresh.mint_epoch_checked(1, ep1_reward), Ok(ep1_reward));
+        assert_eq!(skipped_fresh.last_minted_epoch, Some(1));
         assert_eq!(
-            ledger.mint_epoch_checked(u64::MAX, 0),
-            Err(StateTransitionError::NonContiguousEpoch)
+            skipped_fresh.mint_epoch_checked(1, ep1_reward),
+            Err(StateTransitionError::DuplicateEpochMint)
         );
         assert_eq!(
-            ledger.mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH + 1, TAIL_EMISSION_FLOOR),
-            Err(StateTransitionError::NonContiguousEpoch)
+            skipped_fresh.mint_epoch_checked(0, 1),
+            Err(StateTransitionError::DuplicateEpochMint)
         );
+
+        // Skipping SMOOTH_TAIL_REACHED_EPOCH and minting SMOOTH_TAIL_REACHED_EPOCH + 1 succeeds!
+        let mut skipped_tail = ledger;
+        let minted_skip = skipped_tail
+            .mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH + 1, TAIL_EMISSION_FLOOR)
+            .unwrap();
+        assert_eq!(minted_skip, TAIL_EMISSION_FLOOR);
+        assert_eq!(
+            skipped_tail.supply.total_minted,
+            MAX_SUPPLY + TAIL_EMISSION_FLOOR
+        );
+        assert_eq!(
+            skipped_tail.mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR),
+            Err(StateTransitionError::DuplicateEpochMint)
+        );
+
         // At SMOOTH_TAIL_REACHED_EPOCH, perpetual 0.5 VRNM tail floor minting succeeds.
         let minted = ledger
             .mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR)

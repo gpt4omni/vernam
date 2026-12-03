@@ -5,7 +5,7 @@ use core::fmt;
 
 use vernam_mem::ZeroizeSlot;
 
-use crate::domains::{REPLAY_CONTEXT_BYTES, ReplayContext};
+use crate::domains::ReplayContext;
 use crate::field::{
     NonZeroSecretField, PRIME_P, SecretField, add_mod, ct_eq_16, is_canonical, mul_mod, reduce,
 };
@@ -75,30 +75,32 @@ pub(crate) fn poly_hash_bytes(r: u128, domain: u128, msg: &[u8]) -> u128 {
 }
 
 /// Evaluate an injective universal polynomial hash over two concatenated byte slices
-/// (e.g. canonical `ReplayContext` prefix + payload) without heap allocation.
+/// (e.g. canonical `ReplayContext` / structured fixed-width header prefix + payload)
+/// without heap allocation.
 pub(crate) fn poly_hash_two_slices(
     r: u128,
     domain: u128,
-    prefix: &[u8; REPLAY_CONTEXT_BYTES],
+    prefix: &[u8],
     msg: &[u8],
 ) -> u128 {
     let r = reduce(r);
-    let total_len = (REPLAY_CONTEXT_BYTES as u128) + (msg.len() as u128);
+    let prefix_len = prefix.len();
+    let total_len = (prefix_len as u128) + (msg.len() as u128);
     let mut acc = 1u128;
     acc = add_mod(mul_mod(acc, r), reduce(domain));
     acc = add_mod(mul_mod(acc, r), reduce(total_len));
 
-    let total = REPLAY_CONTEXT_BYTES + msg.len();
+    let total = prefix_len + msg.len();
     let mut offset = 0usize;
     while offset < total {
         let mut limb = [0u8; 16];
         let mut j = 0usize;
         while j < 15 && offset + j < total {
             let idx = offset + j;
-            limb[j] = if idx < REPLAY_CONTEXT_BYTES {
+            limb[j] = if idx < prefix_len {
                 prefix[idx]
             } else {
-                msg[idx - REPLAY_CONTEXT_BYTES]
+                msg[idx - prefix_len]
             };
             j += 1;
         }
@@ -252,6 +254,47 @@ impl OneTimeCwKey {
         }
         let prefix = ctx.to_canonical_bytes();
         let h = poly_hash_two_slices(self.r.raw_internal(), ctx.domain_u128(), &prefix, msg);
+        let expected = add_mod(h, self.s.raw_internal()).to_be_bytes();
+        if ct_eq_16(&expected, tag) {
+            Ok(())
+        } else {
+            Err(CwMacError::InvalidTag)
+        }
+    }
+
+    /// Authenticate `msg` bound to a fixed-width structured `prefix` and canonical `domain`,
+    /// consuming `self` (`F-08` injective channel/sequence binding without XOR folding).
+    pub(crate) fn mac_prefixed_bytes(
+        self,
+        domain: u128,
+        prefix: &[u8],
+        msg: &[u8],
+    ) -> Result<[u8; 16], CwMacError> {
+        if !is_canonical(domain) {
+            return Err(CwMacError::NonCanonicalInput);
+        }
+        let h = poly_hash_two_slices(self.r.raw_internal(), domain, prefix, msg);
+        let tag = add_mod(h, self.s.raw_internal());
+        Ok(tag.to_be_bytes())
+    }
+
+    /// Verify a big-endian 16-byte MAC tag over `(domain, prefix, msg)` in constant time,
+    /// consuming `self` (`F-08`).
+    pub(crate) fn verify_prefixed_bytes(
+        self,
+        domain: u128,
+        prefix: &[u8],
+        msg: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CwMacError> {
+        if !is_canonical(domain) {
+            return Err(CwMacError::NonCanonicalInput);
+        }
+        let raw_tag = u128::from_be_bytes(*tag);
+        if raw_tag >= PRIME_P {
+            return Err(CwMacError::NonCanonicalTag);
+        }
+        let h = poly_hash_two_slices(self.r.raw_internal(), domain, prefix, msg);
         let expected = add_mod(h, self.s.raw_internal()).to_be_bytes();
         if ct_eq_16(&expected, tag) {
             Ok(())

@@ -538,7 +538,7 @@ impl DrainingPoolEntry {
         let frozen_at_epoch = u64::from_le_bytes([
             bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
         ]);
-        if id.0 == 0 || anomaly_delta == 0 {
+        if id.0 == 0 || anomaly_delta == 0 || !crate::field::is_canonical(anomaly_delta) {
             return Err(TurnstileError::CorruptPoolState);
         }
         let Some(sum) = locked.checked_add(total_withdrawn) else {
@@ -762,6 +762,18 @@ mod tests {
         assert_eq!(
             DrainingPoolEntry::from_verified_bytes(&draining_bytes).unwrap(),
             draining
+        );
+        // F-09 regression: non-canonical anomaly_delta >= PRIME_P MUST be rejected on decode!
+        let mut bad_noncanon = draining_bytes;
+        bad_noncanon[32..48].copy_from_slice(&crate::field::PRIME_P.to_le_bytes());
+        assert_eq!(
+            DrainingPoolEntry::from_verified_bytes(&bad_noncanon),
+            Err(TurnstileError::CorruptPoolState)
+        );
+        bad_noncanon[32..48].copy_from_slice(&u128::MAX.to_le_bytes());
+        assert_eq!(
+            DrainingPoolEntry::from_verified_bytes(&bad_noncanon),
+            Err(TurnstileError::CorruptPoolState)
         );
         draining.withdraw(90 * VERN_PER_VRNM).unwrap();
         assert_eq!(draining.locked, 0);

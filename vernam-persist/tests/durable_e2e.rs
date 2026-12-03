@@ -1434,3 +1434,41 @@ fn test_krn04_post_rename_anchor_failure_leaves_consistent_in_memory_state_and_b
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_f10_open_or_genesis_on_shard_and_sovereign_policy() {
+    let dir = temp_dir("f10_shard_7");
+    let (_, _, comm_root) = make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+    let seed = [0x9Au8; 32];
+    let genesis = [([0x11u8; 32], 50_000u64)];
+
+    {
+        let dk = DurableKernel::open_or_genesis_on_shard(
+            &dir, 1, 7, comm_root, seed, [0u8; 32], &genesis,
+        )
+        .unwrap();
+        assert_eq!(dk.header().shard_id(), 7);
+        assert_eq!(
+            dk.validate_crypto_suite(1, vernam_persist::CryptoSuiteId::HybridWotsUss.as_u16()),
+            Ok(vernam_persist::CryptoSuiteId::HybridWotsUss)
+        );
+        assert!(dk.sovereign_assets().is_empty());
+        assert!(dk.sovereign_turnstiles().is_empty());
+    }
+
+    // Reopening with mismatched shard_id MUST fail closed!
+    assert!(matches!(
+        DurableKernel::open_or_genesis_on_shard(&dir, 1, 8, comm_root, seed, [0u8; 32], &genesis),
+        Err(PersistError::CorruptManifest)
+    ));
+
+    // Reopening with matching shard_id = 7 succeeds!
+    let dk_reopen =
+        DurableKernel::open_or_genesis_on_shard(&dir, 1, 7, comm_root, seed, [0u8; 32], &genesis)
+            .unwrap();
+    assert_eq!(dk_reopen.header().shard_id(), 7);
+    assert_eq!(dk_reopen.balance_of(AccountId(0)), Some(50_000));
+    drop(dk_reopen);
+
+    let _ = fs::remove_dir_all(&dir);
+}

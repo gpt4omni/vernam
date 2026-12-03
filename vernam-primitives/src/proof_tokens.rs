@@ -292,6 +292,15 @@ pub fn verify_pq_signature(
     if sig.leaf_index >= max_leaves {
         return Err(ProofTokenError::LeafIndexOutOfRange);
     }
+    // F-07: Enforce canonical all-zero trailing unused `auth_path` slots so signatures
+    // cannot carry non-canonical malleable garbage beyond `sig.tree_height`.
+    let mut unused = sig.tree_height as usize;
+    while unused < MAX_OTS_MERKLE_DEPTH {
+        if !ct_eq_32(&sig.auth_path[unused], &[0u8; 32]) {
+            return Err(ProofTokenError::AuthenticationFailed);
+        }
+        unused += 1;
+    }
 
     let nibbles = wots_nibbles(msg_digest);
     let mut tips = [[0u8; 32]; WOTS_CHAINS];
@@ -685,17 +694,52 @@ pub fn compute_committee_root(committee_pubkeys: &[[u8; 32]]) -> [u8; 32] {
         }
         level[0]
     } else {
+        // F-07: Zero-alloc order-independent canonical sorted hashing for `n > MAX_COMMITTEE_MERKLE`
+        // using repeated `(key, original_idx)` minimum selection so unsorted slices produce the
+        // exact same canonical root as ascending lexicographical order.
         let mut h = Sha3_256::new();
         h.update(b"VRNM-COMM-LARGE-V1");
         h.update(&(n as u64).to_le_bytes());
-        let mut idx = 0usize;
-        while idx < n {
-            let leaf = committee_leaf_hash(n, idx as u64, &committee_pubkeys[idx]);
-            h.update(&leaf);
-            idx += 1;
+        let mut last_pair: Option<([u8; 32], usize)> = None;
+        let mut out_idx = 0usize;
+        while out_idx < n {
+            let mut best: Option<([u8; 32], usize)> = None;
+            let mut i = 0usize;
+            while i < n {
+                let k = committee_pubkeys[i];
+                let after_last = match last_pair {
+                    None => true,
+                    Some((lk, li)) => key_lt(&lk, &k) || (ct_eq_32(&lk, &k) && i > li),
+                };
+                if after_last {
+                    let is_better = match best {
+                        None => true,
+                        Some((bk, bi)) => key_lt(&k, &bk) || (ct_eq_32(&k, &bk) && i < bi),
+                    };
+                    if is_better {
+                        best = Some((k, i));
+                    }
+                }
+                i += 1;
+            }
+            if let Some((min_key, min_i)) = best {
+                let leaf = committee_leaf_hash(n, out_idx as u64, &min_key);
+                h.update(&leaf);
+                last_pair = Some((min_key, min_i));
+            }
+            out_idx += 1;
         }
         h.finalize()
     }
+}
+
+/// Checked variant of [`compute_committee_root`] enforcing strictly ascending, non-empty,
+/// duplicate-free canonical committee public keys via [`validate_canonical_committee`] (`F-07`).
+pub fn compute_committee_root_checked(
+    committee_pubkeys: &[[u8; 32]],
+) -> Result<[u8; 32], ProofTokenError> {
+    validate_canonical_committee(committee_pubkeys)?;
+    Ok(compute_committee_root(committee_pubkeys))
 }
 
 /// Compact stack-only Merkle inclusion proof binding a single `(validator_id, validator_pubkey)`
@@ -983,11 +1027,12 @@ pub struct VerifiedAuthBatch {
     tx_count: usize,
     tx_root: [u8; 32],
     batch_signer_addr: [u8; 32],
+    ots_leaf: u64,
 }
 
 impl VerifiedAuthBatch {
     /// Verify an asymmetric [`PqSignature`] over `(context, tx_count, tx_root)` against
-    /// `batch_pubkey` and mint a sealed [`VerifiedAuthBatch`] (`CRIT-04`).
+    /// `batch_pubkey` and mint a sealed [`VerifiedAuthBatch`] (`CRIT-04`, `F-07`).
     pub fn verify_and_mint(
         context: ReplayContext,
         tx_count: usize,
@@ -995,6 +1040,9 @@ impl VerifiedAuthBatch {
         batch_pubkey: &[u8; 32],
         signature: &PqSignature,
     ) -> Result<Self, ProofTokenError> {
+        if tx_count == 0 {
+            return Err(ProofTokenError::InvalidBatch);
+        }
         if context.domain != DomainTag::ExpressTxAuth {
             return Err(ProofTokenError::InvalidDomain);
         }
@@ -1012,6 +1060,7 @@ impl VerifiedAuthBatch {
             tx_count,
             tx_root,
             batch_signer_addr,
+            ots_leaf: signature.leaf_index,
         })
     }
 
@@ -1033,6 +1082,12 @@ impl VerifiedAuthBatch {
     #[inline(always)]
     pub const fn batch_signer_addr(&self) -> [u8; 32] {
         self.batch_signer_addr
+    }
+
+    /// Return the verified OTS leaf index consumed by the batch signer (`F-07`).
+    #[inline(always)]
+    pub const fn ots_leaf(&self) -> u64 {
+        self.ots_leaf
     }
 }
 
@@ -2173,11 +2228,63 @@ mod tests {
             Err(ProofTokenError::AuthenticationFailed)
         );
 
-        // VerifiedAuthBatch asymmetric verification roundtrip!
+        // VerifiedAuthBatch asymmetric verification roundtrip + F-07 checks!
         let batch_sig = signer.sign_auth_batch(3, &ctx, 10, &[0x55u8; 32]).unwrap();
         let batch =
             VerifiedAuthBatch::verify_and_mint(ctx, 10, [0x55u8; 32], &pubkey, &batch_sig).unwrap();
         assert_eq!(batch.tx_count(), 10);
         assert_eq!(batch.batch_signer_addr(), addr);
+        assert_eq!(batch.ots_leaf(), 3);
+
+        // F-07: zero-count batch MUST be rejected!
+        let empty_sig = signer.sign_auth_batch(4, &ctx, 0, &[0x55u8; 32]).unwrap();
+        assert_eq!(
+            VerifiedAuthBatch::verify_and_mint(ctx, 0, [0x55u8; 32], &pubkey, &empty_sig),
+            Err(ProofTokenError::InvalidBatch)
+        );
+
+        // F-07: non-zero trailing unused auth_path slot MUST fail verification!
+        let mut malleated_sig = sig.clone();
+        malleated_sig.auth_path[malleated_sig.tree_height as usize][0] = 0x01;
+        assert_eq!(
+            VerifiedAuth::verify_and_mint(
+                payload,
+                ctx,
+                DomainTag::ExpressTxAuth,
+                addr,
+                &pubkey,
+                7,
+                &malleated_sig,
+            ),
+            Err(ProofTokenError::AuthenticationFailed)
+        );
+
+        // F-07: compute_committee_root for n > 64 is order-independent (canonical sorted order)!
+        let mut sorted_70 = [[0u8; 32]; 70];
+        let mut idx = 0usize;
+        while idx < 70 {
+            sorted_70[idx][0] = idx as u8;
+            sorted_70[idx][31] = (idx as u8).wrapping_mul(7);
+            idx += 1;
+        }
+        let mut reversed_70 = sorted_70;
+        let mut l = 0usize;
+        let mut r = 69usize;
+        while l < r {
+            let tmp = reversed_70[l];
+            reversed_70[l] = reversed_70[r];
+            reversed_70[r] = tmp;
+            l += 1;
+            r -= 1;
+        }
+        assert_eq!(
+            compute_committee_root(&sorted_70),
+            compute_committee_root(&reversed_70)
+        );
+        assert!(compute_committee_root_checked(&sorted_70).is_ok());
+        assert_eq!(
+            compute_committee_root_checked(&reversed_70),
+            Err(ProofTokenError::CommitteeNotCanonical)
+        );
     }
 }

@@ -5,13 +5,16 @@
 //! catch-up boot sync (`HIGH-01`, `HIGH-05`), non-freezing local capacity errors (`HIGH-04`),
 //! wave-gated shielded pool creation (`MED-02`), and infallible Step 4 swap (`LOW-01`).
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use vernam_primitives::bft_sm::{BftParams, BftSmError, LockState};
 use vernam_primitives::circuit::{KernelCircuitOpKind, validate_circuit_budget};
+use vernam_primitives::crypto_suite::{CryptoSuiteError, CryptoSuiteId, CryptoSuitePolicy};
 use vernam_primitives::domains::DomainTag;
 use vernam_primitives::keccak256::{Sha3_256, ct_eq_32};
+use vernam_primitives::multi_asset_turnstile::{AssetPolicyRegistry, MultiSubnetTurnstileRouter};
 use vernam_primitives::proof_tokens::{
     BootQuorumMode, BootStatusAck, CanonicalAuthPayload, PhaseHeaderFinality, PhasePrepare,
     PhaseShieldWithdraw, ProofTokenError, VerifiedAuth, VerifiedQuorumCert, verify_boot_ack_quorum,
@@ -29,7 +32,77 @@ use crate::turnstile_registry::TurnstileRegistry;
 /// (`CRIT-02`, `CRITICAL-01`).
 pub const KERNEL_HEADER_BYTES: usize = 351;
 
-const KERNEL_AUX_STATE_MAGIC: [u8; 8] = *b"VRNMKST3";
+const KERNEL_AUX_STATE_MAGIC: [u8; 8] = *b"VRNMKST4";
+
+/// Authenticated v6.0 sovereign modular commitment persisted inside `state_<s>.bin` and bound
+/// into `KernelStateHeader::aux_state_root` (`F-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SovereignKernelCommitment {
+    pub crypto_policy: CryptoSuitePolicy,
+    pub asset_registry_root: [u8; 32],
+    pub subnet_turnstiles_root: [u8; 32],
+}
+
+impl SovereignKernelCommitment {
+    /// Fixed canonical byte length: `crypto_policy(10) + asset_root(32) + turnstile_root(32) = 74`.
+    pub const CANONICAL_BYTES: usize = CryptoSuitePolicy::CANONICAL_BYTES + 64;
+
+    /// Construct the default v6.0 genesis commitment for empty asset/subnet registries.
+    pub fn default_v6() -> Self {
+        let assets: AssetPolicyRegistry<0> = AssetPolicyRegistry::new();
+        let turnstiles: MultiSubnetTurnstileRouter<0, 0, 0> = MultiSubnetTurnstileRouter::new();
+        Self {
+            crypto_policy: CryptoSuitePolicy::default_v6(),
+            asset_registry_root: assets.state_root(),
+            subnet_turnstiles_root: turnstiles.state_root(),
+        }
+    }
+
+    /// Serialize into 74 canonical little-endian bytes for `aux_state_root` commitment.
+    pub const fn to_canonical_bytes(&self) -> [u8; Self::CANONICAL_BYTES] {
+        let mut out = [0u8; Self::CANONICAL_BYTES];
+        let pol = self.crypto_policy.to_canonical_bytes();
+        let mut i = 0usize;
+        while i < CryptoSuitePolicy::CANONICAL_BYTES {
+            out[i] = pol[i];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 32 {
+            out[CryptoSuitePolicy::CANONICAL_BYTES + j] = self.asset_registry_root[j];
+            out[CryptoSuitePolicy::CANONICAL_BYTES + 32 + j] = self.subnet_turnstiles_root[j];
+            j += 1;
+        }
+        out
+    }
+
+    /// Decode and strictly validate a 74-byte canonical [`SovereignKernelCommitment`].
+    pub const fn from_verified_bytes(
+        bytes: &[u8; Self::CANONICAL_BYTES],
+    ) -> Result<Self, CommitGateError> {
+        let pol_bytes = [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9],
+        ];
+        let crypto_policy = match CryptoSuitePolicy::from_verified_bytes(&pol_bytes) {
+            Ok(p) => p,
+            Err(_) => return Err(CommitGateError::CorruptAuxState),
+        };
+        let mut asset_registry_root = [0u8; 32];
+        let mut subnet_turnstiles_root = [0u8; 32];
+        let mut j = 0usize;
+        while j < 32 {
+            asset_registry_root[j] = bytes[CryptoSuitePolicy::CANONICAL_BYTES + j];
+            subnet_turnstiles_root[j] = bytes[CryptoSuitePolicy::CANONICAL_BYTES + 32 + j];
+            j += 1;
+        }
+        Ok(Self {
+            crypto_policy,
+            asset_registry_root,
+            subnet_turnstiles_root,
+        })
+    }
+}
 
 /// Authenticated staking bond payload bound inside [`VerifiedAuth<BondTx>`] (`HIGH-02`).
 ///
@@ -763,14 +836,34 @@ fn header_tag_16(digest: &[u8; 32]) -> [u8; 16] {
 }
 
 /// Canonical encoding of persistent kernel auxiliary state (`TurnstileRegistry`,
-/// `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`)
-/// for `state_<s>.bin` (`CRIT-01`, `CRIT-02`, `HIGH-02`).
+/// `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`,
+/// and v6.0 [`SovereignKernelCommitment`]) for `state_<s>.bin` (`CRIT-01`, `CRIT-02`, `HIGH-02`, `F-06`).
 pub fn encode_aux_state_bytes(
     turnstiles: &TurnstileRegistry,
     pop_replay_nonces: &BTreeSet<[u8; 32]>,
     slashed_accounts: &BTreeSet<AccountId>,
     spent_shield_nullifiers: &BTreeSet<[u8; 32]>,
     bonded_balances: &BTreeMap<AccountId, u64>,
+) -> Vec<u8> {
+    encode_aux_state_bytes_with_sovereign(
+        turnstiles,
+        pop_replay_nonces,
+        slashed_accounts,
+        spent_shield_nullifiers,
+        bonded_balances,
+        &SovereignKernelCommitment::default_v6(),
+    )
+}
+
+/// Canonical encoding of persistent kernel auxiliary state with an explicit v6.0
+/// [`SovereignKernelCommitment`] (`F-06`).
+pub fn encode_aux_state_bytes_with_sovereign(
+    turnstiles: &TurnstileRegistry,
+    pop_replay_nonces: &BTreeSet<[u8; 32]>,
+    slashed_accounts: &BTreeSet<AccountId>,
+    spent_shield_nullifiers: &BTreeSet<[u8; 32]>,
+    bonded_balances: &BTreeMap<AccountId, u64>,
+    sovereign: &SovereignKernelCommitment,
 ) -> Vec<u8> {
     let t_bytes = turnstiles.encode_canonical_bytes();
     let cap = 8
@@ -783,7 +876,8 @@ pub fn encode_aux_state_bytes(
         + 4
         + spent_shield_nullifiers.len() * 32
         + 4
-        + bonded_balances.len() * 12;
+        + bonded_balances.len() * 12
+        + SovereignKernelCommitment::CANONICAL_BYTES;
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&KERNEL_AUX_STATE_MAGIC);
     out.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
@@ -805,6 +899,7 @@ pub fn encode_aux_state_bytes(
         out.extend_from_slice(&acc.0.to_le_bytes());
         out.extend_from_slice(&amt.to_le_bytes());
     }
+    out.extend_from_slice(&sovereign.to_canonical_bytes());
     out
 }
 
@@ -948,7 +1043,10 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
     let bonded_bytes = bonded_count
         .checked_mul(12)
         .ok_or(CommitGateError::CorruptAuxState)?;
-    if bytes.len() - off != bonded_bytes {
+    let expected_remaining = bonded_bytes
+        .checked_add(SovereignKernelCommitment::CANONICAL_BYTES)
+        .ok_or(CommitGateError::CorruptAuxState)?;
+    if bytes.len() - off != expected_remaining {
         return Err(CommitGateError::CorruptAuxState);
     }
     let mut bonded_balances = BTreeMap::new();
@@ -987,6 +1085,9 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
         bonded_balances.insert(acc, amt);
     }
     let _ = bonded_sum;
+    let mut sov_raw = [0u8; SovereignKernelCommitment::CANONICAL_BYTES];
+    sov_raw.copy_from_slice(&bytes[off..off + SovereignKernelCommitment::CANONICAL_BYTES]);
+    let _sovereign = SovereignKernelCommitment::from_verified_bytes(&sov_raw)?;
 
     Ok((
         turnstiles,
@@ -1116,6 +1217,9 @@ pub struct KernelEngine {
     slashed_accounts: BTreeSet<AccountId>,
     spent_shield_nullifiers: BTreeSet<[u8; 32]>,
     bonded_balances: BTreeMap<AccountId, u64>,
+    sovereign_crypto_policy: CryptoSuitePolicy,
+    sovereign_assets: Box<AssetPolicyRegistry>,
+    sovereign_turnstiles: Box<MultiSubnetTurnstileRouter>,
 }
 
 impl KernelEngine {
@@ -1175,6 +1279,9 @@ impl KernelEngine {
             slashed_accounts: BTreeSet::new(),
             spent_shield_nullifiers: BTreeSet::new(),
             bonded_balances: BTreeMap::new(),
+            sovereign_crypto_policy: CryptoSuitePolicy::default_v6(),
+            sovereign_assets: Box::new(AssetPolicyRegistry::new()),
+            sovereign_turnstiles: Box::new(MultiSubnetTurnstileRouter::new()),
         })
     }
 
@@ -1264,18 +1371,61 @@ impl KernelEngine {
             slashed_accounts,
             spent_shield_nullifiers,
             bonded_balances,
+            sovereign_crypto_policy: CryptoSuitePolicy::default_v6(),
+            sovereign_assets: Box::new(AssetPolicyRegistry::new()),
+            sovereign_turnstiles: Box::new(MultiSubnetTurnstileRouter::new()),
         })
     }
 
+    /// Active v6.0 crypto-suite policy enforced by this kernel (`F-06`).
+    #[inline(always)]
+    pub const fn sovereign_crypto_policy(&self) -> CryptoSuitePolicy {
+        self.sovereign_crypto_policy
+    }
+
+    /// Validate a `(version, raw_suite)` wire pair against the kernel's active [`CryptoSuitePolicy`].
+    #[inline]
+    pub const fn validate_crypto_suite(
+        &self,
+        version: u16,
+        raw_suite: u16,
+    ) -> Result<CryptoSuiteId, CryptoSuiteError> {
+        self.sovereign_crypto_policy.validate(version, raw_suite)
+    }
+
+    /// Borrow the kernel-owned immutable multi-asset policy registry (`F-06`).
+    #[inline(always)]
+    pub fn sovereign_assets(&self) -> &AssetPolicyRegistry {
+        &self.sovereign_assets
+    }
+
+    /// Borrow the kernel-owned isolated multi-subnet turnstile router (`F-06`).
+    #[inline(always)]
+    pub fn sovereign_turnstiles(&self) -> &MultiSubnetTurnstileRouter {
+        &self.sovereign_turnstiles
+    }
+
+    /// Compute the current authenticated [`SovereignKernelCommitment`] bound into `aux_state_root`.
+    pub fn sovereign_commitment(&self) -> SovereignKernelCommitment {
+        SovereignKernelCommitment {
+            crypto_policy: self.sovereign_crypto_policy,
+            asset_registry_root: self.sovereign_assets.state_root(),
+            subnet_turnstiles_root: self.sovereign_turnstiles.state_root(),
+        }
+    }
+
     /// Encode current auxiliary state (`TurnstileRegistry`, `pop_replay_nonces`,
-    /// `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`) for durable persistence.
+    /// `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`, and v6.0
+    /// [`SovereignKernelCommitment`]) for durable persistence.
     pub fn encode_aux_state_bytes(&self) -> Vec<u8> {
-        encode_aux_state_bytes(
+        let commitment = self.sovereign_commitment();
+        encode_aux_state_bytes_with_sovereign(
             &self.turnstiles,
             &self.pop_replay_nonces,
             &self.slashed_accounts,
             &self.spent_shield_nullifiers,
             &self.bonded_balances,
+            &commitment,
         )
     }
 

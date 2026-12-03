@@ -1137,10 +1137,14 @@ impl SealedShardLedger {
             );
             offset += record_len;
 
-            // AUD-LOW-01: Enforce exact OTS sliding-window structural invariant on boot
+            // AUD-LOW-01 / F-09: Enforce exact OTS sliding-window structural invariant on boot
             // (matching Lean `restoreVerifiedBootState`): either fresh `(hwm == 0, win == 0)`
-            // or non-empty with bit 0 (`hwm`) set (`(win & 1) == 1`).
-            if (win == 0 && hwm != 0) || (win != 0 && (win & 1) == 0) {
+            // or non-empty with bit 0 (`hwm`) set (`(win & 1) == 1`) and zero unreachable bits
+            // strictly above `hwm` when `hwm < 63`.
+            if (win == 0 && hwm != 0)
+                || (win != 0 && (win & 1) == 0)
+                || (win != 0 && hwm < 63 && (win >> (hwm + 1)) != 0)
+            {
                 return Err(LedgerError::ExpiredOrReplayedLeaf);
             }
 
@@ -1619,11 +1623,21 @@ mod tests {
         ));
 
         // Case 3: hwm == 0 with non-zero window having bit 0 clear.
-        let mut bad_zero_hwm_even_win = valid_snap;
+        let mut bad_zero_hwm_even_win = valid_snap.clone();
         bad_zero_hwm_even_win[16 + 44..16 + 52].copy_from_slice(&0u64.to_le_bytes());
         bad_zero_hwm_even_win[16 + 52..16 + 60].copy_from_slice(&0b100u64.to_le_bytes());
         assert!(matches!(
             SealedShardLedger::from_verified_snapshot_bytes(&bad_zero_hwm_even_win),
+            Err(LedgerError::ExpiredOrReplayedLeaf)
+        ));
+
+        // Case 4 (F-09): hwm < 63 with unreachable set bit strictly above hwm (negative leaf index).
+        let mut bad_unreachable_bit = valid_snap;
+        bad_unreachable_bit[76 + 44..76 + 52].copy_from_slice(&5u64.to_le_bytes());
+        bad_unreachable_bit[76 + 52..76 + 60]
+            .copy_from_slice(&((1u64 << 6) | 1u64).to_le_bytes());
+        assert!(matches!(
+            SealedShardLedger::from_verified_snapshot_bytes(&bad_unreachable_bit),
             Err(LedgerError::ExpiredOrReplayedLeaf)
         ));
     }

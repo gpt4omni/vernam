@@ -5,14 +5,15 @@ import VernamKernel.SpdzMac
 import VernamKernel.BftBgw
 import VernamKernel.CertifiedRandomness
 import VernamKernel.CommitGate
+import VernamKernel.SovereignModular
 
 /-!
 # VernamKernel.Conformance
 
 Deterministic executable conformance vector generator emitting canonical JSON
 covering `Field127`, `IFMA`, `SupplyTurnstile`, `SpdzMac`, `BftBgw`,
-`CertifiedRandomness`, and `CommitGate`/`OtsWindow` for lockstep Lean <-> Rust
-bit-exact parity testing.
+`CertifiedRandomness`, `CommitGate`/`OtsWindow`, and `SovereignModular` for lockstep
+Lean <-> Rust bit-exact parity testing.
 -/
 
 namespace VernamKernel.Conformance
@@ -24,6 +25,7 @@ open VernamKernel.SpdzMac
 open VernamKernel.BftBgw
 open VernamKernel.CertifiedRandomness
 open VernamKernel.CommitGate
+open VernamKernel.SovereignModular
 
 /-- Deterministic 64-bit LCG step (Knuth/MMIX constants, pure Nat). -/
 def nextRand64 (state : Nat) : Nat :=
@@ -390,6 +392,107 @@ def genCommitGateWaveAndFreezeVectors : List String :=
       ",\"quorum_2f1_accepted\":" ++ jsonBool boot2F1Accepted ++
       ",\"local_ahead_rejected\":" ++ jsonBool bootAheadRejected ++ "}" ]
 
+private def jsonNatList (xs : List Nat) : String :=
+  "[" ++ joinComma (xs.map toString) ++ "]"
+
+/-- Generate SovereignModular v6.0/v6.1 conformance vectors covering `F-01`, `F-02`, `F-04`, `F-05`. -/
+def genSovereignModularVectors : List String :=
+  -- 1. F-01: Exact bare & context-bound preimages (including adversarial aliasing check)
+  let payloadB : List Nat := List.replicate 32 170
+  let ctxBytes : List Nat := encodeReplayContext 1 58 0 3405691582 8
+  -- Construct exact F-01 aliasing payload_a = epoch[6..8] ++ pool_id(8) ++ domain(8) ++ len(8) ++ payloadB(32)
+  let payloadA : List Nat := (ctxBytes.drop 16) ++ encodeU64LE 32 ++ payloadB
+  let bareWots := suiteDomainPreimage 1 .wotsSha3_256 1 payloadA
+  let ctxWots := suiteContextPreimage 1 .wotsSha3_256 1 58 0 3405691582 8 payloadB
+  let bareHybrid := suiteDomainPreimage 1 .hybridWotsUss 8 [1, 2, 3, 4]
+  let ctxHybrid := suiteContextPreimage 1 .hybridWotsUss 1 0 10 0 1 [1, 2, 3, 4]
+  let crossDisjoint := bareWots != ctxWots
+  let downgradeOk11 := (validateNoDowngrade .wotsSha3_256 .wotsSha3_256).isSome
+  let downgradeOk12 := (validateNoDowngrade .wotsSha3_256 .hybridWotsUss).isSome
+  let downgradeRej21 := (validateNoDowngrade .hybridWotsUss .wotsSha3_256).isNone
+  let downgradeOk22 := (validateNoDowngrade .hybridWotsUss .hybridWotsUss).isSome
+  -- 2. F-04: Multi-asset policy enforcement (initial_supply, PAUSABLE, ALLOWLIST_ONLY)
+  let flagsB : AssetPolicyFlags :=
+    { fixedCap := true, mintable := false, burnEnabled := false, allowlistOnly := true, pausable := true }
+  let emptyL : MultiAssetLedger := { assets := fun _ => none }
+  let overCapRej := (stepMultiAsset emptyL (.register 1 flagsB 500 501 10)).isNone
+  let l1 := (stepMultiAsset emptyL (.register 1 flagsB 500 500 10)).getD emptyL
+  let mintDisabledRej := (stepMultiAsset l1 (.mint 1 10 1)).isNone
+  let unlistedRej := (stepMultiAsset l1 (.transfer 1 10 20 100)).isNone
+  let l2 := (stepMultiAsset l1 (.setAllowlist 1 10 true)).getD l1
+  let l3 := (stepMultiAsset l2 (.setAllowlist 1 20 true)).getD l2
+  let listedOk := (stepMultiAsset l3 (.transfer 1 10 20 100)).isSome
+  let l4 := (stepMultiAsset l3 (.setPaused 1 true)).getD l3
+  let pausedRej := (stepMultiAsset l4 (.transfer 1 10 20 100)).isNone
+  let l5 := (stepMultiAsset l4 (.setPaused 1 false)).getD l4
+  let unpausedOk := (stepMultiAsset l5 (.transfer 1 10 20 100)).isSome
+  -- 3. F-02 & F-05: Watermark pruning + DrainOnly recovery
+  let t0 : SubnetAssetTurnstile :=
+    { subnetId := 7, assetId := 1, escrowedBalance := 0, grossDeposited := 0,
+      grossWithdrawn := 0, cumRefunded := 0, maturitySecs := 60, retentionSecs := 600,
+      minAcceptedSecs := 0, maxNullifiers := 2, status := .active,
+      pendingExits := [], spentNullifiers := [], exitSeqWindow := OtsWindow.empty }
+  let t1 := (t0.deposit 1000).getD t0
+  let t2 := (t1.initiateExit 101 1 1000).getD t1
+  let prematureRej := (t2.finalizeExit 101 1059).isNone
+  let t3 := (t2.finalizeExit 101 1060).getD t2
+  let t4 := (t3.initiateExit 102 1 1000).getD t3
+  let t5 := (t4.finalizeExit 102 1060).getD t4
+  let fullDepRej := (t5.deposit 100).isNone
+  let fullInitRej := (t5.initiateExit 103 10 1100).isNone
+  let seqWhileFullOk := (t5.recordRefundSequenced 0 100).isSome
+  let t6 := (t5.recordRefundSequenced 0 100).getD t5
+  let t7 := t6.pruneExpiredNullifiers 1601
+  let prunedEmpty := t7.spentNullifiers.isEmpty
+  let staleRej := (t7.initiateExit 101 1 1000).isNone
+  let t8 := t7.freeze
+  let frozenDepRej := (t8.deposit 10).isNone
+  let frozenInitRej := (t8.initiateExit 104 10 1700).isNone
+  let drainRefundOk := (t8.recordRefund 105 400).isSome
+  let t9 := (t8.recordRefund 105 400).getD t8
+  let drainSeqOk := (t9.recordRefundSequenced 1 498).isSome
+  let t10 := (t9.recordRefundSequenced 1 498).getD t9
+  let drainOverdrawRej := (t10.recordRefundSequenced 2 1).isNone
+  [ "{" ++
+      "\"case\":\"f01_cross_mode_framing\"," ++
+      "\"bare_wots_preimage\":" ++ jsonNatList bareWots ++ "," ++
+      "\"ctx_wots_preimage\":" ++ jsonNatList ctxWots ++ "," ++
+      "\"bare_hybrid_preimage\":" ++ jsonNatList bareHybrid ++ "," ++
+      "\"ctx_hybrid_preimage\":" ++ jsonNatList ctxHybrid ++ "," ++
+      "\"cross_mode_disjoint\":" ++ jsonBool crossDisjoint ++ "," ++
+      "\"downgrade_1_1_ok\":" ++ jsonBool downgradeOk11 ++ "," ++
+      "\"downgrade_1_2_ok\":" ++ jsonBool downgradeOk12 ++ "," ++
+      "\"downgrade_2_1_rej\":" ++ jsonBool downgradeRej21 ++ "," ++
+      "\"downgrade_2_2_ok\":" ++ jsonBool downgradeOk22 ++
+    "}",
+    "{" ++
+      "\"case\":\"f04_asset_policy_flags\"," ++
+      "\"flags_bitmask\":" ++ toString flagsB.toBitmask ++ "," ++
+      "\"over_cap_rejected\":" ++ jsonBool overCapRej ++ "," ++
+      "\"mint_disabled_rejected\":" ++ jsonBool mintDisabledRej ++ "," ++
+      "\"unlisted_rejected\":" ++ jsonBool unlistedRej ++ "," ++
+      "\"listed_accepted\":" ++ jsonBool listedOk ++ "," ++
+      "\"paused_rejected\":" ++ jsonBool pausedRej ++ "," ++
+      "\"unpaused_accepted\":" ++ jsonBool unpausedOk ++
+    "}",
+    "{" ++
+      "\"case\":\"f02_f05_turnstile_pruning_and_drain\"," ++
+      "\"premature_rejected\":" ++ jsonBool prematureRej ++ "," ++
+      "\"full_deposit_rejected\":" ++ jsonBool fullDepRej ++ "," ++
+      "\"full_init_rejected\":" ++ jsonBool fullInitRej ++ "," ++
+      "\"seq_refund_while_full_ok\":" ++ jsonBool seqWhileFullOk ++ "," ++
+      "\"pruned_empty\":" ++ jsonBool prunedEmpty ++ "," ++
+      "\"min_accepted_secs\":" ++ toString t7.minAcceptedSecs ++ "," ++
+      "\"stale_init_rejected\":" ++ jsonBool staleRej ++ "," ++
+      "\"frozen_deposit_rejected\":" ++ jsonBool frozenDepRej ++ "," ++
+      "\"frozen_init_rejected\":" ++ jsonBool frozenInitRej ++ "," ++
+      "\"drain_refund_ok\":" ++ jsonBool drainRefundOk ++ "," ++
+      "\"drain_seq_ok\":" ++ jsonBool drainSeqOk ++ "," ++
+      "\"final_escrowed\":" ++ toString t10.escrowedBalance ++ "," ++
+      "\"final_cum_refunded\":" ++ toString t10.cumRefunded ++ "," ++
+      "\"drain_overdraw_rejected\":" ++ jsonBool drainOverdrawRej ++
+    "}" ]
+
 /-- Generate complete canonical JSON conformance bundle distributed across all subsystems. -/
 def generateConformanceJson (totalCount seed : Nat) : String :=
   let perSuite := Nat.max 12 ((totalCount + 6) / 7)
@@ -400,9 +503,11 @@ def generateConformanceJson (totalCount seed : Nat) : String :=
   let (randVecs, s5) := genRandomnessVectors perSuite s4
   let (otsVecs, _) := genOtsVectors perSuite s5
   let waveFreezeVecs := genCommitGateWaveAndFreezeVectors
+  let sovereignVecs := genSovereignModularVectors
   let actualTotal :=
     fieldVecs.length + ifmaVecs.length + supplyVecs.length + spdzVecs.length +
-    bftVecs.length + randVecs.length + otsVecs.length + waveFreezeVecs.length
+    bftVecs.length + randVecs.length + otsVecs.length + waveFreezeVecs.length +
+    sovereignVecs.length
   "{" ++
     "\"schema_version\":1," ++
     "\"lean_toolchain\":" ++ jsonStr "leanprover/lean4:v4.35.0" ++ "," ++
@@ -416,7 +521,8 @@ def generateConformanceJson (totalCount seed : Nat) : String :=
     "\"bft_bgw\":[" ++ joinComma bftVecs ++ "]," ++
     "\"certified_randomness\":[" ++ joinComma randVecs ++ "]," ++
     "\"commit_gate_ots\":[" ++ joinComma otsVecs ++ "]," ++
-    "\"commit_gate_wave_freeze\":[" ++ joinComma waveFreezeVecs ++ "]" ++
+    "\"commit_gate_wave_freeze\":[" ++ joinComma waveFreezeVecs ++ "]," ++
+    "\"sovereign_modular\":[" ++ joinComma sovereignVecs ++ "]" ++
   "}"
 
 end VernamKernel.Conformance

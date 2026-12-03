@@ -22,13 +22,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vernam_persist::{
-    AccountId, DurableKernel, EpochBarrierAction, ExpressTx, KERNEL_HEADER_BYTES, PersistError,
-    SafetyFreezeState, WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
+    AccountId, AuthenticatedShieldWithdraw, DurableKernel, EpochBarrierAction, ExpressTx,
+    KERNEL_HEADER_BYTES, PersistError, SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx,
+    WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
 };
 use vernam_primitives::ots_window::{MAX_OTS_JUMP, check_and_mark_ots_leaf};
 use vernam_primitives::{
-    bft_sm, circuit, domains, field, mpc_checks, proof_tokens, randomness, shamir, spdz, supply,
-    turnstile,
+    bft_sm, circuit, crypto_suite, domains, field, mpc_checks, multi_asset_turnstile, proof_tokens,
+    randomness, shamir, spdz, supply, turnstile,
 };
 use vernam_rs::simd_field::{Field8x, mul_mod_8x};
 
@@ -1268,9 +1269,9 @@ fn verify_commit_gate_ots_vectors(vectors: &[JsonVal]) -> usize {
 fn verify_commit_gate_wave_freeze_vectors(vectors: &[JsonVal]) -> usize {
     use domains::{DomainTag, ReplayContext};
     use proof_tokens::{
-        BootQuorumMode, BootStatusAck, CanonicalAuthPayload, PhaseHeaderFinality, PqSignerKey,
-        QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert, compute_committee_root,
-        verify_boot_ack_quorum,
+        BootQuorumMode, BootStatusAck, CanonicalAuthPayload, PhaseHeaderFinality, PhasePrepare,
+        PhaseShieldWithdraw, PqSignerKey, QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert,
+        compute_committee_root, verify_boot_ack_quorum,
     };
 
     assert!(!vectors.is_empty(), "commit_gate_wave_freeze vectors must be non-empty");
@@ -1466,6 +1467,198 @@ fn verify_commit_gate_wave_freeze_vectors(vectors: &[JsonVal]) -> usize {
             "krn01_swap_withdraw_qc_committee" => {
                 assert_eq!(vec.get("decision").as_str(), "reject_unbound");
                 assert!(!vec.get("step_freezes").as_bool());
+                // F-06: Exercise actual Rust DurableKernel transition with swapped withdraw QC committee!
+                let dir = mk_temp_dir("krn01_swap_wqc");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x61u8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+                )
+                .unwrap();
+
+                // Wave 1: open shielded pool 1 and deposit 5_000 from Alice.
+                let dep_tx = ShieldDepositTx {
+                    pool_id: turnstile::ShieldedPoolId(1),
+                    sender_id: AccountId(0),
+                    amount: 5_000,
+                    ots_leaf: 0,
+                };
+                let dep_ctx = ReplayContext::new(1, 0, 0, 1, DomainTag::ShieldDepositAuth);
+                let dep_sig = alice
+                    .sign_auth(0, &dep_ctx, &dep_tx.canonical_payload_digest())
+                    .unwrap();
+                let dep_auth = VerifiedAuth::verify_and_mint(
+                    dep_tx,
+                    dep_ctx,
+                    DomainTag::ShieldDepositAuth,
+                    alice.signer_addr(),
+                    &alice.public_key(),
+                    0,
+                    &dep_sig,
+                )
+                .unwrap();
+                let dep_slice = [dep_auth];
+                let mut p1 = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 1,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[50_000],
+                    shield_deposits: &dep_slice,
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: None,
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let cand1 = dk.preview_candidate_header(&p1).unwrap();
+                p1.proposed_header_hash = cand1.compute_header_hash();
+                p1.claimed_header_bytes = Some(cand1.to_canonical_bytes());
+                let qc1 = sign_qc(0, 1, 0, p1.proposed_header_hash, 9);
+                dk.commit_wave(&p1, &qc1).unwrap();
+
+                // Wave 2: build an honest withdraw signed by real committee `comm_root`, preview & sign QC.
+                let w_tx = ShieldWithdrawTx {
+                    pool_id: turnstile::ShieldedPoolId(1),
+                    recipient_id: AccountId(1),
+                    amount: 1_000,
+                    ots_leaf: 0,
+                    withdraw_nullifier: [0x99u8; 32],
+                };
+                let w_digest = w_tx.canonical_payload_digest();
+                let w_ctx = ReplayContext::new(1, 0, 0, 1, DomainTag::ShieldWithdrawAuth);
+                let w_user_sig = bob.sign_auth(0, &w_ctx, &w_digest).unwrap();
+                let w_auth = VerifiedAuth::verify_and_mint(
+                    w_tx,
+                    w_ctx,
+                    DomainTag::ShieldWithdrawAuth,
+                    bob.signer_addr(),
+                    &bob.public_key(),
+                    0,
+                    &w_user_sig,
+                )
+                .unwrap();
+                let w_votes_good = [
+                    QuorumVoteInput {
+                        validator_id: 0,
+                        signature: signers[0]
+                            .sign_qc_vote(10, &w_ctx, 0, 2, 0, &w_digest, &comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 1,
+                        signature: signers[1]
+                            .sign_qc_vote(10, &w_ctx, 1, 2, 0, &w_digest, &comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 2,
+                        signature: signers[2]
+                            .sign_qc_vote(10, &w_ctx, 2, 2, 0, &w_digest, &comm_root)
+                            .unwrap(),
+                    },
+                ];
+                let w_qc_good = VerifiedQuorumCert::<PhaseShieldWithdraw>::verify_and_mint(
+                    w_ctx, 2, 0, w_digest, comm_root, params, &pubkeys, &w_votes_good,
+                )
+                .unwrap();
+                let good_withdraw = [AuthenticatedShieldWithdraw {
+                    auth: w_auth.clone(),
+                    withdraw_qc: w_qc_good,
+                }];
+                let mut p2 = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 2,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &good_withdraw,
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: None,
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let cand2 = dk.preview_candidate_header(&p2).unwrap();
+                let cand2_hash = cand2.compute_header_hash();
+                let cand2_bytes = cand2.to_canonical_bytes();
+                let qc2 = sign_qc(0, 2, 0, cand2_hash, 11);
+
+                // Swap withdraw_qc to a different committee root (`alt_comm_root != comm_root`).
+                let mut alt_signers = [
+                    PqSignerKey::from_seed([0x71u8; 32], 4).unwrap(),
+                    PqSignerKey::from_seed([0x72u8; 32], 4).unwrap(),
+                    PqSignerKey::from_seed([0x73u8; 32], 4).unwrap(),
+                    PqSignerKey::from_seed([0x74u8; 32], 4).unwrap(),
+                ];
+                alt_signers.sort_by_key(PqSignerKey::public_key);
+                let alt_pubkeys = [
+                    alt_signers[0].public_key(),
+                    alt_signers[1].public_key(),
+                    alt_signers[2].public_key(),
+                    alt_signers[3].public_key(),
+                ];
+                let alt_comm_root = compute_committee_root(&alt_pubkeys);
+                assert_ne!(alt_comm_root, comm_root);
+                let w_votes_alt = [
+                    QuorumVoteInput {
+                        validator_id: 0,
+                        signature: alt_signers[0]
+                            .sign_qc_vote(0, &w_ctx, 0, 2, 0, &w_digest, &alt_comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 1,
+                        signature: alt_signers[1]
+                            .sign_qc_vote(0, &w_ctx, 1, 2, 0, &w_digest, &alt_comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 2,
+                        signature: alt_signers[2]
+                            .sign_qc_vote(0, &w_ctx, 2, 2, 0, &w_digest, &alt_comm_root)
+                            .unwrap(),
+                    },
+                ];
+                let w_qc_alt = VerifiedQuorumCert::<PhaseShieldWithdraw>::verify_and_mint(
+                    w_ctx, 2, 0, w_digest, alt_comm_root, params, &alt_pubkeys, &w_votes_alt,
+                )
+                .unwrap();
+                let bad_withdraw = [AuthenticatedShieldWithdraw {
+                    auth: w_auth,
+                    withdraw_qc: w_qc_alt,
+                }];
+                p2.shield_withdrawals = &bad_withdraw;
+                p2.proposed_header_hash = cand2_hash;
+                p2.claimed_header_bytes = Some(cand2_bytes);
+                assert!(matches!(
+                    dk.commit_wave(&p2, &qc2),
+                    Err(PersistError::UnboundPayload)
+                ));
+                assert_eq!(dk.header().freeze_state(), SafetyFreezeState::Active);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
             }
             "stale_height_never_freezes" => {
                 assert_eq!(vec.get("decision").as_str(), "reject_stale_height");
@@ -1515,6 +1708,87 @@ fn verify_commit_gate_wave_freeze_vectors(vectors: &[JsonVal]) -> usize {
             "stale_view_never_freezes" => {
                 assert_eq!(vec.get("decision").as_str(), "reject_stale_view");
                 assert!(!vec.get("step_freezes").as_bool());
+                // F-06: Exercise actual Rust DurableKernel stale-view rejection without freezing!
+                let dir = mk_temp_dir("stale_v");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x62u8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000)],
+                )
+                .unwrap();
+
+                // Lock DurableKernel at (height = 1, view = 5) via verified Prepare QC.
+                let prep_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BftVotePrepare);
+                let prep_digest = [0xABu8; 32];
+                let prep_votes = [
+                    QuorumVoteInput {
+                        validator_id: 0,
+                        signature: signers[0]
+                            .sign_qc_vote(12, &prep_ctx, 0, 1, 5, &prep_digest, &comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 1,
+                        signature: signers[1]
+                            .sign_qc_vote(12, &prep_ctx, 1, 1, 5, &prep_digest, &comm_root)
+                            .unwrap(),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 2,
+                        signature: signers[2]
+                            .sign_qc_vote(12, &prep_ctx, 2, 1, 5, &prep_digest, &comm_root)
+                            .unwrap(),
+                    },
+                ];
+                let prep_qc = VerifiedQuorumCert::<PhasePrepare>::verify_and_mint(
+                    prep_ctx, 1, 5, prep_digest, comm_root, params, &pubkeys, &prep_votes,
+                )
+                .unwrap();
+                dk.record_prepare_qc(&prep_qc).unwrap();
+
+                // Present a stale view=0 proposal + quorum-bound invalid op: MUST return StaleView and NEVER freeze!
+                let mut p = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 1,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: Some((7, 7, [0x42u8; 32])),
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let mut raw: [u8; KERNEL_HEADER_BYTES] = dk.header().to_canonical_bytes();
+                raw[10..18].copy_from_slice(&1u64.to_le_bytes());
+                raw[26..34].copy_from_slice(&0u64.to_le_bytes());
+                raw[34..42].copy_from_slice(&1u64.to_le_bytes());
+                raw[191..223].copy_from_slice(&compute_wave_ops_root(&p));
+                raw[319..351].copy_from_slice(&dk.header().compute_header_hash());
+                let digest = compute_header_hash_from_bytes(&raw);
+                p.proposed_header_hash = digest;
+                p.claimed_header_bytes = Some(raw);
+                let qc = sign_qc(0, 1, 0, digest, 13);
+                assert!(matches!(
+                    dk.commit_wave(&p, &qc),
+                    Err(PersistError::StaleView)
+                ));
+                assert_eq!(dk.header().freeze_state(), SafetyFreezeState::Active);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
             }
             "quorum_bound_invalid_freezes" => {
                 assert_eq!(vec.get("decision").as_str(), "freeze_byzantine_quorum");
@@ -1673,6 +1947,249 @@ fn verify_commit_gate_wave_freeze_vectors(vectors: &[JsonVal]) -> usize {
     verified
 }
 
+fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
+    use crypto_suite::{
+        CRYPTO_SUITE_PROTOCOL_VERSION, CryptoSuiteId, encode_suite_context_header,
+        encode_suite_domain_header, suite_domain_digest, suite_domain_digest_with_context,
+    };
+    use domains::{DomainTag, ReplayContext};
+    use multi_asset_turnstile::{
+        AssetPolicyFlags, AssetPolicyRegistry, MultiAssetTurnstileError, SubnetAssetTurnstile,
+        TeleportNullifier, TurnstileStatus,
+    };
+
+    assert!(
+        !vectors.is_empty(),
+        "sovereign_modular vectors must be non-empty"
+    );
+
+    let parse_u8_vec = |val: &JsonVal| -> Vec<u8> {
+        val.as_arr()
+            .iter()
+            .map(|x| u8::try_from(x.as_u64()).expect("byte out of u8 range"))
+            .collect()
+    };
+
+    let mut verified = 0usize;
+    for vec in vectors {
+        let case = vec.get("case").as_str();
+        match case {
+            "f01_cross_mode_framing" => {
+                assert!(vec.get("cross_mode_disjoint").as_bool());
+                let ctx = ReplayContext::new(1, 58, 0, 0xCAFE_BABE, DomainTag::BftHeaderFinality);
+                let payload_b = [0xAAu8; 32];
+                let ctx_bytes = ctx.to_canonical_bytes();
+                let mut payload_a = Vec::with_capacity(58);
+                payload_a.extend_from_slice(&ctx_bytes[16..]);
+                payload_a.extend_from_slice(&(payload_b.len() as u64).to_le_bytes());
+                payload_a.extend_from_slice(&payload_b);
+
+                let mut rust_bare_wots = Vec::new();
+                rust_bare_wots.extend_from_slice(&encode_suite_domain_header(
+                    CRYPTO_SUITE_PROTOCOL_VERSION,
+                    CryptoSuiteId::WotsSha3_256,
+                    DomainTag::ExpressTxAuth,
+                    payload_a.len() as u64,
+                ));
+                rust_bare_wots.extend_from_slice(&payload_a);
+                assert_eq!(rust_bare_wots, parse_u8_vec(vec.get("bare_wots_preimage")));
+
+                let mut rust_ctx_wots = Vec::new();
+                rust_ctx_wots.extend_from_slice(&encode_suite_context_header(
+                    CRYPTO_SUITE_PROTOCOL_VERSION,
+                    CryptoSuiteId::WotsSha3_256,
+                    &ctx,
+                    payload_b.len() as u64,
+                ));
+                rust_ctx_wots.extend_from_slice(&payload_b);
+                assert_eq!(rust_ctx_wots, parse_u8_vec(vec.get("ctx_wots_preimage")));
+                assert_ne!(rust_bare_wots, rust_ctx_wots);
+                assert_ne!(
+                    suite_domain_digest(
+                        CryptoSuiteId::WotsSha3_256,
+                        DomainTag::ExpressTxAuth,
+                        &payload_a
+                    ),
+                    suite_domain_digest_with_context(CryptoSuiteId::WotsSha3_256, &ctx, &payload_b)
+                );
+
+                let p_small = [1u8, 2, 3, 4];
+                let mut rust_bare_hybrid = Vec::new();
+                rust_bare_hybrid.extend_from_slice(&encode_suite_domain_header(
+                    CRYPTO_SUITE_PROTOCOL_VERSION,
+                    CryptoSuiteId::HybridWotsUss,
+                    DomainTag::BftHeaderFinality,
+                    p_small.len() as u64,
+                ));
+                rust_bare_hybrid.extend_from_slice(&p_small);
+                assert_eq!(
+                    rust_bare_hybrid,
+                    parse_u8_vec(vec.get("bare_hybrid_preimage"))
+                );
+
+                let ctx_small = ReplayContext::new(1, 0, 10, 0, DomainTag::ExpressTxAuth);
+                let mut rust_ctx_hybrid = Vec::new();
+                rust_ctx_hybrid.extend_from_slice(&encode_suite_context_header(
+                    CRYPTO_SUITE_PROTOCOL_VERSION,
+                    CryptoSuiteId::HybridWotsUss,
+                    &ctx_small,
+                    p_small.len() as u64,
+                ));
+                rust_ctx_hybrid.extend_from_slice(&p_small);
+                assert_eq!(rust_ctx_hybrid, parse_u8_vec(vec.get("ctx_hybrid_preimage")));
+
+                assert_eq!(
+                    CryptoSuiteId::validate_no_downgrade(
+                        CryptoSuiteId::WotsSha3_256,
+                        CryptoSuiteId::WotsSha3_256
+                    )
+                    .is_ok(),
+                    vec.get("downgrade_1_1_ok").as_bool()
+                );
+                assert_eq!(
+                    CryptoSuiteId::validate_no_downgrade(
+                        CryptoSuiteId::WotsSha3_256,
+                        CryptoSuiteId::HybridWotsUss
+                    )
+                    .is_ok(),
+                    vec.get("downgrade_1_2_ok").as_bool()
+                );
+                assert_eq!(
+                    CryptoSuiteId::validate_no_downgrade(
+                        CryptoSuiteId::HybridWotsUss,
+                        CryptoSuiteId::WotsSha3_256
+                    )
+                    .is_err(),
+                    vec.get("downgrade_2_1_rej").as_bool()
+                );
+                assert_eq!(
+                    CryptoSuiteId::validate_no_downgrade(
+                        CryptoSuiteId::HybridWotsUss,
+                        CryptoSuiteId::HybridWotsUss
+                    )
+                    .is_ok(),
+                    vec.get("downgrade_2_2_ok").as_bool()
+                );
+            }
+            "f04_asset_policy_flags" => {
+                let flags_b = AssetPolicyFlags::from_bits(
+                    AssetPolicyFlags::FIXED_CAP
+                        | AssetPolicyFlags::ALLOWLIST_ONLY
+                        | AssetPolicyFlags::PAUSABLE,
+                )
+                .unwrap();
+                assert_eq!(flags_b.bits() as u64, vec.get("flags_bitmask").as_u64());
+                let mut reg = AssetPolicyRegistry::<4>::new();
+                let asset = [1u8; 32];
+                let acct10 = [10u8; 32];
+                let acct20 = [20u8; 32];
+                assert_eq!(
+                    reg.register(asset, flags_b, 500, 501).is_err(),
+                    vec.get("over_cap_rejected").as_bool()
+                );
+                reg.register(asset, flags_b, 500, 500).unwrap();
+                assert_eq!(
+                    reg.mint(&asset, 1).is_err(),
+                    vec.get("mint_disabled_rejected").as_bool()
+                );
+                assert_eq!(
+                    reg.authorize_transfer(&asset, &acct10, &acct20, 100)
+                        .is_err(),
+                    vec.get("unlisted_rejected").as_bool()
+                );
+                reg.allowlist_add(&asset, acct10).unwrap();
+                reg.allowlist_add(&asset, acct20).unwrap();
+                assert_eq!(
+                    reg.authorize_transfer(&asset, &acct10, &acct20, 100)
+                        .is_ok(),
+                    vec.get("listed_accepted").as_bool()
+                );
+                reg.set_paused(&asset, true).unwrap();
+                assert_eq!(
+                    reg.authorize_transfer(&asset, &acct10, &acct20, 100)
+                        .is_err(),
+                    vec.get("paused_rejected").as_bool()
+                );
+                reg.set_paused(&asset, false).unwrap();
+                assert_eq!(
+                    reg.authorize_transfer(&asset, &acct10, &acct20, 100)
+                        .is_ok(),
+                    vec.get("unpaused_accepted").as_bool()
+                );
+            }
+            "f02_f05_turnstile_pruning_and_drain" => {
+                let asset = [1u8; 32];
+                let mut t = SubnetAssetTurnstile::<4, 2>::new_with_retention(7, asset, 60, 600);
+                let nf = |seq: u64| TeleportNullifier::derive(1, 7, &asset, seq, &[0x11u8; 32], 1);
+                t.deposit(1_000).unwrap();
+                t.initiate_exit(nf(101), 1, 1_000).unwrap();
+                assert_eq!(
+                    t.finalize_exit(nf(101), 1_059).is_err(),
+                    vec.get("premature_rejected").as_bool()
+                );
+                t.finalize_exit(nf(101), 1_060).unwrap();
+                t.initiate_exit(nf(102), 1, 1_000).unwrap();
+                t.finalize_exit(nf(102), 1_060).unwrap();
+                assert_eq!(
+                    t.deposit(100) == Err(MultiAssetTurnstileError::NullifierTableFull),
+                    vec.get("full_deposit_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.initiate_exit(nf(103), 10, 1_100)
+                        == Err(MultiAssetTurnstileError::NullifierTableFull),
+                    vec.get("full_init_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.record_refund_sequenced(0, 100).is_ok(),
+                    vec.get("seq_refund_while_full_ok").as_bool()
+                );
+                let pruned = t.prune_expired_nullifiers(1_601);
+                assert_eq!(pruned, 2);
+                assert_eq!(
+                    t.spent_nullifier_count() == 0,
+                    vec.get("pruned_empty").as_bool()
+                );
+                assert_eq!(t.min_accepted_secs(), vec.get("min_accepted_secs").as_u64());
+                assert_eq!(
+                    t.initiate_exit(nf(101), 1, 1_000).is_err(),
+                    vec.get("stale_init_rejected").as_bool()
+                );
+                t.freeze_subnet();
+                assert_eq!(t.status(), TurnstileStatus::DrainOnly);
+                assert_eq!(
+                    t.deposit(10) == Err(MultiAssetTurnstileError::SubnetFrozen(7)),
+                    vec.get("frozen_deposit_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.initiate_exit(nf(104), 10, 1_700)
+                        == Err(MultiAssetTurnstileError::SubnetFrozen(7)),
+                    vec.get("frozen_init_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.record_refund(nf(105), 400).is_ok(),
+                    vec.get("drain_refund_ok").as_bool()
+                );
+                assert_eq!(
+                    t.record_refund_sequenced(1, 498).is_ok(),
+                    vec.get("drain_seq_ok").as_bool()
+                );
+                assert_eq!(t.escrowed_balance(), vec.get("final_escrowed").as_u64());
+                assert_eq!(t.cum_refunded(), vec.get("final_cum_refunded").as_u64());
+                assert_eq!(
+                    t.record_refund_sequenced(2, 1)
+                        == Err(MultiAssetTurnstileError::TurnstileOverdraw),
+                    vec.get("drain_overdraw_rejected").as_bool()
+                );
+                assert!(t.check_invariants());
+            }
+            other => panic!("unknown sovereign_modular case: {}", other),
+        }
+        verified += 1;
+    }
+
+    verified
+}
+
 // ============================================================================
 // Integration Tests
 // ============================================================================
@@ -1705,13 +2222,22 @@ fn test_lean_to_rust_conformance_all_7_subsystems() {
     let n_ots = verify_commit_gate_ots_vectors(bundle.get("commit_gate_ots").as_arr());
     let n_wave_freeze =
         verify_commit_gate_wave_freeze_vectors(bundle.get("commit_gate_wave_freeze").as_arr());
+    let n_sovereign =
+        verify_sovereign_modular_vectors(bundle.get("sovereign_modular").as_arr());
 
-    let verified_total =
-        n_field + n_ifma + n_supply + n_spdz + n_bft + n_rand + n_ots + n_wave_freeze;
+    let verified_total = n_field
+        + n_ifma
+        + n_supply
+        + n_spdz
+        + n_bft
+        + n_rand
+        + n_ots
+        + n_wave_freeze
+        + n_sovereign;
     assert_eq!(verified_total, total_vectors);
 
     eprintln!(
-        "[lean-conformance] VERIFIED {} total vectors (field127={}, ifma={}, supply_turnstile={}, spdz_mac={}, bft_bgw={}, certified_randomness={} [super_tsirelson_rejected_by_rust={}], commit_gate_ots={}, commit_gate_wave_freeze={})",
+        "[lean-conformance] VERIFIED {} total vectors (field127={}, ifma={}, supply_turnstile={}, spdz_mac={}, bft_bgw={}, certified_randomness={} [super_tsirelson_rejected_by_rust={}], commit_gate_ots={}, commit_gate_wave_freeze={}, sovereign_modular={})",
         verified_total,
         n_field,
         n_ifma,
@@ -1721,7 +2247,8 @@ fn test_lean_to_rust_conformance_all_7_subsystems() {
         n_rand,
         super_tsirelson,
         n_ots,
-        n_wave_freeze
+        n_wave_freeze,
+        n_sovereign
     );
 }
 
@@ -1867,5 +2394,76 @@ fn test_spec_constants_json_parity() {
         supply::MIN_ACCOUNT_RESERVE_VERN,
         cg.get("ACCOUNT_CREATION_RESERVE_VERN").as_u64(),
         "MIN_ACCOUNT_RESERVE_VERN must strictly match formal/spec_constants.json"
+    );
+
+    // 10. SovereignModular v6.0/v6.1 constants (`F-06`)
+    let sm = spec.get("sovereign_modular");
+    assert_eq!(
+        sm.get("CRYPTO_SUITE_PROTOCOL_VERSION").as_u64(),
+        crypto_suite::CRYPTO_SUITE_PROTOCOL_VERSION as u64
+    );
+    assert_eq!(
+        sm.get("CRYPTO_SUITE_MODE_BARE").as_u64(),
+        crypto_suite::CRYPTO_SUITE_MODE_BARE as u64
+    );
+    assert_eq!(
+        sm.get("CRYPTO_SUITE_MODE_CONTEXT").as_u64(),
+        crypto_suite::CRYPTO_SUITE_MODE_CONTEXT as u64
+    );
+    assert_eq!(
+        sm.get("CRYPTO_SUITE_HEADER_BYTES").as_usize(),
+        crypto_suite::CRYPTO_SUITE_HEADER_BYTES
+    );
+    assert_eq!(
+        sm.get("CRYPTO_SUITE_CONTEXT_HEADER_BYTES").as_usize(),
+        crypto_suite::CRYPTO_SUITE_CONTEXT_HEADER_BYTES
+    );
+    assert_eq!(
+        sm.get("DEFAULT_MAX_PENDING_EXITS").as_usize(),
+        multi_asset_turnstile::DEFAULT_MAX_PENDING_EXITS
+    );
+    assert_eq!(
+        sm.get("DEFAULT_MAX_TELEPORT_NULLIFIERS").as_usize(),
+        multi_asset_turnstile::DEFAULT_MAX_TELEPORT_NULLIFIERS
+    );
+    assert_eq!(
+        sm.get("DEFAULT_NULLIFIER_RETENTION_SECS").as_u64(),
+        multi_asset_turnstile::DEFAULT_NULLIFIER_RETENTION_SECS
+    );
+    assert_eq!(
+        sm.get("DEFAULT_MAX_REGISTERED_ASSETS").as_usize(),
+        multi_asset_turnstile::DEFAULT_MAX_REGISTERED_ASSETS
+    );
+    assert_eq!(
+        sm.get("DEFAULT_MAX_ASSET_ALLOWLIST").as_usize(),
+        multi_asset_turnstile::DEFAULT_MAX_ASSET_ALLOWLIST
+    );
+    assert_eq!(
+        sm.get("DEFAULT_MAX_SUBNET_TURNSTILES").as_usize(),
+        multi_asset_turnstile::DEFAULT_MAX_SUBNET_TURNSTILES
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_FIXED_CAP").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::FIXED_CAP as u64
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_MINTABLE").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::MINTABLE as u64
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_BURN_ENABLED").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::BURN_ENABLED as u64
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_ALLOWLIST_ONLY").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::ALLOWLIST_ONLY as u64
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_PAUSABLE").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::PAUSABLE as u64
+    );
+    assert_eq!(
+        sm.get("POLICY_FLAG_ALL_KNOWN_MASK").as_u64(),
+        multi_asset_turnstile::AssetPolicyFlags::ALL_KNOWN_MASK as u64
     );
 }

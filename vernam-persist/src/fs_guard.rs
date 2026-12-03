@@ -3,7 +3,9 @@
 //! helpers (`HIGH-02`, `HIGH-03`).
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,19 +44,28 @@ pub(crate) fn generate_fresh_mac_salt() -> Result<[u8; 16], PersistError> {
     }
     #[cfg(not(unix))]
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        os_rand[..16].copy_from_slice(&now.to_le_bytes());
-        os_rand[16..24].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+        // F-10: Use Rust std's OS CSPRNG-backed RandomState (BCryptGenRandom on Windows,
+        // platform CSPRNG elsewhere) rather than relying solely on SystemTime + PID,
+        // then fold in high-resolution monotonic/wall timestamps and process ID.
+        for chunk in 0..4usize {
+            let rs = RandomState::new();
+            let word = rs.hash_one((chunk as u64, std::process::id()));
+            os_rand[chunk * 8..(chunk + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        }
     }
 
     let ctr = ATTEMPT_CTR.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let rs_extra = RandomState::new().hash_one((ctr, now_nanos, std::process::id()));
     let mut h = Sha3_256::new();
     h.update(b"VRNM-CW-MAC-SALT-V1");
     h.update(&os_rand);
     h.update(&ctr.to_le_bytes());
+    h.update(&now_nanos.to_le_bytes());
+    h.update(&rs_extra.to_le_bytes());
     h.update(&(std::process::id() as u64).to_le_bytes());
     let digest = h.finalize();
     let mut salt = [0u8; 16];

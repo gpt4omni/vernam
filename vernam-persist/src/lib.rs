@@ -22,6 +22,11 @@ pub use ots_wal::{NEST_OTS_HWM_FILE, NEST_OTS_WAL_FILE, OneTimeOtsLeaf, OtsWalSt
 pub use vernam_kernel::commit_gate::{
     AuthenticatedShieldWithdraw, BondTx, BootMode, EpochBarrierAction, EpochPhase,
     KERNEL_HEADER_BYTES, KernelStateHeader, SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx,
-    UnbondTx, WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
+    SovereignKernelCommitment, UnbondTx, WaveProposal, compute_header_hash_from_bytes,
+    compute_wave_ops_root,
 };
 pub use vernam_kernel::shard_ledger::{AccountId, CreateAndFundAccount, ExpressTx};
+pub use vernam_primitives::crypto_suite::{CryptoSuiteError, CryptoSuiteId, CryptoSuitePolicy};
+pub use vernam_primitives::multi_asset_turnstile::{
+    AssetPolicyRegistry, MultiSubnetTurnstileRouter,
+};

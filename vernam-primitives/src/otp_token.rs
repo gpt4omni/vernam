@@ -7,8 +7,36 @@ use core::fmt;
 use vernam_mem::{ZeroizeSlot, scrub_fence, volatile_zero_bytes};
 
 use crate::cw_mac::{CwMacError, OneTimeCwKey};
-use crate::domains::ReplayContext;
+use crate::domains::{REPLAY_CONTEXT_BYTES, ReplayContext};
 use crate::field::{FieldError, NonZeroSecretField, SecretField};
+
+/// Fixed 50-byte injective OTP channel header:
+/// `ReplayContext(34B) || channel_id_le(8B) || page_seq_le(8B)` (`F-08`).
+const OTP_HEADER_BYTES: usize = REPLAY_CONTEXT_BYTES + 16;
+
+#[inline]
+const fn encode_otp_auth_header(
+    ctx: &ReplayContext,
+    channel_id: u64,
+    page_seq: u64,
+) -> [u8; OTP_HEADER_BYTES] {
+    let ctx_bytes = ctx.to_canonical_bytes();
+    let ch_bytes = channel_id.to_le_bytes();
+    let seq_bytes = page_seq.to_le_bytes();
+    let mut out = [0u8; OTP_HEADER_BYTES];
+    let mut i = 0usize;
+    while i < REPLAY_CONTEXT_BYTES {
+        out[i] = ctx_bytes[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 8 {
+        out[REPLAY_CONTEXT_BYTES + j] = ch_bytes[j];
+        out[REPLAY_CONTEXT_BYTES + 8 + j] = seq_bytes[j];
+        j += 1;
+    }
+    out
+}
 
 /// Errors produced by OTP page and pad-window consumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,15 +145,9 @@ impl<const N: usize> SendPadPage<N> {
             .mac_key
             .take()
             .ok_or(OtpTokenError::MacFailed(CwMacError::NonCanonicalKey))?;
-        let bound_ctx = ReplayContext::new(
-            ctx.chain_id,
-            ctx.shard_id,
-            ctx.epoch ^ self.page_seq,
-            ctx.pool_id ^ self.channel_id,
-            ctx.domain,
-        );
+        let header = encode_otp_auth_header(ctx, self.channel_id, self.page_seq);
         let tag = mac_key
-            .mac_context_bytes(&bound_ctx, &out_ciphertext[..len])
+            .mac_prefixed_bytes(ctx.domain_u128(), &header, &out_ciphertext[..len])
             .map_err(OtpTokenError::MacFailed)?;
         Ok((tag, len))
     }
@@ -159,15 +181,9 @@ impl<const N: usize> RecvPadPage<N> {
             .mac_key
             .take()
             .ok_or(OtpTokenError::MacFailed(CwMacError::NonCanonicalKey))?;
-        let bound_ctx = ReplayContext::new(
-            ctx.chain_id,
-            ctx.shard_id,
-            ctx.epoch ^ self.page_seq,
-            ctx.pool_id ^ self.channel_id,
-            ctx.domain,
-        );
+        let header = encode_otp_auth_header(ctx, self.channel_id, self.page_seq);
         mac_key
-            .verify_context_bytes(&bound_ctx, ciphertext, tag)
+            .verify_prefixed_bytes(ctx.domain_u128(), &header, ciphertext, tag)
             .map_err(OtpTokenError::MacFailed)?;
         let mut i = 0usize;
         while i < len {
@@ -386,6 +402,34 @@ mod tests {
         let mut pt2 = [0xCCu8; 64];
         assert!(rx2.verify_and_decrypt(&ctx, &ct[..len2], &tag2, &mut pt2).is_err());
         assert_eq!(pt2, [0xCCu8; 64]);
+
+        // F-08 regression: injective channel_id/page_seq binding rejects XOR-aliased
+        // `(epoch ^ k, page_seq ^ k)` and `(pool_id ^ k, channel_id ^ k)` collisions!
+        let k = 0x1234u64;
+        let ctx_a = ReplayContext::new(1, 0, 5, 7, DomainTag::OtpChannelFrame);
+        let ctx_b = ReplayContext::new(1, 0, 5 ^ k, 7 ^ k, DomainTag::OtpChannelFrame);
+        let (tx_a, _) = mint_paired_channel(
+            99,
+            1,
+            [0xA5u8; 64],
+            NonZeroSecretField::new(12345).unwrap(),
+            SecretField::new(67890).unwrap(),
+        );
+        let (_, rx_b) = mint_paired_channel(
+            99 ^ k,
+            1 ^ k,
+            [0xA5u8; 64],
+            NonZeroSecretField::new(12345).unwrap(),
+            SecretField::new(67890).unwrap(),
+        );
+        let mut ct_a = [0u8; 64];
+        let (tag_a, len_a) = tx_a.encrypt_and_mac(&ctx_a, msg, &mut ct_a).unwrap();
+        let mut pt_b = [0u8; 64];
+        assert!(
+            rx_b.verify_and_decrypt(&ctx_b, &ct_a[..len_a], &tag_a, &mut pt_b)
+                .is_err(),
+            "F-08: XOR-aliased (epoch^k, page_seq^k) / (pool_id^k, channel_id^k) MUST NOT collide"
+        );
     }
 
     #[test]

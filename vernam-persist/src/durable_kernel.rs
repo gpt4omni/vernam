@@ -15,10 +15,12 @@ use vernam_kernel::commit_gate::{
 use vernam_kernel::shard_ledger::{AccountId, SealedShardLedger};
 use vernam_mem::volatile_zero_bytes;
 use vernam_primitives::bft_sm::{BftParams, LockState};
+use vernam_primitives::crypto_suite::{CryptoSuiteError, CryptoSuiteId, CryptoSuitePolicy};
 use vernam_primitives::cw_mac::OneTimeCwKey;
 use vernam_primitives::domains::{DomainTag, ReplayContext};
 use vernam_primitives::field::{NonZeroSecretField, PRIME_P, SecretField, reduce};
 use vernam_primitives::keccak256::{Sha3_256, ct_eq_32, sha3_256};
+use vernam_primitives::multi_asset_turnstile::{AssetPolicyRegistry, MultiSubnetTurnstileRouter};
 use vernam_primitives::proof_tokens::{
     BootQuorumMode, BootStatusAck, PhaseHeaderFinality, PhasePrepare, VerifiedQuorumCert,
 };
@@ -367,10 +369,37 @@ pub struct DurableKernel {
 
 impl DurableKernel {
     /// Open an existing durable kernel from `storage_dir` or initialize a fresh Genesis state
-    /// (`height == 0 && manifest_seq == 0`).
+    /// on default `shard_id = 0` (`height == 0 && manifest_seq == 0`).
     pub fn open_or_genesis(
         storage_dir: impl AsRef<Path>,
         chain_id: u64,
+        active_committee_root: [u8; 32],
+        manifest_seed: [u8; 32],
+        boot_nonce: [u8; 32],
+        genesis_accounts: &[([u8; 32], u64)],
+    ) -> Result<Self, PersistError> {
+        Self::open_or_genesis_on_shard(
+            storage_dir,
+            chain_id,
+            0,
+            active_committee_root,
+            manifest_seed,
+            boot_nonce,
+            genesis_accounts,
+        )
+    }
+
+    /// Open an existing durable kernel from `storage_dir` or initialize a fresh Genesis state
+    /// on an explicit `shard_id` (`F-10`).
+    ///
+    /// When reopening an existing store, strictly verifies that the persisted header's `shard_id`
+    /// matches the requested `shard_id`, failing closed with [`PersistError::CorruptManifest`] on
+    /// cross-shard directory mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_or_genesis_on_shard(
+        storage_dir: impl AsRef<Path>,
+        chain_id: u64,
+        shard_id: u16,
         active_committee_root: [u8; 32],
         manifest_seed: [u8; 32],
         boot_nonce: [u8; 32],
@@ -386,8 +415,13 @@ impl DurableKernel {
             if has_prior_kernel_files(&dir)? {
                 return Err(PersistError::MissingWalOrManifest);
             }
-            let engine = KernelEngine::from_genesis(chain_id, active_committee_root, genesis_accounts)
-                .map_err(|e| PersistError::Kernel(format!("{e:?}")))?;
+            let engine = KernelEngine::from_genesis_on_shard(
+                chain_id,
+                shard_id,
+                active_committee_root,
+                genesis_accounts,
+            )
+            .map_err(|e| PersistError::Kernel(format!("{e:?}")))?;
             let delta = engine.ledger().encode_dirty_snapshot_bytes();
             let hwm = engine.ledger().encode_hwm_bytes();
             let state = engine.encode_aux_state_bytes();
@@ -431,7 +465,12 @@ impl DurableKernel {
             });
         }
 
-        Self::open_verified_existing(dir, chain_id, manifest_key, boot_nonce, lock_guard)
+        let reopened =
+            Self::open_verified_existing(dir, chain_id, manifest_key, boot_nonce, lock_guard)?;
+        if reopened.header().shard_id() != shard_id {
+            return Err(PersistError::CorruptManifest);
+        }
+        Ok(reopened)
     }
 
     /// Reopen an existing durable kernel strictly, failing closed with
@@ -1140,6 +1179,30 @@ impl DurableKernel {
 
     pub fn storage_dir(&self) -> &Path {
         &self.storage_dir
+    }
+
+    /// Active v6.0 crypto-suite acceptance policy committed inside `aux_state_root` (`F-06`).
+    pub const fn sovereign_crypto_policy(&self) -> CryptoSuitePolicy {
+        self.engine.sovereign_crypto_policy()
+    }
+
+    /// Validate a `(version, raw_suite)` wire pair against this kernel's [`CryptoSuitePolicy`].
+    pub const fn validate_crypto_suite(
+        &self,
+        version: u16,
+        raw_suite: u16,
+    ) -> Result<CryptoSuiteId, CryptoSuiteError> {
+        self.engine.validate_crypto_suite(version, raw_suite)
+    }
+
+    /// Borrow the kernel-owned immutable multi-asset policy registry (`F-06`).
+    pub fn sovereign_assets(&self) -> &AssetPolicyRegistry {
+        self.engine.sovereign_assets()
+    }
+
+    /// Borrow the kernel-owned isolated multi-subnet turnstile router (`F-06`).
+    pub fn sovereign_turnstiles(&self) -> &MultiSubnetTurnstileRouter {
+        self.engine.sovereign_turnstiles()
     }
 }
 
