@@ -258,55 +258,85 @@ pub fn fine_prefix_for_ip(ip: IpAddr, allow_loopback_multi: bool) -> Option<Fine
     }
 }
 
+/// Cap any ban/host key strictly to `<= 256` bytes so `PeerBanManager::to_bytes` /
+/// `load_from_bytes` never fail closed on long DNS hostnames with ports (`L-3`).
+fn cap_key_256(key: String) -> String {
+    if key.len() <= 256 {
+        return key;
+    }
+    let digest = domain_digest_256(b"VRNM_P2P_LONG_KEY_V1", &[key.as_bytes()]);
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("sha3:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6), preferring a permanently stored
 /// `resolved_ip` over `peer_ip_cache` so TTL expiry or cache eviction never bypasses diversity (H-29).
+///
+/// Returns `Ok(None)` ONLY for loopback exemptions (`allow_loopback_multi`), and `Err(...)` for
+/// malformed/portless peer addresses so callers fail closed instead of bypassing diversity (`L-2`).
 pub fn coarse_prefix_of_peer(
     addr: &str,
     resolved_ip: Option<IpAddr>,
     allow_loopback_multi: bool,
-) -> Option<CoarsePrefix> {
+) -> Result<Option<CoarsePrefix>, String> {
     if let Some(ip) = resolved_ip {
-        return coarse_prefix_for_ip(ip, allow_loopback_multi);
+        return Ok(coarse_prefix_for_ip(ip, allow_loopback_multi));
     }
+    let host = extract_host(addr)
+        .ok_or_else(|| format!("L-2: malformed or portless peer address '{addr}'"))?;
     if allow_loopback_multi && is_loopback_addr(addr) {
-        return None;
+        return Ok(None);
     }
-    let host = extract_host(addr)?;
     if let Some(ip) = cached_or_literal_peer_ip(addr) {
-        return coarse_prefix_for_ip(ip, allow_loopback_multi);
+        return Ok(coarse_prefix_for_ip(ip, allow_loopback_multi));
     }
-    Some(CoarsePrefix::Host(host.to_ascii_lowercase()))
+    Ok(Some(CoarsePrefix::Host(cap_key_256(host.to_ascii_lowercase()))))
 }
 
 /// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6), preferring a permanently stored
 /// `resolved_ip` over `peer_ip_cache` so TTL expiry or cache eviction never bypasses diversity (H-29).
+///
+/// Returns `Ok(None)` ONLY for loopback exemptions (`allow_loopback_multi`), and `Err(...)` for
+/// malformed/portless peer addresses so callers fail closed instead of bypassing diversity (`L-2`).
 pub fn fine_prefix_of_peer(
     addr: &str,
     resolved_ip: Option<IpAddr>,
     allow_loopback_multi: bool,
-) -> Option<FinePrefix> {
+) -> Result<Option<FinePrefix>, String> {
     if let Some(ip) = resolved_ip {
-        return fine_prefix_for_ip(ip, allow_loopback_multi);
+        return Ok(fine_prefix_for_ip(ip, allow_loopback_multi));
     }
+    let host = extract_host(addr)
+        .ok_or_else(|| format!("L-2: malformed or portless peer address '{addr}'"))?;
     if allow_loopback_multi && is_loopback_addr(addr) {
-        return None;
+        return Ok(None);
     }
-    let host = extract_host(addr)?;
     if let Some(ip) = cached_or_literal_peer_ip(addr) {
-        return fine_prefix_for_ip(ip, allow_loopback_multi);
+        return Ok(fine_prefix_for_ip(ip, allow_loopback_multi));
     }
-    Some(FinePrefix::Host(host.to_ascii_lowercase()))
+    Ok(Some(FinePrefix::Host(cap_key_256(host.to_ascii_lowercase()))))
 }
 
 /// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
-/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
-pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
+/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15, L-2).
+pub fn coarse_prefix_of(
+    addr: &str,
+    allow_loopback_multi: bool,
+) -> Result<Option<CoarsePrefix>, String> {
     coarse_prefix_of_peer(addr, None, allow_loopback_multi)
 }
 
 /// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) for inbound diversity & ban cooldown.
-/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
-pub fn fine_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<FinePrefix> {
+/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15, L-2).
+pub fn fine_prefix_of(
+    addr: &str,
+    allow_loopback_multi: bool,
+) -> Result<Option<FinePrefix>, String> {
     fine_prefix_of_peer(addr, None, allow_loopback_multi)
 }
 
@@ -540,15 +570,15 @@ fn normalize_ban_key_with_ip(
     if allow_loopback_multi
         && (eff_ip.is_some_and(|ip| ip.is_loopback()) || is_loopback_addr(peer_addr))
     {
-        return peer_addr.trim().to_ascii_lowercase();
+        return cap_key_256(peer_addr.trim().to_ascii_lowercase());
     }
     if let Some(ip) = eff_ip {
-        return ip.to_string();
+        return cap_key_256(ip.to_string());
     }
     if let Some(host) = extract_host(peer_addr) {
-        return host.to_ascii_lowercase();
+        return cap_key_256(host.to_ascii_lowercase());
     }
-    peer_addr.trim().to_ascii_lowercase()
+    cap_key_256(peer_addr.trim().to_ascii_lowercase())
 }
 
 fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
@@ -641,11 +671,17 @@ impl PeerBanManager {
         *entry = entry.saturating_add(reason.penalty());
         if *entry >= self.ban_threshold {
             let expiry = now_secs.saturating_add(self.ban_duration_secs);
-            self.banned_until.insert(key, expiry);
+            self.banned_until.insert(key.clone(), expiry);
             if !was_banned {
-                if let Some(prefix) =
-                    fine_prefix_of_peer(peer_addr, resolved_ip, self.allow_loopback_multi)
-                {
+                let prefix_opt = match fine_prefix_of_peer(
+                    peer_addr,
+                    resolved_ip,
+                    self.allow_loopback_multi,
+                ) {
+                    Ok(opt) => opt,
+                    Err(_) => Some(FinePrefix::Host(key)),
+                };
+                if let Some(prefix) = prefix_opt {
                     if self.subnet_strikes.len() >= MAX_BAN_TRACKED_PEERS
                         && !self.subnet_strikes.contains_key(&prefix)
                     {
@@ -694,8 +730,15 @@ impl PeerBanManager {
         {
             return true;
         }
-        if let Some(prefix) =
-            fine_prefix_of_peer(peer_addr, resolved_ip, self.allow_loopback_multi)
+        let prefix_opt = match fine_prefix_of_peer(
+            peer_addr,
+            resolved_ip,
+            self.allow_loopback_multi,
+        ) {
+            Ok(opt) => opt,
+            Err(_) => Some(FinePrefix::Host(key)),
+        };
+        if let Some(prefix) = prefix_opt
             && self
                 .subnet_strikes
                 .get(&prefix)
@@ -723,6 +766,8 @@ impl PeerBanManager {
     /// Number of subnet bans recorded for `peer_addr`'s fine subnet prefix.
     pub fn subnet_ban_strikes(&self, peer_addr: &str) -> u32 {
         fine_prefix_of(peer_addr, self.allow_loopback_multi)
+            .ok()
+            .flatten()
             .and_then(|p| self.subnet_strikes.get(&p).map(|&(s, _)| s))
             .unwrap_or(0)
     }
@@ -1030,10 +1075,10 @@ impl AntiEclipsePeerTable {
         peer.dialback_verified = false;
         peer.is_anchor = false;
 
-        // Enforce fine subnet cap even inside NewTable using permanently stored resolved_ip (H-29, L-19).
+        // Enforce fine subnet cap even inside NewTable using permanently stored resolved_ip (H-29, L-19, L-2).
         if !self.new_table.contains_key(&peer.addr) {
             if let Some(fine) =
-                fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+                fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)?
             {
                 let cap = match fine {
                     FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
@@ -1044,6 +1089,8 @@ impl AntiEclipsePeerTable {
                     .iter()
                     .filter(|(a, p)| {
                         fine_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                            .ok()
+                            .flatten()
                             .as_ref()
                             == Some(&fine)
                     })
@@ -1116,12 +1163,14 @@ impl AntiEclipsePeerTable {
                 &peer.addr,
                 peer.resolved_ip,
                 self.policy.allow_loopback_multi,
-            ) {
+            )? {
                 let same_16 = self
                     .tried
                     .iter()
                     .filter(|(a, p)| {
                         coarse_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                            .ok()
+                            .flatten()
                             .as_ref()
                             == Some(&coarse)
                     })
@@ -1184,7 +1233,7 @@ impl AntiEclipsePeerTable {
             return Ok(());
         }
         if let Some(fine) =
-            fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+            fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)?
         {
             let cap = match fine {
                 FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
@@ -1195,6 +1244,8 @@ impl AntiEclipsePeerTable {
                 .iter()
                 .filter(|(a, p)| {
                     fine_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                        .ok()
+                        .flatten()
                         .as_ref()
                         == Some(&fine)
                 })
@@ -1225,7 +1276,7 @@ impl AntiEclipsePeerTable {
             return Err("outbound peer slots full".to_string());
         }
         if let Some(coarse) =
-            coarse_prefix_of_peer(addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+            coarse_prefix_of_peer(addr, peer.resolved_ip, self.policy.allow_loopback_multi)?
         {
             let cap = match coarse {
                 CoarsePrefix::V6Slash32(_) => self.policy.max_outbound_per_v6_32,
@@ -1236,6 +1287,8 @@ impl AntiEclipsePeerTable {
                 .iter()
                 .filter(|(a, p)| {
                     coarse_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                        .ok()
+                        .flatten()
                         .as_ref()
                         == Some(&coarse)
                 })
@@ -1267,7 +1320,7 @@ impl AntiEclipsePeerTable {
             if chosen.len() >= limit {
                 break;
             }
-            if let Some(c) =
+            if let Ok(Some(c)) =
                 coarse_prefix_of_peer(&p.addr, p.resolved_ip, self.policy.allow_loopback_multi)
                 && !seen_coarse.insert(c)
             {
@@ -1295,7 +1348,9 @@ impl AntiEclipsePeerTable {
             .or_else(|| self.outbound.get(addr))
             .and_then(|p| p.resolved_ip)
             .or_else(|| cached_or_literal_peer_ip(addr));
-        let target_fine = fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi);
+        let target_fine = fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi)
+            .ok()
+            .flatten();
         let matches = |candidate: &str, cand_ip: Option<IpAddr>| -> bool {
             if candidate == addr {
                 return true;
@@ -1308,6 +1363,8 @@ impl AntiEclipsePeerTable {
             }
             if let Some(ref tf) = target_fine
                 && fine_prefix_of_peer(candidate, eff_cand_ip, self.policy.allow_loopback_multi)
+                    .ok()
+                    .flatten()
                     .as_ref()
                     == Some(tf)
             {
@@ -1916,5 +1973,29 @@ mod tests {
                 .is_err(),
             "HIGH-12: verify_with_freshness must reject validator_id=None unauthenticated responses"
         );
+    }
+
+    #[test]
+    fn test_r10_l2_l3_malformed_prefix_rejected_and_long_ban_key_roundtrips() {
+        // L-2: Malformed/portless addresses must return Err (never Ok(None) loopback exemption).
+        assert!(coarse_prefix_of_peer("not-a-valid-host-no-port", None, true).is_err());
+        assert!(fine_prefix_of_peer("not-a-valid-host-no-port", None, true).is_err());
+        assert_eq!(
+            coarse_prefix_of_peer("127.0.0.1:8080", None, true).unwrap(),
+            None
+        );
+
+        // L-3: Long >256-byte peer keys in PeerBanManager must cap/hash and round-trip cleanly.
+        let mut bans = PeerBanManager::new(100, 3600, true);
+        let long_host = format!("{}.example.com:65535", "a".repeat(250));
+        assert!(long_host.len() > 256);
+        assert!(bans.record_offense(&long_host, BanReason::Equivocation, 1_000));
+        assert!(bans.is_banned(&long_host, 1_001));
+        let bytes = bans.to_bytes();
+        let mut reloaded = PeerBanManager::new(100, 3600, true);
+        reloaded
+            .load_from_bytes(&bytes)
+            .expect("L-3: serialized long ban key must reload cleanly");
+        assert!(reloaded.is_banned(&long_host, 1_001));
     }
 }

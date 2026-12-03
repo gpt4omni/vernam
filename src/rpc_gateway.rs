@@ -308,6 +308,9 @@ pub struct StatelessGatewayState {
     pub auth_registry: ValidatorAuthRegistry,
     pub broadcast_count: u64,
     pub fraud_relayed_count: u64,
+    /// H-7: Proof IDs that were ACTUALLY accepted by at least one upstream P2P node
+    /// (`accepted_nodes > 0`). Only proofs in this set short-circuit as `already_processed`.
+    relayed_fraud_ids: BTreeSet<[u8; 32]>,
 }
 
 impl StatelessGatewayState {
@@ -338,6 +341,7 @@ impl StatelessGatewayState {
             auth_registry,
             broadcast_count: 0,
             fraud_relayed_count: 0,
+            relayed_fraud_ids: BTreeSet::new(),
         })
     }
 
@@ -1019,6 +1023,53 @@ fn read_gateway_http_request(
     }
     let body = String::from_utf8(body_bytes)
         .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP body"))?;
+
+    // L-1: Validate `Host` header against loopback / local socket / configured allowlist
+    // (`VRNM_GATEWAY_ALLOWED_HOSTS`) to defeat DNS-rebinding bypasses of browser Origin checks!
+    if let Some(ref raw_host) = host {
+        let h_trim = raw_host.trim();
+        let host_only = if h_trim.starts_with('[') {
+            h_trim
+                .split_once(']')
+                .map(|(inside, _)| &inside[1..])
+                .unwrap_or(h_trim)
+        } else if let Some((h, _port)) = h_trim.rsplit_once(':') {
+            if h.contains(':') {
+                h_trim
+            } else {
+                h
+            }
+        } else {
+            h_trim
+        };
+        let is_loopback_host = host_only.eq_ignore_ascii_case("localhost")
+            || host_only
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let matches_local_sock = stream.local_addr().ok().is_some_and(|la| {
+            host_only
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip == la.ip())
+        });
+        let matches_env_allowlist = std::env::var("VRNM_GATEWAY_ALLOWED_HOSTS")
+            .ok()
+            .is_some_and(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .any(|allowed| {
+                        allowed.eq_ignore_ascii_case(h_trim)
+                            || allowed.eq_ignore_ascii_case(host_only)
+                    })
+            });
+        if !is_loopback_host && !matches_local_sock && !matches_env_allowlist {
+            return Err((
+                "403 Forbidden",
+                "L-1: DNS-rebinding protection rejected disallowed Host header",
+            ));
+        }
+    }
+
     // H-36: Enforce CSRF defenses on all mutating POST requests before routing!
     if method == "POST" {
         if let Some(ref sfs) = sec_fetch_site
@@ -1294,6 +1345,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                 format!("{{\"error\":\"{}\"}}", json_escape(&msg)),
                             ),
                             Ok(relay_body) => {
+                                let pid = fp.proof_id();
                                 let mut local_ingested = false;
                                 let mut already_processed = false;
                                 let mut missing_key_err = false;
@@ -1317,9 +1369,11 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                             .apply_fraud_proof(fp, &st_mut.auth_registry)
                                         {
                                             Ok(FraudAction::AlreadyProcessed) => {
-                                                // MED-03: Never re-broadcast already-processed fraud
-                                                // proofs to upstreams (prevents replay amplification).
-                                                already_processed = true;
+                                                // H-7 & MED-03: Short-circuit ONLY if this proof_id
+                                                // was previously accepted by >= 1 upstream node!
+                                                // If a prior upstream relay failed (502), allow retry!
+                                                already_processed =
+                                                    st_mut.relayed_fraud_ids.contains(&pid);
                                                 local_ingested = true;
                                             }
                                             Ok(_) => {
@@ -1360,6 +1414,12 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                     let rcpt = multi_broadcast_json_nodes(&upstreams, target, &relay_body);
                                     if rcpt.accepted_nodes > 0 {
                                         let mut guard = lock_recover(state);
+                                        if guard.relayed_fraud_ids.len() >= 16_384
+                                            && let Some(&first) = guard.relayed_fraud_ids.iter().next()
+                                        {
+                                            guard.relayed_fraud_ids.remove(&first);
+                                        }
+                                        guard.relayed_fraud_ids.insert(pid);
                                         guard.fraud_relayed_count =
                                             guard.fraud_relayed_count.saturating_add(1);
                                         (
@@ -1371,7 +1431,8 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                             ),
                                         )
                                     } else {
-                                        // M-21: Never falsely report 200 OK "relayed" when 0 upstreams accepted!
+                                        // M-21 & H-7: Never falsely report 200 OK "relayed" or mark
+                                        // `relayed_fraud_ids` when 0 upstreams accepted!
                                         (
                                             "502 Bad Gateway",
                                             "application/json",
@@ -2301,5 +2362,127 @@ mod tests {
         running.store(false, Ordering::Relaxed);
         let _ = h1.join();
         let _ = h2.join();
+    }
+
+    #[test]
+    fn test_r10_h7_l1_fraud_retry_after_502_and_dns_rebinding_host_block() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let vk0 = HashOtsValidatorKey::from_seed_with_height(0, [0x71; 32], 4);
+        let vk1 = HashOtsValidatorKey::from_seed_with_height(1, [0x72; 32], 4);
+        let vk2 = HashOtsValidatorKey::from_seed_with_height(2, [0x73; 32], 4);
+        let vk3 = HashOtsValidatorKey::from_seed_with_height(3, [0x74; 32], 4);
+        let pks = vec![
+            vk0.public_key(),
+            vk1.public_key(),
+            vk2.public_key(),
+            vk3.public_key(),
+        ];
+
+        // Bind a dead port first, then bring an upstream up on a live port after a 502!
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap().to_string();
+        drop(dead_listener);
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![dead_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            pks,
+        )
+        .unwrap();
+        gw.start().unwrap();
+        let gw_addr = gw.local_addr().to_string();
+
+        // L-1: Disallowed external Host header (DNS rebinding) must be rejected with 403 Forbidden!
+        {
+            let mut s = TcpStream::connect(&gw_addr).unwrap();
+            let req = "GET /health HTTP/1.1\r\nHost: evil.rebind.attacker:8081\r\nConnection: close\r\n\r\n";
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "L-1: DNS-rebinding Host header must return 403, got: {resp}"
+            );
+        }
+
+        // H-7: Build a valid EquivocationProof; first POST fails with 502 (dead upstream).
+        let ha = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            view: 0,
+            epoch: 1,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_000,
+            prev_header_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            validator_set_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+        };
+        let mut hb = ha.clone();
+        hb.state_root = [0x99; 32];
+        let ep = EquivocationProof {
+            validator_id: 0,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: vk0.sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+            sig_b: vk0.sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+            header_a: ha,
+            header_b: hb,
+        };
+        let ep_hex: String = ep
+            .to_compact_bytes()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let body = format!("{{\"proof_hex\":\"{ep_hex}\"}}");
+
+        let (st1, _) = http_post_json(&gw_addr, "/fraud/submit", &body).unwrap();
+        assert_eq!(st1, 502, "H-7: dead upstream must return 502");
+
+        // Now attach a live mock upstream accepting POST /p2p/fraud and retry the EXACT SAME proof!
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap().to_string();
+        let h_up = thread::spawn(move || {
+            if let Ok((mut s, _)) = live_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let ok_body = r#"{"status":"accepted"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        gw.state().lock().unwrap().upstream_nodes = vec![live_addr];
+
+        let (st2, b2) = http_post_json(&gw_addr, "/fraud/submit", &body).unwrap();
+        assert_eq!(st2, 200, "H-7: retry after 502 must relay cleanly, got {b2}");
+        assert!(
+            b2.contains("\"status\":\"relayed\"") && b2.contains("\"accepted_nodes\":1"),
+            "H-7: retry after 502 must NOT be poisoned as already_processed: {b2}"
+        );
+
+        // Third submission (now that it WAS relayed) short-circuits as already_processed!
+        let (st3, b3) = http_post_json(&gw_addr, "/fraud/submit", &body).unwrap();
+        assert_eq!(st3, 200);
+        assert!(b3.contains("\"status\":\"already_processed\""));
+
+        let _ = h_up.join();
+        gw.stop();
     }
 }
