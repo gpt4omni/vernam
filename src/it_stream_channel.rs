@@ -1936,7 +1936,110 @@ impl CooperativeCloseAuth {
         h.finalize()
     }
 
-    /// Sign a cooperative close jointly with both payer and payee WOTS+ Merkle keys.
+    /// Production per-party cooperative close signer consuming a durably WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] token (`H-02`, `M-18`).
+    ///
+    /// Both parties independently burn their own Ring-2 WAL leaf and sign the canonical digest
+    /// bound to `payer_pubkey.address()` and `payee_pubkey.address()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_party_with_verified_leaf(
+        chain_id: u64,
+        channel_id: u64,
+        payer_pubkey: &OtsPublicKey,
+        payee_pubkey: &OtsPublicKey,
+        final_seq: u64,
+        final_cumulative: u64,
+        signer_tree: &OtsMerkleTree,
+        signer_seed: &OtsSecretSeed,
+        signer_leaf: vernam_persist::OneTimeOtsLeaf,
+    ) -> Result<OtsSignature, OtsError> {
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            payer_pubkey.address().as_bytes(),
+            payee_pubkey.address().as_bytes(),
+            final_seq,
+            final_cumulative,
+        );
+        signer_tree.sign_with_verified_leaf(
+            signer_seed,
+            signer_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )
+    }
+
+    /// Assemble a [`CooperativeCloseAuth`] from separately signed payer and payee WOTS+ signatures (`H-02`).
+    pub fn from_signatures(
+        final_seq: u64,
+        final_cumulative: u64,
+        payer_pubkey: OtsPublicKey,
+        payer_sig: OtsSignature,
+        payee_pubkey: OtsPublicKey,
+        payee_sig: OtsSignature,
+    ) -> Self {
+        Self {
+            final_seq,
+            final_cumulative,
+            payer_pubkey,
+            payer_sig,
+            payee_pubkey,
+            payee_sig,
+        }
+    }
+
+    /// Production dual-signing cooperative close constructor consuming durably WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] tokens for both payer and payee (`H-02`, `M-18`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_both_with_verified_leaves(
+        chain_id: u64,
+        channel_id: u64,
+        final_seq: u64,
+        final_cumulative: u64,
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf: vernam_persist::OneTimeOtsLeaf,
+        payee_tree: &OtsMerkleTree,
+        payee_seed: &OtsSecretSeed,
+        payee_leaf: vernam_persist::OneTimeOtsLeaf,
+    ) -> Result<Self, OtsError> {
+        let payer_pubkey = payer_tree.public_key();
+        let payee_pubkey = payee_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            payer_pubkey.address().as_bytes(),
+            payee_pubkey.address().as_bytes(),
+            final_seq,
+            final_cumulative,
+        );
+        let payer_sig = payer_tree.sign_with_verified_leaf(
+            payer_seed,
+            payer_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        let payee_sig = payee_tree.sign_with_verified_leaf(
+            payee_seed,
+            payee_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            final_seq,
+            final_cumulative,
+            payer_pubkey,
+            payer_sig,
+            payee_pubkey,
+            payee_sig,
+        })
+    }
+
+    /// Test/non-mainnet cooperative close signer using raw leaf indices (gated off on mainnet, `H-02`).
+    #[cfg(any(test, not(feature = "mainnet")))]
     #[allow(clippy::too_many_arguments)]
     pub fn sign_both(
         chain_id: u64,
@@ -2026,7 +2129,8 @@ pub struct ItStreamChannel {
     /// Active unilateral close claim and its challenge deadline epoch (H-18).
     pending_close: Option<(UnilateralCloseClaim, u64)>,
     /// Active full 256-bit PQ unilateral close claim (`HIGH-12`, `MED-8`).
-    pending_close_pq256: Option<UnilateralCloseClaimPq256>,
+    /// Active pending 256-bit PQ unilateral close claim and its challenge deadline epoch (`H-03`).
+    pending_close_pq256: Option<(UnilateralCloseClaimPq256, u64)>,
     /// Challenge window duration in epochs for unilateral close finalization (H-18).
     challenge_window_epochs: u64,
     closed: bool,
@@ -2612,18 +2716,26 @@ impl ItStreamChannel {
                 challenge_deadline_epoch: deadline,
             });
         }
-        if self.payer_ots.close_leaf_used
-            || self.payer_ots_pq256.close_leaf_used
-            || self.pending_close_pq256.is_some()
-        {
+        if let Some((_, deadline)) = self.pending_close_pq256 {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if self.payer_ots.close_leaf_used || self.payer_ots_pq256.close_leaf_used {
             return Err(ChannelError::PendingUnilateralClose {
                 challenge_deadline_epoch: u64::MAX,
             });
         }
+        // M-18: Verify canonical VernamAddress binding (`pubkey.address()`); allow legacy `.root`
+        // matching strictly off-mainnet for existing simulation callers.
+        let payer_matches = ct_eq_32(auth.payer_pubkey.address().as_bytes(), &self.payer_addr)
+            || (!cfg!(feature = "mainnet") && ct_eq_32(&auth.payer_pubkey.root, &self.payer_addr));
+        let payee_matches = ct_eq_32(auth.payee_pubkey.address().as_bytes(), &self.payee_addr)
+            || (!cfg!(feature = "mainnet") && ct_eq_32(&auth.payee_pubkey.root, &self.payee_addr));
         if auth.final_seq != self.last_seq
             || auth.final_cumulative != self.cumulative_paid
-            || !ct_eq_32(&auth.payer_pubkey.root, &self.payer_addr)
-            || !ct_eq_32(&auth.payee_pubkey.root, &self.payee_addr)
+            || !payer_matches
+            || !payee_matches
         {
             return Err(ChannelError::InvalidCooperativeCloseSignature);
         }
@@ -2683,7 +2795,12 @@ impl ItStreamChannel {
                 challenge_deadline_epoch: deadline,
             });
         }
-        if self.payer_ots_pq256.close_leaf_used || self.pending_close_pq256.is_some() {
+        if let Some((_, deadline)) = self.pending_close_pq256 {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if self.payer_ots_pq256.close_leaf_used {
             return Err(ChannelError::PendingUnilateralClose {
                 challenge_deadline_epoch: u64::MAX,
             });
@@ -2735,7 +2852,12 @@ impl ItStreamChannel {
                 challenge_deadline_epoch: deadline,
             });
         }
-        if self.payer_ots_pq256.close_leaf_used || self.pending_close_pq256.is_some() {
+        if let Some((_, deadline)) = self.pending_close_pq256 {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if self.payer_ots_pq256.close_leaf_used {
             return Err(ChannelError::PendingUnilateralClose {
                 challenge_deadline_epoch: u64::MAX,
             });
@@ -2754,6 +2876,9 @@ impl ItStreamChannel {
     ) -> Result<ChannelSettlement, ChannelError> {
         if self.closed {
             return Err(ChannelError::ChannelClosed);
+        }
+        if self.pending_close.is_none() && self.pending_close_pq256.is_some() {
+            return self.finalize_unilateral_close_pq256(current_epoch);
         }
         let Some((claim, deadline)) = self.pending_close else {
             return Err(ChannelError::NoPendingUnilateralClose);
@@ -2876,10 +3001,13 @@ impl ItStreamChannel {
         Ok(())
     }
 
-    /// Sign a full 256-bit post-quantum unilateral close claim (`M-24`, `HIGH-12`), locking out
-    /// any further tick emission or cooperative close until contested or resolved!
+    /// Sign a full 256-bit post-quantum unilateral close claim at `current_epoch` (`M-24`,
+    /// `HIGH-12`, `H-03`), opening a challenge window ending at
+    /// `current_epoch + self.challenge_window_epochs` and locking out further tick emission or
+    /// cooperative close until contested or finalized via [`Self::finalize_unilateral_close_pq256`].
     pub fn initiate_unilateral_close_pq256(
         &mut self,
+        current_epoch: u64,
         stale_seq: u64,
         stale_cumulative: u64,
         close_nonce: u64,
@@ -2892,10 +3020,12 @@ impl ItStreamChannel {
                 challenge_deadline_epoch: deadline,
             });
         }
-        if self.pending_close_pq256.is_some()
-            || self.payer_ots.close_leaf_used
-            || self.payer_ots_pq256.close_leaf_used
-        {
+        if let Some((_, deadline)) = self.pending_close_pq256 {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if self.payer_ots.close_leaf_used || self.payer_ots_pq256.close_leaf_used {
             return Err(ChannelError::PendingUnilateralClose {
                 challenge_deadline_epoch: u64::MAX,
             });
@@ -2908,8 +3038,44 @@ impl ItStreamChannel {
         let claim = self
             .payer_ots_pq256
             .sign_unilateral_close(stale_seq, stale_cumulative, close_nonce)?;
-        self.pending_close_pq256 = Some(claim);
+        let deadline = current_epoch.saturating_add(self.challenge_window_epochs);
+        self.pending_close_pq256 = Some((claim, deadline));
         Ok(claim)
+    }
+
+    /// Finalize an uncontested 256-bit post-quantum unilateral close once
+    /// `current_epoch >= challenge_deadline_epoch` so an honest payer facing an offline payee can
+    /// always reclaim unspent deposit and bond without permanent fund lock (`H-03`).
+    pub fn finalize_unilateral_close_pq256(
+        &mut self,
+        current_epoch: u64,
+    ) -> Result<ChannelSettlement, ChannelError> {
+        if self.closed {
+            return Err(ChannelError::ChannelClosed);
+        }
+        let Some((claim, deadline)) = self.pending_close_pq256 else {
+            return Err(ChannelError::NoPendingUnilateralClose);
+        };
+        if current_epoch < deadline {
+            return Err(ChannelError::ChallengeWindowActive {
+                current_epoch,
+                deadline_epoch: deadline,
+            });
+        }
+        if claim.stale_cumulative > self.deposit {
+            return Err(ChannelError::InvalidUnilateralCloseClaim);
+        }
+        self.pending_close = None;
+        self.pending_close_pq256 = None;
+        self.closed = true;
+        Ok(ChannelSettlement {
+            channel_id: self.channel_id,
+            final_seq: claim.stale_seq,
+            payee_payout: claim.stale_cumulative,
+            payer_refund: self.deposit - claim.stale_cumulative,
+            total_ticks_netted: claim.stale_seq,
+            slashed_cheater: false,
+        })
     }
 
     /// Emit a tick paired with its authoritative full 256-bit PQ WOTS+ checkpoint (`MED-8`).
@@ -2965,10 +3131,10 @@ impl ItStreamChannel {
         Ok(())
     }
 
-    /// Active pending full 256-bit post-quantum unilateral close claim, if any (`HIGH-12`).
+    /// Active pending full 256-bit post-quantum unilateral close claim and challenge deadline epoch, if any (`HIGH-12`, `H-03`).
     #[inline]
-    pub fn pending_close_pq256(&self) -> Option<&UnilateralCloseClaimPq256> {
-        self.pending_close_pq256.as_ref()
+    pub fn pending_close_pq256(&self) -> Option<(&UnilateralCloseClaimPq256, u64)> {
+        self.pending_close_pq256.as_ref().map(|(c, d)| (c, *d))
     }
 
     /// Contest a stale full 256-bit post-quantum unilateral close claim (`M-24`, `L-21`), returning
@@ -4012,7 +4178,7 @@ mod tests {
         );
 
         // M-24: Full 256-bit post-quantum dispute proof verifies on-chain and rejects 1-bit tamper!
-        let pq_stale_claim = ch_pq.initiate_unilateral_close_pq256(1, 100, 88).unwrap();
+        let pq_stale_claim = ch_pq.initiate_unilateral_close_pq256(10, 1, 100, 88).unwrap();
         let (pq_dispute, pq_settled) = ch_pq.contest_stale_close_pq256(pq_stale_claim).unwrap();
         assert!(pq_settled.slashed_cheater);
         assert!(
@@ -4090,7 +4256,7 @@ mod tests {
 
         // 2. HIGH-12 #2: Calling `initiate_unilateral_close_pq256` MUST lock out both `emit_tick`
         //    AND `cooperative_close` (closing the H-18 PQ256 close-lock bypass)!
-        let pq_claim = ch.initiate_unilateral_close_pq256(1, 150, 777).unwrap();
+        let pq_claim = ch.initiate_unilateral_close_pq256(10, 1, 150, 777).unwrap();
         assert!(ch.pending_close_pq256().is_some());
         assert!(
             matches!(ch.emit_tick(10, 71, cum + 100), Err(ChannelError::ChannelClosed)),
@@ -4122,5 +4288,163 @@ mod tests {
         assert!(settled.slashed_cheater);
         assert!(proof.verify_dispute_onchain(&ch.payer_hash_anchor_pq256()));
         assert!(ch.pending_close_pq256().is_none());
+    }
+
+    #[test]
+    fn test_r16_h02_h03_m18_wal_verified_coop_close_and_pq256_finalization() {
+        let chain_id = 1u64;
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r16_stream_wal_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payer_seed = OtsSecretSeed::generate_offline();
+        let payer_tree = OtsMerkleTree::from_seed(&payer_seed, [0x21; 32], 4).unwrap();
+        let payer_pk = payer_tree.public_key();
+        let payer_addr = *payer_pk.address().as_bytes();
+
+        let payee_seed = OtsSecretSeed::generate_offline();
+        let payee_tree = OtsMerkleTree::from_seed(&payee_seed, [0x32; 32], 4).unwrap();
+        let payee_pk = payee_tree.public_key();
+        let payee_addr = *payee_pk.address().as_bytes();
+
+        let delegation = SessionDelegationHeader {
+            chain_id,
+            shard_id: 0,
+            session_key_root: payer_addr,
+            allowed_lane: crate::ots_session::SessionLane::ItStreamChannel as u8,
+            max_spend_cap: 100_000,
+            epoch_start: 1,
+            epoch_end: 100,
+        };
+
+        // 1. H-02 & M-18: Canonical VernamAddress cooperative close using Ring-2 WAL-burned
+        //    `OneTimeOtsLeaf` tokens (both `sign_both_with_verified_leaves` and per-party signing)!
+        let mut payer_wal =
+            vernam_persist::OtsWalStore::open(dir.join("payer_wal"), chain_id, [0x55; 32])
+                .unwrap();
+        let mut payee_wal =
+            vernam_persist::OtsWalStore::open(dir.join("payee_wal"), chain_id, [0x66; 32])
+                .unwrap();
+
+        let mut ch_coop = ItStreamChannel::open(
+            501,
+            delegation,
+            10,
+            payer_addr,
+            payee_addr,
+            50_000,
+            10_000,
+            32,
+        )
+        .unwrap();
+        let tk = ch_coop.emit_tick(10, 1, 1_500).unwrap();
+        ch_coop.accept_tick(10, tk).unwrap();
+
+        let d1 = CooperativeCloseAuth::canonical_digest(chain_id, 501, &payer_addr, &payee_addr, 1, 1_500);
+        let p_leaf = payer_wal.burn_leaf_and_fsync(d1, 0).unwrap();
+        let q_leaf = payee_wal.burn_leaf_and_fsync(d1, 0).unwrap();
+        let auth_both = CooperativeCloseAuth::sign_both_with_verified_leaves(
+            chain_id,
+            501,
+            1,
+            1_500,
+            &payer_tree,
+            &payer_seed,
+            p_leaf,
+            &payee_tree,
+            &payee_seed,
+            q_leaf,
+        )
+        .unwrap();
+        let settled = ch_coop.cooperative_close(&auth_both).unwrap();
+        assert_eq!(settled.payee_payout, 1_500);
+        assert_eq!(settled.payer_refund, 48_500);
+        assert!(!settled.slashed_cheater);
+
+        // Also test per-party `sign_party_with_verified_leaf` + `from_signatures`!
+        let mut ch_coop2 = ItStreamChannel::open(
+            502,
+            delegation,
+            10,
+            payer_addr,
+            payee_addr,
+            20_000,
+            5_000,
+            16,
+        )
+        .unwrap();
+        let tk2 = ch_coop2.emit_tick(10, 1, 700).unwrap();
+        ch_coop2.accept_tick(10, tk2).unwrap();
+        let d2 = CooperativeCloseAuth::canonical_digest(chain_id, 502, &payer_addr, &payee_addr, 1, 700);
+        let p_leaf2 = payer_wal.burn_leaf_and_fsync(d2, 0).unwrap();
+        let q_leaf2 = payee_wal.burn_leaf_and_fsync(d2, 0).unwrap();
+        let p_sig = CooperativeCloseAuth::sign_party_with_verified_leaf(
+            chain_id, 502, &payer_pk, &payee_pk, 1, 700, &payer_tree, &payer_seed, p_leaf2,
+        )
+        .unwrap();
+        let q_sig = CooperativeCloseAuth::sign_party_with_verified_leaf(
+            chain_id, 502, &payer_pk, &payee_pk, 1, 700, &payee_tree, &payee_seed, q_leaf2,
+        )
+        .unwrap();
+        let auth_sep = CooperativeCloseAuth::from_signatures(1, 700, payer_pk, p_sig, payee_pk, q_sig);
+        let settled2 = ch_coop2.cooperative_close(&auth_sep).unwrap();
+        assert_eq!(settled2.payee_payout, 700);
+        assert_eq!(settled2.payer_refund, 19_300);
+
+        // 2. H-03: PQ256 unilateral close records a real challenge deadline and finalizes cleanly
+        //    once `current_epoch >= deadline` (funds are NEVER permanently locked!).
+        let mut ch_pq = ItStreamChannel::open(
+            503,
+            delegation,
+            10,
+            payer_addr,
+            payee_addr,
+            30_000,
+            8_000,
+            16,
+        )
+        .unwrap();
+        let (ptk, pcp) = ch_pq.emit_tick_pq256(10, 1, 2_500).unwrap();
+        ch_pq.accept_tick_pq256(10, ptk, pcp).unwrap();
+        let _claim = ch_pq.initiate_unilateral_close_pq256(10, 1, 2_500, 99).unwrap();
+        let (_, deadline) = ch_pq.pending_close_pq256().expect("pending_close_pq256 set");
+        assert_eq!(deadline, 10 + DEFAULT_CHALLENGE_WINDOW_EPOCHS);
+        assert_eq!(
+            ch_pq.finalize_unilateral_close_pq256(deadline - 1),
+            Err(ChannelError::ChallengeWindowActive {
+                current_epoch: deadline - 1,
+                deadline_epoch: deadline,
+            })
+        );
+        let pq_settled = ch_pq.finalize_unilateral_close_pq256(deadline).unwrap();
+        assert_eq!(pq_settled.payee_payout, 2_500);
+        assert_eq!(pq_settled.payer_refund, 27_500);
+        assert!(!pq_settled.slashed_cheater);
+        assert!(ch_pq.pending_close_pq256().is_none());
+
+        // Also verify `finalize_unilateral_close` delegates cleanly for PQ256 closes!
+        let mut ch_pq2 = ItStreamChannel::open(
+            504,
+            delegation,
+            10,
+            payer_addr,
+            payee_addr,
+            15_000,
+            5_000,
+            16,
+        )
+        .unwrap();
+        let _claim2 = ch_pq2.initiate_unilateral_close_pq256(10, 0, 0, 101).unwrap();
+        let pq_settled2 = ch_pq2
+            .finalize_unilateral_close(10 + DEFAULT_CHALLENGE_WINDOW_EPOCHS)
+            .unwrap();
+        assert_eq!(pq_settled2.payee_payout, 0);
+        assert_eq!(pq_settled2.payer_refund, 15_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
