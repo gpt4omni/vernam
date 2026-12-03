@@ -314,6 +314,9 @@ pub struct ValidatorRegistry {
     recent_rotations: Vec<(u64, usize)>,
     /// Tracks recent ActiveCore unbond exits `(epoch, count)` to enforce slow-churn exit caps (H-27).
     recent_exits: Vec<(u64, usize)>,
+    /// Applied Glass-Break recovery boundaries `(last_safe_checkpoint_height, recovery_epoch)` so
+    /// cross-epoch `EquivocationProof`s straddling a recovery cannot slash honest survivors (CRIT-16).
+    recovery_boundaries: Vec<(u64, u64)>,
 }
 
 impl ValidatorRegistry {
@@ -409,6 +412,7 @@ impl ValidatorRegistry {
             records,
             recent_rotations: Vec::new(),
             recent_exits: Vec::new(),
+            recovery_boundaries: Vec::new(),
         };
         reg.genesis_validator_set_root = reg.validator_set_root();
         Ok(reg)
@@ -459,6 +463,11 @@ impl ValidatorRegistry {
 
     pub fn current_epoch(&self) -> u64 {
         self.current_epoch
+    }
+
+    /// Applied Glass-Break recovery boundaries `(checkpoint_height, recovery_epoch)` (CRIT-16).
+    pub fn recovery_boundaries(&self) -> &[(u64, u64)] {
+        &self.recovery_boundaries
     }
 
     pub fn record(&self, validator_id: ValidatorId) -> Option<&ValidatorRecord> {
@@ -750,6 +759,10 @@ impl ValidatorRegistry {
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
         if is_active_core {
             self.recent_exits.push((self.current_epoch, 1));
+            // HIGH-12: Remove voluntarily unbonded ActiveCore validators from `epoch_core_committee`
+            // so `3k + 1 -> 3k` shrinks lower `f` consistently with `GlassBreakCoordinator` and
+            // never deadlock Glass-Break reconstitution.
+            self.epoch_core_committee.remove(&tx.validator_id);
         }
         let rec = self
             .records
@@ -878,6 +891,22 @@ impl ValidatorRegistry {
                 "equivocation proof shard_id ({}, {}) does not match registry shard_id ({})",
                 proof.header_a.shard_id, proof.header_b.shard_id, self.shard_id
             )));
+        }
+        // CRIT-16: Reject cross-epoch equivocation proofs whose headers straddle an applied
+        // Glass-Break recovery boundary `(rec_height, rec_epoch)` with `rec_height < proof.height`
+        // and `min_ep < rec_epoch <= max_ep`. Honest surviving Core validators legitimately sign
+        // heights `> rec_height` under `recovery_epoch` after recovery.
+        if proof.header_a.epoch != proof.header_b.epoch {
+            let min_ep = proof.header_a.epoch.min(proof.header_b.epoch);
+            let max_ep = proof.header_a.epoch.max(proof.header_b.epoch);
+            if self.recovery_boundaries.iter().any(|&(rec_height, rec_epoch)| {
+                rec_height < proof.height && min_ep < rec_epoch && rec_epoch <= max_ep
+            }) {
+                return Err(RegistryError::FraudVerificationFailed(format!(
+                    "cross-epoch signatures at height {} (epochs {} and {}) straddle a Glass-Break recovery boundary",
+                    proof.height, proof.header_a.epoch, proof.header_b.epoch
+                )));
+            }
         }
         proof
             .verify(verifier)
@@ -1851,6 +1880,10 @@ impl ValidatorRegistry {
         debug_assert_eq!(self.active_core_set(), target_set);
         self.current_epoch = recovery_epoch;
         self.epoch_core_committee = target_set;
+        // CRIT-16: Record applied Glass-Break recovery boundary `(cp.height, recovery_epoch)` so
+        // pre-recovery vs post-recovery votes at heights `> cp.height` never falsely slash survivors.
+        self.recovery_boundaries
+            .push((plan.last_safe_checkpoint.height, recovery_epoch));
         // R12 H-05: Anchor the activated recovery checkpoint so consecutive Glass-Break recoveries
         // (anchored to `recovery_header.to_subjective_checkpoint()`) never deadlock in ValidatorRegistry!
         self.record_safe_checkpoint(recovery_header.to_subjective_checkpoint());
@@ -3974,5 +4007,235 @@ mod tests {
             .submit_unbond_tx(&utx5, &wots_auth, &mut tok_hd)
             .expect("R12 H-03: Hybrid-Dual submit_unbond_tx MUST succeed without pairwise IT shares");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_r13_crit16_and_high12_post_recovery_equivocation_and_unbond_shrink_recovery() {
+        use crate::glass_break::{GlassBreakCoordinator, UniversalFraudCert, UniversalFraudVerifyContext};
+        use crate::safety_finality::{BlockHeader, EquivocationProof, SubjectiveCheckpoint, VotePhase};
+
+        // 1. HIGH-12: Start with N = 7 (3k + 1, f = 2) ActiveCore validators + 3 OuterPool candidates.
+        //    Cleanly unbond validator 7 via submit_unbond_tx (7 -> 6, lowering f from 2 to 1),
+        //    then prove 2 (> 1, <= 2) active offenders equivocating and reconstitute!
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=10u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 60) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let gen_vals: Vec<ValidatorIdentity> = (1..=7u64)
+            .map(|id| ValidatorIdentity {
+                validator_id: id,
+                node_id: derive_node_id(b"r13_val", id),
+                ots_merkle_root: derive_node_id(b"r13_ots", id),
+                uss_commitment: None,
+                diversity: diverse_profile((id - 1) as usize),
+            })
+            .collect();
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        bond_policy.outer_pool_probation_epochs = 1;
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-r13-test".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: gen_vals,
+                bond_policy: bond_policy.clone(),
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 10,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Bond OuterPool candidates 8, 9, 10 with 1 verified PoP epoch each.
+        for vid in 8..=10u64 {
+            let ident = ValidatorIdentity {
+                validator_id: vid,
+                node_id: derive_node_id(b"r13_val", vid),
+                ots_merkle_root: derive_node_id(b"r13_ots", vid),
+                uss_commitment: None,
+                diversity: diverse_profile((vid - 1) as usize),
+            };
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-r13-test".into(),
+                identity: ident,
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: keys[&vid].sign_message(&[0u8]),
+            };
+            btx.sig = keys[&vid].sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(vid, 0, PopTransportProvenance::SimulatedDevnet)
+                .unwrap();
+        }
+
+        // Voluntarily unbond ActiveCore validator 7 (7 -> 6, f drops from 2 to 1).
+        let mut utx7 = UnbondValidatorTx {
+            chain_id: "vernam-r13-test".into(),
+            validator_id: 7,
+            epoch: 0,
+            sig: keys[&7].sign_message(&[0u8]),
+        };
+        utx7.sig = keys[&7].sign_message(&utx7.sign_bytes());
+        reg.submit_unbond_tx(&utx7, &auth, &mut tok).unwrap();
+        assert_eq!(reg.active_core_ids(), vec![1, 2, 3, 4, 5, 6]);
+
+        // Anchor checkpoint at height 1.
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: reg.validator_set_root(),
+        };
+        reg.record_safe_checkpoint(cp1.clone());
+
+        let mut gb = GlassBreakCoordinator::new_with_bond_policy(
+            0,
+            0,
+            reg.active_core_ids(),
+            cp1.clone(),
+            QuorumDiversityPolicy::default(),
+            &bond_policy,
+        )
+        .unwrap();
+
+        // Honest survivors {1, 2, 3, 4} legitimately vote on pre-recovery block (height 2, epoch 0).
+        let pre_h2 = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            epoch: 0,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: cp1.header_hash,
+            tx_root: [0xA0; 32],
+            state_root: [0xB0; 32],
+            validator_set_root: cp1.validator_set_root,
+            nullifier_root: [0xC0; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 100,
+        };
+        let pre_msg = pre_h2.vote_sign_bytes(VotePhase::Commit);
+        let survivor1_pre_sig = keys[&1].sign_message(&pre_msg);
+
+        // Cartel {5, 6} (2 > f=1 for active size 6!) equivocate at height 2, epoch 0.
+        let mut evil_h2 = pre_h2.clone();
+        evil_h2.tx_root = [0xEE; 32];
+        let evil_msg = evil_h2.vote_sign_bytes(VotePhase::Commit);
+        let mut tok_gb = tok.clone();
+        let mut fraud_certs = Vec::new();
+        for &evil in &[5u64, 6u64] {
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                header_a: pre_h2.clone(),
+                sig_a: keys[&evil].sign_message(&pre_msg),
+                header_b: evil_h2.clone(),
+                sig_b: keys[&evil].sign_message(&evil_msg),
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap();
+            gb.ingest_fraud_cert(cert.clone(), &auth, &mut tok_gb).unwrap();
+            fraud_certs.push(cert);
+        }
+        assert!(gb.is_frozen(), "HIGH-12: 2 offenders > f=1 MUST freeze 6-validator shard");
+
+        let candidates = reg.recovery_candidates(&tok);
+        let plan = gb.propose_reconstitution(&candidates, 10).unwrap();
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &plan.reconstituted_committee {
+            rec_hdr.signatures.push(keys[&vid].sign_message(&rmsg));
+        }
+        gb.activate_recovery(rec_hdr.clone(), &auth).unwrap();
+
+        let fraud_ctx = UniversalFraudVerifyContext::default();
+        let activated = reg
+            .reconstitute_after_glass_break(&plan, &rec_hdr, &fraud_certs, &fraud_ctx, &auth, &mut tok)
+            .expect("HIGH-12: reconstitute_after_glass_break MUST succeed after 7 -> 6 unbond shrink");
+        assert!(activated.contains(&1));
+        assert_eq!(reg.current_epoch(), 1);
+        assert_eq!(reg.recovery_boundaries(), &[(1, 1)]);
+
+        // 2. CRIT-16: Honest surviving Core validator 1 now votes on post-recovery block
+        //    (height 2, epoch 1, view 0). Zero-stake attacker pairs survivor 1's valid pre-recovery
+        //    (epoch 0) and post-recovery (epoch 1) votes into an EquivocationProof -> MUST BE REJECTED!
+        let rec_cp = rec_hdr.to_subjective_checkpoint();
+        let post_h2 = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            epoch: 1,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: rec_cp.header_hash,
+            tx_root: [0xD0; 32],
+            state_root: [0xE0; 32],
+            validator_set_root: reg.validator_set_root(),
+            nullifier_root: [0xF0; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 200,
+        };
+        let post_msg = post_h2.vote_sign_bytes(VotePhase::Commit);
+        let survivor1_post_sig = keys[&1].sign_message(&post_msg);
+        let cross_epoch_eq = EquivocationProof {
+            validator_id: 1,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            header_a: pre_h2,
+            sig_a: survivor1_pre_sig,
+            header_b: post_h2.clone(),
+            sig_b: survivor1_post_sig,
+        };
+        assert!(
+            matches!(
+                reg.apply_equivocation_proof(&cross_epoch_eq, &auth, &mut tok),
+                Err(RegistryError::FraudVerificationFailed(_))
+            ),
+            "CRIT-16: cross-epoch EquivocationProof straddling Glass-Break recovery MUST NOT slash honest survivor"
+        );
+        assert!(matches!(
+            reg.record(1).unwrap().lifecycle,
+            ValidatorLifecycle::ActiveCore { .. }
+        ));
+        assert!(reg.record(1).unwrap().bond_locked >= DEFAULT_REQUIRED_BOND);
+
+        // Soundness: genuine same-epoch equivocation at height 2, epoch 1 IS STILL slashed!
+        let mut post_h2_evil = post_h2.clone();
+        post_h2_evil.tx_root = [0x99; 32];
+        let post_evil_msg = post_h2_evil.vote_sign_bytes(VotePhase::Commit);
+        let same_epoch_eq = EquivocationProof {
+            validator_id: 2,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            header_a: post_h2,
+            sig_a: keys[&2].sign_message(&post_msg),
+            header_b: post_h2_evil,
+            sig_b: keys[&2].sign_message(&post_evil_msg),
+        };
+        let slashed = reg
+            .apply_equivocation_proof(&same_epoch_eq, &auth, &mut tok)
+            .expect("genuine same-epoch equivocation MUST still slash");
+        assert!(slashed > 0);
+        assert!(matches!(
+            reg.record(2).unwrap().lifecycle,
+            ValidatorLifecycle::Ejected { .. }
+        ));
     }
 }

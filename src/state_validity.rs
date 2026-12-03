@@ -624,13 +624,21 @@ pub fn is_rightmost_merkle_witness<H: StateHash256>(witness: &MerkleWitness) -> 
 /// (including `InsufficientBalance`, `ShieldedPoolOverdraw`, `SupplyInflation` Case C, and
 /// `InvalidStateRoot` SMT multiproofs) ALWAYS fits strictly inside `COMPACT_FRAUD_MAX_BYTES`
 /// (`15,360 B`), while any oversized block (`txs.len() > MAX_BLOCK_TXS`) is proven invalid in
-/// a single `O(log N)` Merkle witness for `tx[MAX_BLOCK_TXS]` (H-06).
-pub const MAX_BLOCK_TXS: usize = 16;
+/// a single `O(log N)` Merkle witness for `tx[MAX_BLOCK_TXS]` (H-06, HIGH-14).
+pub const MAX_BLOCK_TXS: usize = 12;
+
+/// Maximum distinct touched accounts permitted in a single validated block so `InvalidStateRoot`
+/// SMT multiproofs fit strictly inside `COMPACT_FRAUD_MAX_BYTES` (`15,360 B`) across trillion-scale
+/// state trees and adversarial prefix grinding; blocks touching `> MAX_BLOCK_TOUCHED_ACCOUNTS`
+/// accounts are proven invalid statelessly from `compact_block_txs` alone (~2 KB, HIGH-14).
+pub const MAX_BLOCK_TOUCHED_ACCOUNTS: usize = 10;
 
 const SMT_MULTIPROOF_ACCT_MAGIC: u64 = 0x534D_5441_0000_0000;
 const SMT_MULTIPROOF_NULL_MAGIC: u64 = 0x534D_544E_0000_0000;
+const SMT_MULTIPROOF_ACCT_COMPACT_MAGIC: u64 = 0x534D_5461_0000_0000;
+const SMT_MULTIPROOF_NULL_COMPACT_MAGIC: u64 = 0x534D_546E_0000_0000;
 const SMT_MULTIPROOF_MAGIC_MASK: u64 = 0xFFFF_FFFF_0000_0000;
-const MAX_PRUNED_SMT_NODES: usize = 4_096;
+const MAX_PRUNED_SMT_NODES: usize = 8_192;
 
 #[inline]
 fn smt_empty_hash<H: StateHash256>() -> [u8; 32] {
@@ -704,6 +712,9 @@ enum PrunedSmtNode {
     Empty,
     Hash([u8; 32]),
     Leaf([u8; 32], [u8; 32]),
+    /// Compact 2-byte reference to `touched_kv[idx]` (eliminates duplicate 64-byte leaf payloads
+    /// for pre-existing touched accounts/nullifiers, HIGH-14).
+    TouchedLeaf(u8),
     Branch(Box<PrunedSmtNode>, Box<PrunedSmtNode>),
 }
 
@@ -729,20 +740,82 @@ impl PrunedSmtNode {
         targets: &[[u8; 32]],
         depth: usize,
     ) -> Self {
-        if targets.is_empty() {
-            return Self::Hash(Self::compute_root_from_sorted::<H>(entries, depth));
-        }
+        // HIGH-14: Return 1-byte `Empty` BEFORE checking `targets.is_empty()` so empty sibling
+        // subtrees never emit 33-byte `Hash(smt_empty_hash)`.
         if entries.is_empty() {
             return Self::Empty;
+        }
+        if targets.is_empty() {
+            return Self::Hash(Self::compute_root_from_sorted::<H>(entries, depth));
         }
         if entries.len() == 1 || depth >= 256 {
             return Self::Leaf(entries[0].0, entries[0].1);
         }
         let e_split = entries.partition_point(|(k, _)| !smt_key_bit(k, depth));
         let t_split = targets.partition_point(|k| !smt_key_bit(k, depth));
-        let left = Self::build_pruned_from_sorted::<H>(&entries[..e_split], &targets[..t_split], depth + 1);
-        let right = Self::build_pruned_from_sorted::<H>(&entries[e_split..], &targets[t_split..], depth + 1);
+        let left =
+            Self::build_pruned_from_sorted::<H>(&entries[..e_split], &targets[..t_split], depth + 1);
+        let right =
+            Self::build_pruned_from_sorted::<H>(&entries[e_split..], &targets[t_split..], depth + 1);
         Self::Branch(Box::new(left), Box::new(right))
+    }
+
+    fn build_pruned_from_sorted_compact<H: StateHash256>(
+        entries: &[([u8; 32], [u8; 32])],
+        targets: &[[u8; 32]],
+        touched_leaf_map: &BTreeMap<[u8; 32], (u8, [u8; 32])>,
+        depth: usize,
+    ) -> Self {
+        if entries.is_empty() {
+            return Self::Empty;
+        }
+        if targets.is_empty() {
+            return Self::Hash(Self::compute_root_from_sorted::<H>(entries, depth));
+        }
+        if entries.len() == 1 || depth >= 256 {
+            let (k, v) = entries[0];
+            if let Some(&(idx, expected_v)) = touched_leaf_map.get(&k)
+                && v == expected_v
+            {
+                return Self::TouchedLeaf(idx);
+            }
+            return Self::Leaf(k, v);
+        }
+        let e_split = entries.partition_point(|(k, _)| !smt_key_bit(k, depth));
+        let t_split = targets.partition_point(|k| !smt_key_bit(k, depth));
+        let left = Self::build_pruned_from_sorted_compact::<H>(
+            &entries[..e_split],
+            &targets[..t_split],
+            touched_leaf_map,
+            depth + 1,
+        );
+        let right = Self::build_pruned_from_sorted_compact::<H>(
+            &entries[e_split..],
+            &targets[t_split..],
+            touched_leaf_map,
+            depth + 1,
+        );
+        Self::Branch(Box::new(left), Box::new(right))
+    }
+
+    fn materialize_touched_leaves(
+        &mut self,
+        touched_kv: &[([u8; 32], [u8; 32])],
+    ) -> Result<(), FraudProofVerifyError> {
+        match self {
+            Self::Empty | Self::Hash(_) | Self::Leaf(_, _) => Ok(()),
+            Self::TouchedLeaf(idx) => {
+                let &(k, v) = touched_kv
+                    .get(*idx as usize)
+                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                *self = Self::Leaf(k, v);
+                Ok(())
+            }
+            Self::Branch(l, r) => {
+                l.materialize_touched_leaves(touched_kv)?;
+                r.materialize_touched_leaves(touched_kv)
+            }
+        }
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -757,7 +830,42 @@ impl PrunedSmtNode {
                 out.extend_from_slice(k);
                 out.extend_from_slice(v);
             }
+            Self::TouchedLeaf(idx) => {
+                out.push(4u8);
+                out.push(*idx);
+            }
             Self::Branch(l, r) => {
+                // HIGH-14: Compress chains of >= 3 consecutive single-empty-sibling branches into
+                // Tag 5 `SkipEmptyPath(steps, packed_dir_bits)` so even 255-bit birthday prefix
+                // collisions take only 34 bytes instead of 8,415 bytes.
+                if matches!(l.as_ref(), Self::Empty) || matches!(r.as_ref(), Self::Empty) {
+                    let mut dir_bits = [0u8; 32];
+                    let mut steps = 0usize;
+                    let mut cur = self;
+                    while steps < 255 {
+                        if let Self::Branch(cl, cr) = cur {
+                            if matches!(cl.as_ref(), Self::Empty) {
+                                dir_bits[steps >> 3] |= 1u8 << (steps & 7);
+                                steps += 1;
+                                cur = cr.as_ref();
+                                continue;
+                            } else if matches!(cr.as_ref(), Self::Empty) {
+                                steps += 1;
+                                cur = cl.as_ref();
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if steps >= 3 {
+                        let nbytes = steps.div_ceil(8);
+                        out.push(5u8);
+                        out.push(steps as u8);
+                        out.extend_from_slice(&dir_bits[..nbytes]);
+                        cur.encode(out);
+                        return;
+                    }
+                }
                 out.push(3u8);
                 l.encode(out);
                 r.encode(out);
@@ -799,6 +907,49 @@ impl PrunedSmtNode {
                 let r = Self::decode(bytes, off, depth + 1, count)?;
                 Some(Self::Branch(Box::new(l), Box::new(r)))
             }
+            4 => {
+                if *off >= bytes.len() {
+                    return None;
+                }
+                let idx = bytes[*off];
+                *off += 1;
+                Some(Self::TouchedLeaf(idx))
+            }
+            5 => {
+                if *off >= bytes.len() {
+                    return None;
+                }
+                let steps = bytes[*off] as usize;
+                *off += 1;
+                if steps == 0 || depth + steps > 256 {
+                    return None;
+                }
+                let nbytes = steps.div_ceil(8);
+                if *off + nbytes > bytes.len() {
+                    return None;
+                }
+                let bit_slice = &bytes[*off..*off + nbytes];
+                *off += nbytes;
+                let rem = steps & 7;
+                if rem != 0 && (bit_slice[nbytes - 1] & !((1u8 << rem) - 1)) != 0 {
+                    return None;
+                }
+                let needed_nodes = steps.checked_mul(2)?;
+                if count.checked_add(needed_nodes)? > MAX_PRUNED_SMT_NODES {
+                    return None;
+                }
+                *count += needed_nodes - 1;
+                let mut node = Self::decode(bytes, off, depth + steps, count)?;
+                for i in (0..steps).rev() {
+                    let go_right = ((bit_slice[i >> 3] >> (i & 7)) & 1) != 0;
+                    node = if go_right {
+                        Self::Branch(Box::new(Self::Empty), Box::new(node))
+                    } else {
+                        Self::Branch(Box::new(node), Box::new(Self::Empty))
+                    };
+                }
+                Some(node)
+            }
             _ => None,
         }
     }
@@ -814,6 +965,7 @@ impl PrunedSmtNode {
         match self {
             Self::Empty => Ok(smt_empty_hash::<H>()),
             Self::Hash(h) => Ok(*h),
+            Self::TouchedLeaf(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
             Self::Leaf(k, v) => {
                 if !smt_keys_match_prefix(k, prefix, depth) {
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
@@ -844,7 +996,7 @@ impl PrunedSmtNode {
 
     fn root_hash<H: StateHash256>(&self) -> [u8; 32] {
         match self {
-            Self::Empty => smt_empty_hash::<H>(),
+            Self::Empty | Self::TouchedLeaf(_) => smt_empty_hash::<H>(),
             Self::Hash(h) => *h,
             Self::Leaf(k, v) => smt_leaf_hash::<H>(k, v),
             Self::Branch(l, r) => smt_branch_hash::<H>(&l.root_hash::<H>(), &r.root_hash::<H>()),
@@ -854,7 +1006,7 @@ impl PrunedSmtNode {
     fn lookup(&self, key: &[u8; 32], depth: usize) -> Result<Option<[u8; 32]>, FraudProofVerifyError> {
         match self {
             Self::Empty => Ok(None),
-            Self::Hash(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
+            Self::Hash(_) | Self::TouchedLeaf(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
             Self::Leaf(lk, lv) => {
                 if lk == key {
                     Ok(Some(*lv))
@@ -886,7 +1038,7 @@ impl PrunedSmtNode {
                 *self = Self::Leaf(key, val_hash);
                 Ok(())
             }
-            Self::Hash(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
+            Self::Hash(_) | Self::TouchedLeaf(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
             Self::Leaf(lk, lv) => {
                 if *lk == key {
                     *lv = val_hash;
@@ -957,6 +1109,52 @@ fn pack_smt_multiproof<H: StateHash256>(node: &PrunedSmtNode, magic: u64) -> Mer
     }
 }
 
+fn pack_smt_multiproof_raw(node: &PrunedSmtNode, magic: u64) -> MerkleWitness {
+    let mut raw = Vec::new();
+    node.encode(&mut raw);
+    pack_smt_raw_bytes(&raw, magic)
+}
+
+fn pack_smt_raw_bytes(raw: &[u8], magic: u64) -> MerkleWitness {
+    let byte_len = raw.len();
+    let mut siblings = Vec::with_capacity(byte_len.div_ceil(32));
+    for chunk in raw.chunks(32) {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        siblings.push(word);
+    }
+    MerkleWitness {
+        leaf_index: magic | (byte_len as u64),
+        leaf_hash: [0u8; 32],
+        siblings,
+    }
+}
+
+fn extract_smt_raw_bytes(witness: &MerkleWitness) -> Option<(u64, Vec<u8>)> {
+    let magic = witness.leaf_index & SMT_MULTIPROOF_MAGIC_MASK;
+    if magic != SMT_MULTIPROOF_ACCT_COMPACT_MAGIC && magic != SMT_MULTIPROOF_NULL_COMPACT_MAGIC {
+        return None;
+    }
+    if witness.leaf_hash != [0u8; 32] {
+        return None;
+    }
+    let byte_len = (witness.leaf_index & 0xFFFF_FFFF) as usize;
+    let total_bytes = witness.siblings.len().checked_mul(32)?;
+    if byte_len > total_bytes || total_bytes - byte_len >= 32 || byte_len > COMPACT_FRAUD_MAX_BYTES {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(byte_len);
+    for (i, word) in witness.siblings.iter().enumerate() {
+        let start = i * 32;
+        let take = (byte_len - start).min(32);
+        raw.extend_from_slice(&word[..take]);
+        if take < 32 && word[take..].iter().any(|&b| b != 0) {
+            return None;
+        }
+    }
+    Some((magic, raw))
+}
+
 fn unpack_smt_multiproof<H: StateHash256>(
     witness: &MerkleWitness,
     expected_magic: u64,
@@ -988,6 +1186,117 @@ fn unpack_smt_multiproof<H: StateHash256>(
         return None;
     }
     Some(node)
+}
+
+fn unpack_smt_multiproof_any<H: StateHash256>(
+    witness: &MerkleWitness,
+    legacy_magic: u64,
+    compact_magic: u64,
+) -> Option<PrunedSmtNode> {
+    if let Some((magic, raw)) = extract_smt_raw_bytes(witness)
+        && magic == compact_magic
+    {
+        let mut off = 0usize;
+        let mut count = 0usize;
+        let node = PrunedSmtNode::decode(&raw, &mut off, 0, &mut count)?;
+        if off != raw.len() {
+            return None;
+        }
+        return Some(node);
+    }
+    unpack_smt_multiproof::<H>(witness, legacy_magic)
+}
+
+fn collect_touched_accounts_from_txs(txs: &[ValidatedTx]) -> BTreeSet<[u8; 32]> {
+    let mut touched = BTreeSet::new();
+    for tx in txs {
+        match tx.kind {
+            TxKind::ExpressTransfer => {
+                touched.insert(tx.sender_addr);
+                touched.insert(tx.recipient_addr);
+            }
+            TxKind::ShieldDeposit => {
+                touched.insert(tx.sender_addr);
+            }
+            TxKind::ShieldWithdraw | TxKind::MintSubsidy => {
+                touched.insert(tx.recipient_addr);
+            }
+        }
+    }
+    touched
+}
+
+fn collect_touched_accounts_from_summaries(summaries: &[CompactTxSummary]) -> BTreeSet<[u8; 32]> {
+    let mut touched = BTreeSet::new();
+    for tx in summaries {
+        match tx.kind {
+            TxKind::ExpressTransfer => {
+                touched.insert(tx.sender_addr);
+                touched.insert(tx.recipient_addr);
+            }
+            TxKind::ShieldDeposit => {
+                touched.insert(tx.sender_addr);
+            }
+            TxKind::ShieldWithdraw | TxKind::MintSubsidy => {
+                touched.insert(tx.recipient_addr);
+            }
+        }
+    }
+    touched
+}
+
+fn replay_touched_balances(
+    summaries: &[CompactTxSummary],
+    touched: &[[u8; 32]],
+    old_balances: &[u64],
+) -> Option<Vec<u64>> {
+    if touched.len() != old_balances.len() {
+        return None;
+    }
+    let mut bal_map: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for (&addr, &bal) in touched.iter().zip(old_balances.iter()) {
+        bal_map.insert(addr, bal);
+    }
+    for tx in summaries {
+        match tx.kind {
+            TxKind::MintSubsidy => {
+                let e = bal_map.get_mut(&tx.recipient_addr)?;
+                *e = e.checked_add(tx.amount)?;
+            }
+            TxKind::ExpressTransfer => {
+                let debit = tx.amount.checked_add(tx.fee_burn)?;
+                if tx.amount == 0 || tx.sender_addr == tx.recipient_addr {
+                    return None;
+                }
+                let sb = bal_map.get_mut(&tx.sender_addr)?;
+                if *sb < debit {
+                    return None;
+                }
+                *sb -= debit;
+                let rb = bal_map.get_mut(&tx.recipient_addr)?;
+                *rb = rb.checked_add(tx.amount)?;
+            }
+            TxKind::ShieldDeposit => {
+                let debit = tx.amount.checked_add(tx.fee_burn)?;
+                if tx.amount == 0 {
+                    return None;
+                }
+                let sb = bal_map.get_mut(&tx.sender_addr)?;
+                if *sb < debit {
+                    return None;
+                }
+                *sb -= debit;
+            }
+            TxKind::ShieldWithdraw => {
+                if tx.amount == 0 {
+                    return None;
+                }
+                let rb = bal_map.get_mut(&tx.recipient_addr)?;
+                *rb = rb.checked_add(tx.amount)?;
+            }
+        }
+    }
+    Some(touched.iter().map(|a| bal_map[a]).collect())
 }
 
 // ============================================================================
@@ -1316,18 +1625,78 @@ impl StateFraudProof {
             Self::encode_witness(ew, &mut out);
         }
 
-        // ext 0x04: incremental Merkle state_update_witnesses (O(K * log N) InvalidStateRoot, H-15).
+        // ext 0x04 / 0x08: incremental Merkle state_update_witnesses (O(K * log N) InvalidStateRoot, H-15, HIGH-14).
         if let Some(updates) = &self.state_update_witnesses {
             if updates.len() > u16::MAX as usize {
                 return Err(FraudProofVerifyError::MissingWitness);
             }
-            ext_flags |= 0x04;
-            out.extend_from_slice(&(updates.len() as u16).to_le_bytes());
-            for u in updates {
-                out.extend_from_slice(&u.addr);
-                out.extend_from_slice(&u.old_balance.to_le_bytes());
-                out.extend_from_slice(&u.new_balance.to_le_bytes());
-                Self::encode_witness(&u.pre_witness, &mut out);
+            let mut wrote_compact_smt = false;
+            if let Some(summaries) = &self.compact_block_txs
+                && !updates.is_empty()
+                && let Some((magic, raw_smt)) = extract_smt_raw_bytes(&updates[0].pre_witness)
+                && raw_smt.len() <= u16::MAX as usize
+                && updates[1..].iter().all(|u| {
+                    u.pre_witness.leaf_index == 0
+                        && u.pre_witness.leaf_hash == [0u8; 32]
+                        && u.pre_witness.siblings.is_empty()
+                })
+            {
+                if magic == SMT_MULTIPROOF_ACCT_COMPACT_MAGIC {
+                    let touched: Vec<[u8; 32]> =
+                        collect_touched_accounts_from_summaries(summaries)
+                            .into_iter()
+                            .collect();
+                    let old_bals: Vec<u64> = updates.iter().map(|u| u.old_balance).collect();
+                    if touched.len() == updates.len()
+                        && updates
+                            .iter()
+                            .zip(touched.iter())
+                            .all(|(u, a)| u.addr == *a)
+                        && replay_touched_balances(summaries, &touched, &old_bals).is_some_and(
+                            |expected_new| {
+                                updates
+                                    .iter()
+                                    .zip(expected_new.iter())
+                                    .all(|(u, &nb)| u.new_balance == nb)
+                            },
+                        )
+                    {
+                        // HIGH-14: Compact SMTA wire format (`ext 0x08`, mode 1): omits all
+                        // redundant addresses, recomputable post-balances, placeholder
+                        // MerkleWitness structs, and 32-byte word padding.
+                        ext_flags |= 0x08;
+                        out.push(1u8);
+                        out.extend_from_slice(&(updates.len() as u16).to_le_bytes());
+                        for &ob in &old_bals {
+                            out.extend_from_slice(&ob.to_le_bytes());
+                        }
+                        out.extend_from_slice(&(raw_smt.len() as u16).to_le_bytes());
+                        out.extend_from_slice(&raw_smt);
+                        wrote_compact_smt = true;
+                    }
+                } else if magic == SMT_MULTIPROOF_NULL_COMPACT_MAGIC
+                    && updates.len() == 1
+                    && updates[0].addr == [0u8; 32]
+                    && updates[0].old_balance == 0
+                    && updates[0].new_balance == 0
+                {
+                    // HIGH-14: Compact SMTN wire format (`ext 0x08`, mode 2).
+                    ext_flags |= 0x08;
+                    out.push(2u8);
+                    out.extend_from_slice(&(raw_smt.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&raw_smt);
+                    wrote_compact_smt = true;
+                }
+            }
+            if !wrote_compact_smt {
+                ext_flags |= 0x04;
+                out.extend_from_slice(&(updates.len() as u16).to_le_bytes());
+                for u in updates {
+                    out.extend_from_slice(&u.addr);
+                    out.extend_from_slice(&u.old_balance.to_le_bytes());
+                    out.extend_from_slice(&u.new_balance.to_le_bytes());
+                    Self::encode_witness(&u.pre_witness, &mut out);
+                }
             }
         }
 
@@ -1529,6 +1898,9 @@ impl StateFraudProof {
             (None, None)
         };
 
+        if (ext_flags & 0x04 != 0) && (ext_flags & 0x08 != 0) {
+            return None;
+        }
         let state_update_witnesses = if ext_flags & 0x04 != 0 {
             if off + 2 > bytes.len() {
                 return None;
@@ -1553,11 +1925,93 @@ impl StateFraudProof {
                 });
             }
             Some(updates)
+        } else if ext_flags & 0x08 != 0 {
+            let summaries = compact_block_txs.as_ref()?;
+            if off + 1 > bytes.len() {
+                return None;
+            }
+            let mode = bytes[off];
+            off += 1;
+            match mode {
+                1 => {
+                    if off + 2 > bytes.len() {
+                        return None;
+                    }
+                    let cnt = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+                    off += 2;
+                    if cnt == 0 || cnt > 256 || off + cnt.checked_mul(8)? + 2 > bytes.len() {
+                        return None;
+                    }
+                    let mut old_bals = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let ob = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+                        off += 8;
+                        old_bals.push(ob);
+                    }
+                    let smt_len =
+                        u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+                    off += 2;
+                    if off + smt_len > bytes.len() {
+                        return None;
+                    }
+                    let raw_smt = &bytes[off..off + smt_len];
+                    off += smt_len;
+                    let touched: Vec<[u8; 32]> =
+                        collect_touched_accounts_from_summaries(summaries)
+                            .into_iter()
+                            .collect();
+                    if touched.len() != cnt {
+                        return None;
+                    }
+                    let new_bals = replay_touched_balances(summaries, &touched, &old_bals)?;
+                    let mp_witness = pack_smt_raw_bytes(raw_smt, SMT_MULTIPROOF_ACCT_COMPACT_MAGIC);
+                    let mut updates = Vec::with_capacity(cnt);
+                    for i in 0..cnt {
+                        let pre_witness = if i == 0 {
+                            mp_witness.clone()
+                        } else {
+                            MerkleWitness {
+                                leaf_index: 0,
+                                leaf_hash: [0u8; 32],
+                                siblings: Vec::new(),
+                            }
+                        };
+                        updates.push(MerkleAccountUpdate {
+                            addr: touched[i],
+                            old_balance: old_bals[i],
+                            new_balance: new_bals[i],
+                            pre_witness,
+                        });
+                    }
+                    Some(updates)
+                }
+                2 => {
+                    if off + 2 > bytes.len() {
+                        return None;
+                    }
+                    let smt_len =
+                        u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+                    off += 2;
+                    if off + smt_len > bytes.len() {
+                        return None;
+                    }
+                    let raw_smt = &bytes[off..off + smt_len];
+                    off += smt_len;
+                    let mp_witness = pack_smt_raw_bytes(raw_smt, SMT_MULTIPROOF_NULL_COMPACT_MAGIC);
+                    Some(vec![MerkleAccountUpdate {
+                        addr: [0u8; 32],
+                        old_balance: 0,
+                        new_balance: 0,
+                        pre_witness: mp_witness,
+                    }])
+                }
+                _ => return None,
+            }
         } else {
             None
         };
 
-        if (ext_flags & !0x07) != 0 || off != bytes.len() {
+        if (ext_flags & !0x0F) != 0 || off != bytes.len() {
             return None;
         }
 
@@ -1735,6 +2189,33 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         pack_smt_multiproof::<H>(&pruned, SMT_MULTIPROOF_ACCT_MAGIC)
     }
 
+    fn build_account_smt_multiproof_compact(
+        balances: &BTreeMap<[u8; 32], u64>,
+        sorted_touched_addrs: &[[u8; 32]],
+    ) -> MerkleWitness {
+        let entries = Self::account_smt_entries(balances);
+        let mut touched_leaf_map: BTreeMap<[u8; 32], (u8, [u8; 32])> = BTreeMap::new();
+        let mut targets: Vec<[u8; 32]> = Vec::with_capacity(sorted_touched_addrs.len());
+        for (i, addr) in sorted_touched_addrs.iter().enumerate() {
+            let smt_k = smt_acct_key::<H>(addr);
+            targets.push(smt_k);
+            if i <= u8::MAX as usize
+                && let Some(&bal) = balances.get(addr)
+            {
+                touched_leaf_map.insert(smt_k, (i as u8, hash_account_leaf::<H>(addr, bal)));
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let pruned = PrunedSmtNode::build_pruned_from_sorted_compact::<H>(
+            &entries,
+            &targets,
+            &touched_leaf_map,
+            0,
+        );
+        pack_smt_multiproof_raw(&pruned, SMT_MULTIPROOF_ACCT_COMPACT_MAGIC)
+    }
+
     fn nullifier_smt_entries(nullifiers: &BTreeSet<NullifierKey>) -> Vec<([u8; 32], [u8; 32])> {
         let mut entries: Vec<([u8; 32], [u8; 32])> = nullifiers
             .iter()
@@ -1761,15 +2242,43 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         pack_smt_multiproof::<H>(&pruned, SMT_MULTIPROOF_NULL_MAGIC)
     }
 
-    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21, M-21, H-06).
+    fn build_nullifier_smt_multiproof_compact(
+        nullifiers: &BTreeSet<NullifierKey>,
+        sorted_keys: &[NullifierKey],
+    ) -> MerkleWitness {
+        let entries = Self::nullifier_smt_entries(nullifiers);
+        let mut touched_leaf_map: BTreeMap<[u8; 32], (u8, [u8; 32])> = BTreeMap::new();
+        let mut targets: Vec<[u8; 32]> = Vec::with_capacity(sorted_keys.len());
+        for (i, nk) in sorted_keys.iter().enumerate() {
+            let smt_k = smt_null_key::<H>(nk);
+            targets.push(smt_k);
+            if i <= u8::MAX as usize && nullifiers.contains(nk) {
+                touched_leaf_map.insert(smt_k, (i as u8, hash_nullifier_leaf::<H>(nk)));
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let pruned = PrunedSmtNode::build_pruned_from_sorted_compact::<H>(
+            &entries,
+            &targets,
+            &touched_leaf_map,
+            0,
+        );
+        pack_smt_multiproof_raw(&pruned, SMT_MULTIPROOF_NULL_COMPACT_MAGIC)
+    }
+
+    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21, M-21, H-06, HIGH-14).
     pub fn apply_block_verified_at_epoch<V: TxAuthVerifier>(
         &mut self,
         epoch: u64,
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<BlockValidityHeader, FraudProofKind> {
-        // H-06: Enforce MAX_BLOCK_TXS so every 1-of-N fraud proof fits strictly inside COMPACT_FRAUD_MAX_BYTES.
-        if txs.len() > MAX_BLOCK_TXS {
+        // H-06 & HIGH-14: Enforce MAX_BLOCK_TXS and MAX_BLOCK_TOUCHED_ACCOUNTS so every 1-of-N
+        // fraud proof fits strictly inside COMPACT_FRAUD_MAX_BYTES even at trillion-account scale.
+        if txs.len() > MAX_BLOCK_TXS
+            || collect_touched_accounts_from_txs(txs).len() > MAX_BLOCK_TOUCHED_ACCOUNTS
+        {
             return Err(FraudProofKind::InvalidStateRoot);
         }
         // M-21: Enforce monotonic epoch progression (`prev.epoch <= epoch <= prev.epoch + 1`).
@@ -2267,6 +2776,34 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             });
         }
 
+        // 1c. HIGH-14: Block touching `> MAX_BLOCK_TOUCHED_ACCOUNTS` distinct accounts is proven
+        // statelessly from `compact_block_txs` alone (~2 KB << 15,360 B, ZERO SMT witness needed!).
+        if collect_touched_accounts_from_txs(txs).len() > MAX_BLOCK_TOUCHED_ACCOUNTS {
+            let compact_summaries: Vec<CompactTxSummary> =
+                txs.iter().map(ValidatedTx::to_compact_summary::<H>).collect();
+            return Err(StateFraudProof {
+                offending_height: bad_header.height,
+                offending_block_hash: bad_hash,
+                prev_header,
+                bad_header: bad_header.clone(),
+                kind: FraudProofKind::InvalidStateRoot,
+                tx_index: 0,
+                tx: None,
+                tx_witness: None,
+                pre_state_balance: None,
+                pre_state_witness: None,
+                nullifier_witness: None,
+                pre_state_accounts: None,
+                pre_nullifiers: None,
+                block_txs: None,
+                blame_cert: None,
+                compact_block_txs: Some(compact_summaries),
+                earlier_tx_summary: None,
+                earlier_tx_witness: None,
+                state_update_witnesses: None,
+            });
+        }
+
         // 2. Deterministic READ-ONLY block execution check (C-03: NEVER burns one-time USS shares!)
         match Self::simulate_block_inner(
             &self.balances,
@@ -2335,8 +2872,10 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         }
                         if !touched.is_empty() {
                             let touched_vec: Vec<[u8; 32]> = touched.iter().copied().collect();
-                            let mp_witness =
-                                Self::build_account_smt_multiproof(&self.balances, &touched_vec);
+                            let mp_witness = Self::build_account_smt_multiproof_compact(
+                                &self.balances,
+                                &touched_vec,
+                            );
                             let mut updates = Vec::with_capacity(touched_vec.len());
                             for (i, addr) in touched_vec.iter().enumerate() {
                                 let old_balance = self.balances.get(addr).copied().unwrap_or(0);
@@ -2392,7 +2931,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                             }
                         }
                         let null_vec: Vec<NullifierKey> = touched_nulls.into_iter().collect();
-                        let mp_null = Self::build_nullifier_smt_multiproof(
+                        let mp_null = Self::build_nullifier_smt_multiproof_compact(
                             &self.spent_nullifiers,
                             &null_vec,
                         );
@@ -3569,8 +4108,32 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                 }
             }
 
-            // H-06 & H-15: Compact `O(K * log N)` SMT multiproof verification for BOTH account
-            // `state_root` (including brand-new account insertions!) AND `nullifier_root` erasure!
+            // HIGH-14: Stateless ~2 KB fraud proof when a block touches `> MAX_BLOCK_TOUCHED_ACCOUNTS`
+            // distinct accounts (verifies `tx_root` from `compact_block_txs`, zero SMT witness needed).
+            if let Some(summaries) = &proof.compact_block_txs
+                && proof.state_update_witnesses.is_none()
+                && proof.pre_state_accounts.is_none()
+                && proof.block_txs.is_none()
+            {
+                if summaries.len() > MAX_BLOCK_TXS {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                let tx_leaves: Vec<[u8; 32]> =
+                    summaries.iter().map(CompactTxSummary::leaf_hash::<H>).collect();
+                if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                if collect_touched_accounts_from_summaries(summaries).len()
+                    > MAX_BLOCK_TOUCHED_ACCOUNTS
+                {
+                    return Ok(());
+                } else {
+                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                }
+            }
+
+            // H-06, H-15 & HIGH-14: Compact `O(K * log N)` SMT multiproof verification for BOTH
+            // account `state_root` (including brand-new account insertions!) AND `nullifier_root` erasure!
             if let (Some(summaries), Some(updates)) =
                 (&proof.compact_block_txs, &proof.state_update_witnesses)
             {
@@ -3583,24 +4146,29 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                 }
 
-                // Path A: SMT nullifier-root multiproof (`SMTN`).
-                if let Some(mut pruned_null) =
-                    unpack_smt_multiproof::<H>(&updates[0].pre_witness, SMT_MULTIPROOF_NULL_MAGIC)
-                {
-                    let mut prefix = [0u8; 32];
-                    let pre_null_root = pruned_null.validate_and_hash::<H>(0, &mut prefix)?;
-                    if pre_null_root != proof.prev_header.nullifier_root {
-                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
-                    }
+                // Path A: SMT nullifier-root multiproof (`SMTN` / compact `SMTn`).
+                if let Some(mut pruned_null) = unpack_smt_multiproof_any::<H>(
+                    &updates[0].pre_witness,
+                    SMT_MULTIPROOF_NULL_MAGIC,
+                    SMT_MULTIPROOF_NULL_COMPACT_MAGIC,
+                ) {
                     let mut touched_nulls: BTreeSet<NullifierKey> = BTreeSet::new();
                     for tx in summaries {
                         if tx.kind != TxKind::MintSubsidy {
                             touched_nulls.insert((tx.sender_addr, tx.ots_leaf_index));
                         }
                     }
-                    for nk in touched_nulls {
-                        let smt_k = smt_null_key::<H>(&nk);
-                        let leaf_val = hash_nullifier_leaf::<H>(&nk);
+                    let touched_null_kv: Vec<([u8; 32], [u8; 32])> = touched_nulls
+                        .iter()
+                        .map(|nk| (smt_null_key::<H>(nk), hash_nullifier_leaf::<H>(nk)))
+                        .collect();
+                    pruned_null.materialize_touched_leaves(&touched_null_kv)?;
+                    let mut prefix = [0u8; 32];
+                    let pre_null_root = pruned_null.validate_and_hash::<H>(0, &mut prefix)?;
+                    if pre_null_root != proof.prev_header.nullifier_root {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    for (smt_k, leaf_val) in touched_null_kv {
                         pruned_null.upsert(smt_k, leaf_val, 0)?;
                     }
                     let expected_post_null_root = pruned_null.root_hash::<H>();
@@ -3611,42 +4179,38 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                     };
                 }
 
-                // Path B: SMT account-state-root multiproof (`SMTA`, supports new & existing accounts).
-                if let Some(mut pruned_acct) =
-                    unpack_smt_multiproof::<H>(&updates[0].pre_witness, SMT_MULTIPROOF_ACCT_MAGIC)
-                {
+                // Path B: SMT account-state-root multiproof (`SMTA` / compact `SMTa`, supports new & existing accounts).
+                if let Some(mut pruned_acct) = unpack_smt_multiproof_any::<H>(
+                    &updates[0].pre_witness,
+                    SMT_MULTIPROOF_ACCT_MAGIC,
+                    SMT_MULTIPROOF_ACCT_COMPACT_MAGIC,
+                ) {
+                    let touched = collect_touched_accounts_from_summaries(summaries);
+                    if touched.is_empty() || updates.len() != touched.len() {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let mut touched_acct_kv: Vec<([u8; 32], [u8; 32])> =
+                        Vec::with_capacity(updates.len());
+                    for (u, &expected_addr) in updates.iter().zip(touched.iter()) {
+                        if u.addr != expected_addr {
+                            return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                        }
+                        touched_acct_kv.push((
+                            smt_acct_key::<H>(&u.addr),
+                            hash_account_leaf::<H>(&u.addr, u.old_balance),
+                        ));
+                    }
+                    pruned_acct.materialize_touched_leaves(&touched_acct_kv)?;
                     let mut prefix = [0u8; 32];
                     let pre_state_root = pruned_acct.validate_and_hash::<H>(0, &mut prefix)?;
                     if pre_state_root != proof.prev_header.state_root {
                         return Err(FraudProofVerifyError::InvalidMerkleWitness);
                     }
-                    let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
-                    for tx in summaries {
-                        match tx.kind {
-                            TxKind::ExpressTransfer => {
-                                touched.insert(tx.sender_addr);
-                                touched.insert(tx.recipient_addr);
-                            }
-                            TxKind::ShieldDeposit => {
-                                touched.insert(tx.sender_addr);
-                            }
-                            TxKind::ShieldWithdraw | TxKind::MintSubsidy => {
-                                touched.insert(tx.recipient_addr);
-                            }
-                        }
-                    }
-                    if touched.is_empty() || updates.len() != touched.len() {
-                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
-                    }
                     let mut bal_map: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-                    for (u, &expected_addr) in updates.iter().zip(touched.iter()) {
-                        if u.addr != expected_addr {
-                            return Err(FraudProofVerifyError::InvalidMerkleWitness);
-                        }
-                        let smt_k = smt_acct_key::<H>(&u.addr);
+                    for (u, &(smt_k, expected_vh)) in updates.iter().zip(touched_acct_kv.iter()) {
                         match pruned_acct.lookup(&smt_k, 0)? {
                             Some(vh) => {
-                                if vh != hash_account_leaf::<H>(&u.addr, u.old_balance) {
+                                if vh != expected_vh {
                                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                                 }
                             }
@@ -4693,7 +5257,7 @@ mod tests {
             init_txs.push(signed_tx(TxKind::ExpressTransfer, alice, acct, 10_000, 0, i as u64));
         }
         let mut hdr_setup = engine.tip_header().clone();
-        for chunk in init_txs.chunks(MAX_BLOCK_TXS) {
+        for chunk in init_txs.chunks(MAX_BLOCK_TOUCHED_ACCOUNTS - 1) {
             hdr_setup = engine
                 .apply_block_verified_at_epoch(2, chunk, &verifier)
                 .unwrap();
@@ -4964,7 +5528,7 @@ mod tests {
             ));
         }
         let mut tip = engine.tip_header().clone();
-        for chunk in setup_txs.chunks(MAX_BLOCK_TXS) {
+        for chunk in setup_txs.chunks(MAX_BLOCK_TOUCHED_ACCOUNTS - 1) {
             tip = engine
                 .apply_block_verified_at_epoch(1, chunk, &verifier)
                 .unwrap();
@@ -5075,5 +5639,204 @@ mod tests {
             eng_diff_ep.compute_it_cw_state_digest(11, 22, 33, 44),
             "L-02: CW state digest MUST commit to tip_header.epoch"
         );
+    }
+
+    #[test]
+    fn test_r13_high14_adversarial_smt_multiproof_fits_budget_and_touched_cap_enforced() {
+        // HIGH-14: Verify that (1) a 4,096+ account tree WITH adversarial prefix-colliding
+        // accounts touching the maximum allowed MAX_BLOCK_TOUCHED_ACCOUNTS = 10 accounts across
+        // MAX_BLOCK_TXS = 12 transactions encodes its InvalidStateRoot SMTA multiproof strictly
+        // inside COMPACT_FRAUD_MAX_BYTES (15,360 B) and round-trips losslessly, (2) a 4,096+
+        // nullifier tree SMTn proof fits cleanly inside 15,360 B, and (3) any block exceeding
+        // MAX_BLOCK_TOUCHED_ACCOUNTS is proven invalid statelessly in ~2 KB with zero SMT witness!
+        let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        let verifier = MockOtsVerifier;
+
+        // Populate 4,096 uniform accounts + 4,096 spent nullifiers directly into genesis state.
+        let mut total_minted = 0u64;
+        for i in 0..4_096u32 {
+            let mut acct = [0u8; 32];
+            acct[0..4].copy_from_slice(&(i + 1).to_le_bytes());
+            acct[4] = 0x7E;
+            engine.balances.insert(acct, 10_000);
+            engine.spent_nullifiers.insert((acct, 0));
+            total_minted += 10_000;
+        }
+
+        // Grind 5 pairs of accounts sharing >= 14-bit SMT key prefixes (adversarial prefix grinding!).
+        let mut ground_pairs: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut by_prefix: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+        let mut nonce = 0u64;
+        while ground_pairs.len() < 5 {
+            nonce += 1;
+            let mut cand = [0u8; 32];
+            cand[0..8].copy_from_slice(&nonce.to_le_bytes());
+            cand[31] = 0xF1;
+            let k = smt_acct_key::<DefaultFieldSpongeHash256>(&cand);
+            let pfx = u16::from_be_bytes([k[0], k[1]]) >> 2; // 14-bit prefix
+            if let Some(&partner) = by_prefix.get(&pfx) {
+                if partner != cand {
+                    ground_pairs.push((partner, cand));
+                    by_prefix.remove(&pfx);
+                }
+            } else {
+                by_prefix.insert(pfx, cand);
+            }
+        }
+        for &(a, b) in &ground_pairs {
+            engine.balances.insert(a, 50_000);
+            engine.balances.insert(b, 50_000);
+            total_minted += 100_000;
+        }
+
+        engine.supply = SupplySnapshot {
+            total_minted,
+            circulating_supply: total_minted,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: total_minted,
+            shielded_pool_locked: 0,
+            express_balances_sum: total_minted,
+            minted_in_current_epoch: 0,
+        };
+        engine.tip_header.state_root =
+            DeterministicStateEngine::<DefaultFieldSpongeHash256>::compute_state_root_from(
+                &engine.balances,
+            );
+        engine.tip_header.nullifier_root =
+            DeterministicStateEngine::<DefaultFieldSpongeHash256>::compute_nullifier_root_from(
+                &engine.spent_nullifiers,
+            );
+        engine.tip_header.supply = engine.supply;
+
+        // 1. Build a MAX_BLOCK_TXS (12) tx block touching ALL 10 prefix-ground accounts!
+        let mut max_txs = Vec::with_capacity(MAX_BLOCK_TXS);
+        for (idx, &(a, b)) in ground_pairs.iter().enumerate() {
+            max_txs.push(signed_tx(
+                TxKind::ExpressTransfer,
+                a,
+                b,
+                100,
+                0,
+                100 + idx as u64,
+            ));
+            max_txs.push(signed_tx(
+                TxKind::ExpressTransfer,
+                b,
+                a,
+                50,
+                0,
+                200 + idx as u64,
+            ));
+        }
+        max_txs.push(signed_tx(
+            TxKind::ExpressTransfer,
+            ground_pairs[0].0,
+            ground_pairs[1].0,
+            10,
+            0,
+            300,
+        ));
+        max_txs.push(signed_tx(
+            TxKind::ExpressTransfer,
+            ground_pairs[2].0,
+            ground_pairs[3].0,
+            10,
+            0,
+            301,
+        ));
+        assert_eq!(max_txs.len(), MAX_BLOCK_TXS);
+        assert_eq!(
+            collect_touched_accounts_from_txs(&max_txs).len(),
+            MAX_BLOCK_TOUCHED_ACCOUNTS
+        );
+
+        let mut eng_honest = engine.clone();
+        let honest_hdr = eng_honest
+            .apply_block_verified_at_epoch(1, &max_txs, &verifier)
+            .expect("valid 12-tx / 10-account block MUST apply");
+
+        // Forge state_root -> SMTA compact multiproof MUST fit well under 15,360 B!
+        let mut forged_state = honest_hdr.clone();
+        forged_state.state_root[0] ^= 0xAA;
+        let fp_state = engine
+            .audit_proposed_block(&forged_state, &max_txs, &verifier)
+            .unwrap_err();
+        assert_eq!(fp_state.kind, FraudProofKind::InvalidStateRoot);
+        let wire_state = fp_state
+            .try_to_compact_fraud_bytes()
+            .expect("HIGH-14: 4,096+ account + prefix-ground 12-tx SMTA proof MUST fit under 15,360 B");
+        assert!(
+            wire_state.len() <= COMPACT_FRAUD_MAX_BYTES,
+            "wire_state len {} exceeds COMPACT_FRAUD_MAX_BYTES",
+            wire_state.len()
+        );
+        let dec_state = StateFraudProof::from_compact_fraud_bytes(&wire_state)
+            .expect("HIGH-14: compact SMTA wire format MUST decode losslessly");
+        assert_eq!(dec_state, fp_state);
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_state, &verifier)
+            .expect("HIGH-14: decoded compact SMTA proof MUST verify statelessly");
+
+        // 2. Forge nullifier_root only -> SMTn compact multiproof over 4,096+ nullifiers & 12 txs!
+        let mut forged_null = honest_hdr.clone();
+        forged_null.nullifier_root[0] ^= 0xBB;
+        let fp_null = engine
+            .audit_proposed_block(&forged_null, &max_txs, &verifier)
+            .unwrap_err();
+        assert_eq!(fp_null.kind, FraudProofKind::InvalidStateRoot);
+        let wire_null = fp_null
+            .try_to_compact_fraud_bytes()
+            .expect("HIGH-14: 4,096+ nullifier 12-tx SMTn proof MUST fit under 15,360 B");
+        assert!(wire_null.len() <= COMPACT_FRAUD_MAX_BYTES);
+        let dec_null = StateFraudProof::from_compact_fraud_bytes(&wire_null).unwrap();
+        assert_eq!(dec_null, fp_null);
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_null, &verifier)
+            .expect("HIGH-14: decoded compact SMTn proof MUST verify statelessly");
+
+        // 3. Block with <= MAX_BLOCK_TXS (6 txs) touching 12 > MAX_BLOCK_TOUCHED_ACCOUNTS (10)
+        //    distinct accounts MUST be rejected AND proven invalid in ~1.2 KB with zero SMT witness!
+        let mut wide_txs = Vec::new();
+        for i in 0..6u32 {
+            let mut s = [0u8; 32];
+            s[0..4].copy_from_slice(&(i * 2 + 1).to_le_bytes());
+            s[4] = 0x7E;
+            let mut r = [0u8; 32];
+            r[0..4].copy_from_slice(&(i * 2 + 2).to_le_bytes());
+            r[4] = 0x7E;
+            wide_txs.push(signed_tx(TxKind::ExpressTransfer, s, r, 10, 0, 500 + i as u64));
+        }
+        assert!(wide_txs.len() <= MAX_BLOCK_TXS);
+        assert!(collect_touched_accounts_from_txs(&wide_txs).len() > MAX_BLOCK_TOUCHED_ACCOUNTS);
+        assert_eq!(
+            engine.apply_block_verified_at_epoch(1, &wide_txs, &verifier),
+            Err(FraudProofKind::InvalidStateRoot)
+        );
+        let wide_leaves: Vec<[u8; 32]> = wide_txs
+            .iter()
+            .map(ValidatedTx::leaf_hash::<DefaultFieldSpongeHash256>)
+            .collect();
+        let bad_wide_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 1,
+            prev_block_hash: engine
+                .tip_header
+                .header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&wide_leaves),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_wide = engine
+            .audit_proposed_block(&bad_wide_hdr, &wide_txs, &verifier)
+            .unwrap_err();
+        assert_eq!(fp_wide.kind, FraudProofKind::InvalidStateRoot);
+        assert!(fp_wide.state_update_witnesses.is_none());
+        let wire_wide = fp_wide
+            .try_to_compact_fraud_bytes()
+            .expect("HIGH-14: touched-account-cap violation MUST fit in ~1.2 KB");
+        assert!(wire_wide.len() <= 2_500);
+        let dec_wide = StateFraudProof::from_compact_fraud_bytes(&wire_wide).unwrap();
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_wide, &verifier)
+            .expect("HIGH-14: touched-account-cap violation proof MUST verify statelessly");
     }
 }

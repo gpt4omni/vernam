@@ -1572,6 +1572,7 @@ fn compute_prior_minted_in_epoch(
     parent_total_minted: u64,
     locked_headers: &BTreeMap<u64, BlockHeader>,
     checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+    checkpoint_epoch_minted: Option<&BTreeMap<u64, u64>>,
 ) -> u64 {
     if parent_epoch != target_epoch || parent_height == 0 {
         return 0;
@@ -1587,14 +1588,26 @@ fn compute_prior_minted_in_epoch(
         }
     }
     let base_h = earliest_same_epoch_h - 1;
+    let mut extra_cp_epoch_minted = 0u64;
     let epoch_base_minted = if base_h == 0 {
-        checkpoint_supply
-            .and_then(|m| m.get(&0).map(|&(_, minted)| minted))
-            .or_else(|| locked_headers.get(&0).map(|h| h.total_minted))
-            .unwrap_or(0)
+        if let Some(&(cp_ep, cp_minted)) = checkpoint_supply.and_then(|m| m.get(&0)) {
+            if cp_ep == target_epoch {
+                extra_cp_epoch_minted = checkpoint_epoch_minted
+                    .and_then(|m| m.get(&0).copied())
+                    .unwrap_or(0);
+            }
+            cp_minted
+        } else {
+            locked_headers.get(&0).map(|h| h.total_minted).unwrap_or(0)
+        }
     } else if let Some(prev_epoch_hdr) = locked_headers.get(&base_h) {
         prev_epoch_hdr.total_minted
-    } else if let Some(&(_, cp_minted)) = checkpoint_supply.and_then(|m| m.get(&base_h)) {
+    } else if let Some(&(cp_ep, cp_minted)) = checkpoint_supply.and_then(|m| m.get(&base_h)) {
+        if cp_ep == target_epoch {
+            extra_cp_epoch_minted = checkpoint_epoch_minted
+                .and_then(|m| m.get(&base_h).copied())
+                .unwrap_or(0);
+        }
         cp_minted
     } else {
         // Without an earlier anchor, fall back to the earliest observed same-epoch block's parent
@@ -1604,7 +1617,9 @@ fn compute_prior_minted_in_epoch(
             .map(|h| h.total_minted)
             .unwrap_or(parent_total_minted)
     };
-    parent_total_minted.saturating_sub(epoch_base_minted)
+    parent_total_minted
+        .saturating_sub(epoch_base_minted)
+        .saturating_add(extra_cp_epoch_minted)
 }
 
 impl InvalidStateFraudProof {
@@ -1927,12 +1942,10 @@ impl InvalidStateFraudProof {
             if !headers_match {
                 return false;
             }
-            // R12 C-01: When verifying `SupplyInflation` on an authorized post-recovery block at
-            // `cp.height + 1` (`offending_header.epoch >= recovery_epoch`), anchor epoch
-            // monotonicity to `recovery_epoch` (with `effective_prior = 0`) instead of
-            // `pre_recovery_parent.epoch + 1`, so an authorized recovery epoch jump NEVER triggers
-            // false slashing or safety freeze of valid post-recovery blocks!
-            let effective_sfp = if expected_violation == StateViolationKind::SupplyInflation
+            // R12 C-01 & HIGH-13: Only normalize `FraudProofKind::SupplyInflation` (NOT
+            // `ShieldedPoolOverdraw`, which also maps to `StateViolationKind::SupplyInflation`!)
+            // when verifying an authorized post-recovery block at `cp.height + 1`.
+            let effective_sfp = if sfp.kind == crate::state_validity::FraudProofKind::SupplyInflation
                 && let Some(rec_ep) = recovery_anchor
                     .and_then(|a| a.authorized_recovery_epoch_for(self.offending_header.epoch))
             {
@@ -2030,6 +2043,7 @@ impl InvalidStateFraudProof {
                         self.parent_header.total_minted,
                         locked_headers,
                         checkpoint_supply,
+                        None,
                     )
                 } else {
                     0
@@ -2250,7 +2264,7 @@ pub struct RecoveryParentAnchor {
 /// `prev_header.epoch` to `recovery_epoch` (with `minted_in_current_epoch = 0` whenever
 /// `recovery_epoch > prev_header.epoch`) so `state_validity::verify_state_fraud_proof` evaluates
 /// all supply invariants relative to `recovery_epoch` instead of `prev_header.epoch + 1`.
-fn normalize_recovery_supply_inflation_sfp(
+pub(crate) fn normalize_recovery_supply_inflation_sfp(
     proof: &crate::state_validity::StateFraudProof,
     recovery_epoch: u64,
 ) -> Option<crate::state_validity::StateFraudProof> {
@@ -2332,8 +2346,10 @@ pub struct FinalityGuard {
     locked_qcs: BTreeMap<u64, QuorumCertificate>,
     checkpoints: BTreeMap<u64, SubjectiveCheckpoint>,
     /// Optional `(epoch, total_minted)` supply anchors for checkpoints so `cp.height + 1` enforces
-    /// exact `minted_delta` and epoch monotonicity bounds (C-22).
+    /// exact `minted_delta` and epoch monotonicity bounds (C-22, MED-08).
     checkpoint_supply: BTreeMap<u64, (u64, u64)>,
+    /// Optional `minted_in_current_epoch` carried at a pinned checkpoint height (MED-08).
+    checkpoint_epoch_minted: BTreeMap<u64, u64>,
     /// C-01 & C-08: Maps recovery checkpoint height `H` -> epoch-aware `RecoveryParentAnchor`
     /// so `InvalidStateFraudProof` at height `H + 1` authenticates cleanly across the recovery
     /// domain transition without falsely slashing pre-recovery signatures from honest survivors.
@@ -2382,6 +2398,7 @@ impl FinalityGuard {
             locked_qcs: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             checkpoint_supply: BTreeMap::new(),
+            checkpoint_epoch_minted: BTreeMap::new(),
             recovery_parent_anchors: BTreeMap::new(),
             recovery_boundaries: Vec::new(),
             slashed_equivocators: BTreeSet::new(),
@@ -2443,16 +2460,31 @@ impl FinalityGuard {
     }
 
     /// Pin a [`SubjectiveCheckpoint`] together with its verified `(epoch, total_minted)` supply
-    /// anchor so `cp.height + 1` enforces exact per-block emission and epoch monotonicity (C-22).
+    /// anchor so `cp.height + 1` enforces exact per-block emission and epoch monotonicity (C-22, MED-08).
     pub fn pin_checkpoint_with_supply(
         &mut self,
         cp: SubjectiveCheckpoint,
         epoch: u64,
         total_minted: u64,
     ) -> Result<(), FinalityError> {
+        self.pin_checkpoint_with_supply_and_epoch_minted(cp, epoch, total_minted, 0)
+    }
+
+    /// Pin a [`SubjectiveCheckpoint`] together with its verified `(epoch, total_minted, minted_in_current_epoch)`
+    /// supply anchor so `cp.height + 1` enforces exact cumulative per-epoch emission and epoch
+    /// monotonicity (MED-08).
+    pub fn pin_checkpoint_with_supply_and_epoch_minted(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+        minted_in_current_epoch: u64,
+    ) -> Result<(), FinalityError> {
         let h = cp.height;
         self.pin_checkpoint(cp)?;
         self.checkpoint_supply.insert(h, (epoch, total_minted));
+        self.checkpoint_epoch_minted
+            .insert(h, minted_in_current_epoch);
         if epoch > self.current_epoch {
             self.current_epoch = epoch;
         }
@@ -2545,6 +2577,9 @@ impl FinalityGuard {
             }
             self.checkpoint_supply
                 .insert(cp.height, (existing.epoch, existing.total_minted));
+        } else if cp.height == 0 && ct_eq_32(&cp.header_hash, &GENESIS_HEADER_HASH) {
+            self.checkpoint_supply.entry(0).or_insert((0, 0));
+            self.checkpoint_epoch_minted.entry(0).or_insert(0);
         }
         self.checkpoints.insert(cp.height, cp);
         Ok(())
@@ -2611,7 +2646,35 @@ impl FinalityGuard {
 
     /// Restore a previously persisted finality checkpoint lock on restart without needing full QC replay.
     /// L-09: Never overwrites an already-pinned conflicting checkpoint or locked header at `cp.height`.
+    /// MED-08: Advancing directly from a restored checkpoint lacking `checkpoint_supply` fails closed;
+    /// prefer [`Self::restore_locked_checkpoint_with_supply`] or [`Self::pin_checkpoint_with_supply`].
     pub fn restore_locked_checkpoint(&mut self, cp: SubjectiveCheckpoint) {
+        if let Some(prev_cp) = self.checkpoints.get(&cp.height)
+            && prev_cp != &cp
+        {
+            return;
+        }
+        if let Some(existing) = self.locked_headers.get(&cp.height) {
+            if !ct_eq_32(&existing.header_hash(), &cp.header_hash) {
+                return;
+            }
+            self.checkpoint_supply
+                .insert(cp.height, (existing.epoch, existing.total_minted));
+        } else if cp.height == 0 && ct_eq_32(&cp.header_hash, &GENESIS_HEADER_HASH) {
+            self.checkpoint_supply.entry(0).or_insert((0, 0));
+            self.checkpoint_epoch_minted.entry(0).or_insert(0);
+        }
+        self.checkpoints.insert(cp.height, cp);
+    }
+
+    /// Restore a persisted finality checkpoint together with its `(epoch, total_minted)` supply
+    /// anchor so post-restart header progression enforces epoch monotonicity and emission caps (MED-08).
+    pub fn restore_locked_checkpoint_with_supply(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+    ) {
         if let Some(prev_cp) = self.checkpoints.get(&cp.height)
             && prev_cp != &cp
         {
@@ -2622,7 +2685,13 @@ impl FinalityGuard {
         {
             return;
         }
-        self.checkpoints.insert(cp.height, cp);
+        let h = cp.height;
+        self.checkpoints.insert(h, cp);
+        self.checkpoint_supply.insert(h, (epoch, total_minted));
+        self.checkpoint_epoch_minted.entry(h).or_insert(0);
+        if epoch > self.current_epoch {
+            self.current_epoch = epoch;
+        }
     }
 
     /// Lift an Emergency Safety Freeze strictly upon verifying a fraud-backed Glass-Break
@@ -2950,6 +3019,7 @@ impl FinalityGuard {
         if let Some((_ep, minted)) = anchored_supply {
             self.checkpoint_supply
                 .insert(cp.height, (header.recovery_epoch, minted));
+            self.checkpoint_epoch_minted.insert(cp.height, 0);
         }
         self.checkpoints.insert(cp.height, cp);
         self.safety_frozen = false;
@@ -3080,7 +3150,7 @@ impl FinalityGuard {
             is_permitted_reorg = true;
         }
 
-        // 4. Parent hash continuity, epoch monotonicity & per-block emission ceiling check (M-16, C-22, M-20).
+        // 4. Parent hash continuity, epoch monotonicity & per-block emission ceiling check (M-16, C-22, M-20, MED-08).
         if header.height == 1 {
             if let Some(cp0) = self.checkpoints.get(&0) {
                 if !ct_eq_32(&header.prev_header_hash, &cp0.header_hash) {
@@ -3090,26 +3160,43 @@ impl FinalityGuard {
                         got_prev: header.prev_header_hash,
                     });
                 }
-                if let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&0) {
-                    if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
-                        return Err(FinalityError::SupplyInvariantViolation(format!(
-                            "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
-                            header.epoch
-                        )));
-                    }
-                    if header.total_minted < cp_minted {
-                        return Err(FinalityError::SupplyInvariantViolation(
-                            "post-checkpoint total_minted decreased below checkpoint".to_string(),
-                        ));
-                    }
-                    let minted_delta = header.total_minted - cp_minted;
-                    let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
-                    if minted_delta > max_epoch_mint {
-                        return Err(FinalityError::SupplyInvariantViolation(format!(
-                            "post-checkpoint total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
-                            header.epoch
-                        )));
-                    }
+                // MED-08: Fail closed whenever advancing from a checkpoint lacking `checkpoint_supply`!
+                let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&0) else {
+                    return Err(FinalityError::SupplyInvariantViolation(
+                        "cannot advance from checkpoint at height 0 without pinned checkpoint_supply (use pin_checkpoint_with_supply)"
+                            .to_string(),
+                    ));
+                };
+                if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
+                        header.epoch
+                    )));
+                }
+                if header.total_minted < cp_minted {
+                    return Err(FinalityError::SupplyInvariantViolation(
+                        "post-checkpoint total_minted decreased below checkpoint".to_string(),
+                    ));
+                }
+                let minted_delta = header.total_minted - cp_minted;
+                let prior_cp_epoch_minted = if header.epoch == cp_epoch {
+                    self.checkpoint_epoch_minted.get(&0).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let cumulative_epoch_minted = prior_cp_epoch_minted
+                    .checked_add(minted_delta)
+                    .ok_or_else(|| {
+                        FinalityError::SupplyInvariantViolation(
+                            "post-checkpoint cumulative epoch minted overflow".to_string(),
+                        )
+                    })?;
+                let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                if cumulative_epoch_minted > max_epoch_mint {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "post-checkpoint epoch-{} minted ({cumulative_epoch_minted}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                        header.epoch, header.epoch
+                    )));
                 }
             } else {
                 if !ct_eq_32(&header.prev_header_hash, &GENESIS_HEADER_HASH) {
@@ -3118,6 +3205,14 @@ impl FinalityGuard {
                         expected_prev: GENESIS_HEADER_HASH,
                         got_prev: header.prev_header_hash,
                     });
+                }
+                // MED-08: Height 1 linking directly to genesis (epoch 0) MUST satisfy epoch <= 1
+                // even if an unrelated higher checkpoint is pinned!
+                if header.epoch > 1 {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "genesis-linked height-1 header.epoch ({}) exceeds 1",
+                        header.epoch
+                    )));
                 }
                 // C-22: Enforce per-block emission ceiling at height 1!
                 let max_h1_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
@@ -3165,6 +3260,7 @@ impl FinalityGuard {
                     parent.total_minted,
                     &self.locked_headers,
                     Some(&self.checkpoint_supply),
+                    Some(&self.checkpoint_epoch_minted),
                 );
                 let cumulative_epoch_minted = prior_epoch_minted
                     .checked_add(minted_delta)
@@ -3188,27 +3284,46 @@ impl FinalityGuard {
                         got_prev: header.prev_header_hash,
                     });
                 }
-                // C-22: Enforce epoch monotonicity and per-block minted_delta at cp.height + 1!
-                if let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&parent_h) {
-                    if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
-                        return Err(FinalityError::SupplyInvariantViolation(format!(
-                            "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
-                            header.epoch
-                        )));
-                    }
-                    if header.total_minted < cp_minted {
-                        return Err(FinalityError::SupplyInvariantViolation(
-                            "post-checkpoint total_minted decreased below checkpoint".to_string(),
-                        ));
-                    }
-                    let minted_delta = header.total_minted - cp_minted;
-                    let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
-                    if minted_delta > max_epoch_mint {
-                        return Err(FinalityError::SupplyInvariantViolation(format!(
-                            "post-checkpoint total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
-                            header.epoch
-                        )));
-                    }
+                // C-22 & MED-08: Fail closed whenever advancing from a checkpoint lacking `checkpoint_supply`,
+                // and enforce epoch monotonicity + cumulative epoch emission ceiling at cp.height + 1!
+                let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&parent_h) else {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "cannot advance from checkpoint at height {parent_h} without pinned checkpoint_supply (use pin_checkpoint_with_supply)"
+                    )));
+                };
+                if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
+                        header.epoch
+                    )));
+                }
+                if header.total_minted < cp_minted {
+                    return Err(FinalityError::SupplyInvariantViolation(
+                        "post-checkpoint total_minted decreased below checkpoint".to_string(),
+                    ));
+                }
+                let minted_delta = header.total_minted - cp_minted;
+                let prior_cp_epoch_minted = if header.epoch == cp_epoch {
+                    self.checkpoint_epoch_minted
+                        .get(&parent_h)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let cumulative_epoch_minted = prior_cp_epoch_minted
+                    .checked_add(minted_delta)
+                    .ok_or_else(|| {
+                        FinalityError::SupplyInvariantViolation(
+                            "post-checkpoint cumulative epoch minted overflow".to_string(),
+                        )
+                    })?;
+                let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                if cumulative_epoch_minted > max_epoch_mint {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "post-checkpoint epoch-{} minted ({cumulative_epoch_minted}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                        header.epoch, header.epoch
+                    )));
                 }
             } else if !self.checkpoints.contains_key(&header.height) {
                 // M-16: Require sequential parent presence unless header.height itself is a pinned checkpoint!
@@ -3597,6 +3712,17 @@ impl LightClient {
         total_minted: u64,
     ) -> Result<(), FinalityError> {
         self.guard.pin_checkpoint_with_supply(cp, epoch, total_minted)
+    }
+
+    pub fn pin_checkpoint_with_supply_and_epoch_minted(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+        minted_in_current_epoch: u64,
+    ) -> Result<(), FinalityError> {
+        self.guard
+            .pin_checkpoint_with_supply_and_epoch_minted(cp, epoch, total_minted, minted_in_current_epoch)
     }
 
     pub fn verify_and_accept_header(
@@ -5647,11 +5773,11 @@ mod tests {
             FraudAction::SlashValidators { validators, .. } if validators == vec![6]
         ));
 
-        // R12 M-01: Checkpoint-bootstrapped LightClient (pin_checkpoint without checkpoint_supply)
-        // and restarted FinalityGuard (restore_locked_checkpoint) MUST accept valid post-recovery
-        // headers with `epoch > height` (e.g., height = 2, epoch = 5)!
-        let mut lc = LightClient::new_with_committee(c_new.clone()).unwrap();
-        lc.pin_checkpoint(rec_cp.clone()).unwrap();
+        // R12 M-01 + R13 MED-08: Advancing from a pinned/restored checkpoint WITHOUT checkpoint_supply
+        // MUST fail closed (preventing epoch-jump / 21M supply inflation), while checkpoint-bootstrapped
+        // LightClient (pin_checkpoint_with_supply) and restarted FinalityGuard
+        // (restore_locked_checkpoint_with_supply) MUST accept valid post-recovery headers with
+        // `epoch > height` (e.g., height = 2, epoch = 5)!
         let mut h2_ep5 = sample_header(2, rec_cp.header_hash, 0x66);
         h2_ep5.epoch = 5;
         h2_ep5.tx_root = empty_root;
@@ -5661,14 +5787,299 @@ mod tests {
         h2_ep5.total_burned = 0;
         h2_ep5.circulating_supply = 0;
         let qc_h2_ep5 = sign_header(&h2_ep5, VotePhase::HeaderFinality, &refs_new);
+
+        let mut lc_no_sup = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc_no_sup.pin_checkpoint(rec_cp.clone()).unwrap();
+        assert!(
+            matches!(
+                lc_no_sup.verify_and_accept_header(&h2_ep5, &qc_h2_ep5, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "MED-08: LightClient advancing from checkpoint without checkpoint_supply MUST fail closed"
+        );
+
+        let mut fg_no_sup = FinalityGuard::new(c_new.len(), 16).unwrap();
+        fg_no_sup.set_active_committee(c_new.iter().copied().collect());
+        fg_no_sup.restore_locked_checkpoint(rec_cp.clone());
+        assert!(
+            matches!(
+                fg_no_sup.check_and_lock_header(&h2_ep5, &qc_h2_ep5, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "MED-08: FinalityGuard advancing from restored checkpoint without checkpoint_supply MUST fail closed"
+        );
+
+        let mut lc = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc.pin_checkpoint_with_supply(rec_cp.clone(), 5, 0).unwrap();
         lc.verify_and_accept_header(&h2_ep5, &qc_h2_ep5, &reg)
-            .expect("R12 M-01: LightClient with pinned checkpoint MUST accept epoch > height");
+            .expect("R12 M-01: LightClient with supply-anchored checkpoint MUST accept epoch > height");
 
         let mut fg_restored = FinalityGuard::new(c_new.len(), 16).unwrap();
         fg_restored.set_active_committee(c_new.into_iter().collect());
-        fg_restored.restore_locked_checkpoint(rec_cp);
+        fg_restored.restore_locked_checkpoint_with_supply(rec_cp, 5, 0);
         fg_restored
             .check_and_lock_header(&h2_ep5, &qc_h2_ep5, &reg)
-            .expect("R12 M-01: FinalityGuard with restored checkpoint MUST accept epoch > height");
+            .expect("R12 M-01: FinalityGuard with supply-anchored restored checkpoint MUST accept epoch > height");
+    }
+
+    #[test]
+    fn test_r13_high13_and_med08_post_recovery_shielded_overdraw_and_checkpoint_fail_closed() {
+        use crate::protocol_bridge::Sha3StateHash256;
+        use crate::state_validity::{
+            BlockValidityHeader, FraudProofKind, StateFraudProof, SupplySnapshot, TxKind,
+            ValidatedTx, bind_state_and_supply_root, build_merkle_witness, compute_merkle_root,
+        };
+
+        let mut reg = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..7u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 110) as u8; 32], 5);
+            reg.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let c0: Vec<ValidatorId> = vec![0, 1, 2, 3, 4];
+        let c_new: Vec<ValidatorId> = vec![0, 1, 2, 5, 6];
+        let mut fg = FinalityGuard::new(c0.len(), 16).unwrap();
+        fg.set_active_committee(c0.iter().copied().collect());
+
+        let empty_root = compute_merkle_root::<Sha3StateHash256>(&[]);
+        let zero_supply = SupplySnapshot::default();
+        let bound_zero_root = bind_state_and_supply_root(&empty_root, &zero_supply);
+
+        // Finalize H1 (height 1, epoch 0) and H2_old (height 2, epoch 1).
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1.epoch = 0;
+        h1.tx_root = empty_root;
+        h1.state_root = bound_zero_root;
+        h1.nullifier_root = empty_root;
+        h1.total_minted = 0;
+        h1.total_burned = 0;
+        h1.circulating_supply = 0;
+        let refs_c0: Vec<&HashOtsValidatorKey> = (0..4).map(|i| &keys[i]).collect();
+        fg.check_and_lock_header(&h1, &sign_header(&h1, VotePhase::Commit, &refs_c0), &reg)
+            .unwrap();
+
+        let mut h2_old = sample_header(2, h1.header_hash(), 0x22);
+        h2_old.epoch = 1;
+        h2_old.tx_root = empty_root;
+        h2_old.state_root = bound_zero_root;
+        h2_old.nullifier_root = empty_root;
+        h2_old.total_minted = 0;
+        h2_old.total_burned = 0;
+        h2_old.circulating_supply = 0;
+        fg.check_and_lock_header(
+            &h2_old,
+            &sign_header(&h2_old, VotePhase::Commit, &refs_c0),
+            &reg,
+        )
+        .unwrap();
+
+        // Cartel {3, 4} equivocates at height 2 -> safety freeze -> Glass-Break recovery to epoch 2!
+        let mut h2_evil = h2_old.clone();
+        h2_evil.timestamp_secs += 1;
+        for &evil in &[3usize, 4usize] {
+            let eq = EquivocationProof {
+                validator_id: evil as u64,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil].sign_message(&h2_old.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h2_old.clone(),
+                sig_b: keys[evil].sign_message(&h2_evil.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h2_evil.clone(),
+            };
+            fg.submit_fraud_proof(FraudProof::Equivocation(eq), &reg)
+                .unwrap();
+        }
+        assert!(fg.is_safety_frozen());
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: cp1,
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: c_new.clone(),
+            recovery_seed: [0x55; 32],
+            fraud_bundle_root: [0x77; 32],
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &[0usize, 1, 2, 5] {
+            rec_hdr.signatures.push(keys[vid].sign_message(&rmsg));
+        }
+        fg.pin_recovery_plan(&plan);
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &c_new)
+            .unwrap();
+        assert!(!fg.is_safety_frozen());
+
+        // 1. HIGH-13: Post-recovery ShieldedPoolOverdraw 1-of-N fraud proof at cp.height + 1 (height 2, epoch 2)
+        //    MUST verify, slash the signing cartel, and trigger Safety Freeze (not be dropped by
+        //    normalize_recovery_supply_inflation_sfp!).
+        let rec_cp = rec_hdr.to_subjective_checkpoint();
+        let wd_tx = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: [0xCC; 32],
+            recipient_addr: [0xDD; 32],
+            amount: 1_000, // shielded_pool_locked == 0 -> overdraw!
+            fee_burn: 0,
+            ots_leaf_index: 1,
+            auth_payload: vec![0xBB; 8],
+        };
+        let tx_leaves = vec![wd_tx.leaf_hash::<Sha3StateHash256>()];
+        let tx_root_wd = compute_merkle_root::<Sha3StateHash256>(&tx_leaves);
+
+        let prev_sv = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: GENESIS_HEADER_HASH,
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: zero_supply,
+        };
+        let bad_sv = BlockValidityHeader {
+            height: 2,
+            epoch: 2,
+            prev_block_hash: prev_sv.header_hash::<Sha3StateHash256>(),
+            state_root: empty_root,
+            tx_root: tx_root_wd,
+            nullifier_root: empty_root,
+            supply: zero_supply,
+        };
+        let sfp_overdraw = StateFraudProof {
+            offending_height: 2,
+            offending_block_hash: bad_sv.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_sv,
+            bad_header: bad_sv,
+            kind: FraudProofKind::ShieldedPoolOverdraw,
+            tx_index: 0,
+            tx: Some(wd_tx),
+            tx_witness: build_merkle_witness::<Sha3StateHash256>(&tx_leaves, 0),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let mut h2_overdraw = sample_header(2, rec_cp.header_hash, 0x77);
+        h2_overdraw.epoch = 2;
+        h2_overdraw.tx_root = tx_root_wd;
+        h2_overdraw.state_root = bound_zero_root;
+        h2_overdraw.nullifier_root = empty_root;
+        h2_overdraw.total_minted = 0;
+        h2_overdraw.total_burned = 0;
+        h2_overdraw.circulating_supply = 0;
+        let qc_overdraw = sign_header(&h2_overdraw, VotePhase::Commit, &[&keys[5], &keys[6]]);
+        let fp_overdraw = InvalidStateFraudProof {
+            parent_header: h1,
+            offending_header: h2_overdraw,
+            offending_qc: qc_overdraw,
+            violation: StateViolationKind::SupplyInflation,
+            details: "HIGH-13 post-recovery ShieldedPoolOverdraw".into(),
+            witness_bytes: sfp_overdraw.to_compact_fraud_bytes(),
+        };
+        let act = fg
+            .submit_fraud_proof(FraudProof::InvalidState(fp_overdraw), &reg)
+            .expect("HIGH-13: post-recovery ShieldedPoolOverdraw MUST verify and slash");
+        assert!(
+            matches!(act, FraudAction::SlashAndSafetyFreeze { ref validators, .. } if validators == &vec![5, 6]),
+            "HIGH-13: > f cartel signing ShieldedPoolOverdraw at cp.height + 1 MUST trigger SlashAndSafetyFreeze"
+        );
+        assert!(fg.is_safety_frozen());
+
+        // 2. MED-08: Advancing from a pinned checkpoint without checkpoint_supply (OR linking height 1
+        //    to genesis while a higher checkpoint is pinned) MUST fail closed against epoch jumps &
+        //    21M VRNM supply inflation, AND same-epoch `checkpoint_epoch_minted` MUST be enforced!
+        let refs_new: Vec<&HashOtsValidatorKey> = c_new.iter().map(|&i| &keys[i as usize]).collect();
+        let cp5 = SubjectiveCheckpoint {
+            height: 5,
+            header_hash: [0x55; 32],
+            state_root: bound_zero_root,
+            validator_set_root: [0x66; 32],
+        };
+        let mut evil_h6 = sample_header(6, cp5.header_hash, 0x88);
+        evil_h6.epoch = 1_000_000;
+        evil_h6.total_minted = crate::tokenomics::MAX_SUPPLY;
+        evil_h6.total_burned = 0;
+        evil_h6.circulating_supply = crate::tokenomics::MAX_SUPPLY;
+        let qc_evil_h6 = sign_header(&evil_h6, VotePhase::HeaderFinality, &refs_new);
+
+        let mut lc_med08 = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc_med08.pin_checkpoint(cp5.clone()).unwrap();
+        assert!(
+            matches!(
+                lc_med08.verify_and_accept_header(&evil_h6, &qc_evil_h6, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "MED-08: LightClient MUST reject epoch-jump / 21M inflation after supply-less pin_checkpoint"
+        );
+
+        // Pinning a higher checkpoint (height 10) must NOT disable height-1 genesis epoch <= 1 check!
+        let mut lc_hi_cp = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc_hi_cp
+            .pin_checkpoint(SubjectiveCheckpoint {
+                height: 10,
+                header_hash: [0xAA; 32],
+                state_root: bound_zero_root,
+                validator_set_root: [0xBB; 32],
+            })
+            .unwrap();
+        let mut evil_h1 = sample_header(1, GENESIS_HEADER_HASH, 0x99);
+        evil_h1.epoch = 1_000_000;
+        evil_h1.total_minted = 0;
+        evil_h1.total_burned = 0;
+        evil_h1.circulating_supply = 0;
+        let qc_evil_h1 = sign_header(&evil_h1, VotePhase::HeaderFinality, &refs_new);
+        assert!(
+            matches!(
+                lc_hi_cp.verify_and_accept_header(&evil_h1, &qc_evil_h1, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "MED-08: height-1 header linking to genesis MUST still enforce epoch <= 1 when higher checkpoint is pinned"
+        );
+
+        // Supply-anchored checkpoint with exhausted epoch_minted MUST block extra same-epoch minting
+        // while permitting valid next-epoch minting!
+        let ep2_cap = crate::tokenomics::smooth_epoch_reward(2);
+        let mut lc_sup = LightClient::new_with_committee(c_new.clone()).unwrap();
+        lc_sup
+            .pin_checkpoint_with_supply_and_epoch_minted(cp5.clone(), 2, ep2_cap, ep2_cap)
+            .unwrap();
+        let mut over_same_ep = sample_header(6, cp5.header_hash, 0xA1);
+        over_same_ep.epoch = 2;
+        over_same_ep.total_minted = ep2_cap + 1;
+        over_same_ep.total_burned = 0;
+        over_same_ep.circulating_supply = ep2_cap + 1;
+        let qc_over_same = sign_header(&over_same_ep, VotePhase::HeaderFinality, &refs_new);
+        assert!(
+            matches!(
+                lc_sup.verify_and_accept_header(&over_same_ep, &qc_over_same, &reg),
+                Err(FinalityError::SupplyInvariantViolation(_))
+            ),
+            "MED-08: exhausted checkpoint_epoch_minted MUST block additional same-epoch minting"
+        );
+        let mut ok_next_ep = sample_header(6, cp5.header_hash, 0xA2);
+        ok_next_ep.epoch = 3;
+        ok_next_ep.total_minted = ep2_cap + crate::tokenomics::smooth_epoch_reward(3);
+        ok_next_ep.total_burned = 0;
+        ok_next_ep.circulating_supply = ok_next_ep.total_minted;
+        let qc_ok_next = sign_header(&ok_next_ep, VotePhase::HeaderFinality, &refs_new);
+        lc_sup
+            .verify_and_accept_header(&ok_next_ep, &qc_ok_next, &reg)
+            .expect("MED-08: valid next-epoch block from supply-anchored checkpoint MUST succeed");
     }
 }

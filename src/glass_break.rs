@@ -65,7 +65,18 @@ pub struct ChannelAnchorRecord {
     pub counterparty_id: ValidatorId,
 }
 
-/// Canonical verification context anchoring [`UniversalFraudCert`] checks to chain state (C-02, C-03, C-06, C-07, M-02, M-04).
+/// Epoch-aware recovery parent anchor mapping a `RecoveryGenesisHeader::header_hash()` to the
+/// underlying pre-recovery parent `BlockHeader` (or `None` for height-0 canonical empty genesis)
+/// and the authorized `recovery_epoch` (HIGH-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryParentAnchorEntry {
+    pub shard_id: u16,
+    pub parent_checkpoint_height: u64,
+    pub recovery_epoch: u64,
+    pub pre_recovery_parent_header: Option<crate::safety_finality::BlockHeader>,
+}
+
+/// Canonical verification context anchoring [`UniversalFraudCert`] checks to chain state (C-02, C-03, C-06, C-07, M-02, M-04, HIGH-10).
 pub struct UniversalFraudVerifyContext<'a> {
     pub chain_id: u64,
     pub active_committee: Option<&'a BTreeSet<ValidatorId>>,
@@ -74,6 +85,9 @@ pub struct UniversalFraudVerifyContext<'a> {
     pub committees_by_epoch: Option<&'a BTreeMap<u64, BTreeSet<ValidatorId>>>,
     /// Authenticated finalized parent `BlockHeader`s keyed by `parent.header_hash()` (C-02).
     pub known_parent_headers: Option<&'a BTreeMap<Digest32, crate::safety_finality::BlockHeader>>,
+    /// Epoch-aware recovery parent anchors keyed by `RecoveryGenesisHeader::header_hash()` so
+    /// post-Glass-Break `StateFraud` certificates at height `cp.height + 1` verify cleanly (HIGH-10).
+    pub recovery_parent_anchors: Option<&'a BTreeMap<Digest32, RecoveryParentAnchorEntry>>,
     pub tx_verifier: Option<&'a dyn crate::state_validity::TxAuthVerifier>,
     /// Registered on-chain OTS session delegation certificates (`cert_id -> owner_vid`, M-04).
     pub registered_session_certs: Option<&'a BTreeMap<Digest32, ValidatorId>>,
@@ -93,6 +107,7 @@ impl Default for UniversalFraudVerifyContext<'_> {
             active_committee: None,
             committees_by_epoch: None,
             known_parent_headers: None,
+            recovery_parent_anchors: None,
             tx_verifier: None,
             registered_session_certs: None,
             registered_cap_certs: None,
@@ -980,44 +995,44 @@ impl UniversalFraudCert {
                         "StateFraudProof metadata mismatches offending BlockHeader or cert".into(),
                     ));
                 }
-                // C-02 & H-16: Unconditionally anchor ALL fields of sfp.prev_header (including
-                // `tx_root` and genesis `prev_block_hash`) against an authenticated parent
-                // BlockHeader or canonical empty genesis at height 1.
-                if let Some(parent_hdr) = ctx
-                    .known_parent_headers
-                    .and_then(|m| m.get(&offending_header.prev_header_hash))
-                {
-                    let expected_prev_state_root =
-                        crate::state_validity::bind_state_and_supply_root(
-                            &sfp.prev_header.state_root,
-                            &sfp.prev_header.supply,
-                        );
-                    let prev_genesis_link_ok =
-                        parent_hdr.height != 0 || sfp.prev_header.prev_block_hash == [0u8; 32];
-                    if offending_header.shard_id != parent_hdr.shard_id
-                        || parent_hdr.height.checked_add(1) != Some(offending_header.height)
-                        || sfp.prev_header.height != parent_hdr.height
-                        || sfp.prev_header.epoch != parent_hdr.epoch
-                        || !prev_genesis_link_ok
-                        || !ct_eq_32(&sfp.prev_header.tx_root, &parent_hdr.tx_root)
-                        || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
-                        || !ct_eq_32(&sfp.prev_header.nullifier_root, &parent_hdr.nullifier_root)
-                        || sfp.prev_header.supply.total_minted != parent_hdr.total_minted
-                        || sfp.prev_header.supply.total_burned != parent_hdr.total_burned
-                        || sfp.prev_header.supply.circulating_supply
-                            != parent_hdr.circulating_supply
-                    {
-                        return Err(GlassBreakError::InvalidProof(
-                            "StateFraudProof prev_header mismatches authenticated parent BlockHeader"
-                                .into(),
-                        ));
-                    }
-                } else if offending_header.height == 1
-                    && ct_eq_32(
-                        &offending_header.prev_header_hash,
-                        &crate::safety_finality::GENESIS_HEADER_HASH,
-                    )
-                {
+                // C-02, H-16 & HIGH-10: Unconditionally anchor ALL fields of sfp.prev_header
+                // (including `tx_root` and genesis `prev_block_hash`) against an authenticated
+                // parent BlockHeader, an epoch-aware Glass-Break recovery parent anchor at
+                // `cp.height + 1`, or canonical empty genesis at height 1.
+                let mut effective_recovery_epoch: Option<u64> = None;
+                let check_parent_hdr =
+                    |parent_hdr: &crate::safety_finality::BlockHeader| -> Result<(), GlassBreakError> {
+                        let expected_prev_state_root =
+                            crate::state_validity::bind_state_and_supply_root(
+                                &sfp.prev_header.state_root,
+                                &sfp.prev_header.supply,
+                            );
+                        let prev_genesis_link_ok = parent_hdr.height != 0
+                            || sfp.prev_header.prev_block_hash == [0u8; 32];
+                        if offending_header.shard_id != parent_hdr.shard_id
+                            || parent_hdr.height.checked_add(1) != Some(offending_header.height)
+                            || sfp.prev_header.height != parent_hdr.height
+                            || sfp.prev_header.epoch != parent_hdr.epoch
+                            || !prev_genesis_link_ok
+                            || !ct_eq_32(&sfp.prev_header.tx_root, &parent_hdr.tx_root)
+                            || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
+                            || !ct_eq_32(
+                                &sfp.prev_header.nullifier_root,
+                                &parent_hdr.nullifier_root,
+                            )
+                            || sfp.prev_header.supply.total_minted != parent_hdr.total_minted
+                            || sfp.prev_header.supply.total_burned != parent_hdr.total_burned
+                            || sfp.prev_header.supply.circulating_supply
+                                != parent_hdr.circulating_supply
+                        {
+                            return Err(GlassBreakError::InvalidProof(
+                                "StateFraudProof prev_header mismatches authenticated parent BlockHeader"
+                                    .into(),
+                            ));
+                        }
+                        Ok(())
+                    };
+                let check_empty_genesis = || -> Result<(), GlassBreakError> {
                     let empty_genesis_root = crate::state_validity::compute_merkle_root::<
                         crate::protocol_bridge::Sha3StateHash256,
                     >(&[]);
@@ -1034,6 +1049,54 @@ impl UniversalFraudCert {
                                 .into(),
                         ));
                     }
+                    Ok(())
+                };
+                if let Some(parent_hdr) = ctx
+                    .known_parent_headers
+                    .and_then(|m| m.get(&offending_header.prev_header_hash))
+                {
+                    check_parent_hdr(parent_hdr)?;
+                } else if let Some(rec_anchor) = ctx
+                    .recovery_parent_anchors
+                    .and_then(|m| m.get(&offending_header.prev_header_hash))
+                {
+                    if offending_header.shard_id != rec_anchor.shard_id
+                        || offending_header.epoch < rec_anchor.recovery_epoch
+                        || rec_anchor.parent_checkpoint_height.checked_add(1)
+                            != Some(offending_header.height)
+                    {
+                        return Err(GlassBreakError::InvalidProof(
+                            "post-recovery StateFraudProof mismatches recovery parent anchor metadata"
+                                .into(),
+                        ));
+                    }
+                    if let Some(parent_hdr) = &rec_anchor.pre_recovery_parent_header {
+                        if parent_hdr.height != rec_anchor.parent_checkpoint_height
+                            || parent_hdr.shard_id != rec_anchor.shard_id
+                        {
+                            return Err(GlassBreakError::InvalidProof(
+                                "recovery parent anchor header metadata inconsistent".into(),
+                            ));
+                        }
+                        check_parent_hdr(parent_hdr)?;
+                    } else if rec_anchor.parent_checkpoint_height == 0
+                        && offending_header.height == 1
+                    {
+                        check_empty_genesis()?;
+                    } else {
+                        return Err(GlassBreakError::InvalidProof(
+                            "non-genesis recovery parent anchor lacks pre_recovery_parent_header"
+                                .into(),
+                        ));
+                    }
+                    effective_recovery_epoch = Some(rec_anchor.recovery_epoch);
+                } else if offending_header.height == 1
+                    && ct_eq_32(
+                        &offending_header.prev_header_hash,
+                        &crate::safety_finality::GENESIS_HEADER_HASH,
+                    )
+                {
+                    check_empty_genesis()?;
                 } else {
                     return Err(GlassBreakError::InvalidProof(
                         "StateFraudProof prev_header is not anchored to an authenticated parent BlockHeader"
@@ -1043,6 +1106,24 @@ impl UniversalFraudCert {
                 // H-25: Verify offenders' original BFT consensus vote signatures directly!
                 let vote_msg = offending_header.vote_sign_bytes(vote_phase);
                 verify_exact_offender_sigs(&vote_msg, &sigs)?;
+
+                // HIGH-10 & HIGH-13: Normalize ONLY `FraudProofKind::SupplyInflation` across an
+                // authorized recovery epoch jump so valid post-recovery epoch jumps never falsely
+                // slash, while genuine inflation, ShieldedPoolOverdraw, nullifier replay, and
+                // unauthorized spends at `cp.height + 1` remain 100% provable.
+                let effective_sfp = if sfp.kind == crate::state_validity::FraudProofKind::SupplyInflation
+                    && let Some(rec_ep) = effective_recovery_epoch
+                {
+                    crate::safety_finality::normalize_recovery_supply_inflation_sfp(&sfp, rec_ep)
+                        .ok_or_else(|| {
+                            GlassBreakError::InvalidProof(
+                                "failed to normalize post-recovery SupplyInflation StateFraudProof"
+                                    .into(),
+                            )
+                        })?
+                } else {
+                    sfp
+                };
 
                 // C-03, C-07, C-17 & H-08: Verify using configured chain_id / custom TxAuthVerifier / active_committee.
                 if let Some(custom_tx_v) = ctx.tx_verifier {
@@ -1102,7 +1183,7 @@ impl UniversalFraudCert {
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
                         _,
-                    >(&sfp, &DynTxAuthRef(custom_tx_v))
+                    >(&effective_sfp, &DynTxAuthRef(custom_tx_v))
                     .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 } else {
                     // C-03: Verify historical ShieldWithdraw (VSW2) strictly against epoch E's
@@ -1113,13 +1194,13 @@ impl UniversalFraudCert {
                         .and_then(|m| m.get(&offending_header.epoch));
                     let tx_v = crate::protocol_bridge::BorrowedPublicTxAuthVerifier::new(
                         ctx.chain_id,
-                        sfp.offending_height,
+                        effective_sfp.offending_height,
                         historical_committee.map(|c| (c, verifier)),
                     );
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
                         _,
-                    >(&sfp, &tx_v)
+                    >(&effective_sfp, &tx_v)
                     .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 }
                 Ok(())
@@ -1827,6 +1908,9 @@ pub struct GlassBreakCoordinator {
     seen_non_consensus_disputes: BTreeSet<Digest32>,
     /// Authenticated finalized parent `BlockHeader`s anchored for `StateFraud` verification (C-02).
     known_parent_headers: BTreeMap<Digest32, crate::safety_finality::BlockHeader>,
+    /// Epoch-aware recovery parent anchors keyed by `RecoveryGenesisHeader::header_hash()` so
+    /// post-Glass-Break `StateFraud` certificates at `cp.height + 1` verify cleanly (HIGH-10).
+    recovery_parent_anchors: BTreeMap<Digest32, RecoveryParentAnchorEntry>,
     channel_anchors: BTreeMap<u64, ChannelAnchorRecord>,
     /// Registered on-chain OTS session delegation certificates (`cert_id -> owner_vid`, M-04).
     registered_session_certs: BTreeMap<Digest32, ValidatorId>,
@@ -1872,6 +1956,7 @@ impl GlassBreakCoordinator {
             epoch_beacon_gamma: 0,
             seen_non_consensus_disputes: BTreeSet::new(),
             known_parent_headers: BTreeMap::new(),
+            recovery_parent_anchors: BTreeMap::new(),
             channel_anchors: BTreeMap::new(),
             registered_session_certs: BTreeMap::new(),
             registered_cap_certs: BTreeMap::new(),
@@ -1932,6 +2017,50 @@ impl GlassBreakCoordinator {
         Ok(())
     }
 
+    /// Record an epoch-aware recovery parent anchor mapping `recovery_header_hash` -> pre-recovery
+    /// parent header + `recovery_epoch` for post-Glass-Break `StateFraud` verification (HIGH-10).
+    pub fn record_recovery_parent_anchor(
+        &mut self,
+        recovery_header_hash: Digest32,
+        parent_checkpoint_height: u64,
+        recovery_epoch: u64,
+        pre_recovery_parent_header: Option<crate::safety_finality::BlockHeader>,
+    ) -> Result<(), GlassBreakError> {
+        if let Some(ref hdr) = pre_recovery_parent_header {
+            if hdr.shard_id != self.shard_id {
+                return Err(GlassBreakError::InvalidProof(format!(
+                    "recovery parent header shard {} does not match coordinator shard {}",
+                    hdr.shard_id, self.shard_id
+                )));
+            }
+            if hdr.height != parent_checkpoint_height {
+                return Err(GlassBreakError::InvalidProof(format!(
+                    "recovery parent header height {} does not match checkpoint height {}",
+                    hdr.height, parent_checkpoint_height
+                )));
+            }
+        } else if parent_checkpoint_height != 0 {
+            return Err(GlassBreakError::InvalidProof(
+                "non-genesis recovery parent anchor requires pre_recovery_parent_header".into(),
+            ));
+        }
+        self.recovery_parent_anchors.insert(
+            recovery_header_hash,
+            RecoveryParentAnchorEntry {
+                shard_id: self.shard_id,
+                parent_checkpoint_height,
+                recovery_epoch,
+                pre_recovery_parent_header,
+            },
+        );
+        Ok(())
+    }
+
+    /// Epoch-aware recovery parent anchors keyed by `RecoveryGenesisHeader::header_hash()` (HIGH-10).
+    pub fn recovery_parent_anchors(&self) -> &BTreeMap<Digest32, RecoveryParentAnchorEntry> {
+        &self.recovery_parent_anchors
+    }
+
     /// Record a historical or current epoch committee without mutating `active_committee` (C-03).
     pub fn record_epoch_committee(&mut self, epoch: u64, committee: BTreeSet<ValidatorId>) {
         if !committee.is_empty() {
@@ -1940,12 +2069,21 @@ impl GlassBreakCoordinator {
     }
 
     /// Rotate the active committee for `epoch`, preserving all prior epoch committees in
-    /// `committees_by_epoch` for historical `ShieldWithdraw` fraud verification (C-03).
+    /// `committees_by_epoch` for historical `ShieldWithdraw` fraud verification (C-03, HIGH-11).
+    ///
+    /// Rejects calls while frozen/reconstituting, rejects active committees containing any
+    /// permanently banned `proven_offenders`, and clears per-epoch recovery state (`fraud_certs`,
+    /// `active_recovery_offenders`, `proven_offense_keys`) when advancing `epoch > current_epoch`.
     pub fn set_active_committee_for_epoch(
         &mut self,
         epoch: u64,
         committee: Vec<ValidatorId>,
     ) -> Result<(), GlassBreakError> {
+        if self.is_frozen() {
+            return Err(GlassBreakError::InvalidTransition(
+                "cannot rotate active committee via set_active_committee_for_epoch while frozen",
+            ));
+        }
         let committee_set: BTreeSet<ValidatorId> = committee.into_iter().collect();
         if committee_set.len() < 4 {
             return Err(GlassBreakError::InsufficientHonestCandidates {
@@ -1953,9 +2091,26 @@ impl GlassBreakCoordinator {
                 need: 4,
             });
         }
+        if epoch >= self.current_epoch
+            && let Some(&banned) = committee_set
+                .iter()
+                .find(|vid| self.proven_offenders.contains(vid))
+        {
+            return Err(GlassBreakError::InvalidProof(format!(
+                "committee for epoch {epoch} contains permanently banned offender {banned}"
+            )));
+        }
         self.committees_by_epoch.insert(epoch, committee_set.clone());
-        if epoch >= self.current_epoch {
+        if epoch > self.current_epoch {
+            // HIGH-11: Reset per-epoch recovery accumulators on normal epoch rotation so stale
+            // <= f offenders from prior epochs never split recovery_seed or exhaust
+            // MAX_STORED_FRAUD_CERTS (permanent bans stay in `self.proven_offenders`).
+            self.fraud_certs.clear();
+            self.active_recovery_offenders.clear();
+            self.proven_offense_keys.clear();
             self.current_epoch = epoch;
+            self.active_committee = committee_set;
+        } else if epoch == self.current_epoch {
             self.active_committee = committee_set;
         }
         Ok(())
@@ -2075,6 +2230,7 @@ impl GlassBreakCoordinator {
             active_committee: Some(&self.active_committee),
             committees_by_epoch: Some(&self.committees_by_epoch),
             known_parent_headers: Some(&self.known_parent_headers),
+            recovery_parent_anchors: Some(&self.recovery_parent_anchors),
             tx_verifier: None,
             registered_session_certs: Some(&self.registered_session_certs),
             registered_cap_certs: Some(&self.registered_cap_certs),
@@ -2529,6 +2685,30 @@ impl GlassBreakCoordinator {
             .insert(header.recovery_epoch, new_set.clone());
         self.active_committee = new_set;
         let rec_cp = header.to_subjective_checkpoint();
+        // HIGH-10: Record epoch-aware recovery parent anchor mapping `recovery_header.header_hash()`
+        // to the pre-recovery parent `BlockHeader` (or canonical empty genesis at height 0) and
+        // `recovery_epoch` so fraudulent post-recovery blocks at `cp.height + 1` remain provable
+        // via `UniversalFraudCert(StateFraud)` and trigger Glass-Break freeze.
+        let pre_parent_hdr = self
+            .known_parent_headers
+            .get(&header.parent_checkpoint_hash)
+            .cloned()
+            .or_else(|| {
+                self.recovery_parent_anchors
+                    .get(&header.parent_checkpoint_hash)
+                    .and_then(|a| a.pre_recovery_parent_header.clone())
+            });
+        if header.parent_checkpoint_height == 0 || pre_parent_hdr.is_some() {
+            self.recovery_parent_anchors.insert(
+                rec_cp.header_hash,
+                RecoveryParentAnchorEntry {
+                    shard_id: header.shard_id,
+                    parent_checkpoint_height: header.parent_checkpoint_height,
+                    recovery_epoch: header.recovery_epoch,
+                    pre_recovery_parent_header: pre_parent_hdr,
+                },
+            );
+        }
         self.last_safe_checkpoint = rec_cp;
         self.state = GlassBreakState::Recovered {
             recovery_header: header.clone(),
@@ -4350,5 +4530,445 @@ mod tests {
             ..Default::default()
         };
         assert!(bridged_snoc.verify_with_context(&auth, &snoc_ctx).is_ok());
+    }
+
+    #[test]
+    fn test_r13_high10_and_high11_post_recovery_state_fraud_and_normal_epoch_rotation_reset() {
+        use crate::protocol_bridge::{
+            BorrowedPublicTxAuthVerifier, Sha3StateHash256,
+            bridge_state_fraud_to_universal_cert_with_recovery,
+        };
+        use crate::safety_finality::{BlockHeader, EquivocationProof, VotePhase};
+        use crate::state_validity::{
+            BlockValidityHeader, DeterministicStateEngine, FraudProofKind, TxKind, ValidatedTx,
+            compute_merkle_root, epoch_reward,
+        };
+
+        let chain_id = 1u64;
+        let shard_id = 0u16;
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..10u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 100) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut tok = TokenomicsEngine::with_defaults();
+        for vid in 0..10u64 {
+            tok.register_genesis_validator(vid).unwrap();
+        }
+
+        // Build honest block 1 (height 1, epoch 0) in DeterministicStateEngine with minted supply.
+        let mut state_eng = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let pub_v0 = BorrowedPublicTxAuthVerifier::new(chain_id, 1, None);
+        let alice = [0xA1u8; 32];
+        let mint1 = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: 100_000,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let vh1 = state_eng
+            .apply_block_verified_at_epoch(0, &[mint1], &pub_v0)
+            .unwrap();
+        let h1 = BlockHeader {
+            shard_id,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: crate::safety_finality::GENESIS_HEADER_HASH,
+            tx_root: vh1.tx_root,
+            state_root: vh1.consensus_state_root(),
+            validator_set_root: [0x22; 32],
+            nullifier_root: vh1.nullifier_root,
+            total_minted: vh1.supply.total_minted,
+            total_burned: vh1.supply.total_burned,
+            circulating_supply: vh1.supply.circulating_supply,
+            timestamp_secs: 10,
+        };
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+
+        // -----------------------------------------------------------------------
+        // Part A (HIGH-11): <= f equivocation in epoch 0 followed by normal epoch
+        // rotation to epoch 1 MUST reset per-epoch recovery state cleanly, reject
+        // committees containing banned offenders, reject rotation while frozen, and
+        // converge identically with a newly synced epoch-1 coordinator!
+        // -----------------------------------------------------------------------
+        let mut coord_long = GlassBreakCoordinator::new(
+            shard_id,
+            0,
+            vec![0, 1, 2, 3],
+            cp1.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        coord_long.record_known_parent_header(h1.clone()).unwrap();
+
+        let h_ep0_a = BlockHeader {
+            shard_id,
+            height: 2,
+            epoch: 0,
+            view: 0,
+            proposer_id: 3,
+            prev_header_hash: h1.header_hash(),
+            tx_root: [0x11; 32],
+            state_root: h1.state_root,
+            validator_set_root: [0x22; 32],
+            nullifier_root: h1.nullifier_root,
+            total_minted: h1.total_minted,
+            total_burned: 0,
+            circulating_supply: h1.circulating_supply,
+            timestamp_secs: 20,
+        };
+        let mut h_ep0_b = h_ep0_a.clone();
+        h_ep0_b.tx_root = [0x12; 32];
+        let eq_v3 = EquivocationProof {
+            validator_id: 3,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[3].sign_message(&h_ep0_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_ep0_a,
+            sig_b: keys[3].sign_message(&h_ep0_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_ep0_b,
+        };
+        let cert_v3 = UniversalFraudCert::from_verified_equivocation(shard_id, &eq_v3, &auth).unwrap();
+        let (_, froze) = coord_long
+            .ingest_fraud_cert(cert_v3, &auth, &mut tok)
+            .unwrap();
+        assert!(!froze, "1 <= f=1 equivocation must NOT freeze");
+        assert_eq!(coord_long.fraud_cert_count(), 1);
+        assert!(coord_long.proven_offenders().contains(&3));
+
+        // HIGH-11: Rotating into a committee containing permanently banned offender 3 MUST fail!
+        assert!(
+            coord_long
+                .set_active_committee_for_epoch(1, vec![0, 1, 2, 3])
+                .is_err(),
+            "HIGH-11: set_active_committee_for_epoch MUST reject permanently banned offender"
+        );
+        // Clean normal rotation to epoch 1 with {0, 1, 2, 4} MUST clear per-epoch fraud accumulators
+        // while keeping permanent ban on 3 in proven_offenders!
+        coord_long
+            .set_active_committee_for_epoch(1, vec![0, 1, 2, 4])
+            .unwrap();
+        assert_eq!(
+            coord_long.fraud_cert_count(),
+            0,
+            "HIGH-11: normal epoch advance MUST clear stale per-epoch fraud_certs"
+        );
+        assert!(coord_long.proven_offenders().contains(&3));
+
+        // Freshly synced epoch-1 node starts cleanly with {0, 1, 2, 4} and cp1.
+        let mut coord_fresh = GlassBreakCoordinator::new(
+            shard_id,
+            1,
+            vec![0, 1, 2, 4],
+            cp1.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        coord_fresh.record_known_parent_header(h1.clone()).unwrap();
+
+        // Now cartel {2, 4} (> f=1) equivocates in epoch 1 on BOTH coordinators!
+        let h_ep1_a = BlockHeader {
+            shard_id,
+            height: 2,
+            epoch: 1,
+            view: 0,
+            proposer_id: 2,
+            prev_header_hash: h1.header_hash(),
+            tx_root: [0x21; 32],
+            state_root: h1.state_root,
+            validator_set_root: [0x22; 32],
+            nullifier_root: h1.nullifier_root,
+            total_minted: h1.total_minted,
+            total_burned: 0,
+            circulating_supply: h1.circulating_supply,
+            timestamp_secs: 30,
+        };
+        let mut h_ep1_b = h_ep1_a.clone();
+        h_ep1_b.tx_root = [0x22; 32];
+        let mut tok_fresh = tok.clone();
+        for &evil in &[2usize, 4usize] {
+            let eq = EquivocationProof {
+                validator_id: evil as u64,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil].sign_message(&h_ep1_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_ep1_a.clone(),
+                sig_b: keys[evil].sign_message(&h_ep1_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_ep1_b.clone(),
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(shard_id, &eq, &auth).unwrap();
+            coord_long
+                .ingest_fraud_cert(cert.clone(), &auth, &mut tok)
+                .unwrap();
+            coord_fresh
+                .ingest_fraud_cert(cert, &auth, &mut tok_fresh)
+                .unwrap();
+        }
+        assert!(coord_long.is_frozen());
+        assert!(coord_fresh.is_frozen());
+        // HIGH-11: Calling set_active_committee_for_epoch while Frozen MUST fail!
+        assert!(
+            matches!(
+                coord_long.set_active_committee_for_epoch(2, vec![0, 1, 5, 6]),
+                Err(GlassBreakError::InvalidTransition(_))
+            ),
+            "HIGH-11: set_active_committee_for_epoch MUST reject calls while Frozen"
+        );
+
+        let candidates: Vec<RecoveryCandidate> = [0u64, 1, 5, 6, 7, 8]
+            .iter()
+            .enumerate()
+            .map(|(i, &vid)| RecoveryCandidate {
+                validator_id: vid,
+                was_honest_core_survivor: vid < 2,
+                verified_pop_epochs: 2,
+                diversity: diverse_profile(i),
+            })
+            .collect();
+        let plan_long = coord_long.propose_reconstitution(&candidates, 6).unwrap();
+        let plan_fresh = coord_fresh.propose_reconstitution(&candidates, 6).unwrap();
+        assert_eq!(
+            plan_long, plan_fresh,
+            "HIGH-11: long-running and freshly-synced coordinators MUST produce identical RecoveryCommitteePlan (no split-brain)"
+        );
+        assert_eq!(plan_long.slashed_offenders, vec![2, 4]);
+        assert_eq!(plan_long.recovery_epoch, 2);
+
+        // Activate recovery into recovery_epoch = 2 (anchored at cp1 height = 1, E_cp = 0 -> jump 0 -> 2!).
+        let mut rec_hdr = plan_long.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &plan_long.reconstituted_committee {
+            rec_hdr.signatures.push(keys[vid as usize].sign_message(&rmsg));
+        }
+        coord_long.activate_recovery(rec_hdr.clone(), &auth).unwrap();
+        assert!(!coord_long.is_frozen());
+        let rec_hash = rec_hdr.header_hash();
+        assert!(coord_long.recovery_parent_anchors().contains_key(&rec_hash));
+
+        // -----------------------------------------------------------------------
+        // Part B (HIGH-10): Post-Glass-Break StateFraud at height cp.height + 1 (height 2,
+        // epoch 2, prev_header_hash == rec_hdr.header_hash()) MUST be provable via
+        // bridge_state_fraud_to_universal_cert_with_recovery and GlassBreakCoordinator!
+        // -----------------------------------------------------------------------
+        let new_comm_set: BTreeSet<ValidatorId> =
+            plan_long.reconstituted_committee.iter().copied().collect();
+
+        // B1. Genuine post-recovery SupplyInflation (over-mint > epoch_reward(2)) at height 2, epoch 2!
+        let mut bad_inf_sup = vh1.supply;
+        let over_mint = epoch_reward(2) + 500;
+        bad_inf_sup.total_minted += over_mint;
+        bad_inf_sup.circulating_supply += over_mint;
+        bad_inf_sup.liquid_supply += over_mint;
+        bad_inf_sup.express_balances_sum += over_mint;
+        bad_inf_sup.minted_in_current_epoch = over_mint;
+        let bad_inf_vhdr = BlockValidityHeader {
+            height: 2,
+            epoch: 2,
+            prev_block_hash: vh1.header_hash::<Sha3StateHash256>(),
+            state_root: vh1.state_root,
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&[]),
+            nullifier_root: vh1.nullifier_root,
+            supply: bad_inf_sup,
+        };
+        let fp_inf = state_eng
+            .audit_proposed_block(&bad_inf_vhdr, &[], &pub_v0)
+            .unwrap_err();
+        assert_eq!(fp_inf.kind, FraudProofKind::SupplyInflation);
+        let off_inf_hdr = BlockHeader {
+            shard_id,
+            height: 2,
+            epoch: 2,
+            view: 0,
+            proposer_id: 5,
+            prev_header_hash: rec_hash,
+            tx_root: bad_inf_vhdr.tx_root,
+            state_root: bad_inf_vhdr.consensus_state_root(),
+            validator_set_root: rec_hdr.new_validator_set_root,
+            nullifier_root: bad_inf_vhdr.nullifier_root,
+            total_minted: bad_inf_vhdr.supply.total_minted,
+            total_burned: bad_inf_vhdr.supply.total_burned,
+            circulating_supply: bad_inf_vhdr.supply.circulating_supply,
+            timestamp_secs: 40,
+        };
+        let inf_vote_msg = off_inf_hdr.vote_sign_bytes(VotePhase::Commit);
+        let inf_sigs = vec![
+            keys[5].sign_message(&inf_vote_msg),
+            keys[6].sign_message(&inf_vote_msg),
+            keys[7].sign_message(&inf_vote_msg),
+        ];
+        let inf_cert = bridge_state_fraud_to_universal_cert_with_recovery(
+            &fp_inf,
+            Some(&h1),
+            Some((&rec_hash, 2)),
+            &off_inf_hdr,
+            VotePhase::Commit,
+            chain_id,
+            &inf_sigs,
+            &auth,
+            Some(&new_comm_set),
+        )
+        .expect("HIGH-10: post-recovery SupplyInflation at cp.height + 1 MUST bridge cleanly");
+
+        let mut coord_inf = coord_long.clone();
+        let mut tok_inf = tok.clone();
+        let (slashed_inf, froze_inf) = coord_inf
+            .ingest_fraud_cert(inf_cert, &auth, &mut tok_inf)
+            .expect("HIGH-10: GlassBreakCoordinator MUST verify and ingest post-recovery SupplyInflation");
+        assert!(slashed_inf > 0);
+        assert!(froze_inf, "HIGH-10: > f post-recovery cartel MUST freeze shard");
+
+        // B2. Genuine post-recovery ShieldedPoolOverdraw at height 2, epoch 2 (must NOT be
+        //     rejected by SupplyInflation normalization!).
+        let wd_tx = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: [0xBB; 32],
+            recipient_addr: alice,
+            amount: 500, // shielded_pool_locked is 0 -> overdraw!
+            fee_burn: 0,
+            ots_leaf_index: 1,
+            auth_payload: vec![0xAA; 8],
+        };
+        let wd_leaves = vec![wd_tx.leaf_hash::<Sha3StateHash256>()];
+        let mut zero_e2_sup = vh1.supply;
+        zero_e2_sup.minted_in_current_epoch = 0;
+        let bad_wd_vhdr = BlockValidityHeader {
+            height: 2,
+            epoch: 2,
+            prev_block_hash: vh1.header_hash::<Sha3StateHash256>(),
+            state_root: vh1.state_root,
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&wd_leaves),
+            nullifier_root: vh1.nullifier_root,
+            supply: zero_e2_sup,
+        };
+        let fp_wd = crate::state_validity::StateFraudProof {
+            offending_height: 2,
+            offending_block_hash: bad_wd_vhdr.header_hash::<Sha3StateHash256>(),
+            prev_header: vh1.clone(),
+            bad_header: bad_wd_vhdr.clone(),
+            kind: FraudProofKind::ShieldedPoolOverdraw,
+            tx_index: 0,
+            tx: Some(wd_tx),
+            tx_witness: crate::state_validity::build_merkle_witness::<Sha3StateHash256>(
+                &wd_leaves, 0,
+            ),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let off_wd_hdr = BlockHeader {
+            shard_id,
+            height: 2,
+            epoch: 2,
+            view: 0,
+            proposer_id: 5,
+            prev_header_hash: rec_hash,
+            tx_root: bad_wd_vhdr.tx_root,
+            state_root: bad_wd_vhdr.consensus_state_root(),
+            validator_set_root: rec_hdr.new_validator_set_root,
+            nullifier_root: bad_wd_vhdr.nullifier_root,
+            total_minted: bad_wd_vhdr.supply.total_minted,
+            total_burned: bad_wd_vhdr.supply.total_burned,
+            circulating_supply: bad_wd_vhdr.supply.circulating_supply,
+            timestamp_secs: 45,
+        };
+        let wd_vote_msg = off_wd_hdr.vote_sign_bytes(VotePhase::Commit);
+        let wd_off_sigs = vec![
+            keys[5].sign_message(&wd_vote_msg),
+            keys[6].sign_message(&wd_vote_msg),
+            keys[7].sign_message(&wd_vote_msg),
+        ];
+        let wd_cert = bridge_state_fraud_to_universal_cert_with_recovery(
+            &fp_wd,
+            Some(&h1),
+            Some((&rec_hash, 2)),
+            &off_wd_hdr,
+            VotePhase::Commit,
+            chain_id,
+            &wd_off_sigs,
+            &auth,
+            Some(&new_comm_set),
+        )
+        .expect("HIGH-10: post-recovery ShieldedPoolOverdraw at cp.height + 1 MUST bridge cleanly");
+        let mut coord_wd = coord_long.clone();
+        let mut tok_wd = tok.clone();
+        let (slashed_wd, froze_wd) = coord_wd
+            .ingest_fraud_cert(wd_cert, &auth, &mut tok_wd)
+            .expect("HIGH-10: GlassBreakCoordinator MUST verify post-recovery ShieldedPoolOverdraw");
+        assert!(slashed_wd > 0);
+        assert!(froze_wd);
+
+        // B3. Soundness: Valid post-recovery block at height 2, epoch 2 (authorized jump 0 -> 2!)
+        //     MUST NOT falsely bridge or verify as SupplyInflation!
+        let honest_e2_vhdr = BlockValidityHeader {
+            height: 2,
+            epoch: 2,
+            prev_block_hash: vh1.header_hash::<Sha3StateHash256>(),
+            state_root: vh1.state_root,
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&[]),
+            nullifier_root: vh1.nullifier_root,
+            supply: zero_e2_sup,
+        };
+        let false_fp = state_eng
+            .audit_proposed_block(&honest_e2_vhdr, &[], &pub_v0)
+            .unwrap_err();
+        let honest_e2_hdr = BlockHeader {
+            shard_id,
+            height: 2,
+            epoch: 2,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: rec_hash,
+            tx_root: honest_e2_vhdr.tx_root,
+            state_root: honest_e2_vhdr.consensus_state_root(),
+            validator_set_root: rec_hdr.new_validator_set_root,
+            nullifier_root: honest_e2_vhdr.nullifier_root,
+            total_minted: honest_e2_vhdr.supply.total_minted,
+            total_burned: honest_e2_vhdr.supply.total_burned,
+            circulating_supply: honest_e2_vhdr.supply.circulating_supply,
+            timestamp_secs: 50,
+        };
+        let h_msg = honest_e2_hdr.vote_sign_bytes(VotePhase::Commit);
+        let h_sigs = vec![keys[0].sign_message(&h_msg), keys[1].sign_message(&h_msg)];
+        assert!(
+            bridge_state_fraud_to_universal_cert_with_recovery(
+                &false_fp,
+                Some(&h1),
+                Some((&rec_hash, 2)),
+                &honest_e2_hdr,
+                VotePhase::Commit,
+                chain_id,
+                &h_sigs,
+                &auth,
+                Some(&new_comm_set),
+            )
+            .is_err(),
+            "HIGH-10 soundness: valid post-recovery epoch-2 block MUST NOT verify as SupplyInflation"
+        );
     }
 }
