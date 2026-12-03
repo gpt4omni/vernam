@@ -1341,7 +1341,7 @@ impl TokenomicsEngine {
             .get_mut(&validator_id)
             .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
 
-        if vault.status == ValidatorStatus::Ejected && vault.bond == 0 {
+        if vault.status == ValidatorStatus::Ejected && vault.bond == 0 && vault.reward_balance == 0 {
             return Err(TokenomicsError::AlreadyEjected(validator_id));
         }
 
@@ -1411,7 +1411,8 @@ impl TokenomicsEngine {
             validator_id,
             offense,
             epoch: self.current_epoch,
-            slashed_amount: slash_amount,
+            // L-10: Report total burned delta (bond slash + confiscated rewards on equivocation).
+            slashed_amount: total_burn_delta,
             remaining_bond,
             new_status,
             epoch_rewards_forfeited: true,
@@ -1601,6 +1602,26 @@ impl TokenomicsEngine {
             return Err(TokenomicsError::InvariantViolation(
                 "sum(vault.reward_balance) != total_validator_rewards",
             ));
+        }
+        // M-21: Enforce supply schedule ceilings and ejected-vault zero-balance invariants!
+        if self.total_minted > max_cumulative_supply_at_epoch(self.current_epoch) {
+            return Err(TokenomicsError::InvariantViolation(
+                "total_minted exceeds max_cumulative_supply_at_epoch",
+            ));
+        }
+        if self.minted_in_current_epoch > smooth_epoch_reward(self.current_epoch) {
+            return Err(TokenomicsError::InvariantViolation(
+                "minted_in_current_epoch exceeds smooth_epoch_reward(current_epoch)",
+            ));
+        }
+        for vault in self.vaults.values() {
+            if vault.status == ValidatorStatus::Ejected
+                && (vault.bond != 0 || vault.reward_balance != 0)
+            {
+                return Err(TokenomicsError::InvariantViolation(
+                    "ejected vault must have zero bond and zero reward_balance",
+                ));
+            }
         }
         let sub_ledger_total: u128 = (self.liquid_supply as u128)
             + (self.total_bonded as u128)
@@ -1878,7 +1899,9 @@ impl TokenomicsEngine {
                 let end_ep = read_u64(&mut pos)?;
                 (p, end_ep)
             } else {
-                (status != ValidatorStatus::Probation, 0)
+                // M-21: Fail closed on legacy VTOK01: only Active vaults are guaranteed already
+                // promoted to core; never clear probation tracking on Offline/Jailed vaults.
+                (status == ValidatorStatus::Active, 0)
             };
             if status == ValidatorStatus::Active && !promoted_to_core {
                 return Err(TokenomicsError::InvalidConfig(
@@ -1905,9 +1928,9 @@ impl TokenomicsEngine {
                     }
                 }
                 ValidatorStatus::Ejected => {
-                    if bond != 0 || unbonding_unlock_epoch.is_some() {
+                    if bond != 0 || reward_balance != 0 || unbonding_unlock_epoch.is_some() {
                         return Err(TokenomicsError::InvalidConfig(
-                            "ejected vault must have zero bond and no unbonding lockup",
+                            "ejected vault must have zero bond, zero reward_balance, and no unbonding lockup",
                         ));
                     }
                 }
@@ -3376,5 +3399,68 @@ mod tests {
             NetworkDifficultyController::from_bytes(&bad_bytes).is_err(),
             "M-29: min_difficulty > MAX_NETWORK_DIFFICULTY must return Err without panicking"
         );
+    }
+
+    #[test]
+    fn test_r9_m21_l10_invariants_vtok01_probation_and_reward_slashing_receipt() {
+        // M-21: check_invariants() and from_bytes() MUST reject over-schedule minting,
+        // over-epoch minting, and ejected vaults holding non-zero rewards!
+        let mut eng = TokenomicsEngine::with_defaults();
+        eng.mint_genesis_supply(200_000 * VERN_PER_VRNM).unwrap();
+        eng.register_validator_probation(2, DEFAULT_REQUIRED_BOND).unwrap();
+        eng.check_invariants().unwrap();
+
+        // Tamper serialized total_minted / circulating_supply / liquid_supply past max_cumulative_supply_at_epoch(0).
+        // Header layout: 6B magic + 11 config fields (72B) + current_epoch(8B) = offset 86 for total_minted.
+        let mut bytes = eng.to_bytes();
+        let over_cap = max_cumulative_supply_at_epoch(0) + 1;
+        let cur_minted = u64::from_le_bytes(bytes[86..94].try_into().unwrap());
+        let delta = over_cap - cur_minted;
+        let cur_circ = u64::from_le_bytes(bytes[102..110].try_into().unwrap());
+        let cur_liq = u64::from_le_bytes(bytes[110..118].try_into().unwrap());
+        bytes[86..94].copy_from_slice(&over_cap.to_le_bytes());
+        bytes[102..110].copy_from_slice(&(cur_circ + delta).to_le_bytes());
+        bytes[110..118].copy_from_slice(&(cur_liq + delta).to_le_bytes());
+        assert!(
+            TokenomicsEngine::from_bytes(&bytes).is_err(),
+            "M-21: from_bytes must reject total_minted > max_cumulative_supply_at_epoch"
+        );
+
+        // M-21: check_invariants rejects minted_in_current_epoch > smooth_epoch_reward(current_epoch).
+        let mut eng_bad_ep = TokenomicsEngine::with_defaults();
+        eng_bad_ep.mint_genesis_supply(200_000 * VERN_PER_VRNM).unwrap();
+        eng_bad_ep.minted_in_current_epoch = smooth_epoch_reward(0) + 1;
+        assert!(eng_bad_ep.check_invariants().is_err());
+
+        // L-10: Slashing an active validator with accrued rewards MUST report total_burn_delta
+        // (bond + confiscated_rewards) in SlashingReceipt.slashed_amount!
+        let mut eng_l10 = TokenomicsEngine::with_defaults();
+        eng_l10.mint_genesis_supply(200_000 * VERN_PER_VRNM).unwrap();
+        eng_l10.register_genesis_validator(1).unwrap();
+        eng_l10
+            .record_contribution(
+                1,
+                EpochContribution {
+                    pad_pages_supplied: 5,
+                    beaver_triples_contributed: 5,
+                    blocks_finalized: 2,
+                    pss_refreshes_completed: 1,
+                },
+            )
+            .unwrap();
+        let settlement = eng_l10.settle_epoch();
+        assert!(settlement.subsidy_minted > 0);
+        let expected_reward = eng_l10.vault(1).unwrap().reward_balance;
+        assert!(expected_reward > 0);
+        let receipt = eng_l10
+            .slash_validator(1, SlashingOffense::Equivocation)
+            .unwrap();
+        assert_eq!(
+            receipt.slashed_amount,
+            DEFAULT_REQUIRED_BOND + expected_reward,
+            "L-10: SlashingReceipt.slashed_amount MUST include confiscated_rewards"
+        );
+        assert_eq!(eng_l10.vault(1).unwrap().reward_balance, 0);
+        eng_l10.check_invariants().unwrap();
     }
 }

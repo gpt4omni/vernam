@@ -18,7 +18,7 @@
 //! 3. **Accountable Safety & Cryptographic Equivocation Proofs**: Two conflicting signed
 //!    headers/votes from the same validator at the same height (or `(height, view)`) form a
 //!    non-repudiable [`EquivocationProof`]. Verification triggers 100% bond slashing, permanent
-//!    ejection, and — if `> (N - 1) / 3` active validators equivocated (e.g. 99.9% cartel) —
+//!    ejection, and - if `> (N - 1) / 3` active validators equivocated (e.g. 99.9% cartel) -
 //!    an immediate **Emergency Safety Freeze** ([`SafetyFreezeStatus`]) halting finality
 //!    acceptance rather than silently accepting forged history.
 //! 4. **Client-Side Finality Locks, Max-Reorg Depth Hard Cap & Subjective Checkpoints**:
@@ -729,6 +729,13 @@ impl fmt::Debug for HashOtsValidatorKey {
     }
 }
 
+impl Drop for HashOtsValidatorKey {
+    fn drop(&mut self) {
+        // M-19: Volatile-zeroize validator master secret seed on drop.
+        crate::ct_hardening::zeroize_bytes(&mut self.secret_seed);
+    }
+}
+
 impl HashOtsValidatorKey {
     /// Deterministically derive a stateful Merkle WOTS+ validator identity from a 32-byte secret
     /// seed with default height 7 (128 single-use signatures).
@@ -756,7 +763,8 @@ impl HashOtsValidatorKey {
         for leaf_idx in 0..(num_leaves as u32) {
             let mut endpoints = [[0u8; VAL_WOTS_N]; VAL_WOTS_LEN];
             for (chain_idx, ep) in endpoints.iter_mut().enumerate() {
-                let sk = Self::leaf_chain_secret(validator_id, &secret_seed, leaf_idx, chain_idx as u8);
+                let mut sk =
+                    Self::leaf_chain_secret(validator_id, &secret_seed, leaf_idx, chain_idx as u8);
                 *ep = val_wots_chain(
                     &sk,
                     0,
@@ -766,6 +774,8 @@ impl HashOtsValidatorKey {
                     leaf_idx,
                     chain_idx as u8,
                 );
+                // M-19: Scrub stack WOTS+ leaf chain secret immediately after use.
+                crate::ct_hardening::zeroize_bytes(&mut sk);
             }
             leaves.push(val_wots_leaf_hash(validator_id, &pub_seed, leaf_idx, &endpoints));
         }
@@ -898,7 +908,7 @@ impl HashOtsValidatorKey {
         sig_bytes.extend_from_slice(&sig_rand);
 
         for (chain_idx, &step) in steps.iter().enumerate() {
-            let sk = Self::leaf_chain_secret(
+            let mut sk = Self::leaf_chain_secret(
                 self.validator_id,
                 &self.secret_seed,
                 leaf_idx,
@@ -913,6 +923,8 @@ impl HashOtsValidatorKey {
                 leaf_idx,
                 chain_idx as u8,
             );
+            // M-19: Scrub stack WOTS+ leaf chain secret immediately after use.
+            crate::ct_hardening::zeroize_bytes(&mut sk);
             sig_bytes.extend_from_slice(&node);
         }
 
@@ -1058,13 +1070,39 @@ impl HashOtsPublicKey {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ValidatorItAuthState {
     /// Strictly single-use per-validator IT verifier shares `(r, s)` held exclusively by THIS node.
     local_it_shares: BTreeMap<ValidatorId, Vec<(u128, u128)>>,
     /// Verified `(validator_id, msg_hash) -> tag` cache for idempotent re-verification of the
     /// exact same message after its one-time `(r, s)` share has been burned.
     verified_it_msgs: BTreeMap<(ValidatorId, Digest32), [u8; 16]>,
+}
+
+impl fmt::Debug for ValidatorItAuthState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total_shares: usize = self.local_it_shares.values().map(Vec::len).sum();
+        f.debug_struct("ValidatorItAuthState")
+            .field("validators_with_it_shares", &self.local_it_shares.len())
+            .field("unburned_it_share_count", &total_shares)
+            .field("local_it_shares", &"[REDACTED]")
+            .field("verified_it_msgs_count", &self.verified_it_msgs.len())
+            .finish()
+    }
+}
+
+impl Drop for ValidatorItAuthState {
+    fn drop(&mut self) {
+        // M-19: Volatile-zeroize every unburned Pure-IT CW `(r, s)` verifier share on drop.
+        for shares in self.local_it_shares.values_mut() {
+            for (r, s) in shares.iter_mut() {
+                crate::field::zeroize_u128(r);
+                crate::field::zeroize_u128(s);
+            }
+            shares.clear();
+        }
+        self.local_it_shares.clear();
+    }
 }
 
 /// Registry-backed [`ConsensusAuthVerifier`] verifying non-repudiable public validator signatures
@@ -1075,12 +1113,23 @@ struct ValidatorItAuthState {
 /// message (only idempotent re-verification of the exact same `(validator_id, msg_hash)` is
 /// permitted). Both maps live under a single `Mutex<ValidatorItAuthState>` to eliminate TOCTOU
 /// races under concurrent verification of the same Hybrid-Dual vote (M-17).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ValidatorAuthRegistry {
     pub ots_keys: BTreeMap<ValidatorId, HashOtsPublicKey>,
     it_state: Mutex<ValidatorItAuthState>,
     /// If true, require BOTH valid OTS public signature AND single-use local IT USS tag (Hybrid-Dual).
     pub require_hybrid_dual: bool,
+}
+
+impl fmt::Debug for ValidatorAuthRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let it_guard = self.it_state.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("ValidatorAuthRegistry")
+            .field("ots_key_count", &self.ots_keys.len())
+            .field("it_state", &*it_guard)
+            .field("require_hybrid_dual", &self.require_hybrid_dual)
+            .finish()
+    }
 }
 
 impl ValidatorAuthRegistry {
@@ -1490,6 +1539,33 @@ impl InvalidStateFraudProof {
         chain_id: u64,
         tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
+        self.verify_with_chain_context_and_supply(
+            verifier,
+            locked_headers,
+            checkpoints,
+            None,
+            active_committee,
+            committees_by_epoch,
+            chain_id,
+            tx_verifier,
+        )
+    }
+
+    /// Variant of [`Self::verify_with_chain_context`] accepting `checkpoint_supply` so multi-block
+    /// same-epoch inflation proofs after a checkpoint/recovery at height `H` compute the exact
+    /// prior minted baseline (M-20).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_chain_context_and_supply(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        locked_headers: &BTreeMap<u64, BlockHeader>,
+        checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
+        checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+        active_committee: Option<&BTreeSet<ValidatorId>>,
+        committees_by_epoch: Option<&BTreeMap<u64, BTreeSet<ValidatorId>>>,
+        chain_id: u64,
+        tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
+    ) -> Result<Vec<ValidatorId>, FinalityError> {
         // H-22: Restrict InvalidStateFraudProof strictly to Commit | HeaderFinality QCs
         // so honest BFT Prepare QCs over placeholder headers can NEVER trigger slashing or freeze.
         if !matches!(
@@ -1626,6 +1702,39 @@ impl InvalidStateFraudProof {
                         self.0.verify_tx_auth(tx)
                     }
 
+                    fn verify_tx_auth_at_height(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                    ) -> Result<
+                        crate::state_validity::NullifierKey,
+                        crate::state_validity::TxAuthError,
+                    > {
+                        self.0.verify_tx_auth_at_height(tx, block_height)
+                    }
+
+                    fn verify_tx_auth_readonly(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                    ) -> Result<
+                        crate::state_validity::NullifierKey,
+                        crate::state_validity::TxAuthError,
+                    > {
+                        self.0.verify_tx_auth_readonly(tx, block_height)
+                    }
+
+                    fn verify_tx_auth_for_fraud_proof(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                    ) -> Result<
+                        crate::state_validity::NullifierKey,
+                        crate::state_validity::TxAuthError,
+                    > {
+                        self.0.verify_tx_auth_for_fraud_proof(tx, block_height)
+                    }
+
                     fn verify_shield_withdraw_auth(
                         &self,
                         tx: &crate::state_validity::ValidatedTx,
@@ -1666,7 +1775,7 @@ impl InvalidStateFraudProof {
                         self.parent_header.epoch,
                         self.parent_header.total_minted,
                         locked_headers,
-                        None,
+                        checkpoint_supply,
                     )
                 } else {
                     0
@@ -1751,13 +1860,27 @@ impl InvalidStateFraudProof {
         self.verify_with_context(verifier, &BTreeMap::new(), &BTreeMap::new(), None)
     }
 
+    /// Canonical fraud proof ID binding `(offending_header.header_hash(), violation)` AND the
+    /// sorted deduplicated signer IDs from `offending_qc` while EXCLUDING unsigned `details` (H-13).
     pub fn proof_id(&self) -> Digest32 {
+        let mut signer_ids: Vec<ValidatorId> = self
+            .offending_qc
+            .signatures
+            .iter()
+            .map(|s| s.validator_id)
+            .collect();
+        signer_ids.sort_unstable();
+        signer_ids.dedup();
+        let mut signer_raw = Vec::with_capacity(signer_ids.len() * 8);
+        for vid in signer_ids {
+            signer_raw.extend_from_slice(&vid.to_le_bytes());
+        }
         domain_digest_256(
-            b"VRNM_STATE_FRAUD_V1",
+            b"VRNM_STATE_FRAUD_V2",
             &[
                 &self.offending_header.header_hash(),
                 &[self.violation as u8],
-                self.details.as_bytes(),
+                &signer_raw,
             ],
         )
     }
@@ -1846,6 +1969,9 @@ pub struct FinalityGuard {
     checkpoint_supply: BTreeMap<u64, (u64, u64)>,
     slashed_equivocators: BTreeSet<ValidatorId>,
     seen_fraud_ids: BTreeSet<Digest32>,
+    /// Per `(offending_header_hash, violation_u8)` set of already-slashed signers so subset
+    /// proofs can never suppress slashing of remaining cartel signers or OOM `fraud_log` (H-13).
+    seen_state_fraud_signers: BTreeMap<(Digest32, u8), BTreeSet<ValidatorId>>,
     fraud_log: Vec<FraudProof>,
     safety_frozen: bool,
     freeze_reason: Option<String>,
@@ -1857,6 +1983,9 @@ pub struct FinalityGuard {
     expected_recovery_epoch: Option<u64>,
     /// Expected parent checkpoint height from the pinned `RecoveryCommitteePlan` (C-23).
     expected_recovery_parent_height: Option<u64>,
+    /// Pinned recovery plan offender subset (must be `<= self.slashed_equivocators` and `> f` of
+    /// active committee so late/out-of-committee equivocations never partition recovery, H-14).
+    expected_recovery_offenders: Option<BTreeSet<ValidatorId>>,
 }
 
 impl FinalityGuard {
@@ -1880,6 +2009,7 @@ impl FinalityGuard {
             checkpoint_supply: BTreeMap::new(),
             slashed_equivocators: BTreeSet::new(),
             seen_fraud_ids: BTreeSet::new(),
+            seen_state_fraud_signers: BTreeMap::new(),
             fraud_log: Vec::new(),
             safety_frozen: false,
             freeze_reason: None,
@@ -1887,6 +2017,7 @@ impl FinalityGuard {
             expected_recovery_valset_root: None,
             expected_recovery_epoch: None,
             expected_recovery_parent_height: None,
+            expected_recovery_offenders: None,
         })
     }
 
@@ -1930,6 +2061,8 @@ impl FinalityGuard {
         self.expected_recovery_valset_root = Some(valset_root);
         self.expected_recovery_epoch = Some(plan.recovery_epoch);
         self.expected_recovery_parent_height = Some(plan.last_safe_checkpoint.height);
+        self.expected_recovery_offenders =
+            Some(plan.slashed_offenders.iter().copied().collect());
     }
 
     /// Pin a [`SubjectiveCheckpoint`] together with its verified `(epoch, total_minted)` supply
@@ -2012,7 +2145,18 @@ impl FinalityGuard {
     }
 
     /// Pin an operator/social-consensus [`SubjectiveCheckpoint`].
+    /// L-09: Rejects overwriting an already-pinned conflicting checkpoint at `cp.height` even
+    /// when `locked_headers` lacks `cp.height`.
     pub fn pin_checkpoint(&mut self, cp: SubjectiveCheckpoint) -> Result<(), FinalityError> {
+        if let Some(prev_cp) = self.checkpoints.get(&cp.height)
+            && prev_cp != &cp
+        {
+            return Err(FinalityError::CheckpointMismatch {
+                height: cp.height,
+                expected_hash: prev_cp.header_hash,
+                got_hash: cp.header_hash,
+            });
+        }
         if let Some(existing) = self.locked_headers.get(&cp.height) {
             let h = existing.header_hash();
             if !ct_eq_32(&h, &cp.header_hash) {
@@ -2089,7 +2233,18 @@ impl FinalityGuard {
     }
 
     /// Restore a previously persisted finality checkpoint lock on restart without needing full QC replay.
+    /// L-09: Never overwrites an already-pinned conflicting checkpoint or locked header at `cp.height`.
     pub fn restore_locked_checkpoint(&mut self, cp: SubjectiveCheckpoint) {
+        if let Some(prev_cp) = self.checkpoints.get(&cp.height)
+            && prev_cp != &cp
+        {
+            return;
+        }
+        if let Some(existing) = self.locked_headers.get(&cp.height)
+            && !ct_eq_32(&existing.header_hash(), &cp.header_hash)
+        {
+            return;
+        }
         self.checkpoints.insert(cp.height, cp);
     }
 
@@ -2246,21 +2401,49 @@ impl FinalityGuard {
             });
         }
 
-        // H-13: Verify slashed_offenders_root commits to the exact local slashed_equivocators set.
-        if self.slashed_equivocators.is_empty() {
+        // H-13 & H-14: Verify `header.slashed_offenders_root` matches the pinned recovery plan's
+        // offender subset, which MUST be non-empty, a subset of locally proven
+        // `self.slashed_equivocators`, and strictly `> f` of the compromised active committee.
+        // Using the pinned subset instead of exact equality with mutable `self.slashed_equivocators`
+        // prevents late/out-of-committee equivocation proofs from partitioning honest recovery!
+        let plan_offenders = self
+            .expected_recovery_offenders
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FinalityError::InvalidFraudProof(
+                    "apply_glass_break_recovery requires pinned non-empty recovery plan offenders"
+                        .into(),
+                )
+            })?;
+        if !plan_offenders.is_subset(&self.slashed_equivocators) {
             return Err(FinalityError::InvalidFraudProof(
-                "cannot recover without locally proven slashed equivocators".into(),
+                "pinned recovery plan offenders are not all locally proven in slashed_equivocators"
+                    .into(),
             ));
         }
-        let mut off_raw = Vec::with_capacity(self.slashed_equivocators.len() * 8);
-        for &vid in &self.slashed_equivocators {
+        let active_plan_offenders = match &self.active_committee {
+            Some(committee) => plan_offenders
+                .iter()
+                .filter(|v| committee.contains(v))
+                .count(),
+            None => plan_offenders.len(),
+        };
+        if active_plan_offenders <= self.max_faults() {
+            return Err(FinalityError::InvalidFraudProof(format!(
+                "recovery plan slashes only {active_plan_offenders} active offenders (need > f={})",
+                self.max_faults()
+            )));
+        }
+        let mut off_raw = Vec::with_capacity(plan_offenders.len() * 8);
+        for &vid in plan_offenders {
             off_raw.extend_from_slice(&vid.to_le_bytes());
         }
         let expected_offenders_root =
             domain_digest_256(b"VRNM_SLASHED_OFFENDERS_V1", &[&off_raw]);
         if !ct_eq_32(&expected_offenders_root, &header.slashed_offenders_root) {
             return Err(FinalityError::InvalidFraudProof(
-                "RecoveryGenesisHeader slashed_offenders_root mismatches local slashed offenders"
+                "RecoveryGenesisHeader slashed_offenders_root mismatches pinned plan offenders"
                     .into(),
             ));
         }
@@ -2305,10 +2488,25 @@ impl FinalityGuard {
             ));
         }
 
+        // L-09: Bound signature list to new_set.len() and reject duplicate signers BEFORE WOTS+ verify.
+        if header.signatures.len() > new_set.len() {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "RecoveryGenesisHeader has {} signatures exceeding new committee size {}",
+                header.signatures.len(),
+                new_set.len()
+            )));
+        }
         let q_new = bft_quorum_size(new_set.len());
         let msg = header.sign_bytes();
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for sig in &header.signatures {
+            if !seen_signers.insert(sig.validator_id) {
+                return Err(FinalityError::InvalidQuorumCertificate(format!(
+                    "RecoveryGenesisHeader contains duplicate signer {}",
+                    sig.validator_id
+                )));
+            }
             if new_set.contains(&sig.validator_id)
                 && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
             {
@@ -2344,6 +2542,7 @@ impl FinalityGuard {
         self.expected_recovery_valset_root = None;
         self.expected_recovery_epoch = None;
         self.expected_recovery_parent_height = None;
+        self.expected_recovery_offenders = None;
         Ok(())
     }
 
@@ -2702,10 +2901,27 @@ impl FinalityGuard {
                         sf.offending_header.shard_id
                     )));
                 }
-                let signers = sf.verify_with_chain_context(
+                let offending_hash = sf.offending_header.header_hash();
+                let offense_key = (offending_hash, sf.violation as u8);
+                // H-13: Fast-reject duplicate proofs carrying zero new unslashed signers BEFORE
+                // running expensive verification or mutating `fraud_log` / `seen_fraud_ids`!
+                if let Some(already_slashed) = self.seen_state_fraud_signers.get(&offense_key)
+                    && !sf.offending_qc.signatures.is_empty()
+                    && sf
+                        .offending_qc
+                        .signatures
+                        .iter()
+                        .all(|s| already_slashed.contains(&s.validator_id))
+                {
+                    return Ok(FraudAction::AlreadyProcessed);
+                }
+                // M-20: Pass `Some(&self.checkpoint_supply)` so multi-block same-epoch inflation
+                // proofs after a checkpoint/recovery at H compute the exact prior minted baseline!
+                let signers = sf.verify_with_chain_context_and_supply(
                     verifier,
                     &self.locked_headers,
                     &self.checkpoints,
+                    Some(&self.checkpoint_supply),
                     self.active_committee.as_ref(),
                     Some(&self.committees_by_epoch),
                     self.chain_id,
@@ -2713,23 +2929,37 @@ impl FinalityGuard {
                 )?;
                 let height = sf.offending_header.height;
                 let violation = sf.violation;
-                let offending_hash = sf.offending_header.header_hash();
-                self.seen_fraud_ids.insert(pid);
+                // H-13: Track slashed signers per `(offending_header_hash, violation)` so subset
+                // proofs NEVER suppress slashing of remaining cartel signers AND mutated `details`
+                // / subset permutations NEVER cause unbounded `fraud_log` growth!
+                let offense_signers = self
+                    .seen_state_fraud_signers
+                    .entry(offense_key)
+                    .or_default();
+                let mut newly_proven = Vec::new();
                 for &v in &signers {
+                    if offense_signers.insert(v) {
+                        newly_proven.push(v);
+                    }
+                }
+                if newly_proven.is_empty() {
+                    return Ok(FraudAction::AlreadyProcessed);
+                }
+                self.seen_fraud_ids.insert(pid);
+                for &v in &newly_proven {
                     self.slashed_equivocators.insert(v);
                 }
                 self.fraud_log.push(proof);
 
-                // H-19: Filter signers strictly by active_committee when deciding Safety Freeze,
-                // OR freeze if the offending header actually matches a currently locked header,
-                // so retired or already-slashed historical committees can NEVER re-freeze a healthy
-                // post-recovery chain!
+                // H-19 & H-13: Count ALL proven active signers accumulated for this offense_key
+                // (across subset proofs) when deciding Safety Freeze, while filtering by
+                // active_committee so retired historical committees never re-freeze post-recovery!
                 let active_signer_count = match &self.active_committee {
-                    Some(committee) => signers
+                    Some(committee) => offense_signers
                         .iter()
                         .filter(|v| committee.contains(v))
                         .count(),
-                    None => signers.len(),
+                    None => offense_signers.len(),
                 };
                 let hits_locked_header = self
                     .locked_headers
@@ -2755,13 +2985,13 @@ impl FinalityGuard {
                     self.safety_frozen = true;
                     self.freeze_reason = Some(reason.clone());
                     Ok(FraudAction::SlashAndSafetyFreeze {
-                        validators: signers,
+                        validators: newly_proven,
                         height,
                         reason,
                     })
                 } else {
                     Ok(FraudAction::SlashValidators {
-                        validators: signers,
+                        validators: newly_proven,
                         height,
                     })
                 }
@@ -2970,7 +3200,7 @@ mod tests {
             total_minted: 1_000_000,
             total_burned: 100,
             circulating_supply: 999_900,
-            timestamp_secs: 1_700_000_000 + height,
+            timestamp_secs: 1_700_000_000u64.saturating_add(height),
         }
     }
 
@@ -3627,6 +3857,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         let parent_bft = BlockHeader {
             shard_id: 0,
@@ -3890,5 +4124,188 @@ mod tests {
             !fg.is_safety_frozen(),
             "H-19: healthy post-recovery FinalityGuard MUST remain unfrozen"
         );
+    }
+
+    #[test]
+    fn test_r9_h13_h14_m19_m20_l09_finality_guard_and_redacted_debug() {
+        let (keys, reg) = make_committee(8);
+        let refs_c0: Vec<&HashOtsValidatorKey> = keys[0..4].iter().collect();
+        let refs_c1: Vec<&HashOtsValidatorKey> = keys[4..8].iter().collect();
+
+        // M-19: Debug formatting of ValidatorAuthRegistry MUST redact secret IT-MAC keys!
+        let dbg_str = format!("{reg:?}");
+        assert!(
+            dbg_str.contains("ValidatorAuthRegistry") && dbg_str.contains("[REDACTED]"),
+            "M-19: ValidatorAuthRegistry Debug must redact secret IT-MAC material, got: {dbg_str}"
+        );
+
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        let h1 = sample_header(1, GENESIS_HEADER_HASH, 0x01);
+        let qc1 = sign_header(&h1, VotePhase::Commit, &refs_c0);
+        fg.check_and_lock_header(&h1, &qc1, &reg).unwrap();
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+        fg.pin_checkpoint_with_supply(cp1.clone(), h1.epoch, h1.total_minted)
+            .unwrap();
+
+        // L-09: Conflicting overwrite of an already-pinned checkpoint height MUST be rejected/ignored!
+        let mut evil_cp1 = cp1.clone();
+        evil_cp1.state_root[0] ^= 0xFF;
+        assert!(
+            fg.pin_checkpoint(evil_cp1.clone()).is_err(),
+            "L-09: pin_checkpoint must reject conflicting overwrite of pinned height"
+        );
+        fg.restore_locked_checkpoint(evil_cp1);
+        assert_eq!(
+            fg.checkpoints.get(&1),
+            Some(&cp1),
+            "L-09: restore_locked_checkpoint must NOT overwrite conflicting pinned checkpoint"
+        );
+
+        // H-13: 1-signer subset proof MUST NOT suppress later 3-signer cartel proof for the same
+        // bad header, and mutating unsigned `details` MUST NOT change proof_id() or grow fraud_log!
+        let mut h2_bad = sample_header(2, h1.header_hash(), 0xEE);
+        h2_bad.epoch = 0;
+        let over_cap = crate::tokenomics::max_cumulative_supply_at_epoch(0) + 100;
+        h2_bad.total_minted = over_cap;
+        h2_bad.circulating_supply = over_cap;
+        h2_bad.total_burned = 0;
+        let fp_subset_1 = InvalidStateFraudProof {
+            violation: StateViolationKind::SupplyInflation,
+            offending_header: h2_bad.clone(),
+            parent_header: h1.clone(),
+            offending_qc: sign_header(&h2_bad, VotePhase::Commit, &refs_c0[0..1]),
+            witness_bytes: Vec::new(),
+            details: "details A".into(),
+        };
+        let mut fp_subset_1_mut = fp_subset_1.clone();
+        fp_subset_1_mut.details = "details B (mutated)".into();
+        assert_eq!(
+            fp_subset_1.proof_id(),
+            fp_subset_1_mut.proof_id(),
+            "H-13: unsigned details must not affect proof_id()"
+        );
+        let act1 = fg
+            .submit_fraud_proof(FraudProof::InvalidState(fp_subset_1), &reg)
+            .unwrap();
+        assert!(matches!(act1, FraudAction::SlashValidators { .. }));
+        assert!(!fg.is_safety_frozen());
+        let log_len_after_1 = fg.fraud_log().len();
+        // Resubmitting with mutated details is deduplicated (does NOT grow fraud_log!).
+        let _ = fg
+            .submit_fraud_proof(FraudProof::InvalidState(fp_subset_1_mut), &reg)
+            .unwrap();
+        assert_eq!(fg.fraud_log().len(), log_len_after_1);
+
+        // Now full 3-signer cartel proof arrives for the SAME offending header -> MUST slash remaining
+        // signers {1, 2} AND trip SafetyFreeze!
+        let fp_full = InvalidStateFraudProof {
+            violation: StateViolationKind::SupplyInflation,
+            offending_header: h2_bad.clone(),
+            parent_header: h1.clone(),
+            offending_qc: sign_header(&h2_bad, VotePhase::Commit, &refs_c0[0..3]),
+            witness_bytes: Vec::new(),
+            details: "full cartel".into(),
+        };
+        let act_full = fg
+            .submit_fraud_proof(FraudProof::InvalidState(fp_full), &reg)
+            .unwrap();
+        assert!(matches!(act_full, FraudAction::SlashAndSafetyFreeze { .. }));
+        assert!(fg.is_safety_frozen());
+
+        // H-14: A 4th late equivocator (V3) is slashed AFTER the recovery plan was built for {0, 1, 2}.
+        // apply_glass_break_recovery MUST still succeed (subset check instead of exact equality)!
+        let mut fbr_set = BTreeSet::new();
+        fbr_set.insert(h2_bad.header_hash());
+        let fbr = crate::glass_break::compute_fraud_bundle_root(&fbr_set);
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: cp1,
+            slashed_offenders: vec![0, 1, 2],
+            reconstituted_committee: vec![4, 5, 6, 7],
+            recovery_seed: [0x44; 32],
+            fraud_bundle_root: fbr,
+        };
+        fg.pin_recovery_plan(&plan);
+        // Late proof slashes V3 (extra offender not in plan.slashed_offenders).
+        let h_eq_a = sample_header(3, h1.header_hash(), 0xAA);
+        let mut h_eq_b = h_eq_a.clone();
+        h_eq_b.state_root = [0xBB; 32];
+        let eq3 = EquivocationProof {
+            validator_id: 3,
+            height: 3,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[3].sign_message(&h_eq_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_eq_a,
+            sig_b: keys[3].sign_message(&h_eq_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_eq_b,
+        };
+        let _ = fg.submit_fraud_proof(FraudProof::Equivocation(eq3), &reg).unwrap();
+        assert!(fg.slashed_equivocators().contains(&3));
+
+        // L-09: RecoveryGenesisHeader with duplicate signer MUST be rejected!
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        let s4 = keys[4].sign_message(&rmsg);
+        rec_hdr.signatures = vec![s4.clone(), s4, keys[5].sign_message(&rmsg), keys[6].sign_message(&rmsg)];
+        assert!(
+            fg.apply_glass_break_recovery(&rec_hdr, &reg, &[4, 5, 6, 7])
+                .is_err(),
+            "L-09: duplicate signer in RecoveryGenesisHeader must be rejected"
+        );
+
+        // Honest deduplicated recovery sigs MUST succeed even with extra slashed V3 (H-14)!
+        rec_hdr.signatures = refs_c1.iter().map(|k| k.sign_message(&rmsg)).collect();
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &[4, 5, 6, 7])
+            .expect("H-14: late extra slashed offender MUST NOT brick apply_glass_break_recovery");
+        assert!(!fg.is_safety_frozen());
+
+        // M-20: Same-epoch cumulative mint exceeding epoch_reward(epoch) at H+2 after checkpoint at H
+        // MUST verify via verify_with_chain_context_and_supply!
+        let mut cp_supply = BTreeMap::new();
+        let e1_cap = crate::tokenomics::smooth_epoch_reward(1);
+        cp_supply.insert(1u64, (1u64, 1_000_000u64));
+        let mut parent_m20 = sample_header(2, h1.header_hash(), 0x10);
+        parent_m20.epoch = 1;
+        parent_m20.total_minted = 1_000_000 + e1_cap;
+        parent_m20.circulating_supply = parent_m20.total_minted;
+        parent_m20.total_burned = 0;
+        let mut bad_m20 = sample_header(3, parent_m20.header_hash(), 0x20);
+        bad_m20.epoch = 1;
+        bad_m20.total_minted = parent_m20.total_minted + 1;
+        bad_m20.circulating_supply = bad_m20.total_minted;
+        bad_m20.total_burned = 0;
+        let mut locked_m20 = BTreeMap::new();
+        locked_m20.insert(parent_m20.height, parent_m20.clone());
+        let empty_cps = BTreeMap::new();
+        let fp_m20 = InvalidStateFraudProof {
+            violation: StateViolationKind::SupplyInflation,
+            offending_header: bad_m20.clone(),
+            parent_header: parent_m20,
+            offending_qc: sign_header(&bad_m20, VotePhase::Commit, &refs_c1[0..3]),
+            witness_bytes: Vec::new(),
+            details: "M-20 cumulative same-epoch inflation".into(),
+        };
+        fp_m20
+            .verify_with_chain_context_and_supply(
+                &reg,
+                &locked_m20,
+                &empty_cps,
+                Some(&cp_supply),
+                None,
+                None,
+                1,
+                None,
+            )
+            .expect("M-20: verify_with_chain_context_and_supply must catch cumulative same-epoch inflation");
     }
 }

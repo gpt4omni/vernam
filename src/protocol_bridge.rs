@@ -254,23 +254,54 @@ impl UnifiedTxAuthVerifier {
         self
     }
 
-    fn verify_signed_inner(&self, signed: &SignedTx) -> Result<u64, OtsError> {
+    fn verify_signed_at_height(
+        &self,
+        signed: &SignedTx,
+        block_height: u64,
+        readonly: bool,
+        public_only: bool,
+    ) -> Result<u64, OtsError> {
         let slot = signed_tx_slot_index(signed);
+        if public_only {
+            signed.verify_public(self.chain_id, block_height)?;
+            return Ok(slot);
+        }
         match &self.uss_store {
+            Some(mtx) if readonly => {
+                // C-03: Non-mutating read-only audit verification using an ephemeral zeroized
+                // snapshot of `uss_store` so read-only `audit_proposed_block` NEVER burns
+                // one-time USS shares!
+                let mut raw = {
+                    let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.to_bytes()
+                };
+                let tmp_res = UssVerifierKeyStore::from_bytes(&raw);
+                crate::ct_hardening::zeroize_bytes(&mut raw);
+                let mut tmp_store = tmp_res.map_err(OtsError::Uss)?;
+                signed.verify_full(self.chain_id, block_height, Some(&mut tmp_store), None)?;
+            }
             Some(mtx) => {
                 let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                signed.verify_full(self.chain_id, self.current_height, Some(&mut guard), None)?;
+                signed.verify_full(self.chain_id, block_height, Some(&mut guard), None)?;
             }
             None => {
-                signed.verify_public(self.chain_id, self.current_height)?;
+                signed.verify_public(self.chain_id, block_height)?;
             }
         }
         Ok(slot)
     }
-}
 
-impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
-    fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+    fn verify_signed_inner(&self, signed: &SignedTx) -> Result<u64, OtsError> {
+        self.verify_signed_at_height(signed, self.current_height, false, false)
+    }
+
+    fn verify_tx_auth_mode(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+        readonly: bool,
+        public_only: bool,
+    ) -> Result<NullifierKey, TxAuthError> {
         if tx.auth_payload.is_empty() {
             return Err(TxAuthError::MissingPayload);
         }
@@ -311,12 +342,53 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
         {
             return Err(TxAuthError::InvalidSignature);
         }
-        let slot = self.verify_signed_inner(&signed).map_err(|e| match e {
-            // C-07: Private-share ItUss transactions cannot be proven invalid statelessly!
-            OtsError::VerifierShareRequired => TxAuthError::UnverifiableStatelessly,
-            _ => TxAuthError::InvalidSignature,
-        })?;
+        let slot = self
+            .verify_signed_at_height(&signed, block_height, readonly, public_only)
+            .map_err(|e| match e {
+                // C-03 & C-07: Separate non-slashable local/private USS state errors from
+                // publicly provable signature or block-height expiry failures!
+                OtsError::VerifierShareRequired => TxAuthError::UnverifiableStatelessly,
+                OtsError::Uss(crate::uss_it::UssError::SlotAlreadyBurned(_)) => {
+                    TxAuthError::LocalUssSlotBurned
+                }
+                OtsError::Uss(crate::uss_it::UssError::SlotNotFound(_)) => {
+                    TxAuthError::LocalUssSlotNotFound
+                }
+                OtsError::AuthTierDowngrade { .. } => TxAuthError::LocalAuthTierPolicyMismatch,
+                OtsError::ExpiredTransaction { .. } => TxAuthError::ExpiredAtHeight,
+                _ => TxAuthError::InvalidSignature,
+            })?;
         Ok((tx.sender_addr, slot))
+    }
+}
+
+impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
+    fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+        self.verify_tx_auth_mode(tx, self.current_height, false, false)
+    }
+
+    fn verify_tx_auth_at_height(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        self.verify_tx_auth_mode(tx, block_height, false, false)
+    }
+
+    fn verify_tx_auth_readonly(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        self.verify_tx_auth_mode(tx, block_height, true, false)
+    }
+
+    fn verify_tx_auth_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        self.verify_tx_auth_mode(tx, block_height, true, true)
     }
 
     fn verify_shield_withdraw_auth(
@@ -398,6 +470,42 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth(
             &UnifiedTxAuthVerifier::public_ots(self.chain_id, self.current_height),
             tx,
+        )
+    }
+
+    fn verify_tx_auth_at_height(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_at_height(
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            tx,
+            block_height,
+        )
+    }
+
+    fn verify_tx_auth_readonly(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_readonly(
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            tx,
+            block_height,
+        )
+    }
+
+    fn verify_tx_auth_for_fraud_proof(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<NullifierKey, TxAuthError> {
+        <UnifiedTxAuthVerifier as StateTxAuthVerifier>::verify_tx_auth_for_fraud_proof(
+            &UnifiedTxAuthVerifier::public_ots(self.chain_id, block_height),
+            tx,
+            block_height,
         )
     }
 
@@ -736,7 +844,8 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
         return Err(FraudProofVerifyError::HeaderHashMismatch);
     }
 
-    let witness_bytes = encode_state_fraud_witness(state_proof);
+    // H-15: Propagate compact witness serialization errors instead of silently emitting empty bytes!
+    let witness_bytes = state_proof.try_to_compact_fraud_bytes()?;
     let violation = map_fraud_kind(state_proof.kind);
     let details = format!(
         "1-honest-node StateFraudProof({:?}) at height {}",
@@ -851,18 +960,23 @@ pub fn bridge_state_fraud_to_universal_cert(
             "StateFraudProof bad_header mismatches offending BlockHeader".into(),
         ));
     }
-    // C-09: Strictly anchor proof.prev_header against authenticated parent_header (or canonical empty
-    // genesis at height 1) and verify exact offending_header.prev_header_hash linkage!
+    // C-09 & H-16: Strictly anchor proof.prev_header (including tx_root and genesis prev_block_hash)
+    // against authenticated parent_header (or canonical empty genesis at height 1) and verify
+    // exact offending_header.prev_header_hash linkage!
     if let Some(parent_hdr) = parent_header {
         let expected_prev_state_root = crate::state_validity::bind_state_and_supply_root(
             &proof.prev_header.state_root,
             &proof.prev_header.supply,
         );
+        let prev_genesis_link_ok =
+            parent_hdr.height != 0 || proof.prev_header.prev_block_hash == [0u8; 32];
         if !ct_eq_32(&offending_header.prev_header_hash, &parent_hdr.header_hash())
             || offending_header.shard_id != parent_hdr.shard_id
             || parent_hdr.height.checked_add(1) != Some(offending_header.height)
             || proof.prev_header.height != parent_hdr.height
             || proof.prev_header.epoch != parent_hdr.epoch
+            || !prev_genesis_link_ok
+            || !ct_eq_32(&proof.prev_header.tx_root, &parent_hdr.tx_root)
             || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
             || !ct_eq_32(&proof.prev_header.nullifier_root, &parent_hdr.nullifier_root)
             || proof.prev_header.supply.total_minted != parent_hdr.total_minted
@@ -883,7 +997,9 @@ pub fn bridge_state_fraud_to_universal_cert(
             crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&[]);
         if proof.prev_header.height != 0
             || proof.prev_header.epoch != 0
+            || proof.prev_header.prev_block_hash != [0u8; 32]
             || proof.prev_header.supply != crate::state_validity::SupplySnapshot::default()
+            || !ct_eq_32(&proof.prev_header.tx_root, &empty_genesis_root)
             || !ct_eq_32(&proof.prev_header.state_root, &empty_genesis_root)
             || !ct_eq_32(&proof.prev_header.nullifier_root, &empty_genesis_root)
         {
@@ -925,7 +1041,9 @@ pub fn bridge_state_fraud_to_universal_cert(
     prefix.push(vote_phase as u8);
     prefix.extend_from_slice(&offending_header.to_bytes());
     let evidence = encode_authenticated_evidence(b"SFAQ", &prefix, &sfp_bytes, &canonical_sigs)?;
-    let digest_a = proof.prev_header.header_hash::<Sha3StateHash256>();
+    // H-16: Bind digest_a strictly to signed `offending_header.prev_header_hash` so relayers can
+    // never malleate `sfp.prev_header` fields to split `fraud_bundle_root`.
+    let digest_a = offending_header.prev_header_hash;
     // C-07: Deterministically bind digest_b to offending_header.header_hash().
     let digest_b = offending_header.header_hash();
     let cert = UniversalFraudCert::new(
@@ -1274,6 +1392,22 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
     old_slots: impl AsRef<[AuthValue]>,
     commit_scheme: &C,
 ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+    // H-17: Enforce exact ratchet epoch alignment (`compromised_epoch == ratchet.current_epoch()`
+    // and `recovery_epoch == ratchet.current_epoch() + 1`) to permanently block handover replay!
+    let cur_epoch = ratchet.current_epoch();
+    let expected_recovery_epoch = cur_epoch.checked_add(1).ok_or(RatchetError::EpochExpired {
+        share_epoch: recovery_header.recovery_epoch,
+        active_epoch: cur_epoch,
+    })?;
+    if plan.compromised_epoch != cur_epoch
+        || plan.recovery_epoch != expected_recovery_epoch
+        || recovery_header.recovery_epoch != expected_recovery_epoch
+    {
+        return Err(RatchetError::EpochExpired {
+            share_epoch: recovery_header.recovery_epoch,
+            active_epoch: cur_epoch,
+        });
+    }
     let expected = plan.build_genesis_header();
     if recovery_header.shard_id != plan.shard_id
         || recovery_header.recovery_epoch != plan.recovery_epoch
@@ -1289,14 +1423,27 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
             active_epoch: plan.recovery_epoch,
         });
     }
+    // H-17: Require deduplicated `reconstituted_committee` strictly disjoint from `slashed_offenders`!
+    let offender_set: BTreeSet<ValidatorId> = plan.slashed_offenders.iter().copied().collect();
     let new_set: BTreeSet<ValidatorId> = plan.reconstituted_committee.iter().copied().collect();
-    if new_set.len() < 4 {
+    if offender_set.is_empty()
+        || new_set.len() < 4
+        || new_set.len() != plan.reconstituted_committee.len()
+        || !new_set.is_disjoint(&offender_set)
+    {
+        return Err(RatchetError::EmptyCommittee);
+    }
+    if recovery_header.signatures.len() > new_set.len() {
         return Err(RatchetError::EmptyCommittee);
     }
     let q_new = crate::safety_finality::bft_quorum_size(new_set.len());
     let msg = recovery_header.sign_bytes();
+    let mut seen_signers = BTreeSet::new();
     let mut valid_signers = BTreeSet::new();
     for sig in &recovery_header.signatures {
+        if !seen_signers.insert(sig.validator_id) {
+            return Err(RatchetError::EmptyCommittee);
+        }
         if new_set.contains(&sig.validator_id)
             && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
         {
@@ -1310,7 +1457,7 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
         session_id,
         old_engine,
         old_slots,
-        plan.reconstituted_committee.len(),
+        new_set.len(),
         commit_scheme,
     )
 }
@@ -1648,6 +1795,7 @@ mod tests {
                 liquid_supply: 1_000,
                 shielded_pool_locked: 1_000,
                 express_balances_sum: 0,
+                minted_in_current_epoch: 0,
             },
         };
         let tx_leaf = vtx_w.leaf_hash::<Sha3StateHash256>();
@@ -1681,6 +1829,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         assert!(
             verify_state_fraud_proof::<Sha3StateHash256, _>(&false_sfp, &pub_v).is_err(),
@@ -1718,6 +1870,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         let committee: BTreeSet<ValidatorId> = (0..4u64).collect();
         let parent_bft_hdr = BlockHeader {
@@ -1829,6 +1985,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         assert!(
             bridge_state_fraud_to_universal_cert(
@@ -1865,6 +2025,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         assert!(
             bridge_state_fraud_to_universal_cert(
@@ -1956,6 +2120,10 @@ mod tests {
             pre_nullifiers: None,
             block_txs: None,
             blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
         };
         let bad_w_bft_hdr = BlockHeader {
             shard_id: 0,
@@ -2167,5 +2335,255 @@ mod tests {
             .is_err(),
             "M-20: spoofed owner_vid mismatching registered_cap_certs must be rejected"
         );
+    }
+
+    #[test]
+    fn test_r9_c02_c03_h15_h17_readonly_uss_audit_expiry_and_spdz_replay() {
+        let d = temp_dir("r9_c03_h17");
+        let chain_id = Network::Mainnet.chain_id();
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d,
+            OtsSecretSeed::from_master_seed(&[0x55u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, shares) =
+            UssWalBook::create_offline(d.join("uss.bin"), params, 2).unwrap();
+        let mut v_store = UssVerifierKeyStore::new(4).unwrap();
+        for s in &shares[3] {
+            v_store.install_share(*ks.address().as_bytes(), s.clone()).unwrap();
+        }
+        let sender = ks.address();
+        let alice = *sender.as_bytes();
+        let bob_addr = VernamAddress::from_bytes([0x22u8; 32]);
+        let mut verifier = UnifiedTxAuthVerifier::with_uss_store(chain_id, 5, v_store);
+
+        let mut engine = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let mint = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: crate::state_validity::epoch_reward(1),
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let hdr1 = engine
+            .apply_block_verified_at_epoch(1, &[mint], &verifier)
+            .unwrap();
+
+        // Create a valid HybridDual (USS + OTS) tx expiring at height 10.
+        let unsigned = UnsignedTx::express(Network::Mainnet, sender, bob_addr, 500, 0, 0, 10);
+        let signed = ks
+            .sign_hybrid_tx_crash_safe(&unsigned, &mut uss_book, None)
+            .unwrap();
+        let vtx = signed_tx_to_validated_tx(&signed).unwrap();
+
+        // C-03 Part 1: Read-only audit_proposed_block MUST NOT burn USS slot 0!
+        let mut bad_root = hdr1.state_root;
+        bad_root[0] ^= 0xFF;
+        let mut e2_sup = hdr1.supply;
+        e2_sup.minted_in_current_epoch = 0;
+        let proposed_bad_root = crate::state_validity::BlockValidityHeader {
+            height: 2,
+            epoch: 2,
+            prev_block_hash: hdr1.header_hash::<Sha3StateHash256>(),
+            state_root: bad_root,
+            tx_root: crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&[
+                vtx.leaf_hash::<Sha3StateHash256>(),
+            ]),
+            nullifier_root: hdr1.nullifier_root,
+            supply: e2_sup,
+        };
+        let audit_fp = engine
+            .audit_proposed_block(&proposed_bad_root, &[vtx.clone()], &verifier)
+            .unwrap_err();
+        assert_eq!(audit_fp.kind, FraudProofKind::InvalidStateRoot);
+
+        // Because audit_proposed_block was strictly read-only, committing the EXACT same USS tx now SUCCEEDS!
+        let hdr2 = engine
+            .apply_block_verified_at_epoch(2, &[vtx.clone()], &verifier)
+            .expect("C-03: read-only audit MUST NOT burn one-time USS verifier share");
+
+        // Now slot 0 IS burned locally, AND we advance verifier.current_height past expiry_height (100 > 10).
+        // A malicious challenger claiming InvalidSignature on honest hdr2 MUST be REJECTED!
+        verifier.current_height = 100;
+        let tx_leaves = vec![vtx.leaf_hash::<Sha3StateHash256>()];
+        let tx_w = crate::state_validity::build_merkle_witness::<Sha3StateHash256>(&tx_leaves, 0).unwrap();
+        let false_uss_fp = crate::state_validity::StateFraudProof {
+            offending_height: hdr2.height,
+            offending_block_hash: hdr2.header_hash::<Sha3StateHash256>(),
+            prev_header: hdr1.clone(),
+            bad_header: hdr2.clone(),
+            kind: FraudProofKind::InvalidSignature,
+            tx_index: 0,
+            tx: Some(vtx.clone()),
+            tx_witness: Some(tx_w.clone()),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        assert!(
+            verify_state_fraud_proof::<Sha3StateHash256, _>(&false_uss_fp, &verifier).is_err(),
+            "C-03: burned local USS slot + advanced current_height MUST NOT false-slash honest block"
+        );
+
+        // C-03 Part 2: Pure public OTS tx valid at height 2 (expiry=10) audited later when
+        // live current_height=100 MUST NOT false-slash; genuinely expired tx at height 11 MUST verify!
+        let ots_unsigned = UnsignedTx::express(Network::Mainnet, sender, bob_addr, 100, 0, 1, 10);
+        let ots_signed = ks.sign_tx_crash_safe(&ots_unsigned, None).unwrap();
+        let ots_vtx = signed_tx_to_validated_tx(&ots_signed).unwrap();
+        let ots_leaves = vec![ots_vtx.leaf_hash::<Sha3StateHash256>()];
+        let ots_w = crate::state_validity::build_merkle_witness::<Sha3StateHash256>(&ots_leaves, 0).unwrap();
+        let hdr3_valid = crate::state_validity::BlockValidityHeader {
+            height: 3,
+            epoch: 2,
+            prev_block_hash: hdr2.header_hash::<Sha3StateHash256>(),
+            state_root: hdr2.state_root,
+            tx_root: crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&ots_leaves),
+            nullifier_root: hdr2.nullifier_root,
+            supply: hdr2.supply,
+        };
+        let false_expiry_fp = crate::state_validity::StateFraudProof {
+            offending_height: 3,
+            offending_block_hash: hdr3_valid.header_hash::<Sha3StateHash256>(),
+            prev_header: hdr2.clone(),
+            bad_header: hdr3_valid,
+            kind: FraudProofKind::InvalidSignature,
+            tx_index: 0,
+            tx: Some(ots_vtx.clone()),
+            tx_witness: Some(ots_w.clone()),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let late_pub = UnifiedTxAuthVerifier::public_ots(chain_id, 100);
+        assert!(
+            verify_state_fraud_proof::<Sha3StateHash256, _>(&false_expiry_fp, &late_pub).is_err(),
+            "C-03: OTS tx valid at bad_header.height=3 (expiry=10) MUST NOT false-slash when live current_height=100"
+        );
+
+        let mut prev_h10 = hdr2.clone();
+        prev_h10.height = 10;
+        let hdr11_expired = crate::state_validity::BlockValidityHeader {
+            height: 11,
+            epoch: 2,
+            prev_block_hash: prev_h10.header_hash::<Sha3StateHash256>(),
+            state_root: hdr2.state_root,
+            tx_root: crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&ots_leaves),
+            nullifier_root: hdr2.nullifier_root,
+            supply: hdr2.supply,
+        };
+        let true_expiry_fp = crate::state_validity::StateFraudProof {
+            offending_height: 11,
+            offending_block_hash: hdr11_expired.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_h10,
+            bad_header: hdr11_expired,
+            kind: FraudProofKind::InvalidSignature,
+            tx_index: 0,
+            tx: Some(ots_vtx),
+            tx_witness: Some(ots_w),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let early_pub = UnifiedTxAuthVerifier::public_ots(chain_id, 1);
+        verify_state_fraud_proof::<Sha3StateHash256, _>(&true_expiry_fp, &early_pub)
+            .expect("C-03: genuinely expired tx at bad_header.height=11 MUST verify as fraud");
+
+        // H-17: SPDZ Glass-Break handover replay MUST be rejected!
+        let mut auth_reg = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut val_keys = Vec::new();
+        for vid in 1..=8u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 60) as u8; 32],
+                5,
+            );
+            auth_reg.register_public_key(k.public_key());
+            val_keys.push(k);
+        }
+        let mut ratchet = EpochRatchetEngine::new(5);
+        let old_cfg = crate::spdz_mpc::SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let old_spdz = SpdzProtocolEngine::new(old_cfg).unwrap();
+        let slots = vec![
+            EpochRatchetEngine::deal_epoch_bound_slot(5, &old_spdz, 42).unwrap(),
+        ];
+        let commit_scheme = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+        let plan = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 5,
+            recovery_epoch: 6,
+            last_safe_checkpoint: crate::safety_finality::SubjectiveCheckpoint {
+                height: 10,
+                header_hash: [0x11; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+            },
+            slashed_offenders: vec![1, 2, 3],
+            reconstituted_committee: vec![5, 6, 7, 8],
+            recovery_seed: [0x77; 32],
+            fraud_bundle_root: [0x88; 32],
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for i in 4..8usize {
+            rec_hdr.signatures.push(val_keys[i].sign_message(&rmsg));
+        }
+        handover_spdz_for_glass_break_plan(
+            &mut ratchet,
+            &plan,
+            &rec_hdr,
+            &auth_reg,
+            100,
+            &old_spdz,
+            &slots,
+            &commit_scheme,
+        )
+        .expect("H-17: initial valid SPDZ Glass-Break handover must succeed");
+        // Replaying the exact same (plan, rec_hdr) MUST fail (ratchet is now at epoch 6 != 5)!
+        assert!(
+            handover_spdz_for_glass_break_plan(
+                &mut ratchet,
+                &plan,
+                &rec_hdr,
+                &auth_reg,
+                100,
+                &old_spdz,
+                &slots,
+                &commit_scheme,
+            )
+            .is_err(),
+            "H-17: replaying SPDZ Glass-Break handover MUST be rejected"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 }
