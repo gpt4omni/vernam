@@ -329,9 +329,12 @@ impl TurnstileRegistry {
         anomaly: &TurnstileSolvencyAnomaly,
     ) -> Result<(), TurnstileError> {
         for slot in &mut self.active_pools {
-            if let Some(pool) = slot.as_mut() {
+            if let Some(pool) = slot.as_ref() {
                 if pool.id() == anomaly.pool_id() {
-                    let draining_entry = pool.freeze_to_draining_entry(anomaly)?;
+                    // AUD-LOW-03: Mutate a local copy first so a fallible `insert_draining`
+                    // never leaves an active pool marked `drain_only == true`.
+                    let mut pool_copy = *pool;
+                    let draining_entry = pool_copy.freeze_to_draining_entry(anomaly)?;
                     self.draining_map.insert_draining(draining_entry)?;
                     *slot = None; // Active slot freed immediately: 0 dust wedging!
                     return Ok(());
@@ -516,5 +519,143 @@ mod tests {
             TurnstileRegistry::from_verified_bytes(&with_trailing),
             Err(TurnstileError::CorruptPoolState)
         );
+    }
+
+    #[test]
+    fn test_aud_low03_freeze_pool_on_anomaly_is_transactional_on_error() {
+        let mut reg = TurnstileRegistry::new();
+        let latch = EpochTaintLatch::new(0, 0);
+        let params = compute_bft_params(4).unwrap();
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[5u8; 32], [6u8; 32], [7u8; 32], [8u8; 32]]);
+        let residuals = [
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+        ];
+
+        let mint_anomaly = |pid: ShieldedPoolId, audit_epoch: u64, leaf: u64| {
+            let delta = PublicField::from_u64(1);
+            latch
+                .with_exclusive_opening(|tok| {
+                    let receipt = verify_mac_residuals_with_token(tok, &residuals)?;
+                    let transcript = compute_turnstile_audit_transcript_digest(
+                        1,
+                        0,
+                        audit_epoch,
+                        0,
+                        pid,
+                        receipt.opening_seq(),
+                        &comm_root,
+                        delta,
+                        receipt.residual_count(),
+                        &receipt.residuals_digest(),
+                    );
+                    let ctx = ReplayContext::new(
+                        1,
+                        0,
+                        audit_epoch,
+                        pid.0,
+                        DomainTag::FraudCertTurnstile,
+                    );
+                    let votes = [
+                        QuorumVoteInput {
+                            validator_id: 0,
+                            signature: signers[0]
+                                .sign_qc_vote(leaf, &ctx, 0, audit_epoch, 0, &transcript, &comm_root)
+                                .unwrap(),
+                        },
+                        QuorumVoteInput {
+                            validator_id: 1,
+                            signature: signers[1]
+                                .sign_qc_vote(leaf, &ctx, 1, audit_epoch, 0, &transcript, &comm_root)
+                                .unwrap(),
+                        },
+                        QuorumVoteInput {
+                            validator_id: 2,
+                            signature: signers[2]
+                                .sign_qc_vote(leaf, &ctx, 2, audit_epoch, 0, &transcript, &comm_root)
+                                .unwrap(),
+                        },
+                    ];
+                    let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
+                        ctx,
+                        audit_epoch,
+                        0,
+                        transcript,
+                        comm_root,
+                        params,
+                        &pubkeys,
+                        &votes,
+                    )
+                    .unwrap();
+                    let a = TurnstileSolvencyAnomaly::from_verified_audit(
+                        pid,
+                        audit_epoch,
+                        delta,
+                        &receipt,
+                        &qc,
+                    )
+                    .unwrap();
+                    Ok::<_, SpdzKernelError>((a, receipt))
+                })
+                .unwrap()
+        };
+
+        // 1. Trigger ArithmeticOverflow inside draining_map.insert_draining:
+        let p_big = reg.open_pool(u64::MAX).unwrap();
+        reg.deposit(p_big, u64::MAX - 50).unwrap();
+        let anom_big = mint_anomaly(p_big, 1, 0);
+        reg.freeze_pool_on_anomaly(&anom_big).unwrap();
+        assert_eq!(reg.draining_pools_total_locked(), u64::MAX - 50);
+
+        let p_active = reg.open_pool(1_000).unwrap();
+        reg.deposit(p_active, 100).unwrap();
+        let anom_active = mint_anomaly(p_active, 2, 1);
+
+        assert_eq!(
+            reg.freeze_pool_on_anomaly(&anom_active),
+            Err(TurnstileError::ArithmeticOverflow)
+        );
+        // Active pool MUST remain intact and NOT marked drain_only!
+        assert_eq!(reg.active_pool_count(), 1);
+        assert_eq!(reg.draining_pool_count(), 1);
+        let active_pool = reg
+            .active_pools
+            .iter()
+            .flatten()
+            .find(|p| p.id() == p_active)
+            .expect("active pool preserved");
+        assert!(!active_pool.is_drain_only());
+        reg.deposit(p_active, 25).unwrap();
+
+        // Drain enough from p_big so total_locked fits in u64 and verify strict canonical decode!
+        reg.withdraw(p_big, 500).unwrap();
+        let encoded = reg.encode_canonical_bytes();
+        let decoded = TurnstileRegistry::from_verified_bytes(&encoded).unwrap();
+        assert_eq!(decoded, reg);
+
+        // 2. Trigger CorruptPoolState (duplicate pool ID in draining_map):
+        let mut dup_copy = *reg
+            .active_pools
+            .iter()
+            .flatten()
+            .find(|p| p.id() == p_active)
+            .expect("active pool present");
+        let dup_entry = dup_copy.freeze_to_draining_entry(&anom_active).unwrap();
+        reg.draining_map.insert_draining(dup_entry).unwrap();
+        assert_eq!(
+            reg.freeze_pool_on_anomaly(&anom_active),
+            Err(TurnstileError::CorruptPoolState)
+        );
+        let active_pool_after = reg
+            .active_pools
+            .iter()
+            .flatten()
+            .find(|p| p.id() == p_active)
+            .expect("active pool preserved on duplicate key error");
+        assert!(!active_pool_after.is_drain_only());
+        reg.deposit(p_active, 10).unwrap();
     }
 }

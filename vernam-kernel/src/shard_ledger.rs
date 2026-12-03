@@ -1137,6 +1137,13 @@ impl SealedShardLedger {
             );
             offset += record_len;
 
+            // AUD-LOW-01: Enforce exact OTS sliding-window structural invariant on boot
+            // (matching Lean `restoreVerifiedBootState`): either fresh `(hwm == 0, win == 0)`
+            // or non-empty with bit 0 (`hwm`) set (`(win & 1) == 1`).
+            if (win == 0 && hwm != 0) || (win != 0 && (win & 1) == 0) {
+                return Err(LedgerError::ExpiredOrReplayedLeaf);
+            }
+
             actual_sum = actual_sum
                 .checked_add(bal)
                 .ok_or(LedgerError::BalanceOverflow)?;
@@ -1549,5 +1556,75 @@ mod tests {
 
         raw[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(SealedShardLedger::from_verified_snapshot_bytes(&raw).is_err());
+    }
+
+    #[test]
+    fn test_aud_low01_snapshot_enforces_ots_window_invariant() {
+        let mut ledger = SealedShardLedger::new(16).unwrap();
+        let a0 = ledger.register_account([0x11u8; 32], 50_000).unwrap();
+        let a1 = ledger.register_account([0x22u8; 32], 50_000).unwrap();
+        let fee_acc = ledger.register_account([0x33u8; 32], 0).unwrap();
+
+        // Advance a1's OTS window validly (leaves 0 and 5 -> hwm = 5, win = 0b100001).
+        ledger.try_reserve(0, 8).unwrap();
+        ledger.begin_staged_wave();
+        ledger
+            .execute_wave_hot(
+                &[
+                    ExpressTx {
+                        sender_id: a1,
+                        recipient_id: a0,
+                        amount: 100,
+                        fee: 10,
+                        ots_leaf: 0,
+                    },
+                    ExpressTx {
+                        sender_id: a1,
+                        recipient_id: a0,
+                        amount: 100,
+                        fee: 10,
+                        ots_leaf: 5,
+                    },
+                ],
+                fee_acc,
+            )
+            .unwrap();
+        ledger.finalize_wave_infallible();
+        let _ = ledger.commit_checkpoint_mst().unwrap();
+
+        let valid_snap = ledger.encode_dirty_snapshot_bytes();
+        let restored = SealedShardLedger::from_verified_snapshot_bytes(&valid_snap).unwrap();
+        assert_eq!(restored.slots[a0.0 as usize].ots_hwm, 0);
+        assert_eq!(restored.ots_window_64[a0.0 as usize], 0);
+        assert_eq!(restored.slots[a1.0 as usize].ots_hwm, 5);
+        assert_eq!(restored.ots_window_64[a1.0 as usize], (1u64 << 5) | 1u64);
+
+        // Record layout: 16-byte header + N * 60-byte records (idx[4], addr[32], bal[8], hwm[8], win[8]).
+        // Case 1: non-zero hwm with zero window (a0 record starts at offset 16; hwm at +44, win at +52).
+        let mut bad_hwm_zero_win = valid_snap.clone();
+        bad_hwm_zero_win[16 + 44..16 + 52].copy_from_slice(&5u64.to_le_bytes());
+        bad_hwm_zero_win[16 + 52..16 + 60].copy_from_slice(&0u64.to_le_bytes());
+        assert!(matches!(
+            SealedShardLedger::from_verified_snapshot_bytes(&bad_hwm_zero_win),
+            Err(LedgerError::ExpiredOrReplayedLeaf)
+        ));
+
+        // Case 2: non-zero window with bit 0 clear (a1 record starts at offset 16 + 60 = 76).
+        let mut bad_win_bit0_clear = valid_snap.clone();
+        bad_win_bit0_clear[76 + 44..76 + 52].copy_from_slice(&5u64.to_le_bytes());
+        bad_win_bit0_clear[76 + 52..76 + 60].copy_from_slice(&0b10u64.to_le_bytes());
+        assert!(matches!(
+            SealedShardLedger::from_verified_snapshot_bytes(&bad_win_bit0_clear),
+            Err(LedgerError::ExpiredOrReplayedLeaf)
+        ));
+
+        // Case 3: hwm == 0 with non-zero window having bit 0 clear.
+        let mut bad_zero_hwm_even_win = valid_snap;
+        bad_zero_hwm_even_win[16 + 44..16 + 52].copy_from_slice(&0u64.to_le_bytes());
+        bad_zero_hwm_even_win[16 + 52..16 + 60].copy_from_slice(&0b100u64.to_le_bytes());
+        assert!(matches!(
+            SealedShardLedger::from_verified_snapshot_bytes(&bad_zero_hwm_even_win),
+            Err(LedgerError::ExpiredOrReplayedLeaf)
+        ));
     }
 }

@@ -87,12 +87,15 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.commit_gate_preserves_all_invariants
 #print axioms VernamKernel.CommitGate.commit_preserves_all_10_invariants
 #print axioms VernamKernel.CommitGate.frozen_state_rejects_normal_commits
+#print axioms VernamKernel.CommitGate.frozen_state_rejects_all_actions
 #print axioms VernamKernel.CommitGate.freeze_monotonicity
 #print axioms VernamKernel.CommitGate.unbound_qc_never_freezes
 #print axioms VernamKernel.CommitGate.qc_digest_binding_before_freeze
 #print axioms VernamKernel.CommitGate.f1_taint_never_freezes_l1
 #print axioms VernamKernel.CommitGate.shield_withdraw_nullifier_no_replay
+#print axioms VernamKernel.CommitGate.drain_withdraw_nullifier_no_replay
 #print axioms VernamKernel.CommitGate.capacity_independent_mst_root
+#print axioms VernamKernel.CommitGate.slashed_validator_economic_unbond_rejected
 #print axioms VernamKernel.CommitGate.slash_before_unbond_sound
 #print axioms VernamKernel.CommitGate.slash_strictly_precedes_unbond
 #print axioms VernamKernel.CommitGate.epoch_barrier_atomicity
@@ -102,3 +105,4 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.unauthenticated_or_stale_proposal_never_freezes
 #print axioms VernamKernel.CommitGate.wave_ops_root_binds_auth_context_and_withdraw_qc
 #print axioms VernamKernel.CommitGate.step_commit_gate_swapped_context_never_freezes
+#print axioms VernamKernel.CommitGate.claimed_header_shard_or_committee_mismatch_never_freezes

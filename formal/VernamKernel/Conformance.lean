@@ -311,7 +311,8 @@ def genCommitGateWaveAndFreezeVectors : List String :=
       withdrawQcHeight := 1
       withdrawQcView := 0
       withdrawQcContext := { chainId := 1, shardId := 0, epoch := 0, poolId := 1, domainTag := 11 }
-      withdrawQcCommitteeRoot := 777 }
+      withdrawQcCommitteeRoot := 777
+      withdrawQcBftParams := p4 }
   let swappedAuthCtxOps : WaveOpsInput :=
     { honestOps with authContext := { honestOps.authContext with epoch := 999 } }
   let swappedWithdrawCommOps : WaveOpsInput :=
@@ -319,9 +320,11 @@ def genCommitGateWaveAndFreezeVectors : List String :=
   let chBound : ClaimedHeaderCheck :=
     { headerHash := 9001
       chainId := 1
+      shardId := 0
       height := 1
       view := 0
       prevHeaderHash := 42
+      activeCommitteeRoot := 0
       txRoot := computeWaveOpsRoot honestOps }
   let decisionStr : StageFreezeDecision → String
     | .accepted => "accepted"

@@ -405,6 +405,7 @@ structure KernelStateHeader where
   height : Nat
   epoch : Nat
   view : Nat
+  activeCommitteeRoot : Nat
   epochPhase : EpochPhase
   freezeState : SafetyFreezeState
   ledger : LedgerState
@@ -422,13 +423,15 @@ structure KernelStateHeader where
   ckptDirtyPending : Bool
   deriving Repr, DecidableEq
 
-/-- Canonical genesis kernel header for `(chainId, shardId, bftParams)`. -/
-def KernelStateHeader.genesis (chainId shardId : Nat) (p : BftParams) : KernelStateHeader :=
+/-- Canonical genesis kernel header for `(chainId, shardId, bftParams, activeCommitteeRoot)`. -/
+def KernelStateHeader.genesis (chainId shardId : Nat) (p : BftParams)
+    (activeCommitteeRoot : Nat := 0) : KernelStateHeader :=
   { chainId := chainId
     shardId := shardId
     height := 0
     epoch := 0
     view := 0
+    activeCommitteeRoot := activeCommitteeRoot
     epochPhase := .active 0
     freezeState := .active
     ledger := LedgerState.genesis
@@ -483,7 +486,8 @@ def qcMatchesHeader (st : KernelStateHeader) (qc : VerifiedQuorumCert) (expected
   qc.voteCount ≤ st.bftParams.committeeSize
 
 /-- Canonical authenticated wave operations input committed by `computeWaveOpsRoot`, explicitly
-    binding `VerifiedAuth::context()` and `withdraw_qc.{context, committee_root}` (`KRN-01`, `FRM-01`). -/
+    binding `VerifiedAuth::context()` and `withdraw_qc.{context, committee_root, bft_params}`
+    (`KRN-01`, `FRM-01`, `AUD-LOW-02`). -/
 structure WaveOpsInput where
   authPayloadDigest : Nat
   authSignerAddr : Nat
@@ -494,30 +498,40 @@ structure WaveOpsInput where
   withdrawQcView : Nat
   withdrawQcContext : ReplayContext
   withdrawQcCommitteeRoot : Nat
+  withdrawQcBftParams : BftParams
   deriving Repr, DecidableEq
 
 /-- Canonical injective encoding of a `ReplayContext` into field words. -/
 def encodeReplayContext (ctx : ReplayContext) : List Nat :=
   [ctx.chainId, ctx.shardId, ctx.epoch, ctx.poolId, ctx.domainTag]
 
+/-- Canonical injective encoding of `BftParams` (`committeeSize, maxFaults, threshold`). -/
+def encodeBftParams (p : BftParams) : List Nat :=
+  [p.committeeSize, p.maxFaults, p.threshold]
+
 /-- Canonical injective wave-operations commitment mirroring Rust `compute_wave_ops_root` V4
-    (`KRN-01`, `FRM-01`), strictly committing to `authContext`, `withdrawQcContext`, and
-    `withdrawQcCommitteeRoot` alongside payload digest, signer address, and OTS leaf. -/
+    (`KRN-01`, `FRM-01`, `AUD-LOW-02`), strictly committing to `authContext`, `withdrawQcContext`,
+    `withdrawQcCommitteeRoot`, and `withdrawQcBftParams` alongside payload digest, signer address,
+    and OTS leaf. -/
 def computeWaveOpsRoot (ops : WaveOpsInput) : List Nat :=
   [ ops.authPayloadDigest, ops.authSignerAddr, ops.authOtsLeaf ] ++
   encodeReplayContext ops.authContext ++
   [ ops.withdrawQcDigest, ops.withdrawQcHeight, ops.withdrawQcView ] ++
   encodeReplayContext ops.withdrawQcContext ++
-  [ ops.withdrawQcCommitteeRoot ]
+  [ ops.withdrawQcCommitteeRoot ] ++
+  encodeBftParams ops.withdrawQcBftParams
 
 /-- Claimed canonical post-state header fields checked before permitting safety freeze
-    (`CRITICAL-01`, `KRN-01`, mirroring `parse_claimed_header_binding` in `commit_gate.rs`). -/
+    (`CRITICAL-01`, `KRN-01`, `AUD-LOW-02`, mirroring `parse_claimed_header_binding` in
+    `commit_gate.rs`). -/
 structure ClaimedHeaderCheck where
   headerHash : Nat
   chainId : Nat
+  shardId : Nat
   height : Nat
   view : Nat
   prevHeaderHash : Nat
+  activeCommitteeRoot : Nat
   txRoot : List Nat
   deriving Repr, DecidableEq
 
@@ -532,7 +546,8 @@ inductive StageFreezeDecision where
 
 /-- Pre-freeze canonical header binding predicate mirroring `commit_gate.rs::stage_wave_inner`:
     returns `true` ONLY when `claimed` hashes to `qc.digest` AND commits to `(st.chainId,
-    st.height + 1, proposalView, currentHeaderHash, proposalOpsRoot)`. -/
+    st.shardId, st.height + 1, proposalView, currentHeaderHash, st.activeCommitteeRoot,
+    proposalOpsRoot)`. -/
 def claimedHeaderCanonicallyBound (st : KernelStateHeader) (currentHeaderHash : Nat)
     (qc : VerifiedQuorumCert) (proposalView : Nat) (proposalOpsRoot : List Nat)
     (claimed : Option ClaimedHeaderCheck) : Bool :=
@@ -541,9 +556,11 @@ def claimedHeaderCanonicallyBound (st : KernelStateHeader) (currentHeaderHash : 
   | some ch =>
     (ch.headerHash == qc.digest) &&
     (ch.chainId == st.chainId) &&
+    (ch.shardId == st.shardId) &&
     (ch.height == st.height + 1) &&
     (ch.view == proposalView) &&
     (ch.prevHeaderHash == currentHeaderHash) &&
+    (ch.activeCommitteeRoot == st.activeCommitteeRoot) &&
     (ch.txRoot == proposalOpsRoot)
 
 /-- Exact Rust decision model for `stage_wave_inner` (`CRITICAL-01`, `KRN-01`, `FRM-01`),
@@ -592,6 +609,8 @@ inductive CommitAction where
   | shieldDeposit (poolIdx amount feeAmount otsLeaf : Nat) (qc : VerifiedQuorumCert)
       (proposedHeaderHash commitNonce : Nat)
   | shieldWithdraw (poolIdx amount feeAmount otsLeaf withdrawNullifier : Nat)
+      (qc : VerifiedQuorumCert) (proposedHeaderHash commitNonce : Nat)
+  | drainWithdraw (drainIdx amount feeAmount otsLeaf withdrawNullifier : Nat)
       (qc : VerifiedQuorumCert) (proposedHeaderHash commitNonce : Nat)
   | triggerTurnstileSolvencyAnomaly (poolIdx : Nat)
   | spdzF1AbortRotate (poolIdx : Nat)
@@ -724,36 +743,41 @@ def stepCommitGate (st : KernelStateHeader) (act : CommitAction) : Option Kernel
       -- Step 1: Slash FIRST (canonical intra-block order!)
       let allSlashed := toSlash ++ st.slashedValidators
       let safeUnbond := filterUnbondAfterSlash allSlashed toUnbond
-      let curSlashBond := assocGet st.bondedBalances slashTarget
-      if slashAmt > curSlashBond then none
+      -- AUD-MED-01: Forbid economic custody unbonding for ANY validator in `allSlashed`
+      -- and couple positive unbond/slash custody strictly to `safeUnbond`/`allSlashed`.
+      if unbondAmt > 0 ∧ (allSlashed.contains unbondTarget = true ∨ safeUnbond.contains unbondTarget = false) then none
+      else if slashAmt > 0 ∧ allSlashed.contains slashTarget = false then none
       else
-        let bonded1 := debitBondIfPos st.bondedBalances slashTarget slashAmt
-        let afterSlash :=
-          if slashAmt = 0 then some st.ledger
-          else stepLedger st.ledger (.slashBond slashAmt)
-        match afterSlash with
-        | none => none
-        | some l1 =>
-          let curUnbondBond := assocGet bonded1 unbondTarget
-          if unbondAmt > curUnbondBond then none
-          else
-            let bonded2 := debitBondIfPos bonded1 unbondTarget unbondAmt
-            let afterUnbond :=
-              if unbondAmt = 0 then some l1
-              else stepLedger l1 (.unbondExpress unbondAmt)
-            match afterUnbond with
-            | none => none
-            | some l2 =>
-              -- Ensure previously unbonded validators are not newly slashed retroactively in-block
-              if st.unbondedValidators.any (fun v => toSlash.contains v) then none
-              else
-                some { st with
-                  ledger := l2
-                  bondedBalances := bonded2
-                  mstRootSum := l2.expressBalancesSum
-                  slashedValidators := allSlashed
-                  unbondedValidators := safeUnbond ++ st.unbondedValidators
-                  ckptDirtyPending := true }
+        let curSlashBond := assocGet st.bondedBalances slashTarget
+        if slashAmt > curSlashBond then none
+        else
+          let bonded1 := debitBondIfPos st.bondedBalances slashTarget slashAmt
+          let afterSlash :=
+            if slashAmt = 0 then some st.ledger
+            else stepLedger st.ledger (.slashBond slashAmt)
+          match afterSlash with
+          | none => none
+          | some l1 =>
+            let curUnbondBond := assocGet bonded1 unbondTarget
+            if unbondAmt > curUnbondBond then none
+            else
+              let bonded2 := debitBondIfPos bonded1 unbondTarget unbondAmt
+              let afterUnbond :=
+                if unbondAmt = 0 then some l1
+                else stepLedger l1 (.unbondExpress unbondAmt)
+              match afterUnbond with
+              | none => none
+              | some l2 =>
+                -- Ensure previously unbonded validators are not newly slashed retroactively in-block
+                if st.unbondedValidators.any (fun v => toSlash.contains v) then none
+                else
+                  some { st with
+                    ledger := l2
+                    bondedBalances := bonded2
+                    mstRootSum := l2.expressBalancesSum
+                    slashedValidators := allSlashed
+                    unbondedValidators := safeUnbond ++ st.unbondedValidators
+                    ckptDirtyPending := true }
   | .openShieldedPool supplyCap qc proposedHash commitNonce =>
     if st.freezeState ≠ .active then none
     else if commitNonce ≤ st.lastCommitNonce then none
@@ -807,6 +831,29 @@ def stepCommitGate (st : KernelStateHeader) (act : CommitAction) : Option Kernel
             lastCommitNonce := commitNonce
             spentShieldNullifiers := withdrawNullifier :: st.spentShieldNullifiers
             ckptDirtyPending := true }
+  | .drainWithdraw drainIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHash commitNonce =>
+    -- AUD-LOW-02: Route draining-pool withdrawals through CommitGate with full QC, OTS, and
+    -- nullifier anti-replay enforcement (matching Rust `TurnstileRegistry::withdraw`).
+    if st.freezeState ≠ .active then none
+    else if commitNonce ≤ st.lastCommitNonce then none
+    else if !qcMatchesHeader st qc proposedHash then none
+    else if st.spentShieldNullifiers.contains withdrawNullifier then none
+    else
+      match st.otsWindow.consumeLeaf otsLeaf with
+      | none => none
+      | some w' =>
+        match stepLedger st.ledger (.drainWithdraw drainIdx amount feeAmount) with
+        | none => none
+        | some ledger' =>
+          some { st with
+            height := st.height + 1
+            ledger := ledger'
+            mstRootSum := ledger'.expressBalancesSum
+            otsWindow := w'
+            otsSpentHistory := otsLeaf :: st.otsSpentHistory
+            lastCommitNonce := commitNonce
+            spentShieldNullifiers := withdrawNullifier :: st.spentShieldNullifiers
+            ckptDirtyPending := true }
   | .triggerTurnstileSolvencyAnomaly poolIdx =>
     if st.freezeState ≠ .active then none
     else
@@ -825,13 +872,16 @@ def stepCommitGate (st : KernelStateHeader) (act : CommitAction) : Option Kernel
       | some ledger' =>
         some { st with ledger := ledger' }
   | .emergencySafetyFreeze currentHeaderHash qc proposalHeight proposalView proposedHash ops claimed =>
-    -- CRITICAL-01 / KRN-01 / FRM-01: evaluateStageWaveFreezeGate is wired DIRECTLY into
-    -- stepCommitGate, checking qcMatchesHeader, proposalHeight, lockState view, AND
-    -- claimedHeaderCanonicallyBound against computeWaveOpsRoot(ops) BEFORE freezing!
-    match evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
-      proposedHash (computeWaveOpsRoot ops) claimed false with
-    | .freezeByzantineQuorum ev => some { st with freezeState := .frozen ev }
-    | _ => none
+    -- CRITICAL-01 / KRN-01 / FRM-01 / AUD-LOW-02: Once frozen, freeze evidence is immutable.
+    -- evaluateStageWaveFreezeGate is wired DIRECTLY into stepCommitGate, checking freezeState == .active,
+    -- qcMatchesHeader, proposalHeight, lockState view, AND claimedHeaderCanonicallyBound
+    -- against computeWaveOpsRoot(ops) BEFORE freezing!
+    if st.freezeState ≠ .active then none
+    else
+      match evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
+        proposedHash (computeWaveOpsRoot ops) claimed false with
+      | .freezeByzantineQuorum ev => some { st with freezeState := .frozen ev }
+      | _ => none
   | .beginEpochResharing =>
     if st.freezeState ≠ .active then none
     else
@@ -946,6 +996,20 @@ private theorem stepLedger_shieldWd_props (l l' : LedgerState) (idx amt fee : Na
         · split at h
           · cases h
           · injection h with hE; subst hE; exact ⟨rfl, rfl⟩
+
+private theorem stepLedger_drainWd_props (l l' : LedgerState) (idx amt fee : Nat)
+    (h : stepLedger l (.drainWithdraw idx amt fee) = some l') :
+    l'.epoch = l.epoch ∧ l'.supply.totalBonded = l.supply.totalBonded := by
+  simp only [stepLedger] at h
+  cases hg : l.drainingPools[idx]? with
+  | none => rw [hg] at h; cases h
+  | some d =>
+    rw [hg] at h; dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · injection h with hE; subst hE; exact ⟨rfl, rfl⟩
 
 private theorem stepLedger_advance_props (l l' : LedgerState)
     (h : stepLedger l .advanceEpoch = some l') :
@@ -1089,55 +1153,59 @@ theorem commit_gate_preserves_all_invariants (st st' : KernelStateHeader) (act :
     · cases hstep
     · split at hstep
       · cases hstep
-      · rename_i _ hle1
-        have hbonded1 := debitBondIfPos_props st.bondedBalances slashTarget slashAmt huB (by omega)
-        have hl1 : ∀ l1, (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) = some l1 →
-            ValidInvariant l1 ∧ l1.epoch = st.epoch ∧ l1.supply.totalBonded = st.ledger.supply.totalBonded - slashAmt := by
-          intro l1 h1
-          split at h1
-          · rename_i hz; subst hz; injection h1 with hE; subst hE; exact ⟨hled, hep, by omega⟩
-          · have hp := stepLedger_slash_props st.ledger l1 slashAmt h1
-            exact ⟨stepLedger_preserves_invariant st.ledger l1 _ hled h1, hp.1.trans hep, hp.2⟩
-        cases h1 : (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) with
-        | none => rw [h1] at hstep; cases hstep
-        | some l1 =>
-          rw [h1] at hstep; dsimp only at hstep
-          rcases hl1 l1 h1 with ⟨hl1_inv, hl1_ep, hl1_tb⟩
-          split at hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
           · cases hstep
-          · rename_i hle2
-            have hbonded2 := debitBondIfPos_props (debitBondIfPos st.bondedBalances slashTarget slashAmt)
-              unbondTarget unbondAmt hbonded1.1 (by omega)
-            cases h2 : (if unbondAmt = 0 then some l1 else stepLedger l1 (.unbondExpress unbondAmt)) with
-            | none => rw [h2] at hstep; cases hstep
-            | some l2 =>
-              rw [h2] at hstep; dsimp only at hstep
-              have hl2 : ValidInvariant l2 ∧ l2.epoch = st.epoch ∧
-                  l2.supply.totalBonded = l1.supply.totalBonded - unbondAmt := by
-                split at h2
-                · rename_i hz; subst hz; injection h2 with hE; subst hE; exact ⟨hl1_inv, hl1_ep, by omega⟩
-                · have hp := stepLedger_unbond_props l1 l2 unbondAmt h2
-                  exact ⟨stepLedger_preserves_invariant l1 l2 _ hl1_inv h2, hp.1.trans hl1_ep, hp.2⟩
+          · rename_i _ _ _ hle1
+            have hbonded1 := debitBondIfPos_props st.bondedBalances slashTarget slashAmt huB (by omega)
+            have hl1 : ∀ l1, (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) = some l1 →
+                ValidInvariant l1 ∧ l1.epoch = st.epoch ∧ l1.supply.totalBonded = st.ledger.supply.totalBonded - slashAmt := by
+              intro l1 h1
+              split at h1
+              · rename_i hz; subst hz; injection h1 with hE; subst hE; exact ⟨hled, hep, by omega⟩
+              · have hp := stepLedger_slash_props st.ledger l1 slashAmt h1
+                exact ⟨stepLedger_preserves_invariant st.ledger l1 _ hled h1, hp.1.trans hep, hp.2⟩
+            cases h1 : (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) with
+            | none => rw [h1] at hstep; cases hstep
+            | some l1 =>
+              rw [h1] at hstep; dsimp only at hstep
+              rcases hl1 l1 h1 with ⟨hl1_inv, hl1_ep, hl1_tb⟩
               split at hstep
               · cases hstep
-              · rename_i hno_retro
-                injection hstep with hE; subst hE
-                refine ⟨hl2.1, rfl, hl2.2.1, hbft, hlock, hots, hphase, ?_, hht, hwin, ?_,
-                  ⟨hbonded2.1, by dsimp only; omega⟩⟩
-                · intro v hv hvs
-                  dsimp only at hv hvs
-                  rcases List.mem_append.mp hv with hv_new | hv_old
-                  · simp only [filterUnbondAfterSlash, List.mem_filter, Bool.not_eq_true'] at hv_new
-                    have hcont : (toSlash ++ st.slashedValidators).contains v = true :=
-                      List.contains_iff_mem.mpr hvs
-                    rw [hcont] at hv_new
-                    cases hv_new.2
-                  · rcases List.mem_append.mp hvs with h_in_new | h_in_old
-                    · have hany : st.unbondedValidators.any (fun x => toSlash.contains x) = true :=
-                        List.any_eq_true.mpr ⟨v, hv_old, List.contains_iff_mem.mpr h_in_new⟩
-                      exact hno_retro hany
-                    · exact hsu v hv_old h_in_old
-                · intro d hd; exact (hl2.1.2.2.2.2 d hd).1
+              · rename_i hle2
+                have hbonded2 := debitBondIfPos_props (debitBondIfPos st.bondedBalances slashTarget slashAmt)
+                  unbondTarget unbondAmt hbonded1.1 (by omega)
+                cases h2 : (if unbondAmt = 0 then some l1 else stepLedger l1 (.unbondExpress unbondAmt)) with
+                | none => rw [h2] at hstep; cases hstep
+                | some l2 =>
+                  rw [h2] at hstep; dsimp only at hstep
+                  have hl2 : ValidInvariant l2 ∧ l2.epoch = st.epoch ∧
+                      l2.supply.totalBonded = l1.supply.totalBonded - unbondAmt := by
+                    split at h2
+                    · rename_i hz; subst hz; injection h2 with hE; subst hE; exact ⟨hl1_inv, hl1_ep, by omega⟩
+                    · have hp := stepLedger_unbond_props l1 l2 unbondAmt h2
+                      exact ⟨stepLedger_preserves_invariant l1 l2 _ hl1_inv h2, hp.1.trans hl1_ep, hp.2⟩
+                  split at hstep
+                  · cases hstep
+                  · rename_i hno_retro
+                    injection hstep with hE; subst hE
+                    refine ⟨hl2.1, rfl, hl2.2.1, hbft, hlock, hots, hphase, ?_, hht, hwin, ?_,
+                      ⟨hbonded2.1, by dsimp only; omega⟩⟩
+                    · intro v hv hvs
+                      dsimp only at hv hvs
+                      rcases List.mem_append.mp hv with hv_new | hv_old
+                      · simp only [filterUnbondAfterSlash, List.mem_filter, Bool.not_eq_true'] at hv_new
+                        have hcont : (toSlash ++ st.slashedValidators).contains v = true :=
+                          List.contains_iff_mem.mpr hvs
+                        rw [hcont] at hv_new
+                        cases hv_new.2
+                      · rcases List.mem_append.mp hvs with h_in_new | h_in_old
+                        · have hany : st.unbondedValidators.any (fun x => toSlash.contains x) = true :=
+                            List.any_eq_true.mpr ⟨v, hv_old, List.contains_iff_mem.mpr h_in_new⟩
+                          exact hno_retro hany
+                        · exact hsu v hv_old h_in_old
+                    · intro d hd; exact (hl2.1.2.2.2.2 d hd).1
   | openShieldedPool supplyCap qc proposedHash commitNonce =>
     simp only [stepCommitGate] at hstep
     split at hstep
@@ -1204,6 +1272,31 @@ theorem commit_gate_preserves_all_invariants (st st' : KernelStateHeader) (act :
                 refine ⟨hled', rfl, hp.1.trans hep, hbft, hlock, hots', hphase, hsu,
                   by dsimp only; omega, hots'.1, ?_, ⟨huB, hsumB.trans hp.2.symm⟩⟩
                 intro d hd; exact (hled'.2.2.2.2 d hd).1
+  | drainWithdraw drainIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHash commitNonce =>
+    simp only [stepCommitGate] at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
+          · cases hstep
+          · cases hc : st.otsWindow.consumeLeaf otsLeaf with
+            | none => rw [hc] at hstep; cases hstep
+            | some w' =>
+              rw [hc] at hstep
+              cases hl : stepLedger st.ledger (.drainWithdraw drainIdx amount feeAmount) with
+              | none => rw [hl] at hstep; cases hstep
+              | some ledger' =>
+                rw [hl] at hstep
+                injection hstep with hE; subst hE
+                have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+                have hots' := (ots_sliding_window_sound.2.1 st.otsWindow w' st.otsSpentHistory otsLeaf hots hc).2
+                have hp := stepLedger_drainWd_props st.ledger ledger' drainIdx amount feeAmount hl
+                refine ⟨hled', rfl, hp.1.trans hep, hbft, hlock, hots', hphase, hsu,
+                  by dsimp only; omega, hots'.1, ?_, ⟨huB, hsumB.trans hp.2.symm⟩⟩
+                intro d hd; exact (hled'.2.2.2.2 d hd).1
   | triggerTurnstileSolvencyAnomaly poolIdx =>
     simp only [stepCommitGate] at hstep
     split at hstep
@@ -1234,16 +1327,18 @@ theorem commit_gate_preserves_all_invariants (st st' : KernelStateHeader) (act :
         intro d hd; exact (hled'.2.2.2.2 d hd).1
   | emergencySafetyFreeze currentHeaderHash qc proposalHeight proposalView proposedHash ops claimed =>
     simp only [stepCommitGate] at hstep
-    cases hgate : evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
-        proposedHash (computeWaveOpsRoot ops) claimed false with
-    | freezeByzantineQuorum ev =>
-      rw [hgate] at hstep
-      injection hstep with hE; subst hE
-      exact ⟨hled, hmst, hep, hbft, hlock, hots, hphase, hsu, hht, hwin, hdrain, ⟨huB, hsumB⟩⟩
-    | accepted => rw [hgate] at hstep; cases hstep
-    | rejectUnbound => rw [hgate] at hstep; cases hstep
-    | rejectStaleHeight => rw [hgate] at hstep; cases hstep
-    | rejectStaleView => rw [hgate] at hstep; cases hstep
+    split at hstep
+    · cases hstep
+    · cases hgate : evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
+          proposedHash (computeWaveOpsRoot ops) claimed false with
+      | freezeByzantineQuorum ev =>
+        rw [hgate] at hstep
+        injection hstep with hE; subst hE
+        exact ⟨hled, hmst, hep, hbft, hlock, hots, hphase, hsu, hht, hwin, hdrain, ⟨huB, hsumB⟩⟩
+      | accepted => rw [hgate] at hstep; cases hstep
+      | rejectUnbound => rw [hgate] at hstep; cases hstep
+      | rejectStaleHeight => rw [hgate] at hstep; cases hstep
+      | rejectStaleView => rw [hgate] at hstep; cases hstep
   | beginEpochResharing =>
     simp only [stepCommitGate] at hstep
     split at hstep
@@ -1296,7 +1391,8 @@ theorem commit_preserves_all_10_invariants (st st' : KernelStateHeader) (act : C
 -- ============================================================================
 
 /-- Theorem (`frozen_state_rejects_normal_commits`):
-    When `st.freezeState = .frozen d`, EVERY non-freeze action is strictly rejected (`none`). -/
+    When `st.freezeState = .frozen d`, EVERY action (including `drainWithdraw` and
+    `emergencySafetyFreeze`) is strictly rejected (`none`), immutably preserving freeze evidence. -/
 theorem frozen_state_rejects_normal_commits (st : KernelStateHeader) (d : Nat)
     (hfrozen : st.freezeState = .frozen d) :
     (∀ leaf fee qc hash nonce,
@@ -1310,8 +1406,12 @@ theorem frozen_state_rejects_normal_commits (st : KernelStateHeader) (d : Nat)
     (∀ pid, stepCommitGate st (.spdzF1AbortRotate pid) = none) ∧
     (∀ s a amt l qc hash nonce, stepCommitGate st (.authBondAcct s a amt l qc hash nonce) = none) ∧
     (∀ s a amt l qc hash nonce, stepCommitGate st (.authUnbondAcct s a amt l qc hash nonce) = none) ∧
-    (∀ a amt, stepCommitGate st (.slashBondedAcct a amt) = none) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    (∀ a amt, stepCommitGate st (.slashBondedAcct a amt) = none) ∧
+    (∀ idx amt fee l null qc hash nonce,
+      stepCommitGate st (.drainWithdraw idx amt fee l null qc hash nonce) = none) ∧
+    (∀ curH qc pH pV pHash ops claimed,
+      stepCommitGate st (.emergencySafetyFreeze curH qc pH pV pHash ops claimed) = none) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro leaf fee qc hash nonce; simp [stepCommitGate, hfrozen]
   · simp [stepCommitGate, hfrozen]
   · simp [stepCommitGate, hfrozen]
@@ -1323,38 +1423,25 @@ theorem frozen_state_rejects_normal_commits (st : KernelStateHeader) (d : Nat)
   · intro s a amt l qc hash nonce; simp [stepCommitGate, hfrozen]
   · intro s a amt l qc hash nonce; simp [stepCommitGate, hfrozen]
   · intro a amt; simp [stepCommitGate, hfrozen]
+  · intro idx amt fee l null qc hash nonce; simp [stepCommitGate, hfrozen]
+  · intro curH qc pH pV pHash ops claimed; simp [stepCommitGate, hfrozen]
 
-/-- Theorem (`freeze_monotonicity`):
-    Once `st.freezeState = .frozen d`, no `CommitAction` can ever transition `freezeState`
-    back to `.active` (persistent safety freeze requires anchored Glass-Break recovery!). -/
+/-- Theorem (`frozen_state_rejects_all_actions`, `AUD-LOW-02`):
+    Once `st.freezeState = .frozen d`, EVERY `CommitAction` returns `none`, so original freeze
+    evidence `d` can NEVER be cleared or overwritten. -/
+theorem frozen_state_rejects_all_actions (st : KernelStateHeader) (act : CommitAction) (d : Nat)
+    (hfrozen : st.freezeState = .frozen d) :
+    stepCommitGate st act = none := by
+  cases act <;> simp [stepCommitGate, hfrozen]
+
+/-- Theorem (`freeze_monotonicity`, `AUD-LOW-02` strengthened to exact immutability):
+    Once `st.freezeState = .frozen d`, NO `CommitAction` can transition `freezeState` back to
+    `.active` OR overwrite `d` with different evidence (`st'.freezeState = .frozen d` strictly!). -/
 theorem freeze_monotonicity (st st' : KernelStateHeader) (act : CommitAction) (d : Nat)
     (hfrozen : st.freezeState = .frozen d) (hstep : stepCommitGate st act = some st') :
-    ∃ d', st'.freezeState = .frozen d' := by
-  cases act with
-  | normalExpressCommit _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | commitCheckpointMst => simp [stepCommitGate, hfrozen] at hstep
-  | authBondAcct _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | authUnbondAcct _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | slashBondedAcct _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | slashThenUnbondBlock _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | openShieldedPool _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | shieldDeposit _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | shieldWithdraw _ _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | triggerTurnstileSolvencyAnomaly _ => simp [stepCommitGate, hfrozen] at hstep
-  | spdzF1AbortRotate _ => simp [stepCommitGate, hfrozen] at hstep
-  | beginEpochResharing => simp [stepCommitGate, hfrozen] at hstep
-  | finalizeEpochBarrier => simp [stepCommitGate, hfrozen] at hstep
-  | submitPopReceipt _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | emergencySafetyFreeze curH qc pH pV pHash ops claimed =>
-    simp only [stepCommitGate] at hstep
-    cases hgate : evaluateStageWaveFreezeGate st curH qc pH pV pHash (computeWaveOpsRoot ops) claimed false with
-    | freezeByzantineQuorum ev =>
-      rw [hgate] at hstep
-      injection hstep with hE; subst hE; exact ⟨ev, rfl⟩
-    | accepted => rw [hgate] at hstep; cases hstep
-    | rejectUnbound => rw [hgate] at hstep; cases hstep
-    | rejectStaleHeight => rw [hgate] at hstep; cases hstep
-    | rejectStaleView => rw [hgate] at hstep; cases hstep
+    st'.freezeState = .frozen d := by
+  rw [frozen_state_rejects_all_actions st act d hfrozen] at hstep
+  cases hstep
 
 /-- Theorem (`unbound_qc_never_freezes` / `qc_digest_binding_before_freeze`):
     If `qc.digest ≠ proposedHeaderHash`, `emergencySafetyFreeze` ALWAYS returns `none`
@@ -1375,35 +1462,37 @@ theorem qc_digest_binding_before_freeze (st st' : KernelStateHeader) (curH : Nat
     (hstep : stepCommitGate st (.emergencySafetyFreeze curH qc pH pV proposedHeaderHash ops claimed) = some st') :
     qc.digest = proposedHeaderHash ∧ st'.freezeState = .frozen proposedHeaderHash := by
   simp only [stepCommitGate] at hstep
-  cases hgate : evaluateStageWaveFreezeGate st curH qc pH pV proposedHeaderHash
-      (computeWaveOpsRoot ops) claimed false with
-  | accepted => rw [hgate] at hstep; cases hstep
-  | rejectUnbound => rw [hgate] at hstep; cases hstep
-  | rejectStaleHeight => rw [hgate] at hstep; cases hstep
-  | rejectStaleView => rw [hgate] at hstep; cases hstep
-  | freezeByzantineQuorum ev =>
-    rw [hgate] at hstep
-    injection hstep with hE; subst hE
-    unfold evaluateStageWaveFreezeGate at hgate
-    split at hgate
-    · cases hgate
-    · rename_i hmatch
-      have htrue : qcMatchesHeader st qc proposedHeaderHash = true := by
-        cases hm : qcMatchesHeader st qc proposedHeaderHash
-        · exact False.elim (hmatch (by rw [hm]; rfl))
-        · rfl
-      unfold qcMatchesHeader at htrue
-      simp only [Bool.and_eq_true, beq_iff_eq] at htrue
-      have heq : qc.digest = proposedHeaderHash := htrue.1.1.1.1.1
+  split at hstep
+  · cases hstep
+  · cases hgate : evaluateStageWaveFreezeGate st curH qc pH pV proposedHeaderHash
+        (computeWaveOpsRoot ops) claimed false with
+    | accepted => rw [hgate] at hstep; cases hstep
+    | rejectUnbound => rw [hgate] at hstep; cases hstep
+    | rejectStaleHeight => rw [hgate] at hstep; cases hstep
+    | rejectStaleView => rw [hgate] at hstep; cases hstep
+    | freezeByzantineQuorum ev =>
+      rw [hgate] at hstep
+      injection hstep with hE; subst hE
+      unfold evaluateStageWaveFreezeGate at hgate
       split at hgate
       · cases hgate
-      · split at hgate
+      · rename_i hmatch
+        have htrue : qcMatchesHeader st qc proposedHeaderHash = true := by
+          cases hm : qcMatchesHeader st qc proposedHeaderHash
+          · exact False.elim (hmatch (by rw [hm]; rfl))
+          · rfl
+        unfold qcMatchesHeader at htrue
+        simp only [Bool.and_eq_true, beq_iff_eq] at htrue
+        have heq : qc.digest = proposedHeaderHash := htrue.1.1.1.1.1
+        split at hgate
         · cases hgate
-        · simp only [Bool.false_eq_true, ↓reduceIte] at hgate
-          split at hgate
-          · injection hgate with hev; subst hev
-            exact ⟨heq, by dsimp only; rw [heq]⟩
+        · split at hgate
           · cases hgate
+          · simp only [Bool.false_eq_true, ↓reduceIte] at hgate
+            split at hgate
+            · injection hgate with hev; subst hev
+              exact ⟨heq, by dsimp only; rw [heq]⟩
+            · cases hgate
 
 /-- Theorem (`f1_taint_never_freezes_l1`):
     An `f = 1` SPDZ abort rotates `spdzEpoch` on the same pool and NEVER modifies
@@ -1426,6 +1515,27 @@ theorem shield_withdraw_nullifier_no_replay (st : KernelStateHeader)
     (hspent : withdrawNullifier ∈ st.spentShieldNullifiers) :
     stepCommitGate st
       (.shieldWithdraw poolIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHeaderHash commitNonce) =
+      none := by
+  have hcont : st.spentShieldNullifiers.contains withdrawNullifier = true :=
+    List.contains_iff_mem.mpr hspent
+  simp only [stepCommitGate, hcont, ↓reduceIte]
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · rfl
+
+/-- Theorem (`drain_withdraw_nullifier_no_replay`, `AUD-LOW-02`):
+    Once a `withdrawNullifier` is recorded in `st.spentShieldNullifiers`, ANY subsequent
+    `drainWithdraw` reusing that nullifier is strictly rejected (`none`)! -/
+theorem drain_withdraw_nullifier_no_replay (st : KernelStateHeader)
+    (drainIdx amount feeAmount otsLeaf withdrawNullifier : Nat)
+    (qc : VerifiedQuorumCert) (proposedHeaderHash commitNonce : Nat)
+    (hspent : withdrawNullifier ∈ st.spentShieldNullifiers) :
+    stepCommitGate st
+      (.drainWithdraw drainIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHeaderHash commitNonce) =
       none := by
   have hcont : st.spentShieldNullifiers.contains withdrawNullifier = true :=
     List.contains_iff_mem.mpr hspent
@@ -1466,39 +1576,104 @@ theorem capacity_independent_mst_root
   rw [hsub]
   rfl
 
-/-- Theorem (`slash_before_unbond_sound` / `slash_strictly_precedes_unbond`):
-    In any `slashThenUnbondBlock` transition, NO validator in `toSlash` (or previously slashed)
-    can appear in `st'.unbondedValidators` (eliminating same-block slash-vs-unbond races!). -/
+/-- Theorem (`slashed_validator_economic_unbond_rejected`, `AUD-MED-01`):
+    In `slashThenUnbondBlock`, attempting to economically unbond (`unbondAmt > 0`) ANY validator
+    present in `toSlash` OR already in `st.slashedValidators` is UNCONDITIONALLY REJECTED (`none`)! -/
+theorem slashed_validator_economic_unbond_rejected (st : KernelStateHeader)
+    (toSlash toUnbond : List Nat) (slashTarget unbondTarget slashAmt unbondAmt : Nat)
+    (hpos : unbondAmt > 0)
+    (hslashed : unbondTarget ∈ toSlash ∨ unbondTarget ∈ st.slashedValidators) :
+    stepCommitGate st
+      (.slashThenUnbondBlock toSlash toUnbond slashTarget unbondTarget slashAmt unbondAmt) = none := by
+  have hmem : unbondTarget ∈ toSlash ++ st.slashedValidators := List.mem_append.mpr hslashed
+  have hcont : (toSlash ++ st.slashedValidators).contains unbondTarget = true :=
+    List.contains_iff_mem.mpr hmem
+  simp only [stepCommitGate]
+  split
+  · rfl
+  · split
+    · rfl
+    · rename_i hneg
+      exact False.elim (hneg ⟨hpos, Or.inl hcont⟩)
+
+/-- Theorem (`slash_before_unbond_sound` / `slash_strictly_precedes_unbond`, `AUD-MED-01`):
+    In any `slashThenUnbondBlock` transition:
+    1. NO validator in `toSlash` (or previously slashed) can appear in `st'.unbondedValidators`.
+    2. Economic custody unbonding (`unbondAmt > 0`) is strictly coupled to `safeUnbond`:
+       `unbondTarget ∉ toSlash`, `unbondTarget ∉ st.slashedValidators`, and
+       `unbondTarget ∈ st'.unbondedValidators`.
+    3. Economic custody slashing (`slashAmt > 0`) is strictly coupled to `st'.slashedValidators`. -/
 theorem slash_before_unbond_sound (st st' : KernelStateHeader)
     (toSlash toUnbond : List Nat) (slashTarget unbondTarget slashAmt unbondAmt : Nat)
     (hinv : CommitGateInvariant st)
     (hstep : stepCommitGate st
       (.slashThenUnbondBlock toSlash toUnbond slashTarget unbondTarget slashAmt unbondAmt) = some st') :
     (∀ v ∈ toSlash, v ∉ st'.unbondedValidators) ∧
-    (∀ v ∈ st'.unbondedValidators, v ∉ st'.slashedValidators) := by
+    (∀ v ∈ st'.unbondedValidators, v ∉ st'.slashedValidators) ∧
+    (unbondAmt > 0 →
+      unbondTarget ∉ toSlash ∧
+      unbondTarget ∉ st.slashedValidators ∧
+      unbondTarget ∈ st'.unbondedValidators) ∧
+    (slashAmt > 0 → slashTarget ∈ st'.slashedValidators) := by
   have hinv' := commit_gate_preserves_all_invariants st st' _ hinv hstep
   have hsu' := hinv'.2.2.2.2.2.2.2.1
-  have hsub : ∀ v ∈ toSlash, v ∈ st'.slashedValidators := by
+  have hprops :
+      (∀ v ∈ toSlash, v ∈ st'.slashedValidators) ∧
+      (unbondAmt > 0 →
+        unbondTarget ∉ toSlash ∧
+        unbondTarget ∉ st.slashedValidators ∧
+        unbondTarget ∈ st'.unbondedValidators) ∧
+      (slashAmt > 0 → slashTarget ∈ st'.slashedValidators) := by
     simp only [stepCommitGate] at hstep
     split at hstep
     · cases hstep
     · split at hstep
       · cases hstep
-      · cases h1 : (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) with
-        | none => rw [h1] at hstep; cases hstep
-        | some l1 =>
-          rw [h1] at hstep; dsimp only at hstep
+      · rename_i _ hnot_bad_unb
+        split at hstep
+        · cases hstep
+        · rename_i hnot_bad_sl
           split at hstep
           · cases hstep
-          · cases h2 : (if unbondAmt = 0 then some l1 else stepLedger l1 (.unbondExpress unbondAmt)) with
-            | none => rw [h2] at hstep; cases hstep
-            | some l2 =>
-              rw [h2] at hstep; dsimp only at hstep
+          · cases h1 : (if slashAmt = 0 then some st.ledger else stepLedger st.ledger (.slashBond slashAmt)) with
+            | none => rw [h1] at hstep; cases hstep
+            | some l1 =>
+              rw [h1] at hstep; dsimp only at hstep
               split at hstep
               · cases hstep
-              · injection hstep with hE; subst hE
-                intro v hv; exact List.mem_append_left _ hv
-  exact ⟨fun v hv hunb => hsu' v hunb (hsub v hv), hsu'⟩
+              · cases h2 : (if unbondAmt = 0 then some l1 else stepLedger l1 (.unbondExpress unbondAmt)) with
+                | none => rw [h2] at hstep; cases hstep
+                | some l2 =>
+                  rw [h2] at hstep; dsimp only at hstep
+                  split at hstep
+                  · cases hstep
+                  · injection hstep with hE; subst hE
+                    refine ⟨fun v hv => List.mem_append_left _ hv, ?_, ?_⟩
+                    · intro hpos
+                      have hnot_all : (toSlash ++ st.slashedValidators).contains unbondTarget ≠ true := by
+                        intro hc; exact hnot_bad_unb ⟨hpos, Or.inl hc⟩
+                      have hsafe_not_false :
+                          (filterUnbondAfterSlash (toSlash ++ st.slashedValidators) toUnbond).contains unbondTarget ≠ false := by
+                        intro hc; exact hnot_bad_unb ⟨hpos, Or.inr hc⟩
+                      have hsafe_true :
+                          (filterUnbondAfterSlash (toSlash ++ st.slashedValidators) toUnbond).contains unbondTarget = true := by
+                        cases hb : (filterUnbondAfterSlash (toSlash ++ st.slashedValidators) toUnbond).contains unbondTarget
+                        · exact False.elim (hsafe_not_false hb)
+                        · rfl
+                      have hnot_mem_all : unbondTarget ∉ toSlash ++ st.slashedValidators := by
+                        intro hm; exact hnot_all (List.contains_iff_mem.mpr hm)
+                      exact ⟨fun hm => hnot_mem_all (List.mem_append_left _ hm),
+                             fun hm => hnot_mem_all (List.mem_append_right _ hm),
+                             List.mem_append_left _ (List.contains_iff_mem.mp hsafe_true)⟩
+                    · intro hpos
+                      have hsl_not_false : (toSlash ++ st.slashedValidators).contains slashTarget ≠ false := by
+                        intro hc; exact hnot_bad_sl ⟨hpos, hc⟩
+                      have hsl_true : (toSlash ++ st.slashedValidators).contains slashTarget = true := by
+                        cases hb : (toSlash ++ st.slashedValidators).contains slashTarget
+                        · exact False.elim (hsl_not_false hb)
+                        · rfl
+                      exact List.contains_iff_mem.mp hsl_true
+  exact ⟨fun v hv hunb => hsu' v hunb (hprops.1 v hv), hsu', hprops.2.1, hprops.2.2⟩
 
 theorem slash_strictly_precedes_unbond (st st' : KernelStateHeader)
     (toSlash toUnbond : List Nat) (slashTarget unbondTarget slashAmt unbondAmt : Nat)
@@ -1550,6 +1725,7 @@ structure DurableBootRecord where
   height : Nat
   epoch : Nat
   view : Nat
+  activeCommitteeRoot : Nat
   epochPhase : EpochPhase
   freezeState : SafetyFreezeState
   supply : SupplyLedger
@@ -1786,7 +1962,7 @@ def computeBootAuxStateRoot (r : DurableBootRecord) : List Nat :=
 
 /-- Canonical deterministic encoding of a complete [`DurableBootRecord`]. -/
 def encodeBootRecord (r : DurableBootRecord) : List Nat :=
-  [ r.chainId, r.shardId, r.height, r.epoch, r.view ] ++
+  [ r.chainId, r.shardId, r.height, r.epoch, r.view, r.activeCommitteeRoot ] ++
   encodeEpochPhase r.epochPhase ++
   encodeFreezeState r.freezeState ++
   [ r.supply.totalMinted, r.supply.circulatingSupply, r.supply.totalBurned,
@@ -1808,7 +1984,7 @@ def encodeBootRecord (r : DurableBootRecord) : List Nat :=
     malformed, or trailing-byte streams (`rest ≠ []`). -/
 def decodeBootRecord (bytes : List Nat) : Option DurableBootRecord :=
   match bytes with
-  | chainId :: shardId :: height :: epoch :: view :: r1 =>
+  | chainId :: shardId :: height :: epoch :: view :: activeCommRoot :: r1 =>
     match decodeEpochPhase r1 with
     | none => none
     | some (epPhase, r2) =>
@@ -1852,6 +2028,7 @@ def decodeBootRecord (bytes : List Nat) : Option DurableBootRecord :=
                                 height := height
                                 epoch := epoch
                                 view := view
+                                activeCommitteeRoot := activeCommRoot
                                 epochPhase := epPhase
                                 freezeState := frz
                                 supply := {
@@ -1891,7 +2068,7 @@ private theorem decodeBootRecord_encodeBootRecord_tail (r : DurableBootRecord) (
     decodeBootRecord (encodeBootRecord r ++ extra) =
       if extra.isEmpty then some r else none := by
   cases r with
-  | mk chainId shardId height epoch view epPhase frz sup exprSum shLocked actPools drPools
+  | mk chainId shardId height epoch view activeCommRoot epPhase frz sup exprSum shLocked actPools drPools
        nextPid mstSum bftP otsW commitNonce popRecs slashed unbonded spentNulls bondedBals auxRoot =>
     cases sup with
     | mk tMint circ tBurn tBond liq lastMintEp =>
@@ -2026,7 +2203,9 @@ def restoreVerifiedBootState (raw : List Nat) (expectedChainId minSeq : Nat) :
       epochPhaseValidBool r.epoch r.epochPhase &&
       decide (r.otsWindow.window < POW64_OTS) &&
       decide (r.otsWindow.hwm ≤ U64_MAX) &&
-      ((r.otsWindow.window == 0) || bitIsSet r.otsWindow.window 0) &&
+      (((r.otsWindow.window == 0) && (r.otsWindow.hwm == 0)) ||
+        ((r.otsWindow.window != 0) && bitIsSet r.otsWindow.window 0)) &&
+      (r.supply.lastMintedEpoch.elim true (fun ep => decide (ep ≤ r.epoch))) &&
       r.unbondedValidators.all (fun v => !r.slashedValidators.contains v) &&
       uniqueKeysBool r.bondedBalances &&
       (assocSum r.bondedBalances == r.supply.totalBonded) &&
@@ -2039,6 +2218,7 @@ def restoreVerifiedBootState (raw : List Nat) (expectedChainId minSeq : Nat) :
         height := r.height
         epoch := r.epoch
         view := r.view
+        activeCommitteeRoot := r.activeCommitteeRoot
         epochPhase := r.epochPhase
         freezeState := r.freezeState
         ledger := {
@@ -2070,7 +2250,7 @@ def restoreVerifiedBootState (raw : List Nat) (expectedChainId minSeq : Nat) :
         ckptDirtyPending := false
       }
 
-/-- Non-tautological Boot Deserialization Soundness Theorem (`CRIT-02`, `MED-01`, `FRM-01`):
+/-- Non-tautological Boot Deserialization Soundness Theorem (`CRIT-02`, `MED-01`, `FRM-01`, `AUD-LOW-01`):
     With ZERO external OTS-tracking assumptions, whenever
     `restoreVerifiedBootState raw expectedChainId minSeq = some st`, the restored
     `KernelStateHeader` provably satisfies ALL 11 `CommitGateInvariant` properties (including
@@ -2111,7 +2291,9 @@ theorem boot_deserialization_soundness (raw : List Nat) (expectedChainId minSeq 
             epochPhaseValidBool r.epoch r.epochPhase &&
             decide (r.otsWindow.window < POW64_OTS) &&
             decide (r.otsWindow.hwm ≤ U64_MAX) &&
-            ((r.otsWindow.window == 0) || bitIsSet r.otsWindow.window 0) &&
+            (((r.otsWindow.window == 0) && (r.otsWindow.hwm == 0)) ||
+              ((r.otsWindow.window != 0) && bitIsSet r.otsWindow.window 0)) &&
+            (r.supply.lastMintedEpoch.elim true (fun ep => decide (ep ≤ r.epoch))) &&
             r.unbondedValidators.all (fun v => !r.slashedValidators.contains v) &&
             uniqueKeysBool r.bondedBalances &&
             (assocSum r.bondedBalances == r.supply.totalBonded) &&
@@ -2132,7 +2314,9 @@ theorem boot_deserialization_soundness (raw : List Nat) (expectedChainId minSeq 
               epochPhaseValidBool r.epoch r.epochPhase &&
               decide (r.otsWindow.window < POW64_OTS) &&
               decide (r.otsWindow.hwm ≤ U64_MAX) &&
-              ((r.otsWindow.window == 0) || bitIsSet r.otsWindow.window 0) &&
+              (((r.otsWindow.window == 0) && (r.otsWindow.hwm == 0)) ||
+                ((r.otsWindow.window != 0) && bitIsSet r.otsWindow.window 0)) &&
+              (r.supply.lastMintedEpoch.elim true (fun ep => decide (ep ≤ r.epoch))) &&
               r.unbondedValidators.all (fun v => !r.slashedValidators.contains v) &&
               uniqueKeysBool r.bondedBalances &&
               (assocSum r.bondedBalances == r.supply.totalBonded) &&
@@ -2141,8 +2325,12 @@ theorem boot_deserialization_soundness (raw : List Nat) (expectedChainId minSeq 
         · rfl
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
       rcases hok with
-        ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hchain, hseq⟩, hbft⟩, hcirc⟩, hliq⟩, hcap⟩, hplen⟩, hsh⟩, hcons⟩, hmst⟩,
-          hactAll⟩, hdrAll⟩, hphaseB⟩, hwin⟩, hhwm⟩, hbit0⟩, hunbAll⟩, hubB⟩, hsumB⟩, _haux⟩
+        ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hchain, hseq⟩, hbft⟩, hcirc⟩, hliq⟩, hcap⟩, hplen⟩, hsh⟩, hcons⟩, hmst⟩,
+          hactAll⟩, hdrAll⟩, hphaseB⟩, hwin⟩, hhwm⟩, hbit0Full⟩, _hlastMint⟩, hunbAll⟩, hubB⟩, hsumB⟩, _haux⟩
+      have hbit0 : r.otsWindow.window = 0 ∨ bitIsSet r.otsWindow.window 0 = true := by
+        rcases hbit0Full with ⟨hz, _⟩ | ⟨_, hb⟩
+        · exact Or.inl hz
+        · exact Or.inr hb
       have hactValid : ∀ p ∈ r.activePools, p.Valid := by
         intro p hp
         have hb := List.all_eq_true.mp hactAll p hp
@@ -2252,35 +2440,37 @@ theorem unauthenticated_or_stale_proposal_never_freezes
           · exact False.elim (hNotStaleView hview)
           · simp [hunbound]
 
-/-- Theorem (`wave_ops_root_binds_auth_context_and_withdraw_qc`, `KRN-01`, `FRM-01`):
-    `computeWaveOpsRoot` is strictly injective over `authContext`, `withdrawQcContext`, and
-    `withdrawQcCommitteeRoot`: swapping ANY of those fields on an honest wave proposal
-    strictly alters `computeWaveOpsRoot`! -/
+/-- Theorem (`wave_ops_root_binds_auth_context_and_withdraw_qc`, `KRN-01`, `FRM-01`, `AUD-LOW-02`):
+    `computeWaveOpsRoot` is strictly injective over `authContext`, `withdrawQcContext`,
+    `withdrawQcCommitteeRoot`, and `withdrawQcBftParams`: swapping ANY of those fields on an
+    honest wave proposal strictly alters `computeWaveOpsRoot`! -/
 theorem wave_ops_root_binds_auth_context_and_withdraw_qc
     (ops1 ops2 : WaveOpsInput)
     (hdiff :
       ops1.authContext ≠ ops2.authContext ∨
       ops1.withdrawQcContext ≠ ops2.withdrawQcContext ∨
-      ops1.withdrawQcCommitteeRoot ≠ ops2.withdrawQcCommitteeRoot) :
+      ops1.withdrawQcCommitteeRoot ≠ ops2.withdrawQcCommitteeRoot ∨
+      ops1.withdrawQcBftParams ≠ ops2.withdrawQcBftParams) :
     computeWaveOpsRoot ops1 ≠ computeWaveOpsRoot ops2 := by
   intro heq
   cases ops1 with
-  | mk p1 s1 o1 ac1 wd1 wh1 wv1 wc1 wr1 =>
+  | mk p1 s1 o1 ac1 wd1 wh1 wv1 wc1 wr1 wb1 =>
     cases ops2 with
-    | mk p2 s2 o2 ac2 wd2 wh2 wv2 wc2 wr2 =>
-      cases ac1; cases ac2; cases wc1; cases wc2
-      simp only [computeWaveOpsRoot, encodeReplayContext, List.cons_append, List.nil_append,
-        List.cons.injEq, and_true] at heq
-      rcases heq with ⟨_, _, _, hc1, hs1, he1, hp1, hd1, _, _, _, hc2, hs2, he2, hp2, hd2, hr⟩
+    | mk p2 s2 o2 ac2 wd2 wh2 wv2 wc2 wr2 wb2 =>
+      cases ac1; cases ac2; cases wc1; cases wc2; cases wb1; cases wb2
+      simp only [computeWaveOpsRoot, encodeReplayContext, encodeBftParams,
+        List.cons_append, List.nil_append, List.cons.injEq, and_true] at heq
+      rcases heq with ⟨_, _, _, hc1, hs1, he1, hp1, hd1, _, _, _, hc2, hs2, he2, hp2, hd2, hr, bn, bf, bt⟩
       subst hc1; subst hs1; subst he1; subst hp1; subst hd1
       subst hc2; subst hs2; subst he2; subst hp2; subst hd2; subst hr
-      rcases hdiff with h | h | h <;> exact h rfl
+      subst bn; subst bf; subst bt
+      rcases hdiff with h | h | h | h <;> exact h rfl
 
-/-- Theorem (`step_commit_gate_swapped_context_never_freezes`, `KRN-01`, `FRM-01` direct closure):
+/-- Theorem (`step_commit_gate_swapped_context_never_freezes`, `KRN-01`, `FRM-01`, `AUD-LOW-02`):
     Connected DIRECTLY to `stepCommitGate`: if an honest committee signed `ch` committing to
     `ch.txRoot = computeWaveOpsRoot honestOps`, and an unprivileged attacker swaps `authContext`,
-    `withdrawQcContext`, or `withdrawQcCommitteeRoot` to obtain `poisonedOps`, then
-    `stepCommitGate st (.emergencySafetyFreeze ... poisonedOps (some ch)) = none` (NEVER freezes L1)! -/
+    `withdrawQcContext`, `withdrawQcCommitteeRoot`, or `withdrawQcBftParams` to obtain `poisonedOps`,
+    then `stepCommitGate st (.emergencySafetyFreeze ... poisonedOps (some ch)) = none` (NEVER freezes L1)! -/
 theorem step_commit_gate_swapped_context_never_freezes
     (st : KernelStateHeader) (currentHeaderHash : Nat) (qc : VerifiedQuorumCert)
     (proposalHeight proposalView proposedHash : Nat)
@@ -2289,7 +2479,8 @@ theorem step_commit_gate_swapped_context_never_freezes
     (hswap :
       honestOps.authContext ≠ poisonedOps.authContext ∨
       honestOps.withdrawQcContext ≠ poisonedOps.withdrawQcContext ∨
-      honestOps.withdrawQcCommitteeRoot ≠ poisonedOps.withdrawQcCommitteeRoot) :
+      honestOps.withdrawQcCommitteeRoot ≠ poisonedOps.withdrawQcCommitteeRoot ∨
+      honestOps.withdrawQcBftParams ≠ poisonedOps.withdrawQcBftParams) :
     stepCommitGate st
       (.emergencySafetyFreeze currentHeaderHash qc proposalHeight proposalView proposedHash
         poisonedOps (some ch)) = none := by
@@ -2306,12 +2497,50 @@ theorem step_commit_gate_swapped_context_never_freezes
     unauthenticated_or_stale_proposal_never_freezes st currentHeaderHash qc proposalHeight
       proposalView proposedHash (computeWaveOpsRoot poisonedOps) (some ch) false
       (Or.inr (Or.inr hunbound))
-  cases hgate : evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
-      proposedHash (computeWaveOpsRoot poisonedOps) (some ch) false with
-  | freezeByzantineQuorum ev => exact False.elim (hnot_freeze ev hgate)
-  | accepted => simp only [stepCommitGate, hgate]
-  | rejectUnbound => simp only [stepCommitGate, hgate]
-  | rejectStaleHeight => simp only [stepCommitGate, hgate]
-  | rejectStaleView => simp only [stepCommitGate, hgate]
+  simp only [stepCommitGate]
+  split
+  · rfl
+  · cases hgate : evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
+        proposedHash (computeWaveOpsRoot poisonedOps) (some ch) false with
+    | freezeByzantineQuorum ev => exact False.elim (hnot_freeze ev hgate)
+    | accepted => rfl
+    | rejectUnbound => rfl
+    | rejectStaleHeight => rfl
+    | rejectStaleView => rfl
+
+/-- Theorem (`claimed_header_shard_or_committee_mismatch_never_freezes`, `AUD-LOW-02`):
+    If a claimed post-state header mismatches `st.shardId` OR `st.activeCommitteeRoot`,
+    `emergencySafetyFreeze` ALWAYS returns `none` and NEVER freezes L1! -/
+theorem claimed_header_shard_or_committee_mismatch_never_freezes
+    (st : KernelStateHeader) (currentHeaderHash : Nat) (qc : VerifiedQuorumCert)
+    (proposalHeight proposalView proposedHash : Nat)
+    (ops : WaveOpsInput) (ch : ClaimedHeaderCheck)
+    (hmismatch : ch.shardId ≠ st.shardId ∨ ch.activeCommitteeRoot ≠ st.activeCommitteeRoot) :
+    stepCommitGate st
+      (.emergencySafetyFreeze currentHeaderHash qc proposalHeight proposalView proposedHash
+        ops (some ch)) = none := by
+  have hunbound :
+      claimedHeaderCanonicallyBound st currentHeaderHash qc proposalView
+        (computeWaveOpsRoot ops) (some ch) = false := by
+    unfold claimedHeaderCanonicallyBound
+    rcases hmismatch with hsh | hcomm
+    · have hbf : (ch.shardId == st.shardId) = false := beq_false_of_ne hsh
+      simp [hbf]
+    · have hbf : (ch.activeCommitteeRoot == st.activeCommitteeRoot) = false := beq_false_of_ne hcomm
+      simp [hbf]
+  have hnot_freeze :=
+    unauthenticated_or_stale_proposal_never_freezes st currentHeaderHash qc proposalHeight
+      proposalView proposedHash (computeWaveOpsRoot ops) (some ch) false
+      (Or.inr (Or.inr hunbound))
+  simp only [stepCommitGate]
+  split
+  · rfl
+  · cases hgate : evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
+        proposedHash (computeWaveOpsRoot ops) (some ch) false with
+    | freezeByzantineQuorum ev => exact False.elim (hnot_freeze ev hgate)
+    | accepted => rfl
+    | rejectUnbound => rfl
+    | rejectStaleHeight => rfl
+    | rejectStaleView => rfl
 
 end VernamKernel.CommitGate

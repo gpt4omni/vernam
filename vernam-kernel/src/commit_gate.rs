@@ -472,6 +472,9 @@ impl KernelStateHeader {
         if liquid != self.supply.liquid_supply {
             return Err(CommitGateError::ConservationMismatch);
         }
+        if matches!(self.supply.last_minted_epoch, Some(ep) if ep > self.epoch) {
+            return Err(CommitGateError::InvalidEpochTransition);
+        }
         match self.epoch_phase {
             EpochPhase::Active(e) if e == self.epoch => {}
             EpochPhase::ResharingDrain {
@@ -619,7 +622,13 @@ impl KernelStateHeader {
         let reason_code = rd_u16(&mut o);
         let evidence_digest = rd_32(&mut o);
         let freeze_state = match freeze_tag {
-            0 => SafetyFreezeState::Active,
+            0 => {
+                // AUD-LOW-01: Reject non-canonical non-zero padding when Active.
+                if frozen_height != 0 || reason_code != 0 || evidence_digest != [0u8; 32] {
+                    return Err(CommitGateError::CorruptManifestHeader);
+                }
+                SafetyFreezeState::Active
+            }
             1 => SafetyFreezeState::Frozen {
                 frozen_height,
                 reason_code,
@@ -636,7 +645,13 @@ impl KernelStateHeader {
         o += 1;
         let mint_ep = rd_u64(&mut o);
         let last_minted_epoch = match has_mint {
-            0 => None,
+            0 => {
+                // AUD-LOW-01: Reject non-canonical non-zero mint_ep when None.
+                if mint_ep != 0 {
+                    return Err(CommitGateError::CorruptManifestHeader);
+                }
+                None
+            }
             1 => Some(mint_ep),
             _ => return Err(CommitGateError::CorruptManifestHeader),
         };
@@ -3664,5 +3679,77 @@ mod tests {
             Err(CommitGateError::UnboundPayload)
         ));
         assert_eq!(eng.header().freeze_state(), SafetyFreezeState::Active);
+    }
+
+    #[test]
+    fn test_aud_low01_manifest_rejects_noncanonical_padding_and_future_mint_epoch() {
+        let mut hdr = KernelStateHeader::from_genesis(1, [0x11u8; 32]);
+        hdr.epoch = 2;
+        hdr.epoch_phase = EpochPhase::Active(2);
+        hdr.verify_invariants().unwrap();
+
+        let valid_raw = hdr.to_canonical_bytes();
+        let decoded = KernelStateHeader::from_verified_manifest_bytes(&valid_raw, 1, 0).unwrap();
+        assert_eq!(decoded, hdr);
+        assert_eq!(decoded.to_canonical_bytes(), valid_raw);
+
+        // Byte layout offsets:
+        // freeze_tag=51, frozen_height=52..60, reason_code=60..62, evidence_digest=62..94
+        // has_mint=134, mint_ep=135..143
+        assert_eq!(valid_raw[51], 0);
+        assert_eq!(valid_raw[134], 0);
+
+        // 1. Non-zero frozen_height while freeze_tag == 0 MUST be rejected.
+        let mut bad_fh = valid_raw;
+        bad_fh[52..60].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            KernelStateHeader::from_verified_manifest_bytes(&bad_fh, 1, 0),
+            Err(CommitGateError::CorruptManifestHeader)
+        ));
+
+        // 2. Non-zero reason_code while freeze_tag == 0 MUST be rejected.
+        let mut bad_rc = valid_raw;
+        bad_rc[60..62].copy_from_slice(&7u16.to_le_bytes());
+        assert!(matches!(
+            KernelStateHeader::from_verified_manifest_bytes(&bad_rc, 1, 0),
+            Err(CommitGateError::CorruptManifestHeader)
+        ));
+
+        // 3. Non-zero evidence_digest while freeze_tag == 0 MUST be rejected.
+        let mut bad_ev = valid_raw;
+        bad_ev[62] = 0xAA;
+        assert!(matches!(
+            KernelStateHeader::from_verified_manifest_bytes(&bad_ev, 1, 0),
+            Err(CommitGateError::CorruptManifestHeader)
+        ));
+
+        // 4. Non-zero mint_ep while has_mint == 0 MUST be rejected.
+        let mut bad_mint_pad = valid_raw;
+        bad_mint_pad[135..143].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            KernelStateHeader::from_verified_manifest_bytes(&bad_mint_pad, 1, 0),
+            Err(CommitGateError::CorruptManifestHeader)
+        ));
+
+        // 5. last_minted_epoch > epoch MUST be rejected in verify_invariants and manifest decode.
+        let mut bad_future_hdr = hdr;
+        bad_future_hdr.supply.last_minted_epoch = Some(3);
+        assert!(matches!(
+            bad_future_hdr.verify_invariants(),
+            Err(CommitGateError::InvalidEpochTransition)
+        ));
+        let bad_future_raw = bad_future_hdr.to_canonical_bytes();
+        assert!(matches!(
+            KernelStateHeader::from_verified_manifest_bytes(&bad_future_raw, 1, 0),
+            Err(CommitGateError::InvalidEpochTransition)
+        ));
+
+        // 6. Valid last_minted_epoch <= epoch MUST be accepted.
+        let mut ok_hdr = hdr;
+        ok_hdr.supply.last_minted_epoch = Some(2);
+        ok_hdr.verify_invariants().unwrap();
+        let ok_raw = ok_hdr.to_canonical_bytes();
+        let ok_decoded = KernelStateHeader::from_verified_manifest_bytes(&ok_raw, 1, 0).unwrap();
+        assert_eq!(ok_decoded, ok_hdr);
     }
 }
