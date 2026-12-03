@@ -2536,6 +2536,8 @@ mod tests {
         let dbg = format!("{reopened:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(&slot_a_updated.share_i.to_string()));
+        // Release exclusive CrashSafeChainStore directory lock (HIGH-07) before testing wrong-x reopen.
+        drop(reopened);
 
         // Reopening with the wrong validator_x MUST fail closed.
         let err = SingleShareVault::open_or_create(

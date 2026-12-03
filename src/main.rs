@@ -105,7 +105,10 @@ use vernam_rs::pop_mining::{
 use vernam_rs::pop_mining::{PopAuditPolicy, audit_pad_entropy_extended};
 #[cfg(feature = "mpc-vm")]
 use vernam_rs::privacy_mpc::split_secret as split_mpc_secret;
-use vernam_rs::privacy_mpc::{BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger};
+use vernam_rs::privacy_mpc::{
+    BeaverPool, ConfidentialTransferRequest, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD,
+    ShardedPrivateLedger,
+};
 use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
     bridge_state_fraud_to_safety_fraud,
@@ -4632,15 +4635,28 @@ fn cmd_circuits_demo() -> Result<(), String> {
     let mut vm = MpcVmEngine::new_3_of_4();
     let escrow_prog = build_private_escrow_circuit();
     let mut init_state = BTreeMap::new();
-    init_state.insert(ESCROW_KEY_AMOUNT, split_mpc_secret(2_500, 3, 4).unwrap());
-    init_state.insert(ESCROW_KEY_BUYER_BAL, split_mpc_secret(1_000, 3, 4).unwrap());
-    init_state.insert(ESCROW_KEY_SELLER_BAL, split_mpc_secret(500, 3, 4).unwrap());
-    init_state.insert(ESCROW_KEY_SETTLED, split_mpc_secret(0, 3, 4).unwrap());
+    init_state.insert(
+        ESCROW_KEY_AMOUNT,
+        split_mpc_secret(2_500, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
+    );
+    init_state.insert(
+        ESCROW_KEY_BUYER_BAL,
+        split_mpc_secret(1_000, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
+    );
+    init_state.insert(
+        ESCROW_KEY_SELLER_BAL,
+        split_mpc_secret(500, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
+    );
+    init_state.insert(
+        ESCROW_KEY_SETTLED,
+        split_mpc_secret(0, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
+    );
     let cid = vm
         .deploy_contract(escrow_prog, init_state)
         .map_err(|e| format!("deploy escrow: {e}"))?;
     let mut pool = BeaverPool::new_3_of_4(4_096);
-    let release_flag = vec![split_mpc_secret(1, 3, 4).unwrap()];
+    let release_flag =
+        vec![split_mpc_secret(1, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap()];
     let rcpt = vm
         .execute_contract(cid, &release_flag, &mut pool)
         .map_err(|e| format!("exec escrow: {e}"))?;
@@ -4660,6 +4676,9 @@ fn cmd_circuits_demo() -> Result<(), String> {
     println!("[3/5] MEV-Proof Dark-Pool Constant-Product AMM (Hidden Reserves & Direction)");
     let mut amm = ConfidentialDarkPoolAmm::new_default(100_000, 100_000)
         .map_err(|e| format!("amm init: {e}"))?;
+    let trader_id = [0x11u8; 32];
+    let trader_key = [0x22u8; 32];
+    amm.register_sender_key(trader_id, trader_key);
     let (swap_req, quoted_out) = ConfidentialSwapRequest::build_honest(
         100_000,
         100_000,
@@ -4668,10 +4687,11 @@ fn cmd_circuits_demo() -> Result<(), String> {
         900,
         DEFAULT_AMM_FEE_BPS,
         DEFAULT_AMM_BIT_WIDTH,
-        3,
-        4,
+        DEFAULT_THRESHOLD,
+        DEFAULT_NUM_VALIDATORS,
     )
     .map_err(|e| format!("build swap: {e}"))?;
+    let swap_req = swap_req.authenticate(amm.pool_id(), trader_id, &trader_key);
     amm.execute_swap(&swap_req, &mut pool)
         .map_err(|e| format!("amm swap: {e}"))?;
     amm.proactive_refresh_epoch()
@@ -4687,9 +4707,32 @@ fn cmd_circuits_demo() -> Result<(), String> {
     let mut auction =
         ConfidentialSealedBidAuction::new_default(AuctionMode::VickreySecondPrice)
             .map_err(|e| format!("auction init: {e}"))?;
+    let mut demo_bids = Vec::new();
     for &(bidder, bid_amt) in &[(10u64, 420u128), (11, 950), (12, 780), (13, 610)] {
-        let bid = ConfidentialBid::build_honest(bidder, bid_amt, DEFAULT_AUCTION_BIT_WIDTH, 3, 4)
-            .map_err(|e| format!("build bid: {e}"))?;
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&bidder.to_le_bytes());
+        key[8] = 0xA5;
+        auction
+            .register_bidder_key(bidder, key)
+            .map_err(|e| format!("register bidder: {e}"))?;
+        let bid = ConfidentialBid::build_honest(
+            bidder,
+            bid_amt,
+            DEFAULT_AUCTION_BIT_WIDTH,
+            DEFAULT_THRESHOLD,
+            DEFAULT_NUM_VALIDATORS,
+        )
+        .map_err(|e| format!("build bid: {e}"))?
+        .authenticate(auction.auction_id(), &key);
+        auction
+            .commit_bid(&bid.to_commitment(&key))
+            .map_err(|e| format!("commit bid: {e}"))?;
+        demo_bids.push(bid);
+    }
+    auction
+        .close_commit_phase()
+        .map_err(|e| format!("close commit phase: {e}"))?;
+    for bid in demo_bids {
         auction
             .submit_bid(bid, &mut pool)
             .map_err(|e| format!("submit bid: {e}"))?;
@@ -4702,9 +4745,23 @@ fn cmd_circuits_demo() -> Result<(), String> {
 
     let mut ballot_box =
         ConfidentialBallotBox::new_default(3, 3).map_err(|e| format!("ballot init: {e}"))?;
+    let proposal_id = ballot_box.proposal_id();
     for &(voter, choice) in &[(1u64, 1usize), (2, 1), (3, 0), (4, 1)] {
-        let b = ConfidentialBallot::build_honest(voter, choice, 3, 3, 4)
-            .map_err(|e| format!("build ballot: {e}"))?;
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&voter.to_le_bytes());
+        key[15] = 0x5A;
+        ballot_box
+            .register_voter(voter, 1, key)
+            .map_err(|e| format!("register voter: {e}"))?;
+        let b = ConfidentialBallot::build_honest(
+            voter,
+            choice,
+            3,
+            DEFAULT_THRESHOLD,
+            DEFAULT_NUM_VALIDATORS,
+        )
+        .map_err(|e| format!("build ballot: {e}"))?
+        .authenticate(proposal_id, &key);
         ballot_box
             .cast_ballot(&b, &mut pool)
             .map_err(|e| format!("cast ballot: {e}"))?;
@@ -5168,9 +5225,23 @@ fn cmd_demo() {
     // 3. Sharded IT-MPC
     println!("[3/6] Shielded Lane (VRNM-Private): Sharded IT-MPC + PSS + Cover Frames");
     let mut ledger = ShardedPrivateLedger::new_default(4).unwrap();
+    let alice_shielded_key = [0xA1u8; 32];
+    ledger.register_account_auth_key(0, alice_shielded_key).unwrap();
     ledger.mint_initial_balance(0, 50_000).unwrap();
     let mut beaver_pool = BeaverPool::new_3_of_4(10 * ledger.triples_per_transfer());
-    let req = ConfidentialTransferRequest::new(0, 50_000, 0, 1, 2_000, 16, 16, 3, 4).unwrap();
+    let req = ConfidentialTransferRequest::new(
+        0,
+        50_000,
+        0,
+        1,
+        2_000,
+        16,
+        16,
+        DEFAULT_THRESHOLD,
+        DEFAULT_NUM_VALIDATORS,
+    )
+    .unwrap()
+    .authenticate(&alice_shielded_key);
     ledger.execute_sharded_transfer(&req, &mut beaver_pool).unwrap();
     let epoch = ledger.proactive_refresh_epoch().unwrap();
     println!(

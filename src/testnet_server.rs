@@ -1243,6 +1243,13 @@ impl KeyedBftSettlementAuth {
         );
         (pk, tag)
     }
+
+    fn shielded_owner_key_for_sender(&self, sender: usize) -> [u8; 32] {
+        domain_digest_256(
+            b"VRNM_TESTNET_SHIELDED_OWNER_AUTH_V1",
+            &[&self.secret_key, &(sender as u64).to_le_bytes()],
+        )
+    }
 }
 
 impl Drop for KeyedBftSettlementAuth {
@@ -1878,10 +1885,21 @@ impl TestnetState {
             None => None,
         };
 
+        let bft_settlement_auth = KeyedBftSettlementAuth::new_random();
+        for acct in 0..config.max_accounts {
+            let mut owner_key = bft_settlement_auth.shielded_owner_key_for_sender(acct);
+            shielded_ledger
+                .register_account_auth_key(acct, owner_key)
+                .map_err(|e| {
+                    format!("failed to register shielded ownership key for account #{acct}: {e}")
+                })?;
+            zeroize_slice(&mut owner_key);
+        }
+
         let mut state = Self {
             config,
             bft,
-            bft_settlement_auth: KeyedBftSettlementAuth::new_random(),
+            bft_settlement_auth,
             bft_spent_nullifiers: BTreeSet::new(),
             shielded_ledger,
             beaver_pool,
@@ -2824,6 +2842,9 @@ impl TestnetState {
             ));
         }
 
+        let mut sender_owner_key = self
+            .bft_settlement_auth
+            .shielded_owner_key_for_sender(sender);
         let req = ConfidentialTransferRequest::new(
             sender,
             sender_balance,
@@ -2835,7 +2856,9 @@ impl TestnetState {
             DEFAULT_THRESHOLD,
             DEFAULT_NUM_VALIDATORS,
         )
-        .map_err(|e| format!("failed to construct confidential transfer proof: {e}"))?;
+        .map_err(|e| format!("failed to construct confidential transfer proof: {e}"))?
+        .authenticate(&sender_owner_key);
+        zeroize_slice(&mut sender_owner_key);
 
         self.shielded_ledger
             .execute_sharded_transfer(&req, &mut self.beaver_pool)
@@ -8420,7 +8443,7 @@ mod tests {
         let (code, _, body) = send_raw_http(addr, "POST", "/tx/shielded", &shielded_body);
         assert_eq!(code, 200, "shielded tx failed: {body}");
         assert_eq!(parse_json_str(&body, "status").as_deref(), Some("settled"));
-        assert_eq!(parse_json_u64(&body, "triples_consumed"), Some(66));
+        assert_eq!(parse_json_u64(&body, "triples_consumed"), Some(132));
         assert_eq!(parse_json_u64(&body, "burned_vern"), Some(50_000));
 
         // 11. Public GET /balance/2 MUST redact shielded_balance & NEVER leak Shamir shares!
@@ -8569,10 +8592,11 @@ mod tests {
             state.faucet(0, 100_000, 0).expect("fund shielded gas");
         }
 
-        // Run 10 shielded transfers (10 * 66 = 660 triples > INITIAL_BEAVER_POOL_SIZE 512)
-        // to prove automatic BeaverPool replenishment and exact balance conservation.
+        // Run 10 shielded transfers (10 * 132 = 1320 triples > INITIAL_BEAVER_POOL_SIZE 512,
+        // with C-09 / HIGH-10 Beaver sacrifice doubling) to prove automatic BeaverPool
+        // replenishment and exact balance conservation.
         let expected_triples = state.shielded_ledger.triples_per_transfer();
-        assert_eq!(expected_triples, 66);
+        assert_eq!(expected_triples, 132);
         for _ in 0..10 {
             let rcpt = state
                 .shielded_transfer(0, 1, 3, 10)

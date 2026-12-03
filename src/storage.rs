@@ -3854,8 +3854,8 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     use vernam_primitives::bft_sm::compute_bft_params;
     use vernam_primitives::domains::{DomainTag, ReplayContext};
     use vernam_primitives::proof_tokens::{
-        CanonicalAuthPayload, PhaseHeaderFinality, QuorumVoteInput, VerifiedAuth,
-        VerifiedQuorumCert, compute_committee_root, compute_keyed_auth_tag, compute_qc_vote_tag,
+        CanonicalAuthPayload, MAX_OTS_MERKLE_DEPTH, PhaseHeaderFinality, PqSignature, PqSignerKey,
+        QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert, compute_committee_root,
         derive_signer_addr,
     };
     use vernam_primitives::supply::MIN_BASE_FEE_VERN;
@@ -3863,10 +3863,55 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     let waves = waves.max(1);
     let txs_per_wave = txs_per_wave.max(1);
     let num_accounts = 1_024usize;
+    let total_txs = waves
+        .checked_mul(txs_per_wave)
+        .ok_or_else(|| "waves * txs_per_wave overflow".to_string())?;
+    let max_acct_leaf = total_txs.div_ceil(num_accounts).max(1) as u64;
+    let mut acct_tree_height = 1u8;
+    while (1u64 << acct_tree_height) <= max_acct_leaf {
+        if (acct_tree_height as usize) >= MAX_OTS_MERKLE_DEPTH {
+            return Err(format!(
+                "max account OTS leaf {max_acct_leaf} exceeds MAX_OTS_MERKLE_DEPTH={MAX_OTS_MERKLE_DEPTH}"
+            ));
+        }
+        acct_tree_height += 1;
+    }
+    let mut val_tree_height = 1u8;
+    while (1u64 << val_tree_height) < (waves as u64) {
+        if (val_tree_height as usize) >= MAX_OTS_MERKLE_DEPTH {
+            return Err(format!(
+                "waves {waves} exceeds MAX_OTS_MERKLE_DEPTH={MAX_OTS_MERKLE_DEPTH}"
+            ));
+        }
+        val_tree_height += 1;
+    }
+
     let chain_id: u64 = 1;
     let manifest_seed = [0x5Au8; 32];
-    let val_keys: [[u8; 32]; 4] = [[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]];
-    let comm_root = compute_committee_root(&val_keys);
+    let mut val_signers = [
+        PqSignerKey::from_seed([0x11; 32], val_tree_height)
+            .map_err(|e| format!("val signer 0: {e:?}"))?,
+        PqSignerKey::from_seed([0x22; 32], val_tree_height)
+            .map_err(|e| format!("val signer 1: {e:?}"))?,
+        PqSignerKey::from_seed([0x33; 32], val_tree_height)
+            .map_err(|e| format!("val signer 2: {e:?}"))?,
+        PqSignerKey::from_seed([0x44; 32], val_tree_height)
+            .map_err(|e| format!("val signer 3: {e:?}"))?,
+    ];
+    for i in 1..4 {
+        let mut j = i;
+        while j > 0 && val_signers[j].public_key() < val_signers[j - 1].public_key() {
+            val_signers.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    let val_pubkeys: [[u8; 32]; 4] = [
+        val_signers[0].public_key(),
+        val_signers[1].public_key(),
+        val_signers[2].public_key(),
+        val_signers[3].public_key(),
+    ];
+    let comm_root = compute_committee_root(&val_pubkeys);
     let bft_params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
     let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
 
@@ -3888,18 +3933,24 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     let (filesystem_type, is_tmpfs) = detect_filesystem_type(&dir);
     let data_dir_path = dir.display().to_string();
 
-    let account_auth_keys: Vec<[u8; 32]> = (0..num_accounts)
-        .map(|i| {
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_TRKG_ACCT_KEY_V1");
-            h.update(&(i as u64).to_le_bytes());
-            h.finalize()
-        })
+    let mut account_signers: Vec<PqSignerKey> = Vec::with_capacity(num_accounts);
+    for i in 0..num_accounts {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_TRKG_ACCT_KEY_V1");
+        h.update(&(i as u64).to_le_bytes());
+        let seed = h.finalize();
+        let signer = PqSignerKey::from_seed(seed, acct_tree_height)
+            .map_err(|e| format!("account signer {i}: {e:?}"))?;
+        account_signers.push(signer);
+    }
+    let account_pubkeys: Vec<[u8; 32]> = account_signers
+        .iter()
+        .map(PqSignerKey::public_key)
         .collect();
 
-    let genesis_accounts: Vec<([u8; 32], u64)> = account_auth_keys
+    let genesis_accounts: Vec<([u8; 32], u64)> = account_pubkeys
         .iter()
-        .map(|k| (derive_signer_addr(k), 1_000_000_000u64))
+        .map(|pk| (derive_signer_addr(pk), 1_000_000_000u64))
         .collect();
 
     let run_res = (|| -> Result<ProdL1BenchReport, String> {
@@ -3916,7 +3967,7 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             .map_err(|e| format!("DurableKernel reserve: {e:?}"))?;
 
         let mut next_leaf = vec![1u64; num_accounts];
-        let mut prebuilt_waves: Vec<Vec<(ExpressTx, [u8; 32])>> = Vec::with_capacity(waves);
+        let mut prebuilt_waves: Vec<Vec<(ExpressTx, PqSignature)>> = Vec::with_capacity(waves);
         for w in 0..waves {
             let mut wave_txs = Vec::with_capacity(txs_per_wave);
             for i in 0..txs_per_wave {
@@ -3933,14 +3984,10 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                 };
                 let payload_digest = tx.canonical_payload_digest();
                 let ctx = ReplayContext::new(chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
-                let tag = compute_keyed_auth_tag(
-                    &account_auth_keys[s_idx],
-                    &genesis_accounts[s_idx].0,
-                    leaf,
-                    &ctx,
-                    &payload_digest,
-                );
-                wave_txs.push((tx, tag));
+                let sig = account_signers[s_idx]
+                    .sign_auth(leaf, &ctx, &payload_digest)
+                    .map_err(|e| format!("sign_auth acct {s_idx} leaf {leaf}: {e:?}"))?;
+                wave_txs.push((tx, sig));
             }
             prebuilt_waves.push(wave_txs);
         }
@@ -3951,21 +3998,22 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
 
         for (w, wave_inputs) in prebuilt_waves.iter().enumerate() {
             let new_height = (w as u64) + 1;
+            let val_leaf = w as u64;
             let t_wave = Instant::now();
 
             // BENCH-01: Execute real per-tx VerifiedAuth verification for EVERY tx inside the timed loop!
             let mut batch: Vec<VerifiedAuth<ExpressTx>> = Vec::with_capacity(wave_inputs.len());
-            for &(tx, tag) in wave_inputs {
+            for (tx, sig) in wave_inputs {
                 let s_idx = tx.sender_id.0 as usize;
                 let ctx = ReplayContext::new(chain_id, 0, 0, tx.ots_leaf, DomainTag::ExpressTxAuth);
                 let verified = VerifiedAuth::verify_and_mint(
-                    tx,
+                    *tx,
                     ctx,
                     DomainTag::ExpressTxAuth,
                     genesis_accounts[s_idx].0,
-                    &account_auth_keys[s_idx],
+                    &account_pubkeys[s_idx],
                     tx.ots_leaf,
-                    &tag,
+                    sig,
                 )
                 .map_err(|e| format!("per-tx VerifiedAuth failed wave {new_height}: {e:?}"))?;
                 batch.push(std::hint::black_box(verified));
@@ -3986,6 +4034,7 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                 express_txs: &batch,
                 create_and_fund_txs: &[],
                 fee_recipient: AccountId(0),
+                open_pools: &[],
                 shield_deposits: &[],
                 shield_withdrawals: &[],
                 spdz_solvency_anomalies: &[],
@@ -4004,40 +4053,32 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             let votes = [
                 QuorumVoteInput {
                     validator_id: 0,
-                    tag: compute_qc_vote_tag(
-                        &val_keys[0],
-                        &qc_ctx,
-                        new_height,
-                        0,
-                        &digest,
-                        &comm_root,
-                    ),
+                    signature: val_signers[0]
+                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .map_err(|e| format!("sign qc vote 0 wave {new_height}: {e:?}"))?,
                 },
                 QuorumVoteInput {
                     validator_id: 1,
-                    tag: compute_qc_vote_tag(
-                        &val_keys[1],
-                        &qc_ctx,
-                        new_height,
-                        0,
-                        &digest,
-                        &comm_root,
-                    ),
+                    signature: val_signers[1]
+                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .map_err(|e| format!("sign qc vote 1 wave {new_height}: {e:?}"))?,
                 },
                 QuorumVoteInput {
                     validator_id: 2,
-                    tag: compute_qc_vote_tag(
-                        &val_keys[2],
-                        &qc_ctx,
-                        new_height,
-                        0,
-                        &digest,
-                        &comm_root,
-                    ),
+                    signature: val_signers[2]
+                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .map_err(|e| format!("sign qc vote 2 wave {new_height}: {e:?}"))?,
                 },
             ];
             let qc: VerifiedQuorumCert<PhaseHeaderFinality> = VerifiedQuorumCert::verify_and_mint(
-                qc_ctx, new_height, 0, digest, comm_root, bft_params, &val_keys, &votes,
+                qc_ctx,
+                new_height,
+                0,
+                digest,
+                comm_root,
+                bft_params,
+                &val_pubkeys,
+                &votes,
             )
             .map_err(|e| format!("mint QC wave {new_height}: {e:?}"))?;
 
@@ -4292,6 +4333,7 @@ pub struct LiveDurableKernelGuard {
     boot_nonce: [u8; 32],
     committee_root: [u8; 32],
     committee_keys: Vec<[u8; 32]>,
+    local_committee_signers: Option<Vec<vernam_primitives::proof_tokens::PqSignerKey>>,
     mode: LiveKernelConsensusMode,
     next_leaf_by_acct: HashMap<u32, u64>,
     fee_recipient: vernam_persist::AccountId,
@@ -4303,6 +4345,7 @@ impl Drop for LiveDurableKernelGuard {
         for key in &mut self.committee_keys {
             zeroize_slice(key);
         }
+        // `local_committee_signers` (`PqSignerKey`) volatile-zeroizes its private seed on Drop.
     }
 }
 
@@ -4401,6 +4444,7 @@ impl LiveDurableKernelGuard {
             boot_nonce,
             committee_root,
             committee_keys,
+            local_committee_signers: None,
             mode: LiveKernelConsensusMode::HardenedCommittee,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
@@ -4436,8 +4480,8 @@ impl LiveDurableKernelGuard {
         use vernam_primitives::bft_sm::compute_bft_params;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::{
-            BootQuorumMode, BootStatusAck, compute_boot_ack_tag, compute_committee_root,
-            derive_signer_addr,
+            BootQuorumMode, BootStatusAck, DEFAULT_OTS_TREE_HEIGHT, PqSignerKey,
+            compute_committee_root, derive_signer_addr,
         };
 
         validate_non_public_node_seed(&node_seed)?;
@@ -4450,18 +4494,26 @@ impl LiveDurableKernelGuard {
             h.update(&node_seed);
             h.finalize()
         };
-        let mut validator_keys = vec![[0u8; 32]; 4];
-        for (i, slot) in validator_keys.iter_mut().enumerate() {
+        let mut validator_signers: Vec<PqSignerKey> = Vec::with_capacity(4);
+        for i in 0..4u64 {
             let mut h = Sha3_256::new();
             h.update(b"VRNM_LIVE_VAL_KEY_V1");
             h.update(&chain_id.to_le_bytes());
             h.update(&node_seed);
-            h.update(&(i as u64).to_le_bytes());
-            *slot = h.finalize();
+            h.update(&i.to_le_bytes());
+            let mut val_seed = h.finalize();
+            let signer = PqSignerKey::from_seed(val_seed, DEFAULT_OTS_TREE_HEIGHT)
+                .map_err(|e| format!("local committee signer {i}: {e:?}"))?;
+            zeroize_slice(&mut val_seed);
+            validator_signers.push(signer);
         }
-        // CRIT-03: Canonical committees must be strictly ascending before computing root.
-        validator_keys.sort();
-        let committee_root = compute_committee_root(&validator_keys);
+        // CRIT-03 / CRIT-04: Canonical committees must be strictly ascending by 32-byte public key.
+        validator_signers.sort_by_key(PqSignerKey::public_key);
+        let validator_pubkeys: Vec<[u8; 32]> = validator_signers
+            .iter()
+            .map(PqSignerKey::public_key)
+            .collect();
+        let committee_root = compute_committee_root(&validator_pubkeys);
 
         let mut boot_nonce = [0u8; 32];
         fill_os_random(&mut boot_nonce);
@@ -4496,15 +4548,17 @@ impl LiveDurableKernelGuard {
             let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
             let mut acks = Vec::with_capacity(3);
             for vid in 0..3u64 {
-                let tag = compute_boot_ack_tag(
-                    &validator_keys[vid as usize],
-                    &boot_ctx,
-                    vid,
-                    &boot_nonce,
-                    tip_h,
-                    &tip_hash,
-                    &committee_root,
-                );
+                let sig = validator_signers[vid as usize]
+                    .sign_boot_ack(
+                        0,
+                        &boot_ctx,
+                        vid,
+                        &boot_nonce,
+                        tip_h,
+                        &tip_hash,
+                        &committee_root,
+                    )
+                    .map_err(|e| format!("boot ack sign failed: {e:?}"))?;
                 let ack = BootStatusAck::verify_and_mint(
                     vid,
                     boot_ctx,
@@ -4512,8 +4566,8 @@ impl LiveDurableKernelGuard {
                     tip_h,
                     tip_hash,
                     committee_root,
-                    &validator_keys,
-                    &tag,
+                    &validator_pubkeys,
+                    &sig,
                 )
                 .map_err(|e| format!("boot ack mint failed: {e:?}"))?;
                 acks.push(ack);
@@ -4531,7 +4585,8 @@ impl LiveDurableKernelGuard {
             manifest_seed,
             boot_nonce,
             committee_root,
-            committee_keys: validator_keys,
+            committee_keys: validator_pubkeys,
+            local_committee_signers: Some(validator_signers),
             mode: LiveKernelConsensusMode::LocalSingleNodeTestnet,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
@@ -4678,6 +4733,7 @@ impl LiveDurableKernelGuard {
             express_txs,
             create_and_fund_txs,
             fee_recipient: self.fee_recipient,
+            open_pools: &[],
             shield_deposits: &[],
             shield_withdrawals: &[],
             spdz_solvency_anomalies: &[],
@@ -4750,6 +4806,7 @@ impl LiveDurableKernelGuard {
             express_txs,
             create_and_fund_txs,
             fee_recipient: self.fee_recipient,
+            open_pools: &[],
             shield_deposits: &[],
             shield_withdrawals: &[],
             spdz_solvency_anomalies: &[],
@@ -4831,7 +4888,7 @@ impl LiveDurableKernelGuard {
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
         use vernam_primitives::domains::{DomainTag, ReplayContext};
-        use vernam_primitives::proof_tokens::{QuorumVoteInput, compute_qc_vote_tag};
+        use vernam_primitives::proof_tokens::QuorumVoteInput;
 
         if self.mode != LiveKernelConsensusMode::LocalSingleNodeTestnet {
             return Err(
@@ -4841,39 +4898,51 @@ impl LiveDurableKernelGuard {
         let (digest, new_height) =
             self.preview_wave_header_hash(express_txs, create_and_fund_txs, mint_epoch, new_view)?;
         let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+        let signers = self.local_committee_signers.as_ref().ok_or_else(|| {
+            "CRIT-01: local committee signers unavailable in HardenedCommittee mode".to_string()
+        })?;
+        // Reserve leaf 0 for local boot-ack catch-up; cycle leaves 1..max_leaves for local devnet waves.
+        let usable_leaves = signers[0].max_leaves().saturating_sub(1).max(1);
+        let vote_leaf = 1u64 + ((new_height.saturating_sub(1)) % usable_leaves);
         let votes = [
             QuorumVoteInput {
                 validator_id: 0,
-                tag: compute_qc_vote_tag(
-                    &self.committee_keys[0],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
+                signature: signers[0]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        new_view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("local qc vote 0 sign failed: {e:?}"))?,
             },
             QuorumVoteInput {
                 validator_id: 1,
-                tag: compute_qc_vote_tag(
-                    &self.committee_keys[1],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
+                signature: signers[1]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        new_view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("local qc vote 1 sign failed: {e:?}"))?,
             },
             QuorumVoteInput {
                 validator_id: 2,
-                tag: compute_qc_vote_tag(
-                    &self.committee_keys[2],
-                    &qc_ctx,
-                    new_height,
-                    new_view,
-                    &digest,
-                    &self.committee_root,
-                ),
+                signature: signers[2]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        new_view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("local qc vote 2 sign failed: {e:?}"))?,
             },
         ];
         self.commit_verified_wave_with_votes(
@@ -4894,7 +4963,7 @@ impl LiveDurableKernelGuard {
     pub fn commit_express_or_checkpoint(
         &mut self,
         sender_addr: [u8; 32],
-        sender_signer_key: &[u8; 32],
+        sender_signer: &vernam_primitives::proof_tokens::PqSignerKey,
         recipient_addr: [u8; 32],
         amount: u64,
         fee: u64,
@@ -4903,7 +4972,7 @@ impl LiveDurableKernelGuard {
         use vernam_persist::ExpressTx;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::{
-            CanonicalAuthPayload, VerifiedAuth, compute_keyed_auth_tag, derive_signer_addr,
+            CanonicalAuthPayload, VerifiedAuth, derive_signer_addr,
         };
         use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
@@ -4915,8 +4984,9 @@ impl LiveDurableKernelGuard {
                 "HIGH-06: express transfer fee {fee} < MIN_BASE_FEE_VERN {MIN_BASE_FEE_VERN}"
             ));
         }
-        if derive_signer_addr(sender_signer_key) != sender_addr {
-            return Err("HIGH-06: sender_signer_key does not match sender_addr".into());
+        let sender_pubkey = sender_signer.public_key();
+        if derive_signer_addr(&sender_pubkey) != sender_addr {
+            return Err("HIGH-06: sender_signer public key does not match sender_addr".into());
         }
         let s_id = self
             .kernel
@@ -4958,15 +5028,17 @@ impl LiveDurableKernelGuard {
         };
         let ctx = ReplayContext::new(self.chain_id, 0, 0, next_leaf, DomainTag::ExpressTxAuth);
         let digest = tx.canonical_payload_digest();
-        let tag = compute_keyed_auth_tag(sender_signer_key, &sender_addr, next_leaf, &ctx, &digest);
+        let sig = sender_signer
+            .sign_auth(next_leaf, &ctx, &digest)
+            .map_err(|e| format!("DurableKernel express sign failed: {e:?}"))?;
         let verified = VerifiedAuth::verify_and_mint(
             tx,
             ctx,
             DomainTag::ExpressTxAuth,
             sender_addr,
-            sender_signer_key,
+            &sender_pubkey,
             next_leaf,
-            &tag,
+            &sig,
         )
         .map_err(|e| format!("DurableKernel express auth failed: {e:?}"))?;
 
@@ -6379,10 +6451,20 @@ mod tests {
         // reopen (never self-minting fake BootStatusAcks)!
         let dir_hard = TempDirGuard::new("r9_hard_kernel");
         let manifest_k = load_or_create_node_kernel_seed(dir_hard.path()).unwrap();
-        let ckeys = vec![[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]];
+        let mut csigners = vec![
+            vernam_primitives::proof_tokens::PqSignerKey::from_seed([0x11u8; 32], 4).unwrap(),
+            vernam_primitives::proof_tokens::PqSignerKey::from_seed([0x22u8; 32], 4).unwrap(),
+            vernam_primitives::proof_tokens::PqSignerKey::from_seed([0x33u8; 32], 4).unwrap(),
+            vernam_primitives::proof_tokens::PqSignerKey::from_seed([0x44u8; 32], 4).unwrap(),
+        ];
+        csigners.sort_by_key(vernam_primitives::proof_tokens::PqSignerKey::public_key);
+        let ckeys: Vec<[u8; 32]> = csigners
+            .iter()
+            .map(vernam_primitives::proof_tokens::PqSignerKey::public_key)
+            .collect();
         {
             use vernam_primitives::domains::{DomainTag, ReplayContext};
-            use vernam_primitives::proof_tokens::{QuorumVoteInput, compute_qc_vote_tag};
+            use vernam_primitives::proof_tokens::QuorumVoteInput;
 
             let mut dk = LiveDurableKernelGuard::open_or_genesis_hardened(
                 dir_hard.path(),
@@ -6404,7 +6486,9 @@ mod tests {
             let votes: Vec<QuorumVoteInput> = (0..3u64)
                 .map(|vid| QuorumVoteInput {
                     validator_id: vid,
-                    tag: compute_qc_vote_tag(&ckeys[vid as usize], &qc_ctx, new_h, 1, &digest, &croot),
+                    signature: csigners[vid as usize]
+                        .sign_qc_vote(1, &qc_ctx, new_h, 1, &digest, &croot)
+                        .unwrap(),
                 })
                 .collect();
             let committed_h = dk
@@ -6439,9 +6523,11 @@ mod tests {
             "HIGH-06: perpetual tail emission past MAX_SUPPLY must not halt commits"
         );
         // HIGH-06: Invalid express transfer fails closed instead of silently committing empty checkpoint!
+        let dummy_signer =
+            vernam_primitives::proof_tokens::PqSignerKey::from_seed([0xBB; 32], 2).unwrap();
         assert!(
             dk_tail
-                .commit_express_or_checkpoint([0xAA; 32], &[0xBB; 32], [0xCC; 32], 0, 0, 0)
+                .commit_express_or_checkpoint([0xAA; 32], &dummy_signer, [0xCC; 32], 0, 0, 0)
                 .is_err()
         );
 
