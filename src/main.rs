@@ -4477,7 +4477,7 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("local_addr error: {e}"))?;
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v5.3 LIVE TESTNET NODE RUNNING{}",
+        "  VERNAM (VRNM) v6.1 LIVE TESTNET NODE RUNNING{}",
         if hardened { " [HARDENED]" } else { "" }
     );
     println!("  Web Explorer & Faucet : http://{addr}/");
@@ -6533,7 +6533,13 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
             }
 
             if let Some(out_path) = get_flag(rest, "--out") {
-                fs::write(&out_path, format!("{json}\n"))
+                let out_p = Path::new(&out_path);
+                if let Ok(meta) = fs::symlink_metadata(out_p) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("L-01: refusing to write asset manifest to symlink '{out_path}'"));
+                    }
+                }
+                write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
                     .map_err(|e| format!("failed to write asset manifest to '{out_path}': {e}"))?;
             }
 
@@ -6567,14 +6573,14 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
             let file_path = get_flag(rest, "--file")
                 .or_else(|| rest.first().cloned())
                 .ok_or_else(|| "usage: vrnm asset verify <manifest.json>".to_string())?;
-            let raw = fs::read_to_string(&file_path)
-                .map_err(|e| format!("failed to read '{file_path}': {e}"))?;
-            if raw.len() > MAX_ASSET_JSON_BYTES {
-                return Err(format!(
-                    "manifest file exceeds strict limit ({} > {MAX_ASSET_JSON_BYTES} bytes)",
-                    raw.len()
-                ));
-            }
+            let bytes = read_bounded_regular_file(
+                Path::new(&file_path),
+                MAX_ASSET_JSON_BYTES as u64,
+                false,
+            )?
+            .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
+            let raw = String::from_utf8(bytes)
+                .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
             let manifest = AssetManifest::from_json(&raw).map_err(|e| e.to_string())?;
             manifest.validate().map_err(|e| e.to_string())?;
             let asset_id = manifest.derive_asset_id().map_err(|e| e.to_string())?;
@@ -6687,7 +6693,13 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
             }
 
             if let Some(out_path) = get_flag(rest, "--out") {
-                fs::write(&out_path, format!("{json}\n"))
+                let out_p = Path::new(&out_path);
+                if let Ok(meta) = fs::symlink_metadata(out_p) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("L-01: refusing to write subnet manifest to symlink '{out_path}'"));
+                    }
+                }
+                write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
                     .map_err(|e| format!("failed to write subnet manifest to '{out_path}': {e}"))?;
             }
 
@@ -6724,14 +6736,14 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
             let file_path = get_flag(rest, "--file")
                 .or_else(|| rest.first().cloned())
                 .ok_or_else(|| "usage: vrnm subnet verify <manifest.json>".to_string())?;
-            let raw = fs::read_to_string(&file_path)
-                .map_err(|e| format!("failed to read '{file_path}': {e}"))?;
-            if raw.len() > MAX_SUBNET_JSON_BYTES {
-                return Err(format!(
-                    "subnet manifest exceeds strict limit ({} > {MAX_SUBNET_JSON_BYTES} bytes)",
-                    raw.len()
-                ));
-            }
+            let bytes = read_bounded_regular_file(
+                Path::new(&file_path),
+                MAX_SUBNET_JSON_BYTES as u64,
+                false,
+            )?
+            .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
+            let raw = String::from_utf8(bytes)
+                .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
             let manifest = VernamSubnetManifest::from_json(&raw).map_err(|e| e.to_string())?;
             manifest.validate().map_err(|e| e.to_string())?;
             let subnet_id = manifest.derive_subnet_id().map_err(|e| e.to_string())?;
@@ -7583,7 +7595,7 @@ fn cmd_vm_bench() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 fn cmd_trillion_bench() -> Result<(), String> {
     use vernam_rs::trillion_stream_mesh::{MultiCoreMeshConfig, MultiCoreStreamMesh};
 
@@ -7618,8 +7630,11 @@ fn cmd_trillion_bench() -> Result<(), String> {
             rep.execution_secs
         );
         println!(
-            "  1 Trillion TPS Fleet : {} ordinary machines | L1 @ 1,000,000:1 netting = {} L1 TPS ({:.3}% of 1.024B L1 cap)",
+            "  1 Trillion TPS Fleet : {} ordinary machines | L1 @ measured {}:1 = {} L1 TPS ({:.3}%) | @ 1,000,000:1 = {} L1 TPS ({:.3}% of 1.024B L1 cap)",
             rep.machines_for_1t_tps,
+            rep.measured_netting_compression_ratio,
+            rep.required_l1_settlement_tps_at_measured_netting,
+            rep.l1_capacity_utilization_pct_at_measured_netting,
             rep.required_l1_settlement_tps,
             rep.l1_capacity_utilization_pct
         );
@@ -7716,10 +7731,13 @@ fn main() {
         "vm-bench" => cmd_vm_bench(),
         #[cfg(feature = "mainnet")]
         "vm-bench" => Err("H-17: `vm-bench` is disabled in mainnet builds".to_string()),
-        #[cfg(not(feature = "mainnet"))]
+        #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
         "trillion-bench" => cmd_trillion_bench(),
-        #[cfg(feature = "mainnet")]
-        "trillion-bench" => Err("H-17: `trillion-bench` is disabled in mainnet builds".to_string()),
+        #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
+        "trillion-bench" => Err(
+            "H-17: `trillion-bench` is disabled in mainnet builds (requires feature `bench-sim` without `mainnet`)"
+                .to_string(),
+        ),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())

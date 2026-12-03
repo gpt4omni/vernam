@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -86,6 +86,9 @@ const STREAM_OTS_HEIGHT: usize = 8;
 /// Maximum concurrent TCP connections accepted by [`X402McpServer`].
 pub const MAX_X402_CONCURRENT_CONNS: usize = 64;
 
+/// Maximum concurrent TCP connections allowed from a single client IP (`M-02`).
+pub const MAX_X402_CONNS_PER_IP: usize = 16;
+
 /// Maximum HTTP request header section size (32 KiB, safely bounds WOTS+ `X-PAYMENT` headers).
 pub const MAX_X402_HEADER_BYTES: usize = 32 * 1024;
 
@@ -104,6 +107,21 @@ pub const MAX_ACTIVE_QUOTES: usize = 16_384;
 /// Maximum consumed quote IDs retained in the explicit replay audit ring.
 pub const MAX_SEEN_QUOTES: usize = 65_536;
 
+/// Maximum [`AgentCapabilityCert`] entries retained simultaneously by [`X402McpServer`] (`H-02`).
+pub const MAX_REGISTERED_CERTS: usize = 4_096;
+
+/// Maximum settled `DirectOtsPayment` [`SignedTx`] audit records retained in memory (`C-01`).
+pub const MAX_RETAINED_SETTLED_TXS: usize = 16_384;
+
+/// Default maximum unpaid 402 quotes issued per IP per rate-limit window (`M-01`).
+pub const MAX_QUOTES_PER_IP_PER_WINDOW: u32 = 512;
+
+/// Duration of the per-IP unpaid 402 quote rate-limit window in seconds (`M-01`).
+pub const QUOTE_RATE_WINDOW_SECS: u64 = 10;
+
+/// Maximum distinct client IPs tracked in the quote rate-limiter table (`M-01`).
+const MAX_TRACKED_RATE_IPS: usize = 4_096;
+
 /// Default quote time-to-live in seconds.
 pub const DEFAULT_QUOTE_TTL_SECS: u64 = 120;
 
@@ -113,7 +131,7 @@ const X402_HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
 /// Socket write timeout for HTTP responses.
 const X402_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Client-side TCP connect/read/write timeout.
+/// Client-side TCP connect/read/write timeout and overall HTTP exchange deadline (`M-02`).
 const X402_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ============================================================================
@@ -126,6 +144,7 @@ pub enum X402Error {
     InvalidWireFormat(String),
     UnsupportedVersion(String),
     UnsupportedScheme(String),
+    SchemeMismatch { expected: X402Scheme, got: X402Scheme },
     NetworkMismatch { expected: String, got: String },
     InvalidAddress(String),
     InvalidAssetId(String),
@@ -142,6 +161,10 @@ pub enum X402Error {
     UnknownQuote([u8; 16]),
     ResourceMismatch { expected: String, got: String },
     Underpayment { required: u64, paid: u64 },
+    SettlementBackendUnconfigured,
+    InsufficientL1Balance { asset_id: [u8; 32], required: u64, available: u64 },
+    CapacityExceeded(&'static str),
+    RateLimitExceeded,
     ChannelNotFound(u64),
     InsufficientChannelDeposit { required: u64, remaining: u64 },
     InvalidQuoteBindingTag,
@@ -1543,11 +1566,19 @@ impl Drop for DetachedPayeeChannel {
 // 2. Hard Prompt-Injection-Proof Agent Wallet Client (`X402AgentClient`)
 // ============================================================================
 
+#[derive(Clone)]
+struct PendingStreamTick {
+    tick: ItCwTick,
+    unconfirmed_delta: u64,
+}
+
 struct ClientStreamState {
     channel: Arc<Mutex<ItStreamChannel>>,
     channel_id: u64,
     next_emit_seq: u64,
     emitted_cumulative: u64,
+    confirmed_cumulative: u64,
+    pending_unconfirmed_tick: Option<PendingStreamTick>,
     deposit: u64,
     cw_r: u128,
 }
@@ -1702,6 +1733,8 @@ impl X402AgentClient {
             channel_id: guard.channel_id,
             next_emit_seq: guard.last_seq().saturating_add(1),
             emitted_cumulative: guard.cumulative_paid(),
+            confirmed_cumulative: guard.cumulative_paid(),
+            pending_unconfirmed_tick: None,
             deposit: guard.deposit,
             cw_r: guard.cw_r(),
             channel: Arc::clone(&channel),
@@ -1809,24 +1842,104 @@ impl X402AgentClient {
                 let Some(ch_state) = self.stream_channels.get_mut(recipient.as_bytes()) else {
                     return Err(X402Error::ChannelNotFound(0));
                 };
-                let new_cum = ch_state.emitted_cumulative.checked_add(price).ok_or(
-                    X402Error::InsufficientChannelDeposit {
-                        required: price,
-                        remaining: ch_state.deposit.saturating_sub(ch_state.emitted_cumulative),
-                    },
-                )?;
-                if new_cum > ch_state.deposit {
-                    return Err(X402Error::InsufficientChannelDeposit {
-                        required: price,
-                        remaining: ch_state.deposit.saturating_sub(ch_state.emitted_cumulative),
-                    });
-                }
-                let tick = {
-                    let mut ch = lock_recover(&ch_state.channel);
-                    ch.emit_tick(self.current_epoch, ch_state.next_emit_seq, new_cum)?
-                };
-                ch_state.next_emit_seq = ch_state.next_emit_seq.saturating_add(1);
-                ch_state.emitted_cumulative = new_cum;
+
+                // M-01: If a prior quote was rejected/evicted before server settlement, reuse or
+                // resynchronize cleanly from `confirmed_cumulative` so we never double-charge or
+                // brick the stream channel on `PerTxCapExceeded`!
+                let (tick, effective_spend) =
+                    if let Some(pending) = ch_state.pending_unconfirmed_tick.clone() {
+                        if price <= pending.unconfirmed_delta {
+                            // Re-verify capability limits for `pending.unconfirmed_delta` when > price.
+                            let eff = pending.unconfirmed_delta;
+                            if eff > self.cert.max_per_tx {
+                                return Err(X402Error::PerTxCapExceeded {
+                                    price: eff,
+                                    max_per_tx: self.cert.max_per_tx,
+                                });
+                            }
+                            let eff_ep = cur_epoch_spent.checked_add(eff).ok_or(
+                                X402Error::PerEpochCapExceeded {
+                                    attempted: u64::MAX,
+                                    max_per_epoch: self.cert.max_per_epoch,
+                                },
+                            )?;
+                            if eff_ep > self.cert.max_per_epoch {
+                                return Err(X402Error::PerEpochCapExceeded {
+                                    attempted: eff_ep,
+                                    max_per_epoch: self.cert.max_per_epoch,
+                                });
+                            }
+                            let eff_tot = self.total_spent.checked_add(eff).ok_or(
+                                X402Error::TotalBudgetExceeded {
+                                    attempted: u64::MAX,
+                                    max_total_budget: hdr.max_spend_cap,
+                                },
+                            )?;
+                            if eff_tot > hdr.max_spend_cap {
+                                return Err(X402Error::TotalBudgetExceeded {
+                                    attempted: eff_tot,
+                                    max_total_budget: hdr.max_spend_cap,
+                                });
+                            }
+                            ch_state.pending_unconfirmed_tick = None;
+                            ch_state.confirmed_cumulative = pending.tick.cumulative_paid;
+                            (pending.tick, eff)
+                        } else {
+                            // `price > pending.unconfirmed_delta`: emit a fresh tick advancing from
+                            // `confirmed_cumulative + price` (strictly > `emitted_cumulative`).
+                            let new_cum = ch_state.confirmed_cumulative.checked_add(price).ok_or(
+                                X402Error::InsufficientChannelDeposit {
+                                    required: price,
+                                    remaining: ch_state
+                                        .deposit
+                                        .saturating_sub(ch_state.confirmed_cumulative),
+                                },
+                            )?;
+                            if new_cum > ch_state.deposit {
+                                return Err(X402Error::InsufficientChannelDeposit {
+                                    required: price,
+                                    remaining: ch_state
+                                        .deposit
+                                        .saturating_sub(ch_state.confirmed_cumulative),
+                                });
+                            }
+                            let fresh_tick = {
+                                let mut ch = lock_recover(&ch_state.channel);
+                                ch.emit_tick(self.current_epoch, ch_state.next_emit_seq, new_cum)?
+                            };
+                            ch_state.next_emit_seq = ch_state.next_emit_seq.saturating_add(1);
+                            ch_state.emitted_cumulative = new_cum;
+                            ch_state.confirmed_cumulative = new_cum;
+                            ch_state.pending_unconfirmed_tick = None;
+                            (fresh_tick, price)
+                        }
+                    } else {
+                        let new_cum = ch_state.emitted_cumulative.checked_add(price).ok_or(
+                            X402Error::InsufficientChannelDeposit {
+                                required: price,
+                                remaining: ch_state
+                                    .deposit
+                                    .saturating_sub(ch_state.emitted_cumulative),
+                            },
+                        )?;
+                        if new_cum > ch_state.deposit {
+                            return Err(X402Error::InsufficientChannelDeposit {
+                                required: price,
+                                remaining: ch_state
+                                    .deposit
+                                    .saturating_sub(ch_state.emitted_cumulative),
+                            });
+                        }
+                        let fresh_tick = {
+                            let mut ch = lock_recover(&ch_state.channel);
+                            ch.emit_tick(self.current_epoch, ch_state.next_emit_seq, new_cum)?
+                        };
+                        ch_state.next_emit_seq = ch_state.next_emit_seq.saturating_add(1);
+                        ch_state.emitted_cumulative = new_cum;
+                        ch_state.confirmed_cumulative = new_cum;
+                        (fresh_tick, price)
+                    };
+
                 let binding_tag = compute_stream_quote_binding_tag(
                     ch_state.cw_r,
                     ch_state.channel_id,
@@ -1846,8 +1959,11 @@ impl X402AgentClient {
                     epoch: self.current_epoch,
                     quote_binding_tag: binding_tag,
                 });
-                self.total_spent = next_total_spent;
-                self.epoch_spent.insert(self.current_epoch, next_epoch_spent);
+                let final_epoch_spent = cur_epoch_spent.saturating_add(effective_spend);
+                let final_total_spent = self.total_spent.saturating_add(effective_spend);
+                self.total_spent = final_total_spent;
+                self.epoch_spent
+                    .insert(self.current_epoch, final_epoch_spent);
                 self.paid_quotes.insert(challenge.quote_id);
                 Ok(payment)
             }
@@ -1961,6 +2077,46 @@ impl X402AgentClient {
         Ok(resp.body)
     }
 
+    /// Roll back local spend accounting and stage any unconfirmed stream tick for reuse when
+    /// the server explicitly rejects a quote (e.g. `QuoteExpired` or `UnknownQuote`, M-01).
+    ///
+    /// Note: WOTS+ leaf indices (`next_leaf`) are NEVER decremented so one-time leaves are never
+    /// reused.
+    pub fn rollback_rejected_payment(
+        &mut self,
+        challenge: &X402PaymentRequired,
+        payment: &X402PaymentHeader,
+        prev_confirmed_cumulative: Option<u64>,
+        charged_amount: u64,
+    ) {
+        self.total_spent = self.total_spent.saturating_sub(charged_amount);
+        if let Some(ep) = self.epoch_spent.get_mut(&self.current_epoch) {
+            *ep = ep.saturating_sub(charged_amount);
+        }
+        self.paid_quotes.remove(&challenge.quote_id);
+        match payment {
+            X402PaymentHeader::StreamTick(st) => {
+                if let Ok((_, recipient, _)) = challenge.validate()
+                    && let Some(ch_state) = self.stream_channels.get_mut(recipient.as_bytes())
+                {
+                    let base_cum = prev_confirmed_cumulative
+                        .unwrap_or_else(|| st.tick.cumulative_paid.saturating_sub(charged_amount));
+                    ch_state.confirmed_cumulative = base_cum;
+                    let delta = st.tick.cumulative_paid.saturating_sub(base_cum);
+                    if delta > 0 {
+                        ch_state.pending_unconfirmed_tick = Some(PendingStreamTick {
+                            tick: st.tick,
+                            unconfirmed_delta: delta,
+                        });
+                    }
+                }
+            }
+            X402PaymentHeader::DirectOts(_) => {
+                self.next_tx_nonce = self.next_tx_nonce.saturating_sub(1).max(1);
+            }
+        }
+    }
+
     /// Execute an MCP `tools/call` over `POST /mcp`, automatically handling `402 Payment Required`
     /// with deterministic offline capability enforcement and receipt verification.
     pub fn call_mcp_tool(
@@ -1980,7 +2136,8 @@ impl X402AgentClient {
             "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args}}}}}",
             json_escape(tool_name)
         );
-        self.execute_with_x402(server_addr, "/mcp", &payload, None)
+        let expected_resource_path = format!("/mcp/tools/{tool_name}");
+        self.execute_with_x402(server_addr, "/mcp", &expected_resource_path, &payload, None)
     }
 
     /// Execute a paid MCP `tools/call` requesting a specific settlement scheme (`vernam-stream-v1`
@@ -2003,7 +2160,14 @@ impl X402AgentClient {
             "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args}}}}}",
             json_escape(tool_name)
         );
-        self.execute_with_x402(server_addr, "/mcp", &payload, Some(preferred_scheme))
+        let expected_resource_path = format!("/mcp/tools/{tool_name}");
+        self.execute_with_x402(
+            server_addr,
+            "/mcp",
+            &expected_resource_path,
+            &payload,
+            Some(preferred_scheme),
+        )
     }
 
     /// Execute a paid HTTP resource call at `POST /x402/resource/<resource_name>`.
@@ -2021,13 +2185,14 @@ impl X402AgentClient {
         } else {
             body_json.trim()
         };
-        self.execute_with_x402(server_addr, &path, body, preferred_scheme)
+        self.execute_with_x402(server_addr, &path, &path, body, preferred_scheme)
     }
 
     fn execute_with_x402(
         &mut self,
         server_addr: &str,
         path: &str,
+        expected_resource_path: &str,
         payload: &str,
         preferred_scheme: Option<X402Scheme>,
     ) -> Result<X402CallOutcome, X402Error> {
@@ -2065,13 +2230,48 @@ impl X402AgentClient {
                 "X-PAYMENT-REQUIRED header does not match 402 JSON body".into(),
             ));
         }
+        // M-02: Bind challenge.resource_path to the requested endpoint and enforce preferred_scheme
+        // BEFORE signing any payment so a malicious server/MITM cannot coerce cross-resource or
+        // cross-scheme payments!
+        if challenge.resource_path != expected_resource_path {
+            return Err(X402Error::ResourceMismatch {
+                expected: expected_resource_path.to_string(),
+                got: challenge.resource_path,
+            });
+        }
+        if let Some(req_scheme) = preferred_scheme
+            && challenge.scheme != req_scheme
+        {
+            return Err(X402Error::SchemeMismatch {
+                expected: req_scheme,
+                got: challenge.scheme,
+            });
+        }
+
+        let prev_total_spent = self.total_spent;
+        let prev_confirmed_cum = challenge
+            .validate()
+            .ok()
+            .and_then(|(_, rec, _)| self.stream_channels.get(rec.as_bytes()))
+            .map(|s| s.confirmed_cumulative);
 
         let now = self.now_unix();
         let payment = self.pay_402_challenge(&challenge, now)?;
+        let charged = self.total_spent.saturating_sub(prev_total_spent);
         let payment_hdr_val = payment.to_header_value();
         let retry_headers = [(HEADER_X_PAYMENT, payment_hdr_val.as_str())];
-        let second = http_exchange(server_addr, "POST", path, &retry_headers, payload)?;
+        let second = match http_exchange(server_addr, "POST", path, &retry_headers, payload) {
+            Ok(resp) => resp,
+            Err(io_err) => {
+                // M-01: Roll back local accounting & stage unconfirmed tick on transport error.
+                self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
+                return Err(io_err);
+            }
+        };
         if second.status != 200 {
+            // M-01: Server explicitly rejected settlement (e.g. 402 UnknownQuote / QuoteExpired).
+            // Roll back client spend & cache unconfirmed stream tick so the channel is NOT bricked.
+            self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
             return Err(X402Error::HttpError {
                 status: second.status,
                 body: second.body,
@@ -2118,6 +2318,169 @@ impl X402AgentClient {
 
 /// Pluggable tool/resource handler closure invoked after free check or x402 payment verification.
 pub type ToolHandler = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Auditable settlement record produced by a [`DirectOtsSettlementBackend`] after verifying
+/// on-chain sender balance, nonce monotonicity, and atomic debit/credit (`C-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledOtsRecord {
+    pub quote_id: [u8; 16],
+    pub asset_id: [u8; 32],
+    pub sender: [u8; 32],
+    pub recipient: [u8; 32],
+    pub amount: u64,
+    pub tx_nonce: u64,
+    pub signed_tx: SignedTx,
+    pub settled_unix: u64,
+}
+
+/// Authoritative L1 / `VernamAsset` settlement backend for `DirectOtsPayment` (`C-01`).
+///
+/// Implementations MUST verify that `signed_tx.tx.sender` holds at least `signed_tx.tx.amount`
+/// units of `asset_id` on-chain, enforce monotonic sender nonces, debit/settle the transfer, and
+/// retain or broadcast `signed_tx` before the gateway executes any paid tool or returns HTTP `200 OK`.
+pub trait DirectOtsSettlementBackend: Send + Sync {
+    fn settle_direct_ots(
+        &self,
+        quote_id: [u8; 16],
+        asset_id: [u8; 32],
+        required_amount: u64,
+        signed_tx: &SignedTx,
+        now_unix: u64,
+    ) -> Result<SettledOtsRecord, X402Error>;
+
+    /// Return the number of settled `SignedTx` records retained by this backend.
+    fn settled_tx_count(&self) -> usize;
+}
+
+struct InMemoryL1LedgerState {
+    balances: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    last_nonce: BTreeMap<[u8; 32], u64>,
+    settled_txs: VecDeque<SettledOtsRecord>,
+}
+
+/// Concrete in-memory L1 + `VernamAsset` settlement ledger implementing [`DirectOtsSettlementBackend`]
+/// (`C-01`). Rejects zero-balance / underfunded accounts, enforces strict monotonic sender nonces,
+/// settles both native VRNM and custom `VernamAsset` balances distinctly, and retains every
+/// settled [`SignedTx`] in a bounded audit ring.
+pub struct InMemoryL1SettlementLedger {
+    state: Mutex<InMemoryL1LedgerState>,
+}
+
+impl Default for InMemoryL1SettlementLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryL1SettlementLedger {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(InMemoryL1LedgerState {
+                balances: BTreeMap::new(),
+                last_nonce: BTreeMap::new(),
+                settled_txs: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Credit `amount` native VRNM units to `account`.
+    pub fn credit_native(&self, account: [u8; 32], amount: u64) {
+        self.credit_asset(account, X402_NATIVE_VRNM_ASSET_ID, amount);
+    }
+
+    /// Credit `amount` units of `asset_id` (native VRNM or custom `VernamAsset`) to `account`.
+    pub fn credit_asset(&self, account: [u8; 32], asset_id: [u8; 32], amount: u64) {
+        let mut guard = lock_recover(&self.state);
+        let entry = guard.balances.entry((account, asset_id)).or_insert(0);
+        *entry = entry.saturating_add(amount);
+    }
+
+    /// Query the current on-chain balance of `(account, asset_id)`.
+    pub fn balance_of(&self, account: &[u8; 32], asset_id: &[u8; 32]) -> u64 {
+        let guard = lock_recover(&self.state);
+        guard.balances.get(&(*account, *asset_id)).copied().unwrap_or(0)
+    }
+
+    /// Return a snapshot of all retained settled `SignedTx` records.
+    pub fn settled_records(&self) -> Vec<SettledOtsRecord> {
+        let guard = lock_recover(&self.state);
+        guard.settled_txs.iter().cloned().collect()
+    }
+}
+
+impl DirectOtsSettlementBackend for InMemoryL1SettlementLedger {
+    fn settle_direct_ots(
+        &self,
+        quote_id: [u8; 16],
+        asset_id: [u8; 32],
+        required_amount: u64,
+        signed_tx: &SignedTx,
+        now_unix: u64,
+    ) -> Result<SettledOtsRecord, X402Error> {
+        let amount = signed_tx.tx.amount;
+        if amount < required_amount {
+            return Err(X402Error::Underpayment {
+                required: required_amount,
+                paid: amount,
+            });
+        }
+        let sender = *signed_tx.tx.sender.as_bytes();
+        let recipient = *signed_tx.tx.recipient.as_bytes();
+        let mut guard = lock_recover(&self.state);
+
+        let prev_nonce = guard.last_nonce.get(&sender).copied().unwrap_or(0);
+        if signed_tx.tx.nonce <= prev_nonce {
+            return Err(X402Error::OtsFailure(format!(
+                "stale or replayed tx nonce {} (last={prev_nonce})",
+                signed_tx.tx.nonce
+            )));
+        }
+
+        let available = guard.balances.get(&(sender, asset_id)).copied().unwrap_or(0);
+        if available < amount {
+            return Err(X402Error::InsufficientL1Balance {
+                asset_id,
+                required: amount,
+                available,
+            });
+        }
+        let rec_bal = guard
+            .balances
+            .get(&(recipient, asset_id))
+            .copied()
+            .unwrap_or(0);
+        let new_rec_bal = rec_bal.checked_add(amount).ok_or_else(|| {
+            X402Error::OtsFailure("recipient L1 balance overflow during settlement".into())
+        })?;
+
+        // Commit atomic debit/credit, nonce progression, and SignedTx retention.
+        guard
+            .balances
+            .insert((sender, asset_id), available - amount);
+        guard.balances.insert((recipient, asset_id), new_rec_bal);
+        guard.last_nonce.insert(sender, signed_tx.tx.nonce);
+
+        let record = SettledOtsRecord {
+            quote_id,
+            asset_id,
+            sender,
+            recipient,
+            amount,
+            tx_nonce: signed_tx.tx.nonce,
+            signed_tx: signed_tx.clone(),
+            settled_unix: now_unix,
+        };
+        if guard.settled_txs.len() >= MAX_RETAINED_SETTLED_TXS {
+            guard.settled_txs.pop_front();
+        }
+        guard.settled_txs.push_back(record.clone());
+        Ok(record)
+    }
+
+    fn settled_tx_count(&self) -> usize {
+        lock_recover(&self.state).settled_txs.len()
+    }
+}
 
 /// Configuration for [`X402McpServer`].
 #[derive(Debug, Clone)]
@@ -2196,10 +2559,24 @@ struct X402ServerState {
     tools: BTreeMap<String, RegisteredEndpoint>,
     resources: BTreeMap<String, RegisteredEndpoint>,
     active_quotes: BTreeMap<[u8; 16], ActiveQuote>,
+    /// FIFO issuance order for active quotes (`M-01`: evict expired/oldest, never random min-key).
+    active_quotes_fifo: VecDeque<[u8; 16]>,
+    /// Per-IP unpaid 402 quote issuance rate limiter (`M-01`).
+    quote_rate_by_ip: BTreeMap<IpAddr, (u64, u32)>,
     seen_quotes: BTreeSet<[u8; 16]>,
     seen_quotes_fifo: VecDeque<[u8; 16]>,
     stream_channels: BTreeMap<u64, RegisteredStreamChannel>,
     certs: BTreeMap<[u8; 32], TrackedCertSpend>,
+    /// Reverse lookup `agent_address -> set of registered cert_ids` (`H-01`).
+    agent_certs: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// FIFO registration order for bounded cert cache (`H-02`).
+    certs_fifo: VecDeque<[u8; 32]>,
+    /// Operator-registered certs pinned against inline-cert eviction (`H-02`).
+    pinned_certs: BTreeSet<[u8; 32]>,
+    /// Pluggable authoritative L1 / `VernamAsset` settlement backend for `DirectOtsPayment` (`C-01`).
+    ots_settlement_backend: Option<Arc<dyn DirectOtsSettlementBackend>>,
+    /// Retained audit ring of settled `DirectOtsPayment` transactions (`C-01`).
+    retained_ots_txs: VecDeque<SettledOtsRecord>,
     spent_leaves: SpentLeafRegistry,
     total_settled_payments: u64,
     total_settled_units: u64,
@@ -2219,6 +2596,114 @@ impl X402ServerState {
     fn prune_expired_quotes(&mut self, now: u64) {
         self.active_quotes
             .retain(|_, q| q.challenge.expires_unix > now);
+        self.active_quotes_fifo
+            .retain(|qid| self.active_quotes.contains_key(qid));
+    }
+
+    fn check_quote_rate_limit(
+        &mut self,
+        peer_ip: Option<IpAddr>,
+        now: u64,
+    ) -> Result<(), X402Error> {
+        let Some(ip) = peer_ip else {
+            return Ok(());
+        };
+        if self.quote_rate_by_ip.len() >= MAX_TRACKED_RATE_IPS
+            && !self.quote_rate_by_ip.contains_key(&ip)
+        {
+            self.quote_rate_by_ip
+                .retain(|_, (win_start, _)| now.saturating_sub(*win_start) < QUOTE_RATE_WINDOW_SECS);
+            if self.quote_rate_by_ip.len() >= MAX_TRACKED_RATE_IPS
+                && let Some(first_ip) = self.quote_rate_by_ip.keys().next().copied()
+            {
+                self.quote_rate_by_ip.remove(&first_ip);
+            }
+        }
+        let entry = self.quote_rate_by_ip.entry(ip).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= QUOTE_RATE_WINDOW_SECS {
+            *entry = (now, 1);
+            return Ok(());
+        }
+        if entry.1 >= MAX_QUOTES_PER_IP_PER_WINDOW {
+            return Err(X402Error::RateLimitExceeded);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        Ok(())
+    }
+
+    fn remove_cert_entry(&mut self, cid: &[u8; 32]) {
+        if let Some(removed) = self.certs.remove(cid) {
+            let agent_addr = *removed.cert.agent_pubkey.address().as_bytes();
+            if let Some(set) = self.agent_certs.get_mut(&agent_addr) {
+                set.remove(cid);
+                if set.is_empty() {
+                    self.agent_certs.remove(&agent_addr);
+                }
+            }
+            self.pinned_certs.remove(cid);
+        }
+    }
+
+    fn insert_cert_bounded(
+        &mut self,
+        cert: AgentCapabilityCert,
+        pinned: bool,
+        current_epoch: u64,
+    ) -> Result<(), X402Error> {
+        let cid = cert.cert_id;
+        let agent_addr = *cert.agent_pubkey.address().as_bytes();
+        if self.certs.contains_key(&cid) {
+            if pinned {
+                self.pinned_certs.insert(cid);
+            }
+            self.agent_certs.entry(agent_addr).or_default().insert(cid);
+            return Ok(());
+        }
+        // H-02: Enforce strict MAX_REGISTERED_CERTS cap; sweep expired unpinned certs first,
+        // then evict oldest unpinned inline cert from FIFO.
+        if self.certs.len() >= MAX_REGISTERED_CERTS {
+            let expired: Vec<[u8; 32]> = self
+                .certs
+                .iter()
+                .filter(|(id, tr)| {
+                    !self.pinned_certs.contains(*id) && tr.cert.header.epoch_end < current_epoch
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for eid in expired {
+                self.remove_cert_entry(&eid);
+            }
+            self.certs_fifo.retain(|id| self.certs.contains_key(id));
+        }
+        while self.certs.len() >= MAX_REGISTERED_CERTS {
+            if let Some(pos) = self
+                .certs_fifo
+                .iter()
+                .position(|id| !self.pinned_certs.contains(id))
+            {
+                if let Some(old_cid) = self.certs_fifo.remove(pos) {
+                    self.remove_cert_entry(&old_cid);
+                }
+            } else {
+                return Err(X402Error::CapacityExceeded(
+                    "MAX_REGISTERED_CERTS reached with pinned operator certificates",
+                ));
+            }
+        }
+        self.certs.insert(
+            cid,
+            TrackedCertSpend {
+                cert,
+                total_spent: 0,
+                epoch_spent: BTreeMap::new(),
+            },
+        );
+        self.agent_certs.entry(agent_addr).or_default().insert(cid);
+        self.certs_fifo.push_back(cid);
+        if pinned {
+            self.pinned_certs.insert(cid);
+        }
+        Ok(())
     }
 
     fn record_seen_quote(&mut self, quote_id: [u8; 16]) {
@@ -2238,12 +2723,17 @@ impl X402ServerState {
         price_units: u64,
         asset_id: [u8; 32],
         preferred_scheme: Option<X402Scheme>,
-    ) -> X402PaymentRequired {
+        peer_ip: Option<IpAddr>,
+    ) -> Result<X402PaymentRequired, X402Error> {
         let now = self.now_unix();
+        self.check_quote_rate_limit(peer_ip, now)?;
         self.prune_expired_quotes(now);
-        if self.active_quotes.len() >= MAX_ACTIVE_QUOTES {
-            if let Some(oldest_key) = self.active_quotes.keys().next().copied() {
+        // M-01: Evict strictly OLDEST live quote (FIFO), never random lexicographically smallest key!
+        while self.active_quotes.len() >= MAX_ACTIVE_QUOTES {
+            if let Some(oldest_key) = self.active_quotes_fifo.pop_front() {
                 self.active_quotes.remove(&oldest_key);
+            } else {
+                break;
             }
         }
         let mut quote_id = [0u8; 16];
@@ -2269,7 +2759,8 @@ impl X402ServerState {
                 asset_id,
             },
         );
-        challenge
+        self.active_quotes_fifo.push_back(quote_id);
+        Ok(challenge)
     }
 
     fn verify_and_settle_payment(
@@ -2307,6 +2798,14 @@ impl X402ServerState {
             return Err(X402Error::InvalidWireFormat(
                 "quote price or asset no longer matches endpoint".into(),
             ));
+        }
+        // H-01: Enforce exact quote-scheme binding so a VernamStreamV1 quote can NEVER be
+        // satisfied via DirectOts (or vice versa)!
+        if active.challenge.scheme != payment.scheme() {
+            return Err(X402Error::SchemeMismatch {
+                expected: active.challenge.scheme,
+                got: payment.scheme(),
+            });
         }
 
         let current_epoch = self.config.current_epoch;
@@ -2485,81 +2984,166 @@ impl X402ServerState {
                     return Err(X402Error::InvalidQuoteBindingTag);
                 }
 
-                // If an offline cold-signed AgentCapabilityCert is provided inline, verify and register.
-                let mut resolved_cert_id = p.cert_id;
+                // C-01: Fail closed unless an authoritative L1/VernamAsset settlement backend is wired.
+                let backend = self
+                    .ots_settlement_backend
+                    .as_ref()
+                    .map(Arc::clone)
+                    .ok_or(X402Error::SettlementBackendUnconfigured)?;
+
+                // H-01 & H-02: Validate capability certificates READ-ONLY BEFORE signature
+                // verification, L1 settlement, or mutating `self.certs`!
+                let sender_addr = *p.signed_tx.tx.sender.as_bytes();
+                let registered_cids_for_sender: Vec<[u8; 32]> = self
+                    .agent_certs
+                    .get(&sender_addr)
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+
+                // Validate any inline cert strictly read-only without inserting into `self.certs`.
+                let mut verified_inline_cert: Option<AgentCapabilityCert> = None;
+                let mut explicit_cert_id = p.cert_id;
                 if let Some(inline_cert) = p.capability_cert {
                     inline_cert
                         .verify_structure_and_signature(chain_id)
                         .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
-                    if !ct_eq_32(
-                        inline_cert.agent_pubkey.address().as_bytes(),
-                        p.signed_tx.tx.sender.as_bytes(),
-                    ) {
+                    if !ct_eq_32(inline_cert.agent_pubkey.address().as_bytes(), &sender_addr) {
                         return Err(X402Error::CapabilityVerificationFailed(
                             "inline cert agent_pubkey does not match SignedTx sender".into(),
                         ));
                     }
-                    if let Some(cid) = resolved_cert_id
+                    if let Some(cid) = explicit_cert_id
                         && !ct_eq_32(&cid, &inline_cert.cert_id)
                     {
                         return Err(X402Error::CapabilityVerificationFailed(
                             "cert_id does not match inline capability_cert".into(),
                         ));
                     }
-                    resolved_cert_id = Some(inline_cert.cert_id);
-                    self.certs.entry(inline_cert.cert_id).or_insert(TrackedCertSpend {
-                        cert: inline_cert,
-                        total_spent: 0,
-                        epoch_spent: BTreeMap::new(),
-                    });
+                    explicit_cert_id = Some(inline_cert.cert_id);
+                    if !self.certs.contains_key(&inline_cert.cert_id) {
+                        verified_inline_cert = Some(inline_cert);
+                    }
                 }
 
-                // If cert_id is present, verify capability limits before verifying/burning OTS leaf.
-                let cap_update = if let Some(cid) = resolved_cert_id {
-                    let Some(tracked) = self.certs.get(&cid) else {
+                // Build read-only spend updates for EVERY server-registered cert bound to
+                // `sender_addr` (even if the caller omitted `cert_id` and `capability_cert`, H-01!)
+                // plus any explicit / inline cert.
+                let mut cap_updates: Vec<([u8; 32], u64, u64, u64)> = Vec::new();
+                if !registered_cids_for_sender.is_empty() {
+                    if let Some(cid) = explicit_cert_id
+                        && !registered_cids_for_sender.contains(&cid)
+                    {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "sender has registered capability cert; unrecognized cert_id rejected"
+                                .into(),
+                        ));
+                    }
+                    for &cid in &registered_cids_for_sender {
+                        let tracked = self.certs.get(&cid).ok_or_else(|| {
+                            X402Error::CapabilityVerificationFailed(
+                                "registered cert index inconsistent".into(),
+                            )
+                        })?;
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    }
+                } else if let Some(cid) = explicit_cert_id {
+                    if let Some(tracked) = self.certs.get(&cid) {
+                        if !ct_eq_32(tracked.cert.agent_pubkey.address().as_bytes(), &sender_addr) {
+                            return Err(X402Error::CapabilityVerificationFailed(
+                                "SignedTx sender does not match registered cert agent_pubkey"
+                                    .into(),
+                            ));
+                        }
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    } else if let Some(ref inline_cert) = verified_inline_cert {
+                        let temp_tracked = TrackedCertSpend {
+                            cert: inline_cert.clone(),
+                            total_spent: 0,
+                            epoch_spent: BTreeMap::new(),
+                        };
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            &temp_tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    } else {
                         return Err(X402Error::CapabilityVerificationFailed(
                             "unknown cert_id in DirectOtsPayment".into(),
                         ));
-                    };
-                    if !ct_eq_32(
-                        tracked.cert.agent_pubkey.address().as_bytes(),
-                        p.signed_tx.tx.sender.as_bytes(),
-                    ) {
-                        return Err(X402Error::CapabilityVerificationFailed(
-                            "SignedTx sender does not match registered cert agent_pubkey".into(),
-                        ));
                     }
-                    let (nt, ne, rem) = check_cert_spend_limits(
-                        tracked,
-                        current_epoch,
-                        CAP_DOMAIN_EXPRESS,
-                        &server_recipient,
-                        paid,
-                    )?;
-                    Some((cid, nt, ne, rem))
-                } else {
-                    None
-                };
+                }
 
-                // Verify real post-quantum WOTS+ Merkle signature and burn OTS leaf permanently.
-                p.signed_tx.verify_full(
-                    chain_id,
-                    current_height,
-                    None,
-                    Some(&mut self.spent_leaves),
+                // Step 1 (read-only): Verify real post-quantum WOTS+ Merkle signature & check leaf unspent.
+                p.signed_tx
+                    .verify_full(chain_id, current_height, None, None)?;
+                let tx_hash = p.signed_tx.tx.tx_hash();
+                let leaf_idx_opt = match &p.signed_tx.auth {
+                    TxAuthProof::OtsHash { sig, .. } => Some(sig.leaf_index),
+                    TxAuthProof::HybridDual { ots_sig, .. } => Some(ots_sig.leaf_index),
+                    TxAuthProof::ItUss { .. } => None,
+                };
+                if let Some(leaf_idx) = leaf_idx_opt {
+                    self.spent_leaves
+                        .check_unspent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
+                }
+
+                // Step 2 (authoritative L1/asset settlement, C-01): Verify on-chain sender balance,
+                // debit/credit exact `required_asset_id`, enforce nonce, and retain `SignedTx`!
+                let settled_record = backend.settle_direct_ots(
+                    quote_id,
+                    required_asset_id,
+                    required_price,
+                    &p.signed_tx,
+                    now,
                 )?;
 
+                // Step 3 (commit local state ONLY after cryptographic verification AND L1 settlement):
+                if let Some(leaf_idx) = leaf_idx_opt {
+                    self.spent_leaves
+                        .mark_spent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
+                }
+                if let Some(inline_cert) = verified_inline_cert {
+                    // H-02: Bounded post-verification cert caching (never OOMs on invalid requests).
+                    let _ = self.insert_cert_bounded(inline_cert, false, current_epoch);
+                }
                 self.active_quotes.remove(&quote_id);
                 self.record_seen_quote(quote_id);
-                let remaining_cap = if let Some((cid, nt, ne, rem)) = cap_update {
+                if self.retained_ots_txs.len() >= MAX_RETAINED_SETTLED_TXS {
+                    self.retained_ots_txs.pop_front();
+                }
+                self.retained_ots_txs.push_back(settled_record);
+
+                let mut remaining_cap = 0u64;
+                let mut first_cap = true;
+                for (cid, nt, ne, rem) in cap_updates {
                     if let Some(tracked) = self.certs.get_mut(&cid) {
                         tracked.total_spent = nt;
                         tracked.epoch_spent.insert(current_epoch, ne);
                     }
-                    rem
-                } else {
-                    0
-                };
+                    if first_cap {
+                        remaining_cap = rem;
+                        first_cap = false;
+                    } else {
+                        remaining_cap = remaining_cap.min(rem);
+                    }
+                }
                 self.total_settled_payments = self.total_settled_payments.saturating_add(1);
                 self.total_settled_units = self.total_settled_units.saturating_add(paid);
 
@@ -2768,6 +3352,10 @@ impl Drop for X402ServerHandle {
 
 impl X402McpServer {
     /// Construct a new [`X402McpServer`] with a fresh OS-random receipt signing key.
+    ///
+    /// Note (`C-01`): `DirectOtsPayment` fails closed with `SettlementBackendUnconfigured` until
+    /// an authoritative [`DirectOtsSettlementBackend`] (such as [`InMemoryL1SettlementLedger`]) is
+    /// attached via [`Self::set_ots_settlement_backend`].
     pub fn new(config: X402ServerConfig) -> Self {
         let mut receipt_signing_key = [0u8; 32];
         fill_os_random(&mut receipt_signing_key);
@@ -2779,15 +3367,46 @@ impl X402McpServer {
                 tools: BTreeMap::new(),
                 resources: BTreeMap::new(),
                 active_quotes: BTreeMap::new(),
+                active_quotes_fifo: VecDeque::new(),
+                quote_rate_by_ip: BTreeMap::new(),
                 seen_quotes: BTreeSet::new(),
                 seen_quotes_fifo: VecDeque::new(),
                 stream_channels: BTreeMap::new(),
                 certs: BTreeMap::new(),
+                agent_certs: BTreeMap::new(),
+                certs_fifo: VecDeque::new(),
+                pinned_certs: BTreeSet::new(),
+                ots_settlement_backend: None,
+                retained_ots_txs: VecDeque::new(),
                 spent_leaves: SpentLeafRegistry::default(),
                 total_settled_payments: 0,
                 total_settled_units: 0,
             })),
         }
+    }
+
+    /// Attach an authoritative L1 / `VernamAsset` settlement backend for `DirectOtsPayment` (`C-01`).
+    pub fn set_ots_settlement_backend(&self, backend: Arc<dyn DirectOtsSettlementBackend>) {
+        lock_recover(&self.state).ots_settlement_backend = Some(backend);
+    }
+
+    /// Return all retained settled `DirectOtsPayment` audit records (`C-01`).
+    pub fn settled_ots_txs(&self) -> Vec<SettledOtsRecord> {
+        lock_recover(&self.state)
+            .retained_ots_txs
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Return the current number of cached [`AgentCapabilityCert`] entries (`H-02`).
+    pub fn registered_cert_count(&self) -> usize {
+        lock_recover(&self.state).certs.len()
+    }
+
+    /// Return the current number of active unpaid quotes (`M-01`).
+    pub fn active_quote_count(&self) -> usize {
+        lock_recover(&self.state).active_quotes.len()
     }
 
     /// Register a free or paid MCP tool (`price_units == 0` executes immediately; `price_units > 0`
@@ -2880,14 +3499,10 @@ impl X402McpServer {
     pub fn register_capability_cert(&self, cert: AgentCapabilityCert) -> Result<(), X402Error> {
         let mut guard = lock_recover(&self.state);
         let chain_id = guard.config.network.chain_id();
+        let current_epoch = guard.config.current_epoch;
         cert.verify_structure_and_signature(chain_id)
             .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
-        guard.certs.entry(cert.cert_id).or_insert(TrackedCertSpend {
-            cert,
-            total_spent: 0,
-            epoch_spent: BTreeMap::new(),
-        });
-        Ok(())
+        guard.insert_cert_bounded(cert, true, current_epoch)
     }
 
     /// Register an [`ItStreamChannel`] paired with its verified [`AgentCapabilityCert`].
@@ -2898,6 +3513,7 @@ impl X402McpServer {
     ) -> Result<(), X402Error> {
         let mut guard = lock_recover(&self.state);
         let chain_id = guard.config.network.chain_id();
+        let current_epoch = guard.config.current_epoch;
         let server_recipient = *guard.config.recipient_addr.as_bytes();
         cert.verify_structure_and_signature(chain_id)
             .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
@@ -2926,11 +3542,7 @@ impl X402McpServer {
             return Err(X402Error::UnauthorizedRecipient(payee_addr));
         }
         let cert_id = cert.cert_id;
-        guard.certs.entry(cert_id).or_insert(TrackedCertSpend {
-            cert,
-            total_spent: 0,
-            epoch_spent: BTreeMap::new(),
-        });
+        guard.insert_cert_bounded(cert, true, current_epoch)?;
         guard.stream_channels.insert(
             channel_id,
             RegisteredStreamChannel {
@@ -2952,6 +3564,7 @@ impl X402McpServer {
     ) -> Result<(), X402Error> {
         let mut guard = lock_recover(&self.state);
         let chain_id = guard.config.network.chain_id();
+        let current_epoch = guard.config.current_epoch;
         let server_recipient = *guard.config.recipient_addr.as_bytes();
         cert.verify_structure_and_signature(chain_id)
             .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
@@ -2976,11 +3589,7 @@ impl X402McpServer {
         let cw_r = channel.cw_r();
         let deposit = channel.deposit;
         let payee_addr = channel.payee_addr;
-        guard.certs.entry(cert_id).or_insert(TrackedCertSpend {
-            cert,
-            total_spent: 0,
-            epoch_spent: BTreeMap::new(),
-        });
+        guard.insert_cert_bounded(cert, true, current_epoch)?;
         guard.stream_channels.insert(
             channel_id,
             RegisteredStreamChannel {
@@ -3024,7 +3633,8 @@ impl X402McpServer {
     }
 
     /// Bind a live `std::net::TcpListener` on `bind_addr` (e.g. `"127.0.0.1:0"`) and spawn the
-    /// hardened HTTP/1.1 accept loop.
+    /// hardened HTTP/1.1 accept loop with global + per-IP concurrency caps and non-blocking `503`
+    /// backpressure (`M-02`).
     pub fn bind_and_spawn(&self, bind_addr: &str) -> io::Result<X402ServerHandle> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -3033,29 +3643,52 @@ impl X402McpServer {
         let shutdown_bg = Arc::clone(&shutdown);
         let state = Arc::clone(&self.state);
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let per_ip_conns: Arc<Mutex<BTreeMap<IpAddr, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
 
         let accept_thread = thread::spawn(move || {
             while !shutdown_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _peer)) => {
+                    Ok((mut stream, peer)) => {
+                        let peer_ip = peer.ip();
                         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_X402_CONCURRENT_CONNS {
                             active_conns.fetch_sub(1, Ordering::AcqRel);
-                            let _ = stream.set_nonblocking(false);
-                            write_http_response(
+                            write_http_503_nonblocking(
                                 &mut stream,
-                                "503 Service Unavailable",
-                                &[],
                                 "{\"error\":\"server connection cap reached\"}",
+                            );
+                            continue;
+                        }
+                        let ip_allowed = {
+                            let mut map = lock_recover(&per_ip_conns);
+                            let cnt = map.entry(peer_ip).or_insert(0);
+                            if *cnt >= MAX_X402_CONNS_PER_IP {
+                                false
+                            } else {
+                                *cnt += 1;
+                                true
+                            }
+                        };
+                        if !ip_allowed {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            write_http_503_nonblocking(
+                                &mut stream,
+                                "{\"error\":\"per-IP connection cap reached\"}",
                             );
                             continue;
                         }
                         let st = Arc::clone(&state);
                         let conns = Arc::clone(&active_conns);
+                        let per_ip = Arc::clone(&per_ip_conns);
                         let _ = thread::spawn(move || {
-                            let _guard = ActiveConnGuard(conns);
+                            let _guard = ActiveConnGuard {
+                                global: conns,
+                                per_ip,
+                                peer_ip,
+                            };
                             let _ = stream.set_nonblocking(false);
-                            handle_x402_connection(&st, &mut stream);
+                            handle_x402_connection(&st, &mut stream, peer_ip);
                         });
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -3076,12 +3709,35 @@ impl X402McpServer {
     }
 }
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
+struct ActiveConnGuard {
+    global: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    peer_ip: IpAddr,
+}
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.global.fetch_sub(1, Ordering::AcqRel);
+        let mut map = lock_recover(&self.per_ip);
+        if let Some(cnt) = map.get_mut(&self.peer_ip) {
+            if *cnt <= 1 {
+                map.remove(&self.peer_ip);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
+}
+
+/// M-02: Non-blocking `503 Service Unavailable` write so the single accept loop NEVER stalls on
+/// a slow or zero-window peer when shedding load.
+fn write_http_503_nonblocking(stream: &mut TcpStream, body: &str) {
+    let _ = stream.set_nonblocking(true);
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write(resp.as_bytes());
 }
 
 fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -3136,13 +3792,32 @@ fn validate_host_header(
     if h_trim.is_empty() || h_trim.len() > 255 {
         return false;
     }
+    // M-02: Strict RFC 3986 `[ipv6]` / `[ipv6]:port` and `host[:port]` parsing.
     let host_only = if h_trim.starts_with('[') {
-        h_trim
-            .split_once(']')
-            .map(|(inside, _)| &inside[1..])
-            .unwrap_or(h_trim)
-    } else if let Some((h, _port)) = h_trim.rsplit_once(':') {
-        if h.contains(':') { h_trim } else { h }
+        let Some((inside, rest)) = h_trim.split_once(']') else {
+            return false;
+        };
+        let inner = &inside[1..];
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        inner
+    } else if let Some((h, port_str)) = h_trim.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
     } else {
         h_trim
     };
@@ -3292,12 +3967,12 @@ fn read_http_request(
         headers.insert(key_lower, val_trim.to_string());
     }
 
-    if version == "HTTP/1.1" && headers.get("host").is_none_or(|h| h.is_empty()) {
-        return Err(("400 Bad Request", "HTTP/1.1 request missing Host header"));
-    }
-    if let Some(raw_host) = headers.get("host")
-        && !validate_host_header(raw_host, stream.local_addr().ok(), allowed_hosts)
-    {
+    // M-02: Require and validate `Host` on ALL requests (including HTTP/1.0) to close the
+    // missing-Host DNS-rebinding bypass.
+    let Some(raw_host) = headers.get("host").filter(|h| !h.is_empty()) else {
+        return Err(("400 Bad Request", "request missing Host header"));
+    };
+    if !validate_host_header(raw_host, stream.local_addr().ok(), allowed_hosts) {
         return Err(("403 Forbidden", "disallowed Host header (DNS-rebinding guard)"));
     }
 
@@ -3362,7 +4037,11 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
-fn handle_x402_connection(state: &Arc<Mutex<X402ServerState>>, stream: &mut TcpStream) {
+fn handle_x402_connection(
+    state: &Arc<Mutex<X402ServerState>>,
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+) {
     let allowed_hosts = {
         let guard = lock_recover(state);
         guard.config.allowed_hosts.clone()
@@ -3386,11 +4065,11 @@ fn handle_x402_connection(state: &Arc<Mutex<X402ServerState>>, stream: &mut TcpS
             write_http_response(stream, "200 OK", &[], &body);
         }
         ("POST", "/mcp") => {
-            handle_mcp_request(state, &req, stream);
+            handle_mcp_request(state, &req, stream, peer_ip);
         }
         ("POST", p) if p.starts_with("/x402/resource/") => {
             let name = p.strip_prefix("/x402/resource/").unwrap_or("");
-            handle_resource_request(state, name, &req, stream);
+            handle_resource_request(state, name, &req, stream, peer_ip);
         }
         _ => {
             write_http_response(
@@ -3425,6 +4104,7 @@ fn handle_mcp_request(
     state: &Arc<Mutex<X402ServerState>>,
     req: &ParsedHttpRequest,
     stream: &mut TcpStream,
+    peer_ip: IpAddr,
 ) {
     let val = match JsonParser::parse(&req.body) {
         Ok(v) => v,
@@ -3560,12 +4240,33 @@ fn handle_mcp_request(
                                 return;
                             }
                         };
-                        let challenge = lock_recover(state).issue_quote(
+                        let challenge = match lock_recover(state).issue_quote(
                             resource_path,
                             price_units,
                             asset_id,
                             pref,
-                        );
+                            Some(peer_ip),
+                        ) {
+                            Ok(c) => c,
+                            Err(X402Error::RateLimitExceeded) => {
+                                write_http_response(
+                                    stream,
+                                    "429 Too Many Requests",
+                                    &[],
+                                    "{\"error\":\"quote rate limit exceeded\"}",
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                write_http_response(
+                                    stream,
+                                    "503 Service Unavailable",
+                                    &[],
+                                    &format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string())),
+                                );
+                                return;
+                            }
+                        };
                         let chal_json = challenge.to_json();
                         write_http_response(
                             stream,
@@ -3658,6 +4359,7 @@ fn handle_resource_request(
     name: &str,
     req: &ParsedHttpRequest,
     stream: &mut TcpStream,
+    peer_ip: IpAddr,
 ) {
     if validate_identifier(name).is_err() {
         write_http_response(
@@ -3702,12 +4404,33 @@ fn handle_resource_request(
                         return;
                     }
                 };
-                let challenge = lock_recover(state).issue_quote(
+                let challenge = match lock_recover(state).issue_quote(
                     resource_path,
                     price_units,
                     asset_id,
                     pref,
-                );
+                    Some(peer_ip),
+                ) {
+                    Ok(c) => c,
+                    Err(X402Error::RateLimitExceeded) => {
+                        write_http_response(
+                            stream,
+                            "429 Too Many Requests",
+                            &[],
+                            "{\"error\":\"quote rate limit exceeded\"}",
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        write_http_response(
+                            stream,
+                            "503 Service Unavailable",
+                            &[],
+                            &format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string())),
+                        );
+                        return;
+                    }
+                };
                 let chal_json = challenge.to_json();
                 write_http_response(
                     stream,
@@ -3790,10 +4513,39 @@ fn http_exchange(
     extra_headers: &[(&str, &str)],
     body: &str,
 ) -> Result<HttpResponse, X402Error> {
-    let mut stream = TcpStream::connect(server_addr)
+    http_exchange_with_deadline(
+        server_addr,
+        method,
+        path,
+        extra_headers,
+        body,
+        X402_CLIENT_IO_TIMEOUT,
+    )
+}
+
+fn http_exchange_with_deadline(
+    server_addr: &str,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+    overall_timeout: Duration,
+) -> Result<HttpResponse, X402Error> {
+    // M-02: Enforce a strict overall wall-clock deadline across connect, write, and full read
+    // so a malicious server trickling 1 byte every few seconds can never stall the agent client!
+    let deadline = Instant::now() + overall_timeout;
+    let sock_addr = server_addr
+        .to_socket_addrs()
+        .map_err(|e| X402Error::IoError(format!("resolve {server_addr}: {e}")))?
+        .next()
+        .ok_or_else(|| X402Error::IoError(format!("no socket addresses for {server_addr}")))?;
+    let rem_conn = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| X402Error::IoError("HTTP exchange deadline exceeded before connect".into()))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, rem_conn)
         .map_err(|e| X402Error::IoError(format!("connect {server_addr}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(X402_CLIENT_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(X402_CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(rem_conn));
 
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {server_addr}\r\nConnection: close\r\n"
@@ -3821,6 +4573,17 @@ fn http_exchange(
     let mut chunk = [0u8; 4096];
     let max_resp = MAX_X402_HEADER_BYTES + MAX_X402_BODY_BYTES;
     loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(X402Error::IoError(
+                "HTTP response overall deadline exceeded".into(),
+            ));
+        };
+        if rem.is_zero() {
+            return Err(X402Error::IoError(
+                "HTTP response overall deadline exceeded".into(),
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -4223,6 +4986,10 @@ mod tests {
         cfg.current_epoch = 5;
         cfg.default_scheme = X402Scheme::VernamOtsV1;
         let server = X402McpServer::new(cfg);
+        let ledger = Arc::new(InMemoryL1SettlementLedger::new());
+        ledger.credit_native(*fix.agent_tree.address().as_bytes(), 10_000);
+        ledger.credit_asset(*fix.agent_tree.address().as_bytes(), custom_asset, 5_000);
+        server.set_ots_settlement_backend(Arc::clone(&ledger) as Arc<dyn DirectOtsSettlementBackend>);
         server
             .register_tool(
                 "zk_audit",
@@ -4283,6 +5050,22 @@ mod tests {
         assert_eq!(r2.remaining_agent_cap, 25_000 - 1_200 - 777);
         assert!(server.verify_receipt(&r2));
         assert_eq!(server.settlement_stats(), (2, 1_977));
+
+        // C-01: Verify exact native VRNM & custom VernamAsset debit/credit and SignedTx retention.
+        let agent_bytes = *client.agent_address().as_bytes();
+        let server_bytes = *fix.server_recipient.as_bytes();
+        assert_eq!(
+            ledger.balance_of(&agent_bytes, &X402_NATIVE_VRNM_ASSET_ID),
+            10_000 - 1_200
+        );
+        assert_eq!(
+            ledger.balance_of(&server_bytes, &X402_NATIVE_VRNM_ASSET_ID),
+            1_200
+        );
+        assert_eq!(ledger.balance_of(&agent_bytes, &custom_asset), 5_000 - 777);
+        assert_eq!(ledger.balance_of(&server_bytes, &custom_asset), 777);
+        assert_eq!(ledger.settled_tx_count(), 2);
+        assert_eq!(server.settled_ots_txs().len(), 2);
 
         handle.shutdown();
     }
@@ -4818,6 +5601,9 @@ mod tests {
         let mut cfg = X402ServerConfig::new("vernam-tamper", fix.network, fix.server_recipient);
         cfg.current_epoch = 5;
         let server = X402McpServer::new(cfg);
+        let ledger = Arc::new(InMemoryL1SettlementLedger::new());
+        ledger.credit_native(*fix.agent_tree.address().as_bytes(), 10_000);
+        server.set_ots_settlement_backend(ledger);
         server
             .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
             .unwrap();
@@ -5055,5 +5841,561 @@ mod tests {
         assert_eq!(exec_count.load(Ordering::Relaxed), 0);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn test_c01_direct_ots_fail_closed_and_rejects_zero_balance_ephemeral_key() {
+        let fix = build_fixture(0xD1, 10_000, 2_000, 10_000, CAP_DOMAIN_EXPRESS, None);
+        let mut cfg = X402ServerConfig::new("vernam-c01", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.default_scheme = X402Scheme::VernamOtsV1;
+        let server = X402McpServer::new(cfg);
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "paid_secret",
+                "Paid tool",
+                500,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("SECRET_RESULT".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"paid_secret\",\"arguments\":{}}}";
+
+        // Build an unfunded ephemeral WOTS+ keypair with 0 VRNM balance.
+        let eph_seed = OtsSecretSeed::from_master_seed(&[0x77; 32]);
+        let eph_tree = OtsMerkleTree::from_seed(&eph_seed, eph_seed.derive_pub_seed(), 4).unwrap();
+
+        let sign_ephemeral = |chal: &X402PaymentRequired, leaf: u32, nonce: u64| -> String {
+            let mut utx = UnsignedTx::express(
+                fix.network,
+                eph_tree.address(),
+                fix.server_recipient,
+                chal.price_units,
+                0,
+                nonce,
+                0,
+            );
+            utx.payload_hash = compute_ots_quote_payload_hash(
+                &chal.quote_id,
+                &X402_NATIVE_VRNM_ASSET_ID,
+                &chal.resource_path,
+                fix.network.chain_id(),
+            );
+            let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = eph_tree
+                .sign_leaf_raw(&eph_seed, leaf, TxDomain::Express, fix.network.chain_id(), &msg)
+                .unwrap();
+            X402PaymentHeader::DirectOts(DirectOtsPayment {
+                quote_id: chal.quote_id,
+                signed_tx: SignedTx {
+                    tx: utx,
+                    auth: TxAuthProof::OtsHash {
+                        sender_pubkey: eph_tree.public_key(),
+                        sig,
+                    },
+                },
+                cert_id: None,
+                capability_cert: None,
+            })
+            .to_header_value()
+        };
+
+        // 1. Without a DirectOtsSettlementBackend configured, server MUST fail closed!
+        let r402_a = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal_a = X402PaymentRequired::from_json(&r402_a.body).unwrap();
+        let pay_a = sign_ephemeral(&chal_a, 0, 1);
+        let resp_a = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay_a.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_a.status, 402);
+        assert!(resp_a.body.contains("SettlementBackendUnconfigured"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        // 2. With InMemoryL1SettlementLedger attached, zero-balance ephemeral key MUST be rejected!
+        let ledger = Arc::new(InMemoryL1SettlementLedger::new());
+        server.set_ots_settlement_backend(Arc::clone(&ledger) as Arc<dyn DirectOtsSettlementBackend>);
+        let resp_b = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay_a.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_b.status, 402);
+        assert!(resp_b.body.contains("InsufficientL1Balance"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.settled_tx_count(), 0);
+        assert_eq!(server.settled_ots_txs().len(), 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_h01_quote_scheme_binding_and_omitted_cert_id_cap_bypass_blocked() {
+        // Owner grants agent ONLY stream lane (no CAP_DOMAIN_EXPRESS) and max_per_tx = 200.
+        let fix = build_fixture(
+            0xD2,
+            1_000,
+            200,
+            1_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        let mut cfg = X402ServerConfig::new("vernam-h01", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.default_scheme = X402Scheme::VernamStreamV1;
+        let server = X402McpServer::new(cfg);
+        let ledger = Arc::new(InMemoryL1SettlementLedger::new());
+        ledger.credit_native(*fix.agent_tree.address().as_bytes(), 50_000);
+        server.set_ots_settlement_backend(ledger);
+        server.register_capability_cert(fix.cert.clone()).unwrap();
+
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "restricted_tool",
+                "Costs 500 > agent max_per_tx=200",
+                500,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("BYPASSED".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"restricted_tool\",\"arguments\":{}}}";
+
+        let make_ots = |chal: &X402PaymentRequired, leaf: u32, nonce: u64, fake_inline: Option<AgentCapabilityCert>| -> String {
+            let mut utx = UnsignedTx::express(
+                fix.network,
+                fix.agent_tree.address(),
+                fix.server_recipient,
+                chal.price_units,
+                0,
+                nonce,
+                0,
+            );
+            utx.payload_hash = compute_ots_quote_payload_hash(
+                &chal.quote_id,
+                &X402_NATIVE_VRNM_ASSET_ID,
+                &chal.resource_path,
+                fix.network.chain_id(),
+            );
+            let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = fix
+                .agent_tree
+                .sign_leaf_raw(&fix.agent_seed, leaf, TxDomain::Express, fix.network.chain_id(), &msg)
+                .unwrap();
+            X402PaymentHeader::DirectOts(DirectOtsPayment {
+                quote_id: chal.quote_id,
+                signed_tx: SignedTx {
+                    tx: utx,
+                    auth: TxAuthProof::OtsHash {
+                        sender_pubkey: fix.agent_tree.public_key(),
+                        sig,
+                    },
+                },
+                cert_id: None,
+                capability_cert: fake_inline,
+            })
+            .to_header_value()
+        };
+
+        // 1. Attack A (quote-scheme mismatch): quote is VernamStreamV1, attacker sends DirectOts!
+        let r402_stream = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal_stream = X402PaymentRequired::from_json(&r402_stream.body).unwrap();
+        assert_eq!(chal_stream.scheme, X402Scheme::VernamStreamV1);
+        let bad_scheme_pay = make_ots(&chal_stream, 0, 1, None);
+        let resp_scheme = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, bad_scheme_pay.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_scheme.status, 402);
+        assert!(resp_scheme.body.contains("SchemeMismatch"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        // 2. Attack B (omitting cert_id & capability_cert on DirectOts quote): server looks up
+        // registered cert by sender_addr and enforces CAP_DOMAIN_EXPRESS / caps unconditionally!
+        let r402_ots = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[("X-PAYMENT-SCHEME", X402_SCHEME_OTS_V1)],
+            req_body,
+        )
+        .unwrap();
+        let chal_ots = X402PaymentRequired::from_json(&r402_ots.body).unwrap();
+        let omitted_cert_pay = make_ots(&chal_ots, 1, 2, None);
+        let resp_omit = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, omitted_cert_pay.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_omit.status, 402);
+        assert!(resp_omit.body.contains("UnauthorizedDomain"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        // 3. Attack C (forging a self-signed permissive inline cert for the same agent_pubkey):
+        // server rejects unrecognized cert override for an already-registered agent!
+        let rogue_owner_seed = OtsSecretSeed::from_master_seed(&[0xEE; 32]);
+        let rogue_owner_tree =
+            OtsMerkleTree::from_seed(&rogue_owner_seed, rogue_owner_seed.derive_pub_seed(), 4)
+                .unwrap();
+        let rogue_cert = AgentCapabilityCert::issue_signed(
+            &rogue_owner_tree,
+            &rogue_owner_seed,
+            0,
+            fix.agent_tree.public_key(),
+            fix.network.chain_id(),
+            0,
+            1,
+            100,
+            1_000_000,
+            1_000_000,
+            1_000_000,
+            CAP_DOMAIN_EXPRESS | CAP_DOMAIN_STREAM_CHANNEL,
+            vec![*fix.server_recipient.as_bytes()],
+            999,
+        )
+        .unwrap();
+        let rogue_pay = make_ots(&chal_ots, 2, 3, Some(rogue_cert));
+        let resp_rogue = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, rogue_pay.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_rogue.status, 402);
+        assert!(resp_rogue.body.contains("unrecognized cert_id rejected"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_h02_inline_cert_not_inserted_on_invalid_sig_or_unfunded_tx() {
+        let fix = build_fixture(0xD3, 10_000, 2_000, 10_000, CAP_DOMAIN_EXPRESS, None);
+        let mut cfg = X402ServerConfig::new("vernam-h02", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.default_scheme = X402Scheme::VernamOtsV1;
+        let server = X402McpServer::new(cfg);
+        let ledger = Arc::new(InMemoryL1SettlementLedger::new());
+        server.set_ots_settlement_backend(ledger);
+        server
+            .register_tool("paid", "Paid tool", 100, Arc::new(|_| Ok("ok".into())))
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"paid\",\"arguments\":{}}}";
+
+        let r402 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal = X402PaymentRequired::from_json(&r402.body).unwrap();
+        assert_eq!(server.registered_cert_count(), 0);
+
+        // Flood 8 unique self-signed inline certs paired with tampered WOTS+ SignedTx signatures.
+        for i in 0u8..8 {
+            let attacker_fix = build_fixture(
+                0xE0u8.wrapping_add(i.wrapping_mul(3)),
+                10_000,
+                2_000,
+                10_000,
+                CAP_DOMAIN_EXPRESS,
+                Some(vec![*fix.server_recipient.as_bytes()]),
+            );
+            let mut utx = UnsignedTx::express(
+                fix.network,
+                attacker_fix.agent_tree.address(),
+                fix.server_recipient,
+                100,
+                0,
+                1,
+                0,
+            );
+            utx.payload_hash = compute_ots_quote_payload_hash(
+                &chal.quote_id,
+                &X402_NATIVE_VRNM_ASSET_ID,
+                &chal.resource_path,
+                fix.network.chain_id(),
+            );
+            let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let mut sig = attacker_fix
+                .agent_tree
+                .sign_leaf_raw(
+                    &attacker_fix.agent_seed,
+                    0,
+                    TxDomain::Express,
+                    fix.network.chain_id(),
+                    &msg,
+                )
+                .unwrap();
+            sig.wots_sig[0][0] ^= 0xFF; // deliberately invalid signature!
+            let pay = X402PaymentHeader::DirectOts(DirectOtsPayment {
+                quote_id: chal.quote_id,
+                signed_tx: SignedTx {
+                    tx: utx,
+                    auth: TxAuthProof::OtsHash {
+                        sender_pubkey: attacker_fix.agent_tree.public_key(),
+                        sig,
+                    },
+                },
+                cert_id: Some(attacker_fix.cert.cert_id),
+                capability_cert: Some(attacker_fix.cert),
+            })
+            .to_header_value();
+            let resp = http_exchange(
+                &addr_str,
+                "POST",
+                "/mcp",
+                &[(HEADER_X_PAYMENT, pay.as_str())],
+                req_body,
+            )
+            .unwrap();
+            assert_eq!(resp.status, 402);
+        }
+
+        // H-02: Zero certs were retained from the invalid-signature flood!
+        assert_eq!(server.registered_cert_count(), 0);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_m01_fifo_quote_eviction_and_client_stream_rollback_no_bricking() {
+        // 1. FIFO quote eviction: oldest quote is evicted when table is full, never newest.
+        let fix = build_fixture(0xD4, 2_000, 500, 2_000, CAP_DOMAIN_STREAM_CHANNEL, None);
+        let mut cfg = X402ServerConfig::new("vernam-m01", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.quote_ttl_secs = 10;
+        let server = X402McpServer::new(cfg);
+        server.set_clock_override_unix(Some(1_700_000_000));
+        {
+            let mut st = lock_recover(&server.state);
+            let first = st
+                .issue_quote("/mcp/tools/a".into(), 100, X402_NATIVE_VRNM_ASSET_ID, None, None)
+                .unwrap();
+            for _ in 1..MAX_ACTIVE_QUOTES {
+                let _ = st
+                    .issue_quote("/mcp/tools/a".into(), 100, X402_NATIVE_VRNM_ASSET_ID, None, None)
+                    .unwrap();
+            }
+            assert!(st.active_quotes.contains_key(&first.quote_id));
+            let newest = st
+                .issue_quote("/mcp/tools/a".into(), 100, X402_NATIVE_VRNM_ASSET_ID, None, None)
+                .unwrap();
+            assert_eq!(st.active_quotes.len(), MAX_ACTIVE_QUOTES);
+            // Oldest quote was evicted (FIFO), newest quote MUST survive!
+            assert!(!st.active_quotes.contains_key(&first.quote_id));
+            assert!(st.active_quotes.contains_key(&newest.quote_id));
+        }
+
+        // 2. Client rollback on rejected/expired quote with price (300) > max_per_tx/2 (250):
+        // previously permanently bricked the stream channel with PerTxCapExceeded!
+        let ch = open_channel_for_fixture(&fix, 9404, 2_000, 32);
+        let mut cfg2 = X402ServerConfig::new("vernam-m01-live", fix.network, fix.server_recipient);
+        cfg2.current_epoch = 5;
+        cfg2.quote_ttl_secs = 20;
+        let server2 = X402McpServer::new(cfg2);
+        server2.set_clock_override_unix(Some(1_700_000_000));
+        server2
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        server2
+            .register_tool("mid_price", "Costs 300 (> max_per_tx/2)", 300, Arc::new(|_| Ok("ok".into())))
+            .unwrap();
+
+        let handle = server2.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.set_clock_override_unix(Some(1_700_000_005));
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        // Simulate quote 1 expiring/being evicted before second HTTP request reaches server.
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mid_price\",\"arguments\":{}}}";
+        let r402_1 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal1 = X402PaymentRequired::from_json(&r402_1.body).unwrap();
+        let pay1 = client.pay_402_challenge(&chal1, 1_700_000_005).unwrap();
+        // Server advances past expiry and rejects pay1 -> client rolls back cleanly!
+        server2.set_clock_override_unix(Some(1_700_000_050));
+        let pay1_hdr = pay1.to_header_value();
+        let rej = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay1_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(rej.status, 402);
+        client.rollback_rejected_payment(&chal1, &pay1, Some(0), 300);
+        assert_eq!(client.total_spent(), 0);
+
+        // Now execute a normal call at t=1_700_000_050 -> client rebinds unconfirmed tick cleanly,
+        // NO double-charge, NO PerTxCapExceeded, channel stays 100% healthy!
+        client.set_clock_override_unix(Some(1_700_000_050));
+        let ok = client.call_mcp_tool(&addr_str, 2, "mid_price", "{}").unwrap();
+        assert_eq!(ok.status, 200);
+        let rec = ok.receipt.unwrap();
+        assert_eq!(rec.paid_units, 300);
+        assert_eq!(client.total_spent(), 300);
+        assert_eq!(server2.settlement_stats(), (1, 300));
+
+        // Follow-up call also succeeds cleanly.
+        let ok2 = client.call_mcp_tool(&addr_str, 3, "mid_price", "{}").unwrap();
+        assert_eq!(ok2.status, 200);
+        assert_eq!(client.total_spent(), 600);
+        assert_eq!(server2.settlement_stats(), (2, 600));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_m02_client_challenge_binding_overall_deadline_host_and_per_ip_cap() {
+        let fix = build_fixture(
+            0xD5,
+            10_000,
+            1_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 9505, 5_000, 32);
+
+        // 1. Strict validate_host_header rejects [::1]evil.com and malformed IPv6/ports.
+        assert!(validate_host_header("[::1]:8080", None, &[]));
+        assert!(validate_host_header("[::1]", None, &[]));
+        assert!(!validate_host_header("[::1]evil.com", None, &[]));
+        assert!(!validate_host_header("[::1]:notaport", None, &[]));
+        assert!(!validate_host_header("::1:8080", None, &[]));
+
+        // 2. HTTP/1.0 without Host header is rejected with 400 Bad Request, and per-IP cap sheds
+        // connections above MAX_X402_CONNS_PER_IP immediately with 503.
+        let cfg = X402ServerConfig::new("vernam-m02", fix.network, fix.server_recipient);
+        let server = X402McpServer::new(cfg);
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr = handle.local_addr();
+
+        let r_http10 = raw_tcp_send(addr, b"GET /x402/catalog HTTP/1.0\r\n\r\n");
+        assert!(r_http10.starts_with("HTTP/1.1 400"));
+        let r_bad_v6 = raw_tcp_send(
+            addr,
+            b"GET /x402/catalog HTTP/1.1\r\nHost: [::1]evil.com\r\n\r\n",
+        );
+        assert!(r_bad_v6.starts_with("HTTP/1.1 403"));
+
+        // Hold MAX_X402_CONNS_PER_IP idle connections open from 127.0.0.1; next must get 503 fast!
+        let mut held = Vec::with_capacity(MAX_X402_CONNS_PER_IP);
+        for _ in 0..MAX_X402_CONNS_PER_IP {
+            held.push(TcpStream::connect(addr).unwrap());
+        }
+        // Give the accept loop a moment to register all 16 sockets.
+        thread::sleep(Duration::from_millis(80));
+        let r_503 = raw_tcp_send(addr, b"GET /x402/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r_503.starts_with("HTTP/1.1 503"), "expected 503, got: {r_503}");
+        drop(held);
+        handle.shutdown();
+
+        // 3. Client challenge binding: malicious server returns a 402 with mismatched resource_path
+        // or coerced scheme -> X402AgentClient rejects BEFORE signing or burning any pad/leaf!
+        let evil_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let bad_chal = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1, // coerced away from VernamStreamV1
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 100,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/wrong_tool".to_string(),
+            quote_id: [0x55; 16],
+            expires_unix: current_unix_secs() + 120,
+            crypto_suite_id: X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        };
+        let bad_chal_json = bad_chal.to_json();
+        let evil_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = evil_listener.accept() {
+                let mut tmp = [0u8; 1024];
+                let _ = s.read(&mut tmp);
+                write_http_response(
+                    &mut s,
+                    "402 Payment Required",
+                    &[(HEADER_X_PAYMENT_REQUIRED, bad_chal_json.clone())],
+                    &bad_chal_json,
+                );
+            }
+        });
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+        let mismatch_err = client
+            .call_mcp_tool_with_scheme(
+                &evil_addr.to_string(),
+                1,
+                "expected_tool",
+                "{}",
+                X402Scheme::VernamStreamV1,
+            )
+            .unwrap_err();
+        assert!(matches!(mismatch_err, X402Error::ResourceMismatch { .. }));
+        assert_eq!(client.total_spent(), 0);
+        assert_eq!(client.next_leaf_index(), 0);
+        let _ = evil_thread.join();
+
+        // 4. Overall deadline in http_exchange_with_deadline defeats slow-trickle servers!
+        let trickle_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trickle_addr = trickle_listener.local_addr().unwrap();
+        let trickle_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = trickle_listener.accept() {
+                let mut tmp = [0u8; 512];
+                let _ = s.read(&mut tmp);
+                for _ in 0..20 {
+                    if s.write_all(b"H").is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        let t0 = Instant::now();
+        let trickle_res = http_exchange_with_deadline(
+            &trickle_addr.to_string(),
+            "GET",
+            "/x402/catalog",
+            &[],
+            "",
+            Duration::from_millis(200),
+        );
+        assert!(trickle_res.is_err());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = trickle_thread.join();
     }
 }

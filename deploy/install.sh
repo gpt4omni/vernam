@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vernam (VRNM) v3.0.0 — User-Space Zero-Dependency Installer (No sudo)
+# Vernam (VRNM) v6.1.0 - User-Space Zero-Dependency Installer (No sudo)
 #
 # Recommended inspect-first usage:
 #   git clone https://github.com/gpt4omni/vernam.git
@@ -15,6 +15,7 @@
 #   VRNM_BRANCH       (default: main)
 #   VRNM_SRC_DIR      (default: ~/.local/src/vernam)
 #   VRNM_INSTALL_DIR  (default: ~/.local/bin)
+#   VRNM_BUILD_DEVNET (default: 0; set to 1 to opt in to devnet/bench features)
 
 set -euo pipefail
 
@@ -22,12 +23,23 @@ VRNM_REPO_URL="${VRNM_REPO_URL:-https://github.com/gpt4omni/vernam.git}"
 VRNM_BRANCH="${VRNM_BRANCH:-main}"
 VRNM_SRC_DIR="${VRNM_SRC_DIR:-${HOME}/.local/src/vernam}"
 VRNM_INSTALL_DIR="${VRNM_INSTALL_DIR:-${HOME}/.local/bin}"
+VRNM_BUILD_DEVNET="${VRNM_BUILD_DEVNET:-0}"
 VRNM_TESTNET_SEED="${VRNM_TESTNET_SEED:-127.0.0.1:8080}"
 VRNM_TESTNET_URL="http://${VRNM_TESTNET_SEED}"
 
 log()  { printf '\033[1;32m[vernam]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[vernam]\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31m[vernam]\033[0m %s\n' "$*" >&2; exit 1; }
+
+validate_git_config() {
+    # L-03: Enforce https:// allowlist and reject leading '-' or traversal tokens.
+    if [[ ! "${VRNM_REPO_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || [[ "${VRNM_REPO_URL}" == *".."* ]]; then
+        err "Invalid VRNM_REPO_URL='${VRNM_REPO_URL}': must be an https:// URL without '..' or metacharacters."
+    fi
+    if [[ ! "${VRNM_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${VRNM_BRANCH}" == -* ]] || [[ "${VRNM_BRANCH}" == *".."* ]]; then
+        err "Invalid VRNM_BRANCH='${VRNM_BRANCH}': must match ^[A-Za-z0-9._/-]+$ and not start with '-' or contain '..'."
+    fi
+}
 
 check_non_root() {
     if [[ "${EUID}" -eq 0 ]]; then
@@ -93,14 +105,16 @@ resolve_source() {
         err "'git' is required to clone ${VRNM_REPO_URL}. Please install git and retry."
     fi
 
+    validate_git_config
+
     if [[ -d "${VRNM_SRC_DIR}/.git" ]]; then
         log "Updating existing checkout in ${VRNM_SRC_DIR}..."
-        git -C "${VRNM_SRC_DIR}" fetch --depth 1 origin "${VRNM_BRANCH}"
-        git -C "${VRNM_SRC_DIR}" checkout -B "${VRNM_BRANCH}" "origin/${VRNM_BRANCH}"
+        git -C "${VRNM_SRC_DIR}" fetch --depth 1 -- origin "${VRNM_BRANCH}"
+        git -C "${VRNM_SRC_DIR}" checkout -B "${VRNM_BRANCH}" "origin/${VRNM_BRANCH}" --
     else
         log "Cloning ${VRNM_REPO_URL} (branch: ${VRNM_BRANCH}) into ${VRNM_SRC_DIR}..."
         mkdir -p "$(dirname "${VRNM_SRC_DIR}")"
-        git clone --depth 1 --branch "${VRNM_BRANCH}" "${VRNM_REPO_URL}" "${VRNM_SRC_DIR}"
+        git clone --depth 1 --branch "${VRNM_BRANCH}" -- "${VRNM_REPO_URL}" "${VRNM_SRC_DIR}"
     fi
 
     if [[ -f "${VRNM_SRC_DIR}/Cargo.toml" ]]; then
@@ -113,12 +127,19 @@ resolve_source() {
 }
 
 build_and_install() {
-    log "Building zero-dependency release binary (cargo build --release --offline)..."
+    # L-02: Default to the hardened mainnet+simd feature profile; allow explicit opt-in for devnet.
+    local cargo_feature_args=(--no-default-features --features mainnet,simd)
+    if [[ "${VRNM_BUILD_DEVNET}" == "1" ]]; then
+        warn "VRNM_BUILD_DEVNET=1 set: building devnet/bench default feature profile."
+        cargo_feature_args=()
+    fi
+
+    log "Building zero-dependency release binary (cargo build --release --offline ${cargo_feature_args[*]:-default})..."
     (
         cd "${BUILD_DIR}"
-        if ! cargo build --release --offline; then
-            warn "Offline build fallback: retrying with cargo build --release (0 external crates)..."
-            cargo build --release
+        if ! cargo build --release --offline ${cargo_feature_args[@]+"${cargo_feature_args[@]}"}; then
+            warn "Offline build fallback: retrying with cargo build --release ${cargo_feature_args[*]:-default} (0 external crates)..."
+            cargo build --release ${cargo_feature_args[@]+"${cargo_feature_args[@]}"}
         fi
     )
 

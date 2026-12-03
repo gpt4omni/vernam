@@ -92,6 +92,7 @@ pub mod wire_json {
     };
 }
 pub mod tokenomics;
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 pub mod trillion_stream_mesh;
 pub mod turbo_crypto;
 pub mod turbo_express;
