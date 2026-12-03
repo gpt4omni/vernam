@@ -2946,13 +2946,15 @@ impl BftCluster {
             }
         }
 
-        // M-05 & M-02: Seamlessly rotate transferable Prepare QC WOTS+ consensus keys ONLY when NO
-        // validator (online OR offline!) holds an active `locked_prepare_qc`, so a briefly offline
-        // locked validator never has its Prepare QC invalidated by a mid-height key rotation!
-        let safe_to_rotate_consensus_keys = self
-            .validators
-            .iter()
-            .all(|v| v.locked_prepare_qc.is_none());
+        // M-05 & R12 M-02: Seamlessly rotate transferable Prepare QC WOTS+ consensus keys whenever
+        // NO validator holds an active `locked_prepare_qc` at or above `height`, so mid-height
+        // locks stay valid while a single offline validator holding a stale lock from an already
+        // finalized height (`hdr.height < height`) never halts key rotation!
+        let safe_to_rotate_consensus_keys = self.validators.iter().all(|v| {
+            v.locked_prepare_qc
+                .as_ref()
+                .is_none_or(|(hdr, _)| hdr.height < height)
+        });
         if safe_to_rotate_consensus_keys {
             for (i, key) in self.consensus_keys.iter_mut().enumerate() {
                 if key.remaining_signatures() < MIN_CONSENSUS_OTS_REMAINING {
@@ -5860,5 +5862,67 @@ mod tests {
         assert!(c2.validators[1]
             .on_certified_view_change_lock(1, t4, Some(bad_prev_tail.tx_root), &bad_prev_tail, &q4, &c2.consensus_auth)
             .is_err());
+    }
+
+    #[test]
+    fn test_r12_m02_offline_locked_validator_does_not_halt_wots_key_rotation() {
+        let mut init = BTreeMap::new();
+        for i in 0..4u32 {
+            init.insert(i, 10_000u64);
+        }
+        let mut cluster = BftCluster::new(BftConfig::new(4, 64).unwrap(), init, 128, 16, 16);
+        let blk1 = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id: 0,
+            prev_tag: [0u8; 16],
+            txs: Vec::new(),
+            block_tag: [0x11u8; 16],
+        };
+        let (prep_hdr, prep_qc) = cluster
+            .build_transferable_prepare_qc(&blk1, &[0, 1, 2, 3])
+            .expect("initial Prepare QC must build");
+        // Validator 3 acquires locked_prepare_qc at height 1 and goes permanently offline!
+        cluster.validators[3].attach_locked_prepare_qc(prep_hdr, prep_qc);
+        cluster.set_online(3, false).unwrap();
+
+        // Burn online validators' consensus WOTS+ keys below MIN_CONSENSUS_OTS_REMAINING.
+        let dummy_msg = b"burn-leaf";
+        for vid in 0..3usize {
+            while cluster.consensus_keys[vid].remaining_signatures() >= MIN_CONSENSUS_OTS_REMAINING {
+                let _ = cluster.consensus_keys[vid].try_sign_message(dummy_msg).unwrap();
+            }
+        }
+        assert!(cluster.consensus_keys[0].remaining_signatures() < MIN_CONSENSUS_OTS_REMAINING);
+
+        // At height 1 (mid-height, hdr.height == height), rotation MUST still defer so active lock
+        // at height 1 stays verifiable!
+        cluster.ensure_epoch_keys_provisioned(1, 1);
+        assert!(
+            cluster.consensus_keys[0].remaining_signatures() < MIN_CONSENSUS_OTS_REMAINING,
+            "mid-height active lock at height 1 must defer rotation"
+        );
+
+        // Once finalized past height 1 (height = 2 > hdr.height = 1), stale offline lock MUST NOT
+        // block WOTS+ consensus key rotation!
+        cluster.ensure_epoch_keys_provisioned(2, 0);
+        for vid in 0..3usize {
+            assert!(
+                cluster.consensus_keys[vid].remaining_signatures() >= MIN_CONSENSUS_OTS_REMAINING,
+                "R12 M-02: online validator {vid} WOTS+ key must rotate despite stale offline lock at height 1"
+            );
+        }
+        let blk2 = TxBatchBlock {
+            height: 2,
+            view: 0,
+            leader_id: 1,
+            prev_tag: [1u8; 16],
+            txs: Vec::new(),
+            block_tag: [0x22u8; 16],
+        };
+        assert!(
+            cluster.build_transferable_prepare_qc(&blk2, &[0, 1, 2]).is_some(),
+            "R12 M-02: transferable Prepare QC must remain available after rotation"
+        );
     }
 }

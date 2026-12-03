@@ -1296,24 +1296,43 @@ impl TokenomicsEngine {
             .ok_or(TokenomicsError::InvariantViolation(
                 "circulating_supply underflow",
             ))?;
+        // R12 M-04: Guard cumulative fee/burn counters with `checked_add` BEFORE mutating state so
+        // `total_fees_collected` can never saturate ahead of its components and break
+        // `check_invariants()` / `from_bytes()`!
+        let new_fees_burned_epoch = self
+            .fees_burned_in_current_epoch
+            .checked_add(breakdown.burn_share)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "fees_burned_in_current_epoch overflow",
+            ))?;
+        let new_total_fees_collected = self
+            .total_fees_collected
+            .checked_add(breakdown.total_fee)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "total_fees_collected overflow",
+            ))?;
+        let new_total_fees_burned = self
+            .total_fees_burned
+            .checked_add(breakdown.burn_share)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "total_fees_burned overflow",
+            ))?;
+        let new_total_fees_rewarded = self
+            .total_fees_rewarded
+            .checked_add(breakdown.validator_reward_share)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "total_fees_rewarded overflow",
+            ))?;
 
         self.liquid_supply = new_liquid;
         self.pending_fee_rewards = new_pending;
         self.total_burned = new_burned;
         self.circulating_supply = new_circ;
 
-        self.fees_burned_in_current_epoch = self
-            .fees_burned_in_current_epoch
-            .saturating_add(breakdown.burn_share);
-        self.total_fees_collected = self
-            .total_fees_collected
-            .saturating_add(breakdown.total_fee);
-        self.total_fees_burned = self
-            .total_fees_burned
-            .saturating_add(breakdown.burn_share);
-        self.total_fees_rewarded = self
-            .total_fees_rewarded
-            .saturating_add(breakdown.validator_reward_share);
+        self.fees_burned_in_current_epoch = new_fees_burned_epoch;
+        self.total_fees_collected = new_total_fees_collected;
+        self.total_fees_burned = new_total_fees_burned;
+        self.total_fees_rewarded = new_total_fees_rewarded;
 
         match lane {
             FeeLane::Express => self.express_tx_count = self.express_tx_count.saturating_add(1),
@@ -2320,9 +2339,10 @@ impl NetworkDifficultyController {
         recent[recent.len() / 2]
     }
 
-    /// Validate `timestamp_secs` strictly against BOTH rolling Median-Time-Past (`>= MTP`) AND
-    /// wall-clock future drift (`<= wall_clock_secs + MAX_FUTURE_DRIFT_SECS`) BEFORE recording
-    /// the solve into LWMA-1 (H-28: blocks both far-future lockup and `+6*T` time-warp collapse!).
+    /// Validate `timestamp_secs` strictly against BOTH rolling Median-Time-Past (`>= MTP`, or
+    /// `>= wall_clock_secs - MAX_FUTURE_DRIFT_SECS` on the initial solve) AND wall-clock future
+    /// drift (`<= wall_clock_secs + MAX_FUTURE_DRIFT_SECS`) BEFORE recording the solve into
+    /// LWMA-1 (H-28 & R12 H-06).
     pub fn record_solve_validated(
         &mut self,
         timestamp_secs: u64,
@@ -2334,7 +2354,16 @@ impl NetworkDifficultyController {
                 "solve timestamp exceeds wall_clock + MAX_FUTURE_DRIFT_SECS",
             ));
         }
-        if !self.timestamps.is_empty() && timestamp_secs < self.median_time_past() {
+        if self.timestamps.is_empty() {
+            // R12 H-06: Enforce lower bound on initial solve so timestamp_secs = 0 cannot seed a
+            // massive wall-clock gap.
+            let min_initial_ts = wall_clock_secs.saturating_sub(MAX_FUTURE_DRIFT_SECS);
+            if timestamp_secs < min_initial_ts {
+                return Err(TokenomicsError::InvalidConfig(
+                    "initial solve timestamp is older than wall_clock - MAX_FUTURE_DRIFT_SECS",
+                ));
+            }
+        } else if timestamp_secs < self.median_time_past() {
             return Err(TokenomicsError::InvalidConfig(
                 "solve timestamp is older than rolling Median-Time-Past (MTP)",
             ));
@@ -2345,18 +2374,17 @@ impl NetworkDifficultyController {
     /// Record a newly verified PoP round solved at `timestamp_secs` and compute the next
     /// clamped LWMA-1 difficulty. Returns the updated `current_difficulty`.
     ///
-    /// H-28 Hardening:
-    /// - Bounds stored timestamps relative to `[MTP, last_ts + 6*T]` so a single far-future
-    ///   timestamp can NEVER pin `prev_t` for 60 rounds and lock up the chain,
-    /// - Clamps per-round difficulty change strictly to `[0.5x, 2.0x]` within `[min, max]`.
+    /// H-28 & R12 H-06 Hardening:
+    /// - Floors stored timestamps at rolling `MTP` without capping at `last_ts + 6*T` (eliminating
+    ///   multi-round catch-up debt after legitimate outages or Glass-Break freezes),
+    /// - Clamps each LWMA interval `raw_dt` to `[1, 6*T]` and per-round difficulty change strictly
+    ///   to `[0.5x, 2.0x]` within `[min, max]`.
     pub fn record_solve(&mut self, timestamp_secs: u64) -> u64 {
         let solved_diff = self.current_difficulty;
         let max_dt = self.target_interval_secs.saturating_mul(6).max(1);
-        let stored_ts = if let Some(&last_ts) = self.timestamps.back() {
+        let stored_ts = if !self.timestamps.is_empty() {
             let mtp = self.median_time_past();
-            // M-16: Ensure upper >= mtp so clamp never panics on out-of-order deserialized samples.
-            let upper = last_ts.saturating_add(max_dt).max(mtp);
-            timestamp_secs.clamp(mtp, upper)
+            timestamp_secs.max(mtp)
         } else {
             timestamp_secs
         };
@@ -3505,5 +3533,74 @@ mod tests {
             let g = OneTimeAuditKey::generate();
             assert_ne!(g.r % PRIME_P, 0);
         }
+    }
+
+    #[test]
+    fn test_r12_h06_m04_difficulty_outage_and_fee_overflow_regressions() {
+        // 1. R12 H-06: Malicious initial timestamp_secs = 0 MUST be rejected by record_solve_validated!
+        let mut ctrl = NetworkDifficultyController::new(20, 10, 10_000);
+        let wall_now = 1_700_000_000u64;
+        assert!(
+            ctrl.record_solve_validated(0, wall_now).is_err(),
+            "R12 H-06: initial solve timestamp 0 far behind wall_clock MUST be rejected"
+        );
+        assert!(
+            ctrl.record_solve_validated(wall_now - MAX_FUTURE_DRIFT_SECS - 1, wall_now)
+                .is_err(),
+            "R12 H-06: initial solve timestamp below wall_clock - MAX_FUTURE_DRIFT_SECS MUST be rejected"
+        );
+
+        // Seed 20 steady 10s rounds at difficulty 10_000.
+        let mut ts = wall_now;
+        ctrl.record_solve_validated(ts, ts).unwrap();
+        for _ in 0..20 {
+            ts += 10;
+            ctrl.record_solve_validated(ts, ts).unwrap();
+        }
+        let pre_outage_diff = ctrl.current_difficulty();
+        assert!(pre_outage_diff >= 8_000);
+
+        // Simulate a legitimate 1-hour (3600s) outage / Glass-Break freeze followed by 25 normal 10s rounds.
+        // Without R12 H-06 fix, stored_ts clamped to last_ts + 60 created 60 rounds of catch-up debt,
+        // collapsing difficulty by 2^60 down to MIN_NETWORK_DIFFICULTY = 1!
+        ts += 3_600;
+        ctrl.record_solve_validated(ts, ts).unwrap();
+        for _ in 0..25 {
+            ts += 10;
+            ctrl.record_solve_validated(ts, ts).unwrap();
+        }
+        let post_outage_diff = ctrl.current_difficulty();
+        assert!(
+            post_outage_diff >= pre_outage_diff / 4,
+            "R12 H-06: 1-hour outage followed by normal 10s solves MUST NOT collapse difficulty (pre={pre_outage_diff}, post={post_outage_diff})"
+        );
+
+        // 2. R12 M-04: Near-u64::MAX `total_fees_collected` MUST fail closed in `collect_fee`
+        // BEFORE mutating state, preserving `check_invariants()` and `from_bytes()`!
+        let mut eng = TokenomicsEngine::with_defaults();
+        eng.mint_genesis_supply(50_000 * VERN_PER_VRNM).unwrap();
+        eng.total_fees_burned = 1_000_000;
+        eng.total_fees_rewarded = u64::MAX - 1_000_005;
+        eng.total_fees_collected = u64::MAX - 5;
+        eng.total_burned = 1_000_000;
+        eng.circulating_supply = eng.total_minted - eng.total_burned;
+        eng.liquid_supply = eng.circulating_supply;
+        eng.check_invariants().unwrap();
+        let before = eng.clone();
+        assert!(
+            matches!(
+                eng.collect_fee(FeeLane::Express),
+                Err(TokenomicsError::InvariantViolation(_))
+            ),
+            "R12 M-04: collect_fee MUST reject total_fees_collected u64 overflow cleanly"
+        );
+        assert_eq!(eng.total_fees_collected(), before.total_fees_collected());
+        assert_eq!(eng.total_fees_burned(), before.total_fees_burned());
+        assert_eq!(eng.total_fees_rewarded(), before.total_fees_rewarded());
+        assert_eq!(eng.liquid_supply(), before.liquid_supply());
+        eng.check_invariants().unwrap();
+        let roundtrip = TokenomicsEngine::from_bytes(&eng.to_bytes())
+            .expect("R12 M-04: snapshot must still deserialize cleanly after overflow guard");
+        roundtrip.check_invariants().unwrap();
     }
 }

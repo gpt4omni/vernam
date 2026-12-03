@@ -20,7 +20,7 @@
 //!      `FinalityGuard`, `LightClient`, and `StatelessRpcGateway` for automatic slashing and
 //!      Emergency Safety Freeze.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use crate::agent_capability::{
@@ -32,9 +32,10 @@ use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch}
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
 use crate::fractal_wan_mesh::ShardDeltaFraudProof;
 use crate::glass_break::{
-    ChannelAnchorRecord, GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
-    RecoveryGenesisHeader, UniversalFraudCert, UniversalFraudKind, encode_authenticated_evidence,
-    encode_chdq_evidence, encode_dcbq_evidence, encode_delegated_spend_request,
+    ChannelAnchorRecord, GlassBreakCoordinator, GlassBreakError, GlassBreakState,
+    MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, RecoveryGenesisHeader,
+    UniversalFraudCert, UniversalFraudKind, encode_authenticated_evidence, encode_chdq_evidence,
+    encode_dcbq_evidence, encode_delegated_spend_request,
 };
 use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
@@ -55,7 +56,7 @@ use crate::spdz_mpc::{AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzPro
 use crate::state_validity::{
     FraudProofKind, FraudProofVerifyError, NullifierKey, StateFraudProof, StateHash256,
     TxAuthError, TxAuthVerifier as StateTxAuthVerifier, TxKind, ValidatedTx,
-    spdz_blame_culprit_sign_bytes, verify_spdz_blame_transcript, verify_state_fraud_proof,
+    verify_state_fraud_proof,
 };
 use crate::tokenomics::ValidatorId;
 use crate::uss_it::UssVerifierKeyStore;
@@ -600,6 +601,22 @@ impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
 struct WotsItState {
     local_it_shares: BTreeMap<ValidatorId, Vec<(u128, u128)>>,
     verified_it_msgs: BTreeMap<(ValidatorId, Digest32), [u8; 16]>,
+    /// R12 M-08: FIFO insertion order for unbiased eviction at `MAX_WOTS_VERIFIED_IT_MSGS`.
+    verified_it_order: VecDeque<(ValidatorId, Digest32)>,
+}
+
+impl Drop for WotsItState {
+    fn drop(&mut self) {
+        // R12 M-08: Volatile-zeroize every unburned Pure-IT Carter-Wegman key pair on drop.
+        for shares in self.local_it_shares.values_mut() {
+            for (r, s) in shares.iter_mut() {
+                zeroize_u128(r);
+                zeroize_u128(s);
+            }
+            shares.clear();
+        }
+        self.local_it_shares.clear();
+    }
 }
 
 /// Production [`ConsensusAuthVerifier`] verifying validator BFT votes & equivocation proofs
@@ -743,11 +760,14 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
             zeroize_u128(&mut burned_r);
             zeroize_u128(&mut burned_s);
             if guard.verified_it_msgs.len() >= MAX_WOTS_VERIFIED_IT_MSGS {
-                if let Some(first_key) = guard.verified_it_msgs.keys().next().copied() {
-                    guard.verified_it_msgs.remove(&first_key);
+                while let Some(oldest_key) = guard.verified_it_order.pop_front() {
+                    if guard.verified_it_msgs.remove(&oldest_key).is_some() {
+                        break;
+                    }
                 }
             }
             guard.verified_it_msgs.insert((validator_id, msg_hash), *tag);
+            guard.verified_it_order.push_back((validator_id, msg_hash));
             true
         } else {
             false
@@ -1059,15 +1079,16 @@ pub fn bridge_state_fraud_to_universal_cert(
     Ok(cert)
 }
 
-/// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] into a cryptographically
-/// authenticated [`UniversalFraudCert`] (`SPBQ`, H-25).
+/// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] (`SBD2` or `SNOC`) into a
+/// domain-scoped [`UniversalFraudCert`] (`SPB2`, H-25 & R12 H-04).
 ///
-/// Authenticates `culprit` via its ORIGINAL pre-opening SPDZ broadcast signature
-/// (`spdz_blame_culprit_sign_bytes`, covering ONLY the culprit's broadcast share & tag and
-/// NEVER containing victim `(k, s)` secrets!).
+/// Authenticates `culprit` via its ORIGINAL domain-scoped pre-opening SPDZ broadcast signature
+/// (`spdz_blame_culprit_sign_bytes_scoped`, binding `(chain_id, shard_id, epoch)` and covering
+/// ONLY the culprit's broadcast share & tag, NEVER containing victim `(k, s)` secrets!).
 #[allow(clippy::too_many_arguments)]
 pub fn bridge_spdz_blame_to_universal_cert(
     blame: &BlameCertificate,
+    chain_id: u64,
     shard_id: u16,
     epoch: u64,
     committee_map: &[ValidatorId],
@@ -1084,55 +1105,15 @@ pub fn bridge_spdz_blame_to_universal_cert(
             committee_map.len()
         ))
     })?;
-    verify_spdz_blame_transcript(blame, None, culprit, bdoz_key_commitments).map_err(|e| {
-        GlassBreakError::InvalidProof(format!("SPDZ blame transcript verification failed: {e:?}"))
-    })?;
-    if culprit_pre_opening_sig.validator_id != culprit {
-        return Err(GlassBreakError::InvalidProof(
-            "SpdzBlame pre-opening signature validator_id mismatches attributed culprit".into(),
-        ));
-    }
-    if blame.transcript_bytes.len() < 36 {
-        return Err(GlassBreakError::InvalidProof(
-            "SPDZ blame transcript truncated".into(),
-        ));
-    }
-    let ctx_hash: [u8; 32] = blame.transcript_bytes[4..36].try_into().unwrap();
-    let pre_open_msg = spdz_blame_culprit_sign_bytes(
-        &ctx_hash,
-        blame.session_id,
-        culprit,
-        &blame.transcript_bytes,
-    )
-    .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
-    if !consensus_verifier.verify_validator_vote_non_repudiable(
-        culprit,
-        &pre_open_msg,
-        culprit_pre_opening_sig,
-    ) {
-        return Err(GlassBreakError::InvalidProof(
-            "SpdzBlame culprit pre-opening SPDZ broadcast signature failed verification".into(),
-        ));
-    }
-    let inner = blame.to_compact_fraud_bytes();
-    let evidence = encode_authenticated_evidence(
-        b"SPBQ",
-        &culprit.to_le_bytes(),
-        &inner,
-        std::slice::from_ref(culprit_pre_opening_sig),
-    )?;
-    // C-07: Deterministically bind digest_a to ctx_hash (from signed transcript).
-    let digest_a = ctx_hash;
-    let digest_b = domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&evidence]);
-    UniversalFraudCert::new(
-        UniversalFraudKind::SpdzBlame,
+    UniversalFraudCert::from_scoped_spdz_blame(
+        blame,
+        chain_id,
         shard_id,
         epoch,
-        blame.session_id,
-        vec![culprit],
-        digest_a,
-        digest_b,
-        evidence,
+        culprit,
+        culprit_pre_opening_sig,
+        consensus_verifier,
+        bdoz_key_commitments,
     )
 }
 
@@ -1366,11 +1347,18 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
     )
 }
 
-/// Bridge an ACTIVATED, quorum-verified [`RecoveryGenesisHeader`] + [`RecoveryCommitteePlan`]
-/// directly into [`EpochRatchetEngine::handover_spdz_committee`], refusing to handover on an
-/// unverified or epoch-mismatched recovery plan (M-10).
+/// Bridge an ACTIVATED, fraud-anchored [`GlassBreakCoordinator`] recovery state +
+/// [`RecoveryGenesisHeader`] + [`RecoveryCommitteePlan`] directly into
+/// [`EpochRatchetEngine::handover_spdz_committee`] (M-10, H-17 & R12 C-03/H-02/H-03).
+///
+/// Requires `coordinator` to ALREADY be in `GlassBreakState::Recovered { recovery_header, new_committee }`
+/// on the matching `shard_id`, binds `old_engine.num_parties()` and `> f_old` proven active
+/// offenders to `coordinator.committees_by_epoch()[compromised_epoch]`, harmonizes cross-partition
+/// non-zero `fraud_bundle_root` checks (H-02), and verifies `recovery_header.signatures` with
+/// non-repudiable public WOTS+ (H-03) plus surviving-core endorsement parity (C-04).
 #[allow(clippy::too_many_arguments)]
 pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
+    coordinator: &GlassBreakCoordinator,
     ratchet: &mut EpochRatchetEngine,
     plan: &RecoveryCommitteePlan,
     recovery_header: &RecoveryGenesisHeader,
@@ -1380,65 +1368,127 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
     old_slots: impl AsRef<[AuthValue]>,
     commit_scheme: &C,
 ) -> Result<RatchetedSpdzEpoch, RatchetError> {
-    // H-17: Enforce exact ratchet epoch alignment (`compromised_epoch == ratchet.current_epoch()`
-    // and `recovery_epoch == ratchet.current_epoch() + 1`) to permanently block handover replay!
+    // R12 C-03: Require an activated `GlassBreakCoordinator` already in `Recovered` state so
+    // unauthenticated self-appointed validator subsets can NEVER hijack the SPDZ shielded pool!
+    let (activated_header, activated_committee) = match coordinator.state() {
+        GlassBreakState::Recovered {
+            recovery_header: act_hdr,
+            new_committee: act_comm,
+        } => (act_hdr, act_comm),
+        _ => return Err(RatchetError::EmptyCommittee),
+    };
+
+    // H-17 & R12 C-03: Enforce exact ratchet epoch alignment (`compromised_epoch == ratchet.current_epoch()`
+    // and `recovery_epoch == ratchet.current_epoch() + 1`) and exact shard_id binding to coordinator!
     let cur_epoch = ratchet.current_epoch();
     let expected_recovery_epoch = cur_epoch.checked_add(1).ok_or(RatchetError::EpochExpired {
         share_epoch: recovery_header.recovery_epoch,
         active_epoch: cur_epoch,
     })?;
-    if plan.compromised_epoch != cur_epoch
+    if plan.shard_id != coordinator.shard_id()
+        || recovery_header.shard_id != coordinator.shard_id()
+        || activated_header.shard_id != coordinator.shard_id()
+        || plan.compromised_epoch != cur_epoch
         || plan.recovery_epoch != expected_recovery_epoch
         || recovery_header.recovery_epoch != expected_recovery_epoch
+        || activated_header.recovery_epoch != expected_recovery_epoch
     {
         return Err(RatchetError::EpochExpired {
             share_epoch: recovery_header.recovery_epoch,
             active_epoch: cur_epoch,
         });
     }
+
+    // R12 C-03 & H-02: Bind `recovery_header` identically to BOTH the activated coordinator header
+    // and `plan.build_genesis_header()`, harmonizing cross-partition `fraud_bundle_root` checks on
+    // non-zero roots backed by `coordinator`'s verified recovery!
     let expected = plan.build_genesis_header();
-    if recovery_header.shard_id != plan.shard_id
-        || recovery_header.recovery_epoch != plan.recovery_epoch
+    if plan.fraud_bundle_root == [0u8; 32]
+        || recovery_header.fraud_bundle_root == [0u8; 32]
+        || activated_header.fraud_bundle_root == [0u8; 32]
+        || recovery_header.shard_id != expected.shard_id
+        || recovery_header.recovery_epoch != expected.recovery_epoch
         || recovery_header.parent_checkpoint_height != expected.parent_checkpoint_height
         || recovery_header.parent_checkpoint_hash != expected.parent_checkpoint_hash
         || recovery_header.parent_state_root != expected.parent_state_root
         || recovery_header.slashed_offenders_root != expected.slashed_offenders_root
         || recovery_header.new_validator_set_root != expected.new_validator_set_root
-        || recovery_header.fraud_bundle_root != expected.fraud_bundle_root
+        || recovery_header.parent_checkpoint_height != activated_header.parent_checkpoint_height
+        || recovery_header.parent_checkpoint_hash != activated_header.parent_checkpoint_hash
+        || recovery_header.parent_state_root != activated_header.parent_state_root
+        || recovery_header.slashed_offenders_root != activated_header.slashed_offenders_root
+        || recovery_header.new_validator_set_root != activated_header.new_validator_set_root
+        || recovery_header.fraud_bundle_root != activated_header.fraud_bundle_root
     {
         return Err(RatchetError::EpochExpired {
             share_epoch: recovery_header.recovery_epoch,
             active_epoch: plan.recovery_epoch,
         });
     }
-    // H-17: Require deduplicated `reconstituted_committee` strictly disjoint from `slashed_offenders`!
+
+    // H-17 & R12 C-03: Bind `slashed_offenders` to `coordinator.proven_offenders()`, verify
+    // `> f_old` compromised committee offenders AND `old_engine.num_parties() == compromised_committee.len()`,
+    // and bind `new_set` identically to `activated_committee`!
+    let Some(compromised_committee) = coordinator
+        .committees_by_epoch()
+        .get(&plan.compromised_epoch)
+    else {
+        return Err(RatchetError::EmptyCommittee);
+    };
+    if old_engine.borrow().num_parties() != compromised_committee.len() {
+        return Err(RatchetError::EmptyCommittee);
+    }
     let offender_set: BTreeSet<ValidatorId> = plan.slashed_offenders.iter().copied().collect();
     let new_set: BTreeSet<ValidatorId> = plan.reconstituted_committee.iter().copied().collect();
+    let activated_set: BTreeSet<ValidatorId> = activated_committee.iter().copied().collect();
+    let proven_offenders = coordinator.proven_offenders();
+    let compromised_active_offenders = offender_set
+        .iter()
+        .filter(|vid| compromised_committee.contains(vid))
+        .count();
+    let old_max_faults = compromised_committee.len().saturating_sub(1) / 3;
     if offender_set.is_empty()
+        || !offender_set.is_subset(proven_offenders)
+        || compromised_active_offenders <= old_max_faults
         || new_set.len() < 4
         || new_set.len() != plan.reconstituted_committee.len()
+        || new_set != activated_set
         || !new_set.is_disjoint(&offender_set)
+        || !new_set.is_disjoint(proven_offenders)
     {
         return Err(RatchetError::EmptyCommittee);
     }
+
     if recovery_header.signatures.len() > new_set.len() {
         return Err(RatchetError::EmptyCommittee);
     }
+    let retained_surviving_core: BTreeSet<ValidatorId> = compromised_committee
+        .iter()
+        .copied()
+        .filter(|vid| !proven_offenders.contains(vid) && new_set.contains(vid))
+        .collect();
     let q_new = crate::safety_finality::bft_quorum_size(new_set.len());
     let msg = recovery_header.sign_bytes();
     let mut seen_signers = BTreeSet::new();
     let mut valid_signers = BTreeSet::new();
+    let mut valid_surviving_core_signers = BTreeSet::new();
     for sig in &recovery_header.signatures {
         if !seen_signers.insert(sig.validator_id) {
             return Err(RatchetError::EmptyCommittee);
         }
+        // R12 H-03: Globally broadcast RecoveryGenesisHeader uses non-repudiable public WOTS+
+        // verification so Hybrid-Dual mode never deadlocks SPDZ handover!
         if new_set.contains(&sig.validator_id)
-            && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
+            && verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig)
         {
             valid_signers.insert(sig.validator_id);
+            if retained_surviving_core.contains(&sig.validator_id) {
+                valid_surviving_core_signers.insert(sig.validator_id);
+            }
         }
     }
-    if valid_signers.len() < q_new {
+    let min_core_anchors = usize::from(!retained_surviving_core.is_empty());
+    if valid_signers.len() < q_new || valid_surviving_core_signers.len() < min_core_anchors {
         return Err(RatchetError::EmptyCommittee);
     }
     ratchet.handover_spdz_committee(
@@ -1704,7 +1754,6 @@ mod tests {
         use crate::state_validity::{
             BlockValidityHeader, FraudProofKind, MerkleWitness, SupplySnapshot,
             encode_verifiable_spdz_bdoz_blame_transcript, shield_withdraw_auth_sign_bytes,
-            spdz_pre_opening_bdoz_sign_bytes,
         };
 
         // 1. C-17: Valid VSW2 ShieldWithdraw tx with unconfigured shield_withdraw_committee MUST
@@ -2162,8 +2211,9 @@ mod tests {
             "H-08: GlassBreak verify_with_context must accept unauthorized VSW2 ShieldWithdraw fraud"
         );
 
-        // 3. H-25, C-03 & C-08: SpdzBlame UniversalFraudCert requires BOTH pre-committed BDOZ (k, s)
-        // AND culprit's pre-opening SPDZ broadcast sig bound to (session_id, victim_vid)!
+        // 3. H-25, C-03, C-08 & R12 H-04: SpdzBlame UniversalFraudCert requires domain-scoped SPB2
+        // binding (chain_id, shard_id, epoch), pre-committed scoped BDOZ (k, s), AND culprit's
+        // scoped pre-opening SPDZ broadcast sig!
         let ctx_hash = [0xAB; 32];
         let k = 0x12345u128;
         let s = 0x67890u128;
@@ -2173,18 +2223,29 @@ mod tests {
         let bad_tag = crate::field::add_mod(crate::field::add_mod(crate::field::mul_mod(k, x_i), s), 1);
         let tb = encode_verifiable_spdz_bdoz_blame_transcript(ctx_hash, victim_vid, rho, k, s, x_i, bad_tag);
         let blame = BlameCertificate::new(9, Some(1), Some(0), CheaterReason::PairwiseItMacMismatch, tb);
-        let pre_open_sig = val_keys[1].sign_message(&spdz_pre_opening_bdoz_sign_bytes(
-            &ctx_hash, 9, 1, victim_vid, x_i, bad_tag,
-        ));
+        let scoped_msg = crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+            chain_id,
+            0,
+            1,
+            &ctx_hash,
+            9,
+            1,
+            &blame.transcript_bytes,
+        )
+        .unwrap();
+        let pre_open_sig = val_keys[1].sign_message(&scoped_msg);
         let mut bdoz_commits = crate::state_validity::BdozKeyCommitmentMap::new();
         bdoz_commits.insert(
             (9, victim_vid, 1),
-            crate::state_validity::compute_bdoz_key_commitment(9, victim_vid, 1, k, s, &rho),
+            crate::state_validity::compute_bdoz_key_commitment_scoped(
+                chain_id, 0, 1, 9, victim_vid, 1, k, s, &rho,
+            ),
         );
         // Without commitment -> MUST fail closed!
         assert!(
             bridge_spdz_blame_to_universal_cert(
                 &blame,
+                chain_id,
                 0,
                 1,
                 &[0, 1, 2, 3],
@@ -2197,6 +2258,7 @@ mod tests {
         );
         let spdz_cert = bridge_spdz_blame_to_universal_cert(
             &blame,
+            chain_id,
             0,
             1,
             &[0, 1, 2, 3],
@@ -2526,43 +2588,105 @@ mod tests {
             EpochRatchetEngine::deal_epoch_bound_slot(5, &old_spdz, 42).unwrap(),
         ];
         let commit_scheme = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
-        let plan = RecoveryCommitteePlan {
-            shard_id: 0,
-            compromised_epoch: 5,
-            recovery_epoch: 6,
-            last_safe_checkpoint: crate::safety_finality::SubjectiveCheckpoint {
-                height: 10,
-                header_hash: [0x11; 32],
-                state_root: [0x22; 32],
-                validator_set_root: [0x33; 32],
-            },
-            slashed_offenders: vec![1, 2, 3],
-            reconstituted_committee: vec![5, 6, 7, 8],
-            recovery_seed: [0x77; 32],
-            fraud_bundle_root: [0x88; 32],
+        let cp = crate::safety_finality::SubjectiveCheckpoint {
+            height: 10,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
         };
+        let mut tok = crate::tokenomics::TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * crate::tokenomics::VERN_PER_VRNM).unwrap();
+        for vid in 1..=8u64 {
+            tok.register_validator(vid, crate::tokenomics::DEFAULT_REQUIRED_BOND).unwrap();
+        }
+        let mut gb = GlassBreakCoordinator::new(
+            0,
+            5,
+            vec![1, 2, 3, 4],
+            cp,
+            crate::dynamic_quorum::QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        // Prove > f = 1 equivocators (1 and 2) to freeze shard and activate real Glass-Break!
+        let h_a = BlockHeader {
+            shard_id: 0,
+            height: 11,
+            epoch: 5,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: [0x11; 32],
+            tx_root: [0xA1; 32],
+            state_root: [0xA2; 32],
+            validator_set_root: [0x33; 32],
+            nullifier_root: [0xA3; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 100,
+        };
+        let h_b = BlockHeader {
+            tx_root: [0xB1; 32],
+            ..h_a.clone()
+        };
+        for &evil in &[1u64, 2u64] {
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 11,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: val_keys[(evil - 1) as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a.clone(),
+                sig_b: val_keys[(evil - 1) as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b.clone(),
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(0, &eq, &auth_reg).unwrap();
+            gb.ingest_fraud_cert(cert, &auth_reg, &mut tok).unwrap();
+        }
+        assert!(gb.is_frozen());
+        let candidates: Vec<_> = (3..=8u64)
+            .map(|vid| crate::glass_break::RecoveryCandidate {
+                validator_id: vid,
+                diversity: crate::dynamic_quorum::QuorumDiversityProfile {
+                    os_family: (vid % 4) as u8,
+                    cpu_isa: (vid % 4) as u8,
+                    compiler_lineage: (vid % 4) as u8,
+                    asn: 64500 + vid as u32,
+                    geo_cell_id: vid as u16,
+                },
+                verified_pop_epochs: 4,
+                was_honest_core_survivor: vid <= 4,
+            })
+            .collect();
+        let plan = gb.propose_reconstitution(&candidates, 4).unwrap();
         let mut rec_hdr = plan.build_genesis_header();
         let rmsg = rec_hdr.sign_bytes();
-        for i in 4..8usize {
-            rec_hdr.signatures.push(val_keys[i].sign_message(&rmsg));
+        for &vid in &plan.reconstituted_committee {
+            rec_hdr
+                .signatures
+                .push(val_keys[(vid - 1) as usize].sign_message(&rmsg));
         }
+        let activated = gb.activate_recovery(rec_hdr, &auth_reg).unwrap();
         handover_spdz_for_glass_break_plan(
+            &gb,
             &mut ratchet,
             &plan,
-            &rec_hdr,
+            &activated,
             &auth_reg,
             100,
             &old_spdz,
             &slots,
             &commit_scheme,
         )
-        .expect("H-17: initial valid SPDZ Glass-Break handover must succeed");
-        // Replaying the exact same (plan, rec_hdr) MUST fail (ratchet is now at epoch 6 != 5)!
+        .expect("H-17 & R12 C-03: initial fraud-anchored SPDZ Glass-Break handover must succeed");
+        // Replaying the exact same (plan, activated) MUST fail (ratchet is now at epoch 6 != 5)!
         assert!(
             handover_spdz_for_glass_break_plan(
+                &gb,
                 &mut ratchet,
                 &plan,
-                &rec_hdr,
+                &activated,
                 &auth_reg,
                 100,
                 &old_spdz,
@@ -2685,5 +2809,297 @@ mod tests {
         ch_cert
             .verify_with_context(&auth, &ctx)
             .expect("M-07: self-authenticated ChannelDispute cert must verify for non-validator payer");
+    }
+
+    #[test]
+    fn test_r12_c03_h02_h03_h04_m08_spdz_handover_and_wots_it_regressions() {
+        use crate::safety_finality::{HashOtsValidatorKey, SubjectiveCheckpoint, ValidatorAuthRegistry};
+
+        let tmp = temp_dir("r12_c03_m08");
+        let mut wots_auth = WotsConsensusAuthVerifier::new(1);
+        wots_auth.require_hybrid_dual = true;
+        let mut wals = BTreeMap::new();
+        for vid in 1..=8u64 {
+            let d = tmp.join(format!("v{vid}"));
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 70) as u8;
+            let wal = OtsKeystoreWal::create_from_seed_with_kdf(
+                &d,
+                OtsSecretSeed::from_master_seed(&seed),
+                Network::Mainnet,
+                4,
+                None,
+                0,
+            )
+            .unwrap();
+            wots_auth.register_validator(vid, wal.public_key().clone());
+            wals.insert(vid, wal);
+        }
+
+        let cp = SubjectiveCheckpoint {
+            height: 10,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut tok = crate::tokenomics::TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * crate::tokenomics::VERN_PER_VRNM)
+            .unwrap();
+        for vid in 1..=8u64 {
+            tok.register_validator(vid, crate::tokenomics::DEFAULT_REQUIRED_BOND)
+                .unwrap();
+        }
+        let mut gb = GlassBreakCoordinator::new(
+            0,
+            5,
+            vec![1, 2, 3, 4],
+            cp.clone(),
+            crate::dynamic_quorum::QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+
+        let commit_scheme = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+        let old_spdz = SpdzProtocolEngine::new(
+            crate::spdz_mpc::SpdzCommitteeConfig::default_for_parties(4).unwrap(),
+        )
+        .unwrap();
+        let slots = vec![EpochRatchetEngine::deal_epoch_bound_slot(5, &old_spdz, 12_345).unwrap()];
+
+        // R12 C-03 Attack: 3-of-4 rogue registered validators fabricate a self-consistent
+        // RecoveryCommitteePlan + RecoveryGenesisHeader while GlassBreakCoordinator is STILL Normal!
+        let rogue_plan = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 5,
+            recovery_epoch: 6,
+            last_safe_checkpoint: cp.clone(),
+            slashed_offenders: vec![1, 2],
+            reconstituted_committee: vec![5, 6, 7, 8],
+            recovery_seed: [0x99; 32],
+            fraud_bundle_root: [0xAA; 32],
+        };
+        let mut rogue_hdr = rogue_plan.build_genesis_header();
+        let rogue_msg = rogue_hdr.sign_bytes();
+        for vid in 5..=7u64 {
+            rogue_hdr.signatures.push(
+                WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&vid).unwrap(), vid, 1, &rogue_msg)
+                    .unwrap(),
+            );
+        }
+        let mut rogue_ratchet = EpochRatchetEngine::new(5);
+        assert!(
+            handover_spdz_for_glass_break_plan(
+                &gb,
+                &mut rogue_ratchet,
+                &rogue_plan,
+                &rogue_hdr,
+                &wots_auth,
+                200,
+                &old_spdz,
+                &slots,
+                &commit_scheme,
+            )
+            .is_err(),
+            "R12 C-03: unactivated Normal GlassBreakCoordinator MUST reject fabricated SPDZ handover"
+        );
+        assert_eq!(rogue_ratchet.current_epoch(), 5);
+
+        // Now perform genuine fraud-backed Glass-Break recovery on shard 0.
+        let h_a = BlockHeader {
+            shard_id: 0,
+            height: 11,
+            epoch: 5,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: [0x11; 32],
+            tx_root: [0xA1; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+            nullifier_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 100,
+        };
+        let mut h_b = h_a.clone();
+        h_b.tx_root = [0xB1; 32];
+        for &evil in &[1u64, 2] {
+            let wal = wals.get_mut(&evil).unwrap();
+            let sig_a = WotsConsensusAuthVerifier::sign_vote_wots(wal, evil, 1, &h_a.vote_sign_bytes(VotePhase::Commit)).unwrap();
+            let sig_b = WotsConsensusAuthVerifier::sign_vote_wots(wal, evil, 1, &h_b.vote_sign_bytes(VotePhase::Commit)).unwrap();
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 11,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a,
+                header_a: h_a.clone(),
+                sig_b,
+                header_b: h_b.clone(),
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(0, &eq, &wots_auth).unwrap();
+            gb.ingest_fraud_cert(cert, &wots_auth, &mut tok).unwrap();
+        }
+        let candidates: Vec<_> = (3..=8u64)
+            .map(|vid| crate::glass_break::RecoveryCandidate {
+                validator_id: vid,
+                diversity: crate::dynamic_quorum::QuorumDiversityProfile {
+                    os_family: (vid % 4) as u8,
+                    cpu_isa: (vid % 4) as u8,
+                    compiler_lineage: (vid % 4) as u8,
+                    asn: 64_700 + vid as u32,
+                    geo_cell_id: vid as u16,
+                },
+                verified_pop_epochs: 3,
+                was_honest_core_survivor: vid <= 4,
+            })
+            .collect();
+        let plan = gb.propose_reconstitution(&candidates, 4).unwrap();
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &plan.reconstituted_committee {
+            rec_hdr.signatures.push(
+                WotsConsensusAuthVerifier::sign_vote_wots(wals.get_mut(&vid).unwrap(), vid, 1, &rmsg)
+                    .unwrap(),
+            );
+        }
+        // Still Reconstituting -> handover MUST fail!
+        assert!(
+            handover_spdz_for_glass_break_plan(
+                &gb,
+                &mut rogue_ratchet,
+                &plan,
+                &rec_hdr,
+                &wots_auth,
+                201,
+                &old_spdz,
+                &slots,
+                &commit_scheme,
+            )
+            .is_err(),
+            "R12 C-03: Reconstituting (not yet Recovered) coordinator MUST reject SPDZ handover"
+        );
+        let activated = gb.activate_recovery(rec_hdr, &wots_auth).unwrap();
+
+        // Wrong old_engine party count MUST be rejected!
+        let wrong_spdz = SpdzProtocolEngine::new(
+            crate::spdz_mpc::SpdzCommitteeConfig::default_for_parties(5).unwrap(),
+        )
+        .unwrap();
+        let wrong_slots = vec![EpochRatchetEngine::deal_epoch_bound_slot(5, &wrong_spdz, 12_345).unwrap()];
+        assert!(
+            handover_spdz_for_glass_break_plan(
+                &gb,
+                &mut rogue_ratchet,
+                &plan,
+                &activated,
+                &wots_auth,
+                202,
+                &wrong_spdz,
+                &wrong_slots,
+                &commit_scheme,
+            )
+            .is_err(),
+            "R12 C-03: mismatched old SPDZ committee size MUST be rejected"
+        );
+
+        // R12 H-02 + H-03: Cross-partition plan (different non-zero fraud_bundle_root) under
+        // Hybrid-Dual WotsConsensusAuthVerifier (ZERO local IT shares) MUST SUCCEED!
+        let mut cross_partition_plan = plan.clone();
+        cross_partition_plan.fraud_bundle_root[0] ^= 0xFF;
+        let handed = handover_spdz_for_glass_break_plan(
+            &gb,
+            &mut rogue_ratchet,
+            &cross_partition_plan,
+            &activated,
+            &wots_auth,
+            203,
+            &old_spdz,
+            &slots,
+            &commit_scheme,
+        )
+        .expect("R12 C-03/H-02/H-03: fraud-anchored cross-partition Hybrid-Dual SPDZ handover must succeed");
+        assert_eq!(handed.receipt.new_num_parties, 4);
+
+        // R12 H-04: Bridge SNOC BlameCertificate via bridge_spdz_blame_to_universal_cert.
+        let mut simple_auth = ValidatorAuthRegistry::new();
+        let k1 = HashOtsValidatorKey::from_seed_with_height(10, [0x44; 32], 4);
+        simple_auth.register_public_key(k1.public_key());
+        let ctx_hash = [0x91; 32];
+        let snoc_tb = crate::state_validity::encode_verifiable_spdz_noncanon_blame_transcript(
+            ctx_hash,
+            PRIME_P + 1,
+        );
+        let snoc_blame = BlameCertificate::new(
+            77,
+            Some(0),
+            Some(1),
+            crate::spdz_mpc::CheaterReason::NonCanonicalElement,
+            snoc_tb,
+        );
+        let scoped_msg = crate::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+            9, 2, 5, &ctx_hash, 77, 10, &snoc_blame.transcript_bytes,
+        )
+        .unwrap();
+        let snoc_sig = k1.sign_message(&scoped_msg);
+        let snoc_cert = bridge_spdz_blame_to_universal_cert(
+            &snoc_blame, 9, 2, 5, &[10, 11, 12, 13], &snoc_sig, &simple_auth, None,
+        )
+        .expect("R12 H-04: SNOC bridging must produce valid SPB2 cert");
+        let ok_ctx = crate::glass_break::UniversalFraudVerifyContext {
+            chain_id: 9,
+            ..Default::default()
+        };
+        assert!(snoc_cert.verify_with_context(&simple_auth, &ok_ctx).is_ok());
+
+        // R12 M-08: FIFO eviction in WotsConsensusAuthVerifier MUST evict the oldest entry
+        // (even if it has a high ValidatorId) rather than starving ValidatorId 1!
+        let mut fifo_auth = WotsConsensusAuthVerifier::new(1);
+        fifo_auth.require_hybrid_dual = true;
+        fifo_auth.register_validator(1, wals[&1].public_key().clone());
+        fifo_auth.register_local_it_share(1, 111, 222).unwrap();
+        let oldest_key = (999_999u64, [0xAA; 32]);
+        let low_id_recent_key = (1u64, [0xBB; 32]);
+        {
+            let mut g = fifo_auth.it_state.lock().unwrap();
+            g.verified_it_msgs.insert(oldest_key, [0x01; 16]);
+            g.verified_it_order.push_back(oldest_key);
+            for i in 1..(MAX_WOTS_VERIFIED_IT_MSGS - 1) {
+                let mut d = [0u8; 32];
+                d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let k = (500u64, d);
+                g.verified_it_msgs.insert(k, [0x02; 16]);
+                g.verified_it_order.push_back(k);
+            }
+            // Insert ValidatorId 1 LAST (most recent).
+            g.verified_it_msgs.insert(low_id_recent_key, [0x03; 16]);
+            g.verified_it_order.push_back(low_id_recent_key);
+            assert_eq!(g.verified_it_msgs.len(), MAX_WOTS_VERIFIED_IT_MSGS);
+        }
+        let fresh_msg = b"r12-m08-fifo-trigger";
+        let fresh_sig = WotsConsensusAuthVerifier::sign_vote_hybrid(
+            wals.get_mut(&1).unwrap(),
+            1,
+            1,
+            fresh_msg,
+            111,
+            222,
+        )
+        .unwrap();
+        assert!(fifo_auth.verify_validator_vote(1, fresh_msg, &fresh_sig));
+        {
+            let g = fifo_auth.it_state.lock().unwrap();
+            assert!(
+                !g.verified_it_msgs.contains_key(&oldest_key),
+                "R12 M-08: oldest cached entry MUST be evicted FIFO"
+            );
+            assert!(
+                g.verified_it_msgs.contains_key(&low_id_recent_key),
+                "R12 M-08: recent low ValidatorId entry MUST NOT be starved by BTreeMap key order"
+            );
+        }
+        drop(fifo_auth);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
