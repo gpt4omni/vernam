@@ -1725,11 +1725,7 @@ impl P2pNodeState {
             // MED-05: Never run software BB84 simulator in hardened/production mode.
             (None, 0.0f64, false)
         } else {
-            let qkd_cfg = Bb84Config {
-                min_decoy_pulses: 2_000,
-                min_vacuum_pulses: 500,
-                ..Bb84Config::default()
-            };
+            let qkd_cfg = Bb84Config::default();
             let mut ch = Bb84Channel::new(qkd_cfg, OsEntropySource::new())
                 .map_err(|e| format!("failed to init BB84 QKD channel: {e}"))?;
             let mut init_qkd = ch
