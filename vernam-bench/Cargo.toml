@@ -1,6 +1,6 @@
 [package]
 name = "vernam-bench"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2024"
 description = "Vernam (VRNM) v6.1 Honest Multi-Track Benchmark & Localnet Chaos/Fuzz Harness (zero external crates)"
 

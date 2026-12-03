@@ -2,16 +2,16 @@
   <img src="assets/logo.svg" alt="Vernam (VRNM)" width="112" />
 </p>
 
-<h1 align="center">Vernam (<code>VRNM</code>) v6.1.0</h1>
+<h1 align="center">Vernam (<code>VRNM</code>) v6.2.0</h1>
 
 <p align="center">
   Zero-dependency post-quantum Rust ledger built on information theory over F<sub>2<sup>127</sup>-1</sub>.<br/>
-  <code>0 external crates</code> · <code>111 audited Lean 4 theorems</code> · <code>41 locked kernel digests</code> · <code>0.5 VRNM</code> tail emission + <code>20%</code> fee burn · <code>MIT</code>
+  <code>0 external crates</code> · <code>111 audited Lean 4 theorems</code> · <code>41 locked kernel digests</code> · <code>reproducible builds</code> · <code>0.5 VRNM</code> tail emission + <code>20%</code> fee burn · <code>MIT</code>
 </p>
 
 ---
 
-## Core Design (`v6.1.0`)
+## Core Design (`v6.2.0`)
 
 - **The Vernam Nest microkernel (`~15k` LOC core):** Cargo-graph sealed 6-crate core (`vernam-mem`, `vernam-rdtsc`, `vernam-simd`, `vernam-primitives`, `vernam-kernel`, `vernam-persist`) isolating state-transition, supply conservation, multi-asset turnstiles, crypto-suite domain separation, and crash-safe persistence invariants away from the application layer. `41` locked kernel and formal SHA-256 digests (`./formal/scripts/check_kernel_digests.sh --verify`).
 - **Lean 4 specification model + conformance vectors:** `formal/VernamKernel` contains `111` audited public Lean 4 theorems (`100%` public theorem coverage via `lake build --wfail` and `./formal/scripts/verify_axioms.sh`, `0` `sorryAx`, `0` `Lean.ofReduceBool`, `0` custom axioms). Lean verifies the specification model, which is cross-checked against Rust via `10,014` executable conformance vectors (`tests/lean_conformance.rs`) rather than a Rust MIR refinement proof.
@@ -21,6 +21,7 @@
   - `vernam-bench` (`target/release/vernam-bench`): Optional zero-dependency benchmark and localnet chaos harness crate (`hyper_bench`, `localnet_harness`).
 - **Information-theoretic & hash-based crypto:** One-time pads, Carter-Wegman MACs, split-verifier USS, and full-threshold `(N-1)`-of-`N` SPDZ MPC over `F_{2^127-1}`, plus asymmetric SHA3-256 WOTS+ Merkle signatures (`0` elliptic curves, `0` structured lattices). Cross-checked by NIST FIPS 202 vectors and an independent Python 3 KAT suite (`tests/crypto_kat_python.rs`).
 - **Offline wallets & dishonest-majority safety:** Air-gapped `vrnm1...` key generation with burn-before-sign WOTS+ Merkle WAL, client-blinded vaults (0-bit leakage for same-vault notes), verified fraud proofs, and deterministic Glass-Break committee recovery.
+- **Mainnet operations & observability (`v6.2.0`):** Canonical SHA-256-locked genesis files (`genesis/mainnet.json`, `genesis/testnet.json`, verified via `vernam-rs genesis verify`), byte-for-byte reproducible offline builds (`./scripts/reproducible-build.sh --verify-determinism`), pure-Rust Prometheus metrics (`GET /metrics`), Kubernetes liveness/readiness probes (`GET /healthz`, `GET /ready`), Alertmanager rules (`deploy/prometheus-alerts.yml`), permissionless LWMA-1 SHA3-256 CPU mining (`GET /mine/work`, `POST /mine/submit`, cross-node mined block gossip), multi-core continuous mutation fuzzer (`vernam-bench fuzz`), [SECURITY.md](SECURITY.md), and [docs/MAINNET_RUNBOOK.md](docs/MAINNET_RUNBOOK.md).
 - **Zero dependencies:** Pure `std` Rust (`0` external crates.io dependencies across all `9` workspace crates). Builds offline.
 
 ---
@@ -65,26 +66,29 @@ cargo build --workspace --release --offline
 ./target/release/vernam-rs hyperscale-demo
 ```
 
-Verify, benchmark, and run full test & formal gates:
+Verify, fuzz, benchmark, and run full test, reproducible-build & formal gates:
 
 ```bash
 ./target/release/vernam-rs security-check
+./target/release/vernam-rs genesis verify genesis/mainnet.json
+./target/release/vernam-bench fuzz --seconds 15 --threads 8
 ./target/release/vernam-bench hyper
 ./target/release/vernam-bench wan-sol
 ./target/release/vernam-bench localnet-chaos
 ./target/release/vernam-rs agi-demo
 ./target/release/vernam-rs install-gui
+./scripts/reproducible-build.sh --verify-determinism
 ./formal/scripts/check_kernel_digests.sh --verify
 (cd formal && lake build --wfail && ./scripts/verify_axioms.sh)
 RUSTFLAGS="-D warnings" VRNM_STRICT_SPEC_CONSTANTS=1 VRNM_STRICT_DASHES=1 cargo test --workspace --release
 ```
 
-Air-gapped offline wallet & CPU mining with payout:
+Air-gapped offline wallet & permissionless public CPU mining with payout (works against local nodes and public hardened nodes):
 
 ```bash
 ./target/release/vernam-rs wallet keygen --name alice
 ./target/release/vernam-rs wallet sign-offline --name alice --in unsigned.json --out signed.json
-./target/release/vernam-rs miner --id 0 --cores 4 --node http://127.0.0.1:8080 --payout vrnm1...
+./target/release/vernam-rs miner --cores 4 --node http://127.0.0.1:8080 --payout vrnm1...
 ```
 
 ---
