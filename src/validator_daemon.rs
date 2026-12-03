@@ -699,6 +699,9 @@ enum MpcBackend {
         listen_addr: SocketAddr,
         cluster: std::sync::Weak<DistributedMpcCluster>,
     },
+    /// M-17: Permanently halted backend (e.g. after Emergency Safety Freeze or explicit stop),
+    /// ensuring `is_mpc_listener_bound()` accurately returns `false`.
+    Stopped { last_addr: SocketAddr },
     /// Extended-committee (`5..=16`) single-host test simulation backend (M-31: test-only).
     #[cfg(test)]
     Extended(SingleShareExtendedState),
@@ -1274,6 +1277,17 @@ impl ValidatorDaemon {
         if initially_frozen && let Some(c) = cluster.upgrade() {
             c.stop_all();
         }
+        // H-24: Never attach a live TCP cluster MPC listener while Ring 2 Boot Catch-Up Barrier
+        // is pending!
+        if dk.is_boot_sync_pending() {
+            if let Some(c) = cluster.upgrade() {
+                c.stop_all();
+            }
+            return Err(format!(
+                "H-24: validator {} DurableKernel Boot Catch-Up Barrier is pending; refusing live cluster MPC attach",
+                config.validator_id
+            ));
+        }
 
         Ok(Self {
             config,
@@ -1281,9 +1295,80 @@ impl ValidatorDaemon {
             epoch_clock,
             replay_registry: PopReplayRegistry::default(),
             metrics,
-            backend: MpcBackend::ClusterAttached {
-                listen_addr,
-                cluster,
+            backend: if initially_frozen {
+                MpcBackend::Stopped {
+                    last_addr: listen_addr,
+                }
+            } else {
+                MpcBackend::ClusterAttached {
+                    listen_addr,
+                    cluster,
+                }
+            },
+            counterparty_tapes: None,
+            http_server,
+            durable_kernel: Some(dk),
+            ephemeral_kernel_dir,
+            safety_frozen: initially_frozen,
+            stopped: false,
+        })
+    }
+
+    /// H-24: Internal constructor used by [`ValidatorClusterOrchestrator`] when one or more
+    /// cluster daemons reopened a Ring 2 `DurableKernel` with `is_boot_sync_pending() == true`,
+    /// holding the MPC backend unbound in `DeferredBootSync` until `complete_kernel_boot_sync`
+    /// verifies peer acks for every daemon!
+    fn attach_deferred_cluster_mpc(
+        config: ValidatorDaemonConfig,
+        bind_addr: SocketAddr,
+        dk: crate::storage::LiveDurableKernelGuard,
+        ephemeral_kernel_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let beacon_config =
+            BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
+        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
+            .map_err(|e| format!("epoch clock: {e}"))?;
+        let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
+            validator_id: config.validator_id,
+            mpc_addr: bind_addr.to_string(),
+            current_epoch: epoch_clock.current_epoch(),
+            pss_epoch: 1,
+            blocks_finalized: 0,
+            shielded_txs_processed: 0,
+            last_beacon_gamma: None,
+            last_assigned_counterparty: None,
+            bilateral_pop_passes: 0,
+            anti_replay_tracked_pads: 0,
+        }));
+        let http_server = if let Some(ref http_addr_str) = config.http_bind_addr {
+            let http_addr: SocketAddr = http_addr_str
+                .parse()
+                .map_err(|e| format!("invalid http_bind_addr: {e}"))?;
+            Some(HttpMonitorServer::spawn(
+                config.validator_id,
+                http_addr,
+                Arc::clone(&metrics),
+            )?)
+        } else {
+            None
+        };
+        let initially_frozen = dk.is_frozen();
+        Ok(Self {
+            config,
+            beacon_config,
+            epoch_clock,
+            replay_registry: PopReplayRegistry::default(),
+            metrics,
+            backend: if initially_frozen {
+                MpcBackend::Stopped {
+                    last_addr: bind_addr,
+                }
+            } else {
+                MpcBackend::DeferredBootSync {
+                    bind_addr,
+                    pending_config: None,
+                }
             },
             counterparty_tapes: None,
             http_server,
@@ -1306,15 +1391,26 @@ impl ValidatorDaemon {
             MpcBackend::Owned(mpc) => mpc.listen_addr(),
             MpcBackend::DeferredBootSync { bind_addr, .. } => *bind_addr,
             MpcBackend::ClusterAttached { listen_addr, .. } => *listen_addr,
+            MpcBackend::Stopped { last_addr } => *last_addr,
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.listen_addr,
         }
     }
 
     /// Returns `true` when the live TCP MPC socket has been bound and is accepting connections
-    /// (`false` while deferred behind Ring 2's Boot Catch-Up Barrier, `H-11`).
+    /// (`false` while deferred behind Ring 2's Boot Catch-Up Barrier or stopped/frozen, `H-11`, `M-17`).
     pub fn is_mpc_listener_bound(&self) -> bool {
-        !matches!(self.backend, MpcBackend::DeferredBootSync { .. })
+        !matches!(
+            self.backend,
+            MpcBackend::DeferredBootSync { .. } | MpcBackend::Stopped { .. }
+        )
+    }
+
+    /// Returns `true` when this daemon's Ring 2 `DurableKernel` Boot Catch-Up Barrier is active (`H-24`).
+    pub fn is_boot_sync_pending(&self) -> bool {
+        self.durable_kernel
+            .as_ref()
+            .is_some_and(|dk| dk.is_boot_sync_pending())
     }
 
     /// Bound HTTP monitoring address, if enabled.
@@ -1356,7 +1452,9 @@ impl ValidatorDaemon {
     pub fn pss_epoch(&self) -> u64 {
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc.epoch(),
-            MpcBackend::DeferredBootSync { .. } | MpcBackend::ClusterAttached { .. } => self
+            MpcBackend::DeferredBootSync { .. }
+            | MpcBackend::ClusterAttached { .. }
+            | MpcBackend::Stopped { .. } => self
                 .metrics
                 .lock()
                 .map(|m| m.pss_epoch)
@@ -1375,6 +1473,9 @@ impl ValidatorDaemon {
             MpcBackend::DeferredBootSync { .. } => Err(
                 "H-11: MPC TCP backend deferred until DurableKernel Boot Catch-Up Barrier completes"
                     .to_string(),
+            ),
+            MpcBackend::Stopped { .. } => Err(
+                "M-17: MPC TCP backend is stopped/frozen".to_string(),
             ),
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.local_share(bucket_id, slot),
@@ -1396,6 +1497,12 @@ impl ValidatorDaemon {
                     .to_string(),
             );
         }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: DurableKernel Boot Catch-Up Barrier is pending; refusing connect_mpc_peers"
+                    .to_string(),
+            );
+        }
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc
                 .connect_peers(peer_addrs)
@@ -1403,6 +1510,9 @@ impl ValidatorDaemon {
             MpcBackend::DeferredBootSync { .. } => Err(
                 "H-11: MPC TCP listener deferred until DurableKernel Boot Catch-Up Barrier completes"
                     .to_string(),
+            ),
+            MpcBackend::Stopped { .. } => Err(
+                "M-17: MPC TCP listener is stopped/frozen".to_string(),
             ),
             _ => Ok(()),
         }
@@ -1417,6 +1527,9 @@ impl ValidatorDaemon {
             MpcBackend::DeferredBootSync { .. } => Err(
                 "H-11: MPC TCP listener deferred until DurableKernel Boot Catch-Up Barrier completes"
                     .to_string(),
+            ),
+            MpcBackend::Stopped { .. } => Err(
+                "M-17: MPC TCP listener is stopped/frozen".to_string(),
             ),
             _ => Ok(()),
         }
@@ -1439,13 +1552,15 @@ impl ValidatorDaemon {
             MpcBackend::Extended(ext) => {
                 snap.pss_epoch = ext.pss_epoch();
             }
-            MpcBackend::DeferredBootSync { .. } | MpcBackend::ClusterAttached { .. } => {}
+            MpcBackend::DeferredBootSync { .. }
+            | MpcBackend::ClusterAttached { .. }
+            | MpcBackend::Stopped { .. } => {}
         }
         snap
     }
 
     /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
-    /// at an explicit persistent `data_dir` (`CRIT-01`, `C-4`, `M-05`, `H-11`).
+    /// at an explicit persistent `data_dir` (`CRIT-01`, `C-4`, `M-05`, `H-11`, `M-17`).
     ///
     /// Under `--features mainnet`, refuses `LocalSingleNodeTestnet` unless `VRNM_COMMITTEE_PUBKEYS`
     /// is configured (prefer [`Self::enable_hardened_durable_kernel`] directly).
@@ -1468,8 +1583,9 @@ impl ValidatorDaemon {
             self.safety_frozen = true;
             self.halt_live_mpc_backend();
         } else if dk.is_boot_sync_pending() {
-            // H-11: Halt any live TCP MPC listener if attached kernel requires boot sync.
-            self.halt_live_mpc_backend();
+            // M-17: Defer (do NOT permanently brick!) any live TCP MPC listener when the attached
+            // kernel requires boot sync, preserving `pending_config` for `complete_kernel_boot_sync`.
+            self.defer_live_mpc_backend_for_boot_sync()?;
         }
         self.durable_kernel = Some(dk);
         if let Some(eph) = self.ephemeral_kernel_dir.take() {
@@ -1480,7 +1596,7 @@ impl ValidatorDaemon {
 
     /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
     /// in strict [`crate::storage::LiveKernelConsensusMode::HardenedCommittee`] mode with explicit
-    /// canonical `PqSignerKey` committee public keys (`C-4`, `M-05`, `H-11`).
+    /// canonical `PqSignerKey` committee public keys (`C-4`, `M-05`, `H-11`, `M-17`).
     pub fn enable_hardened_durable_kernel(
         &mut self,
         data_dir: impl AsRef<Path>,
@@ -1501,8 +1617,9 @@ impl ValidatorDaemon {
             self.safety_frozen = true;
             self.halt_live_mpc_backend();
         } else if dk.is_boot_sync_pending() {
-            // H-11: Halt any live TCP MPC listener if attached kernel requires boot sync.
-            self.halt_live_mpc_backend();
+            // M-17: Defer (do NOT permanently brick!) any live TCP MPC listener when the attached
+            // kernel requires boot sync, preserving `pending_config` for `complete_kernel_boot_sync`.
+            self.defer_live_mpc_backend_for_boot_sync()?;
         }
         self.durable_kernel = Some(dk);
         if let Some(eph) = self.ephemeral_kernel_dir.take() {
@@ -1558,19 +1675,121 @@ impl ValidatorDaemon {
     }
 
     /// Immediately halt the live TCP `MpcValidatorDaemon` backend so direct TCP clients can NEVER
-    /// mutate shielded state or run PSS refreshes while frozen (`H-8`, `H-07`, `H-11`).
+    /// mutate shielded state or run PSS refreshes while frozen (`H-8`, `H-07`, `H-11`, `M-17`).
+    /// Transitions `Owned`, `DeferredBootSync`, and `ClusterAttached` to `Stopped` so
+    /// `is_mpc_listener_bound()` accurately returns `false`.
     fn halt_live_mpc_backend(&mut self) {
+        let last_addr = self.mpc_addr();
         match &mut self.backend {
-            MpcBackend::Owned(mpc) => mpc.stop(),
+            MpcBackend::Owned(mpc) => {
+                mpc.stop();
+                self.backend = MpcBackend::Stopped { last_addr };
+            }
             MpcBackend::DeferredBootSync { pending_config, .. } => {
                 *pending_config = None;
+                self.backend = MpcBackend::Stopped { last_addr };
             }
+            MpcBackend::Stopped { .. } => {}
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { cluster, .. } => {
                 if let Some(c) = cluster.upgrade() {
                     c.stop_all();
                 }
+                self.backend = MpcBackend::Stopped { last_addr };
+            }
+        }
+    }
+
+    /// M-17: Stop any live TCP `MpcValidatorDaemon` while Ring 2's Boot Catch-Up Barrier is
+    /// pending WITHOUT permanently bricking future `complete_kernel_boot_sync()` recovery!
+    /// Preserves an existing `DeferredBootSync::pending_config` and rebuilds a fresh deferred
+    /// config when transitioning from a running `Owned` backend so `is_mpc_listener_bound()`
+    /// immediately becomes `false` and restores to `true` once boot sync completes.
+    fn defer_live_mpc_backend_for_boot_sync(&mut self) -> Result<(), String> {
+        match &mut self.backend {
+            MpcBackend::DeferredBootSync { .. } => Ok(()),
+            MpcBackend::Stopped { .. } => Ok(()),
+            MpcBackend::Owned(mpc) => {
+                mpc.stop();
+                let bind_addr: SocketAddr = self
+                    .config
+                    .mpc_bind_addr
+                    .parse()
+                    .map_err(|e| format!("invalid mpc_bind_addr: {e}"))?;
+                let mut split_banks =
+                    LocalBeaverBank::generate_split_banks(DEFAULT_CLUSTER_BEAVER_CAPACITY)
+                        .into_iter()
+                        .map(Some)
+                        .collect::<Vec<_>>();
+                let my_id = self.config.validator_id as usize;
+                let my_bank = split_banks
+                    .get_mut(my_id)
+                    .and_then(Option::take)
+                    .ok_or_else(|| "failed to take single-validator Beaver bank".to_string())?;
+                drop(split_banks);
+                let mut peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                    [None, None, None, None];
+                let mut peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                    [None, None, None, None];
+                let mut peer_remote_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                    [None, None, None, None];
+                let mut peer_remote_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                    [None, None, None, None];
+                for peer_id in 0..DIST_NUM_VALIDATORS {
+                    if peer_id == my_id {
+                        continue;
+                    }
+                    let (in_tape, remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                    let (out_tape, remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                    peer_in_tapes[peer_id] = Some(in_tape);
+                    peer_out_tapes[peer_id] = Some(out_tape);
+                    peer_remote_out_tapes[peer_id] = Some(remote_out_tape);
+                    peer_remote_in_tapes[peer_id] = Some(remote_in_tape);
+                }
+                let (client_in, client_remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                let (client_out, client_remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                let mpc_cfg = MpcDaemonConfig {
+                    validator_id: my_id,
+                    bind_addr,
+                    num_buckets: self.config.num_buckets,
+                    beaver_bank: my_bank,
+                    peer_in_tapes,
+                    peer_out_tapes,
+                    client_in_tapes: vec![client_in],
+                    client_out_tapes: vec![client_out],
+                    io_timeout: MPC_IO_TIMEOUT,
+                };
+                self.counterparty_tapes = Some(CounterpartyTapeBundle {
+                    peer_remote_out_tapes,
+                    peer_remote_in_tapes,
+                    client_remote_out_tape,
+                    client_remote_in_tape,
+                });
+                self.backend = MpcBackend::DeferredBootSync {
+                    bind_addr,
+                    pending_config: Some(Box::new(mpc_cfg)),
+                };
+                Ok(())
+            }
+            MpcBackend::ClusterAttached {
+                listen_addr,
+                cluster,
+            } => {
+                let bind_addr = *listen_addr;
+                if let Some(c) = cluster.upgrade() {
+                    c.stop_all();
+                }
+                self.backend = MpcBackend::DeferredBootSync {
+                    bind_addr,
+                    pending_config: None,
+                };
+                Ok(())
+            }
+            #[cfg(test)]
+            MpcBackend::Extended(ext) => {
+                ext.stop();
+                Ok(())
             }
         }
     }
@@ -1657,6 +1876,7 @@ impl ValidatorDaemon {
             MpcBackend::DeferredBootSync { pending_config, .. } => {
                 *pending_config = None;
             }
+            MpcBackend::Stopped { .. } => {}
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { .. } => {}
@@ -1885,44 +2105,76 @@ impl ValidatorClusterOrchestrator {
                 }
             }
 
-            let (cluster_raw, mut clients) =
-                DistributedMpcCluster::spawn(DistributedClusterConfig {
-                    num_buckets,
-                    beaver_tx_capacity: DEFAULT_CLUSTER_BEAVER_CAPACITY,
-                    num_clients: 1,
-                    io_timeout: MPC_IO_TIMEOUT,
-                })
-                .map_err(|e| format!("failed to spawn 4-daemon TCP MPC cluster: {e}"))?;
-            let cluster = Arc::new(cluster_raw);
-            let peer_addrs = cluster.peer_addrs();
-            let wallet = clients
-                .pop()
-                .ok_or_else(|| "DistributedMpcCluster returned no wallet client".to_string())?;
+            // H-24: Respect Ring 2 Boot Catch-Up Barrier (`is_boot_sync_pending()`) across ALL
+            // pre-opened DurableKernels BEFORE spawning `DistributedMpcCluster`! If any daemon
+            // reopened an existing `MANIFEST.current` awaiting peer `BootStatusAck`s, keep TCP
+            // MPC listeners unbound in `DeferredBootSync` until `complete_kernel_boot_sync` runs.
+            let any_boot_sync_pending = preopened_kernels
+                .iter()
+                .any(|(dk, _)| dk.is_boot_sync_pending());
+            if any_boot_sync_pending {
+                let deferred_addr: SocketAddr = "127.0.0.1:0"
+                    .parse()
+                    .map_err(|e| format!("deferred bind addr parse: {e}"))?;
+                let mut daemons = Vec::with_capacity(DIST_NUM_VALIDATORS);
+                for (i, (dk, eph)) in preopened_kernels.into_iter().enumerate() {
+                    let cfg = ValidatorDaemonConfig {
+                        validator_id: i as u32,
+                        committee_size: num_validators,
+                        mpc_bind_addr: deferred_addr.to_string(),
+                        http_bind_addr: enable_http_monitors.then(|| "127.0.0.1:0".to_string()),
+                        peer_mpc_addrs: Vec::new(),
+                        num_buckets,
+                        epoch_block_interval,
+                    };
+                    daemons.push(ValidatorDaemon::attach_deferred_cluster_mpc(
+                        cfg,
+                        deferred_addr,
+                        dk,
+                        eph,
+                    )?);
+                }
+                (daemons, None, None)
+            } else {
+                let (cluster_raw, mut clients) =
+                    DistributedMpcCluster::spawn(DistributedClusterConfig {
+                        num_buckets,
+                        beaver_tx_capacity: DEFAULT_CLUSTER_BEAVER_CAPACITY,
+                        num_clients: 1,
+                        io_timeout: MPC_IO_TIMEOUT,
+                    })
+                    .map_err(|e| format!("failed to spawn 4-daemon TCP MPC cluster: {e}"))?;
+                let cluster = Arc::new(cluster_raw);
+                let peer_addrs = cluster.peer_addrs();
+                let wallet = clients
+                    .pop()
+                    .ok_or_else(|| "DistributedMpcCluster returned no wallet client".to_string())?;
 
-            let mut daemons = Vec::with_capacity(DIST_NUM_VALIDATORS);
-            for (i, (dk, eph)) in preopened_kernels.into_iter().enumerate() {
-                let peers: Vec<(u32, String)> = (0..DIST_NUM_VALIDATORS)
-                    .filter(|&j| j != i)
-                    .map(|j| (j as u32, peer_addrs[j].to_string()))
-                    .collect();
-                let cfg = ValidatorDaemonConfig {
-                    validator_id: i as u32,
-                    committee_size: num_validators,
-                    mpc_bind_addr: peer_addrs[i].to_string(),
-                    http_bind_addr: enable_http_monitors.then(|| "127.0.0.1:0".to_string()),
-                    peer_mpc_addrs: peers,
-                    num_buckets,
-                    epoch_block_interval,
-                };
-                daemons.push(ValidatorDaemon::attach_cluster_mpc(
-                    cfg,
-                    peer_addrs[i],
-                    Arc::downgrade(&cluster),
-                    dk,
-                    eph,
-                )?);
+                let mut daemons = Vec::with_capacity(DIST_NUM_VALIDATORS);
+                for (i, (dk, eph)) in preopened_kernels.into_iter().enumerate() {
+                    let peers: Vec<(u32, String)> = (0..DIST_NUM_VALIDATORS)
+                        .filter(|&j| j != i)
+                        .map(|j| (j as u32, peer_addrs[j].to_string()))
+                        .collect();
+                    let cfg = ValidatorDaemonConfig {
+                        validator_id: i as u32,
+                        committee_size: num_validators,
+                        mpc_bind_addr: peer_addrs[i].to_string(),
+                        http_bind_addr: enable_http_monitors.then(|| "127.0.0.1:0".to_string()),
+                        peer_mpc_addrs: peers,
+                        num_buckets,
+                        epoch_block_interval,
+                    };
+                    daemons.push(ValidatorDaemon::attach_cluster_mpc(
+                        cfg,
+                        peer_addrs[i],
+                        Arc::downgrade(&cluster),
+                        dk,
+                        eph,
+                    )?);
+                }
+                (daemons, Some(cluster), Some(wallet))
             }
-            (daemons, Some(cluster), Some(wallet))
         } else {
             #[cfg(test)]
             {
@@ -2039,6 +2291,76 @@ impl ValidatorClusterOrchestrator {
             || self.daemons.iter().any(|d| d.is_safety_or_kernel_frozen())
     }
 
+    /// Returns `true` if any daemon's Ring 2 `DurableKernel` Boot Catch-Up Barrier is pending (`H-24`).
+    pub fn is_boot_sync_pending(&self) -> bool {
+        self.daemons.iter().any(|d| d.is_boot_sync_pending())
+    }
+
+    /// H-24: Satisfy the Ring 2 Boot Catch-Up Barrier for every cluster daemon using real peer
+    /// `BootStatusAck`s, verify none entered Emergency Safety Freeze, and bind the deferred
+    /// 4-daemon TCP `DistributedMpcCluster` once all daemons are active!
+    pub fn complete_kernel_boot_sync(
+        &mut self,
+        acks_per_daemon: &[&[vernam_primitives::proof_tokens::BootStatusAck]],
+    ) -> Result<(), String> {
+        if acks_per_daemon.len() != self.daemons.len() {
+            return Err(format!(
+                "H-24: expected {} BootStatusAck slices (got {})",
+                self.daemons.len(),
+                acks_per_daemon.len()
+            ));
+        }
+        for (i, d) in self.daemons.iter_mut().enumerate() {
+            if d.is_boot_sync_pending() {
+                d.complete_kernel_boot_sync(acks_per_daemon[i])?;
+            }
+        }
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "H-24: cluster is in Emergency Safety Freeze after boot sync; refusing to bind TCP MPC cluster"
+                    .to_string(),
+            );
+        }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Boot Catch-Up Barrier still pending after complete_kernel_boot_sync"
+                    .to_string(),
+            );
+        }
+        if self.num_validators == DIST_NUM_VALIDATORS && self.mpc_cluster.is_none() {
+            let (cluster_raw, mut clients) =
+                DistributedMpcCluster::spawn(DistributedClusterConfig {
+                    num_buckets: self.num_buckets,
+                    beaver_tx_capacity: DEFAULT_CLUSTER_BEAVER_CAPACITY,
+                    num_clients: 1,
+                    io_timeout: MPC_IO_TIMEOUT,
+                })
+                .map_err(|e| format!("failed to spawn deferred 4-daemon TCP MPC cluster: {e}"))?;
+            let cluster = Arc::new(cluster_raw);
+            let peer_addrs = cluster.peer_addrs();
+            let wallet = clients
+                .pop()
+                .ok_or_else(|| "DistributedMpcCluster returned no wallet client".to_string())?;
+            for (i, d) in self.daemons.iter_mut().enumerate() {
+                d.config.mpc_bind_addr = peer_addrs[i].to_string();
+                d.config.peer_mpc_addrs = (0..DIST_NUM_VALIDATORS)
+                    .filter(|&j| j != i)
+                    .map(|j| (j as u32, peer_addrs[j].to_string()))
+                    .collect();
+                d.backend = MpcBackend::ClusterAttached {
+                    listen_addr: peer_addrs[i],
+                    cluster: Arc::downgrade(&cluster),
+                };
+                d.update_metrics(|m| {
+                    m.mpc_addr = peer_addrs[i].to_string();
+                });
+            }
+            self.mpc_cluster = Some(cluster);
+            self.wallet_client = Some(wallet);
+        }
+        Ok(())
+    }
+
     /// Test-only helper to opt an in-process local cluster into a non-default
     /// `DaemonSecurityPolicy` (e.g. `permissive()` for mint/PSS lifecycle tests while keeping
     /// production `spawn_local_tcp_cluster` strictly fail-closed under `safe_default()`).
@@ -2078,6 +2400,12 @@ impl ValidatorClusterOrchestrator {
                 "HIGH-09: cluster is in Emergency Safety Freeze; refusing shielded mint".to_string(),
             );
         }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing shielded mint"
+                    .to_string(),
+            );
+        }
         let (bucket_id, slot) = self.account_to_bucket_slot(account_id)?;
         if let Some(ref mut client) = self.wallet_client {
             client
@@ -2108,6 +2436,12 @@ impl ValidatorClusterOrchestrator {
     /// Query each independent daemon's single Shamir share (over real OTP+MAC TCP for `N == 4`)
     /// and reconstruct the balance client-side.
     pub fn query_shielded_balance_over_tcp(&mut self, account_id: u32) -> Result<u128, String> {
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing shielded balance query"
+                    .to_string(),
+            );
+        }
         let (bucket_id, slot) = self.account_to_bucket_slot(account_id)?;
         if let Some(ref mut client) = self.wallet_client {
             client
@@ -2148,6 +2482,12 @@ impl ValidatorClusterOrchestrator {
                     .to_string(),
             );
         }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing shielded transfer"
+                    .to_string(),
+            );
+        }
         let (sender_bucket, sender_slot) = self.account_to_bucket_slot(sender_account_id)?;
         let (recip_bucket, recip_slot) = self.account_to_bucket_slot(recipient_account_id)?;
         if sender_bucket != recip_bucket {
@@ -2178,6 +2518,12 @@ impl ValidatorClusterOrchestrator {
         if self.is_safety_or_kernel_frozen() {
             return Err(
                 "HIGH-09: cluster is in Emergency Safety Freeze; refusing bucket shielded transfer"
+                    .to_string(),
+            );
+        }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing bucket shielded transfer"
                     .to_string(),
             );
         }
@@ -2420,14 +2766,20 @@ impl ValidatorClusterOrchestrator {
                     .unwrap_or_else(|| "equivocation/fraud threshold exceeded".to_string())
             ));
         }
-        // M-06: Preflight EVERY daemon's Ring 2 DurableKernel (mode, mainnet gate, boot-sync
-        // barrier, freeze state, IO-halted state, supply invariant) STRICTLY BEFORE mutating
-        // `self.bft_cluster` or advancing `self.chain_height` so failures can NEVER desynchronize
-        // cluster BFT/height/epoch state across daemons!
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing BFT block commit"
+                    .to_string(),
+            );
+        }
+        // M-06 / L-13: Preflight EVERY daemon's Ring 2 DurableKernel using the exact
+        // `d.epoch_clock.current_epoch()` that `commit_block_to_kernel` will commit (strictly
+        // BEFORE mutating `self.bft_cluster` or advancing `self.chain_height`) so clock/epoch
+        // divergence can NEVER desynchronize cluster BFT/height/epoch state across daemons!
         let circulating_check = self.tokenomics.total_minted();
         for d in &self.daemons {
             if let Some(ref dk) = d.durable_kernel {
-                let ep = dk.last_verified_epoch().max(dk.header().epoch());
+                let ep = d.epoch_clock.current_epoch();
                 dk.preflight_block_checkpoint_at_epoch(circulating_check, ep)
                     .map_err(|e| {
                         format!(
@@ -2527,6 +2879,12 @@ impl ValidatorClusterOrchestrator {
         if self.is_safety_or_kernel_frozen() {
             return Err(
                 "HIGH-09: cluster is in Emergency Safety Freeze; refusing autonomous epoch cycle"
+                    .to_string(),
+            );
+        }
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing autonomous epoch cycle"
                     .to_string(),
             );
         }
@@ -2783,6 +3141,12 @@ impl ValidatorClusterOrchestrator {
     /// Trigger a live zero-reconstruction Proactive Secret Sharing (PSS) refresh across all
     /// independent daemons in the cluster.
     fn trigger_cluster_pss_refresh(&mut self) -> Result<PssRefreshReport, String> {
+        if self.is_boot_sync_pending() {
+            return Err(
+                "H-24: cluster Ring 2 DurableKernel Boot Catch-Up Barrier is pending; refusing PSS refresh"
+                    .to_string(),
+            );
+        }
         if let Some(ref mut client) = self.wallet_client {
             client
                 .trigger_distributed_pss_refresh()
@@ -4671,6 +5035,233 @@ mod tests {
             drop(_hold1);
             drop(_hold2);
             mon.stop();
+        }
+    }
+
+    #[test]
+    fn test_r14_h24_m17_l13_validator_daemon_regressions() {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{BootStatusAck, PqSignerKey};
+
+        let mut signers: Vec<PqSignerKey> = (0..4u8)
+            .map(|i| PqSignerKey::from_seed([0xD0 + i; 32], 4).unwrap())
+            .collect();
+        signers.sort_by_key(PqSignerKey::public_key);
+        let pks: Vec<[u8; 32]> = signers.iter().map(PqSignerKey::public_key).collect();
+        let commit_h1 = |dk: &mut crate::storage::LiveDurableKernelGuard, leaf: u64| {
+            let (h1_hash, h1) = dk.preview_wave_header_hash(&[], &[], None, 1).unwrap();
+            let qc_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BftHeaderFinality);
+            let croot0 = dk.committee_root();
+            let votes: Vec<vernam_primitives::proof_tokens::QuorumVoteInput> = (0..3u64)
+                .map(|vid| vernam_primitives::proof_tokens::QuorumVoteInput {
+                    validator_id: vid,
+                    signature: signers[vid as usize]
+                        .sign_qc_vote(leaf, &qc_ctx, vid, h1, 1, &h1_hash, &croot0)
+                        .unwrap(),
+                })
+                .collect();
+            dk.commit_verified_wave_with_votes(&[], &[], None, 1, 0, 0, &votes)
+                .unwrap();
+        };
+
+        // 1. M-17: Attaching a boot-sync-pending HardenedCommittee kernel via
+        //    `enable_hardened_durable_kernel` onto a live `Owned(mpc)` daemon MUST:
+        //    (a) stop the live listener so `is_mpc_listener_bound() == false`,
+        //    (b) preserve deferred config so `complete_kernel_boot_sync` re-binds the live TCP
+        //        MPC listener (`is_mpc_listener_bound() == true`), and
+        //    (c) on `latch_safety_freeze()`, transition to Stopped (`is_mpc_listener_bound() == false`).
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let dir_m17 = std::env::temp_dir().join(format!(
+                "vernam_r14_m17_daemon_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir_m17);
+            {
+                let seed = crate::storage::load_or_create_node_kernel_seed(&dir_m17).unwrap();
+                let mut dk0 = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+                    &dir_m17,
+                    2,
+                    seed,
+                    pks.clone(),
+                    &[],
+                )
+                .unwrap();
+                commit_h1(&mut dk0, 0);
+            }
+            let mut d = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 1,
+                epoch_block_interval: 5,
+            })
+            .unwrap();
+            assert!(d.is_mpc_listener_bound());
+            d.enable_hardened_durable_kernel(&dir_m17, 2, pks.clone())
+                .unwrap();
+            assert!(d.is_boot_sync_pending());
+            assert!(
+                !d.is_mpc_listener_bound(),
+                "M-17: attaching boot-sync-pending kernel must report is_mpc_listener_bound() == false"
+            );
+            assert!(d.local_balance_share(0, 0).is_err());
+
+            let boot_nonce = d.durable_kernel().unwrap().boot_nonce();
+            let tip_h = d.durable_kernel().unwrap().header().height();
+            let tip_hash = d.durable_kernel().unwrap().header().compute_header_hash();
+            let croot = d.durable_kernel().unwrap().committee_root();
+            let boot_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BootStatusAck);
+            let acks: Vec<BootStatusAck> = (0..3u64)
+                .map(|vid| {
+                    let sig = signers[vid as usize]
+                        .sign_boot_ack(1, &boot_ctx, vid, &boot_nonce, tip_h, &tip_hash, &croot)
+                        .unwrap();
+                    BootStatusAck::verify_and_mint(
+                        vid, boot_ctx, boot_nonce, tip_h, tip_hash, croot, &pks, &sig,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            d.complete_kernel_boot_sync(&acks).unwrap();
+            assert!(
+                !d.is_boot_sync_pending(),
+                "M-17: boot sync barrier must clear"
+            );
+            assert!(
+                d.is_mpc_listener_bound(),
+                "M-17: complete_kernel_boot_sync must re-bind live TCP MPC listener instead of permanently bricking"
+            );
+            d.latch_safety_freeze().unwrap();
+            assert!(
+                !d.is_mpc_listener_bound(),
+                "M-17: latch_safety_freeze must set is_mpc_listener_bound() == false"
+            );
+            d.shutdown();
+            let _ = std::fs::remove_dir_all(&dir_m17);
+        }
+
+        // 2. H-24 & L-13: ValidatorClusterOrchestrator MUST respect `is_boot_sync_pending()` before
+        //    participating in shielded MPC/BFT commits, bind MPC only after `complete_kernel_boot_sync`,
+        //    AND `finalize_express_bft_block` must preflight using `d.epoch_clock.current_epoch()`.
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 1).unwrap();
+
+            // L-13: Diverge daemon 0's DurableKernel (`last_verified_epoch == 1`) from its
+            // `epoch_clock.current_epoch() == 0` and verify `finalize_express_bft_block` fails in
+            // preflight BEFORE mutating `chain_height` or `bft_cluster`!
+            let height_before = cluster.chain_height;
+            let supply_check = cluster.tokenomics.total_minted();
+            cluster.daemons[0]
+                .durable_kernel
+                .as_mut()
+                .unwrap()
+                .commit_block_checkpoint_at_epoch(0, 1, supply_check)
+                .unwrap();
+            let err_l13 = cluster.finalize_express_bft_block(Vec::new()).unwrap_err();
+            assert!(
+                err_l13.contains("M-06") && err_l13.contains("M-07"),
+                "L-13: preflight must catch epoch_clock divergence before BFT commit, got: {err_l13}"
+            );
+            assert_eq!(
+                cluster.chain_height, height_before,
+                "L-13: chain_height must remain unchanged when preflight rejects diverged epoch_clock"
+            );
+
+            // H-24: Attach boot-sync-pending HardenedCommittee kernels onto all 4 cluster daemons
+            // (simulating cluster restart from existing MANIFEST.current).
+            let mut dirs = Vec::new();
+            for i in 0..4usize {
+                let dir = std::env::temp_dir().join(format!(
+                    "vernam_r14_h24_cluster_v{i}_{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                {
+                    let seed = crate::storage::load_or_create_node_kernel_seed(&dir).unwrap();
+                    let mut dk0 = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+                        &dir,
+                        2,
+                        seed,
+                        pks.clone(),
+                        &[],
+                    )
+                    .unwrap();
+                    commit_h1(&mut dk0, 2 + (i as u64));
+                }
+                cluster.daemons[i]
+                    .enable_hardened_durable_kernel(&dir, 2, pks.clone())
+                    .unwrap();
+                dirs.push(dir);
+            }
+            cluster.mpc_cluster = None;
+            cluster.wallet_client = None;
+
+            assert!(cluster.is_boot_sync_pending());
+            assert!(cluster.daemons.iter().all(|d| !d.is_mpc_listener_bound()));
+            assert!(
+                cluster
+                    .mint_shielded_balance_over_tcp(0, 100)
+                    .unwrap_err()
+                    .contains("H-24")
+            );
+            assert!(
+                cluster
+                    .execute_shielded_transfer_over_tcp(0, 1, 10)
+                    .unwrap_err()
+                    .contains("H-24")
+            );
+            assert!(
+                cluster
+                    .finalize_express_bft_block(Vec::new())
+                    .unwrap_err()
+                    .contains("H-24")
+            );
+
+            // Supply real peer BootStatusAcks to complete cluster boot sync and bind TCP MPC!
+            let boot_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BootStatusAck);
+            let mut all_acks: Vec<Vec<BootStatusAck>> = Vec::with_capacity(4);
+            for (i, d) in cluster.daemons.iter().enumerate() {
+                let dk = d.durable_kernel().unwrap();
+                let boot_nonce = dk.boot_nonce();
+                let tip_h = dk.header().height();
+                let tip_hash = dk.header().compute_header_hash();
+                let croot = dk.committee_root();
+                let leaf = 6 + (i as u64);
+                let acks: Vec<BootStatusAck> = (0..3u64)
+                    .map(|vid| {
+                        let sig = signers[vid as usize]
+                            .sign_boot_ack(
+                                leaf,
+                                &boot_ctx,
+                                vid,
+                                &boot_nonce,
+                                tip_h,
+                                &tip_hash,
+                                &croot,
+                            )
+                            .unwrap();
+                        BootStatusAck::verify_and_mint(
+                            vid, boot_ctx, boot_nonce, tip_h, tip_hash, croot, &pks, &sig,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                all_acks.push(acks);
+            }
+            let ack_slices: Vec<&[BootStatusAck]> = all_acks.iter().map(Vec::as_slice).collect();
+            cluster.complete_kernel_boot_sync(&ack_slices).unwrap();
+            assert!(!cluster.is_boot_sync_pending());
+            assert!(cluster.daemons.iter().all(|d| d.is_mpc_listener_bound()));
+            assert!(cluster.mpc_cluster.is_some());
+
+            cluster.shutdown();
+            for dir in dirs {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 }

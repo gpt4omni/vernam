@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::address::Network;
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 use crate::ots_sig::SignedTx;
 use crate::p2p_node::{http_get, http_post_json, normalize_addr};
@@ -324,12 +325,30 @@ pub struct StatelessGatewayState {
     /// M-01: Monotonic state version incremented on every mutation to `light_client` or
     /// `auth_registry`, preventing TOCTOU clobbering during lock-free header sync.
     state_version: u64,
+    /// M-10: Configured network / chain_id pinned into `light_client` (strictly Mainnet under
+    /// `--features mainnet`).
+    network: Network,
+    chain_id: u64,
 }
 
 impl StatelessGatewayState {
     pub fn new(config: &RpcGatewayConfig) -> Result<Self, String> {
+        Self::new_for_network(config, Network::Mainnet)
+    }
+
+    /// M-10: Initialize [`StatelessGatewayState`] bound to an explicit [`Network`] (`chain_id`),
+    /// enforcing `Network::Mainnet` under `--features mainnet` and configuring `light_client.set_chain_id`.
+    pub fn new_for_network(config: &RpcGatewayConfig, network: Network) -> Result<Self, String> {
+        if cfg!(feature = "mainnet") && network != Network::Mainnet {
+            return Err(
+                "M-10: non-mainnet Network is forbidden in StatelessRpcGateway under --features mainnet"
+                    .to_string(),
+            );
+        }
+        let chain_id = network.chain_id();
         let mut light_client =
             LightClient::new(config.committee_size).map_err(|e| format!("light client: {e}"))?;
+        light_client.set_chain_id(chain_id);
         for cp in &config.checkpoints {
             light_client
                 .pin_checkpoint(cp.clone())
@@ -357,13 +376,55 @@ impl StatelessGatewayState {
             relayed_fraud_ids: BTreeSet::new(),
             relayed_slashed_validators: BTreeSet::new(),
             state_version: 0,
+            network,
+            chain_id,
         })
     }
 
+    /// Configured [`Network`] bound into the embedded [`LightClient`] (`M-10`).
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Configured replay-protection `chain_id` bound into the embedded [`LightClient`] (`M-10`).
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// Update the gateway's [`Network`] and propagate `network.chain_id()` into `light_client` (`M-10`).
+    pub fn set_network(&mut self, network: Network) -> Result<(), String> {
+        if cfg!(feature = "mainnet") && network != Network::Mainnet {
+            return Err(
+                "M-10: non-mainnet Network is forbidden in StatelessRpcGateway under --features mainnet"
+                    .to_string(),
+            );
+        }
+        self.network = network;
+        self.chain_id = network.chain_id();
+        self.light_client.set_chain_id(self.chain_id);
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Configure an explicit `chain_id` on the embedded [`LightClient`] (`M-10`).
+    pub fn set_chain_id(&mut self, chain_id: u64) -> Result<(), String> {
+        if cfg!(feature = "mainnet") && chain_id != Network::Mainnet.chain_id() {
+            return Err(format!(
+                "M-10: chain_id {chain_id} != Mainnet ({}) is forbidden under --features mainnet",
+                Network::Mainnet.chain_id()
+            ));
+        }
+        self.chain_id = chain_id;
+        self.light_client.set_chain_id(chain_id);
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
+    }
+
     /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`),
-    /// strictly rejecting publicly derivable devnet genesis keys (`L-07`), and resize/re-initialize
-    /// the embedded [`LightClient`] whenever `N >= 4` distinct validator keys are installed while
-    /// preserving pinned checkpoints and fraud state (`H-30`).
+    /// strictly rejecting publicly derivable devnet genesis keys (`L-07`) and committees with
+    /// `< 4` distinct validator keys (`H-15`), and updating the embedded [`LightClient`] committee
+    /// **in-place** so Emergency Safety Freeze, slashed equivocators, fraud logs, locked headers/QCs,
+    /// `chain_id`, and `checkpoint_supply` anchors are NEVER wiped or unfrozen (`H-15`, `M-10`).
     pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         if keys.is_empty() {
             return Err("gateway validator public key registry must not be empty".to_string());
@@ -380,25 +441,17 @@ impl StatelessGatewayState {
             committee_ids.insert(pk.validator_id);
             reg.register_public_key(pk);
         }
-        if committee_ids.len() >= 4 {
-            let old_checkpoints: Vec<SubjectiveCheckpoint> = self
-                .light_client
-                .guard()
-                .checkpoints()
-                .values()
-                .cloned()
-                .collect();
-            let old_fraud_log: Vec<FraudProof> = self.light_client.guard().fraud_log().to_vec();
-            let mut new_lc = LightClient::new_with_committee(committee_ids)
-                .map_err(|e| format!("failed to resize LightClient committee: {e}"))?;
-            for cp in old_checkpoints {
-                let _ = new_lc.pin_checkpoint(cp);
-            }
-            for fp in old_fraud_log {
-                let _ = new_lc.apply_fraud_proof(fp, &reg);
-            }
-            self.light_client = new_lc;
+        if committee_ids.len() < 4 {
+            return Err(format!(
+                "H-15: gateway requires at least 4 distinct validator keys (got {})",
+                committee_ids.len()
+            ));
         }
+        // H-15: Update active committee IN-PLACE on `self.light_client` instead of constructing a
+        // fresh `LightClient` so `safety_frozen`, `slashed_equivocators`, `fraud_log`,
+        // `locked_headers`, `locked_qcs`, `checkpoint_supply`, and `chain_id` are 100% preserved!
+        self.light_client.set_active_committee(committee_ids);
+        self.light_client.set_chain_id(self.chain_id);
         self.auth_registry = reg;
         self.state_version = self.state_version.wrapping_add(1);
         Ok(())
@@ -410,6 +463,41 @@ impl StatelessGatewayState {
         self.light_client
             .pin_checkpoint(cp)
             .map_err(|e| format!("checkpoint pin: {e}"))?;
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// H-15: Pin an operator [`SubjectiveCheckpoint`] with `(epoch, total_minted)` supply anchor
+    /// so non-genesis checkpoints enforce exact supply bounds on `cp.height + 1` without stalling!
+    pub fn pin_checkpoint_with_supply(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+    ) -> Result<(), String> {
+        self.light_client
+            .pin_checkpoint_with_supply(cp, epoch, total_minted)
+            .map_err(|e| format!("checkpoint pin with supply: {e}"))?;
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// H-15: Pin an operator [`SubjectiveCheckpoint`] with `(epoch, total_minted, minted_in_current_epoch)`.
+    pub fn pin_checkpoint_with_supply_and_epoch_minted(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+        minted_in_current_epoch: u64,
+    ) -> Result<(), String> {
+        self.light_client
+            .pin_checkpoint_with_supply_and_epoch_minted(
+                cp,
+                epoch,
+                total_minted,
+                minted_in_current_epoch,
+            )
+            .map_err(|e| format!("checkpoint pin with supply/epoch minted: {e}"))?;
         self.state_version = self.state_version.wrapping_add(1);
         Ok(())
     }
@@ -607,7 +695,17 @@ impl StatelessRpcGateway {
     /// Bind a hardened [`StatelessRpcGateway`] requiring explicit non-empty operator validator
     /// public keys (strictly rejecting publicly derivable devnet genesis keys per H-31, and
     /// sizing the embedded `LightClient` to the exact committee size per H-30).
-    pub fn bind(mut config: RpcGatewayConfig, keys: Vec<HashOtsPublicKey>) -> io::Result<Self> {
+    pub fn bind(config: RpcGatewayConfig, keys: Vec<HashOtsPublicKey>) -> io::Result<Self> {
+        Self::bind_for_network(config, keys, Network::Mainnet)
+    }
+
+    /// Bind a hardened [`StatelessRpcGateway`] for an explicit [`Network`] (`M-10`), requiring
+    /// at least 4 distinct explicit operator validator public keys (`H-15`, `H-31`).
+    pub fn bind_for_network(
+        mut config: RpcGatewayConfig,
+        keys: Vec<HashOtsPublicKey>,
+        network: Network,
+    ) -> io::Result<Self> {
         if keys.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -621,10 +719,17 @@ impl StatelessRpcGateway {
             ));
         }
         let unique_vids: BTreeSet<u64> = keys.iter().map(|pk| pk.validator_id).collect();
-        if unique_vids.len() >= 4 {
-            config.committee_size = unique_vids.len();
+        if unique_vids.len() < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "H-15: StatelessRpcGateway::bind requires at least 4 distinct validator keys (got {})",
+                    unique_vids.len()
+                ),
+            ));
         }
-        let mut gw_state = StatelessGatewayState::new(&config)
+        config.committee_size = unique_vids.len();
+        let mut gw_state = StatelessGatewayState::new_for_network(&config, network)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         gw_state
             .set_validator_pubkeys(keys)
@@ -640,6 +745,16 @@ impl StatelessRpcGateway {
             rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(DEFAULT_RATE_LIMIT_PER_SEC))),
             handle: Mutex::new(None),
         })
+    }
+
+    /// Update the gateway's [`Network`] / `chain_id` on the embedded [`LightClient`] (`M-10`).
+    pub fn set_network(&self, network: Network) -> Result<(), String> {
+        lock_recover(&self.state).set_network(network)
+    }
+
+    /// Configure an explicit `chain_id` on the embedded [`LightClient`] (`M-10`).
+    pub fn set_chain_id(&self, chain_id: u64) -> Result<(), String> {
+        lock_recover(&self.state).set_chain_id(chain_id)
     }
 
     pub fn set_rate_limit(&self, max_requests_per_sec: u32) {
@@ -896,26 +1011,43 @@ fn sync_upstream_headers_paginated(
             let path = format!("/p2p/headers?from={}", tip_before.saturating_add(1));
             match http_get(node, &path) {
                 Ok((200, body)) => {
-                    // M-14: Parse and verify completely outside the global mutex!
+                    // M-14 & C-08: Parse and verify completely outside the global mutex, AND
+                    // NEVER discard `staged_lc` or conflicting `(hdr, qc)` tuples when a
+                    // conflicting QC extracts equivocation proofs or latches Emergency Safety Freeze!
                     let candidates =
                         parse_headers_from_json_bounded(&body, MAX_HEADERS_PER_SYNC_PAGE);
-                    let mut verified_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
+                    let mut accepted_count = 0usize;
+                    let mut replay_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
                     for (hdr, qc) in candidates {
-                        if staged_lc
-                            .verify_and_accept_header(&hdr, &qc, &snapshot_reg)
-                            .is_ok()
-                        {
-                            verified_batch.push((hdr, qc));
+                        let step_frozen_before = staged_lc.is_safety_frozen();
+                        let step_slashed_before =
+                            staged_lc.guard().slashed_equivocators().len();
+                        let step_fraud_before = staged_lc.guard().fraud_log().len();
+                        let res = staged_lc.verify_and_accept_header(&hdr, &qc, &snapshot_reg);
+                        let step_safety_changed = staged_lc.is_safety_frozen()
+                            != step_frozen_before
+                            || staged_lc.guard().slashed_equivocators().len()
+                                != step_slashed_before
+                            || staged_lc.guard().fraud_log().len() != step_fraud_before;
+                        if res.is_ok() {
+                            accepted_count += 1;
+                            replay_batch.push((hdr, qc));
+                        } else if step_safety_changed {
+                            // C-08: Retain the conflicting `(hdr, qc)` so fallback replay on
+                            // concurrent `state_version` bumps ALSO latches freeze & fraud proofs!
+                            replay_batch.push((hdr, qc));
                         }
                     }
-                    if verified_batch.is_empty() {
+                    let safety_changed = staged_lc.is_safety_frozen() != frozen_before
+                        || staged_lc.guard().slashed_equivocators().len() != slashed_before
+                        || staged_lc.guard().fraud_log().len() != fraud_len_before;
+                    if accepted_count == 0 && !safety_changed {
                         break;
                     }
-                    let (accepted, tip_after) = {
+                    let (accepted, tip_after, now_frozen) = {
                         let mut guard = lock_recover(state);
-                        // M-01: Commit staged_lc ONLY if state_version AND all direct light_client
-                        // invariants match pre-I/O snapshots (detects same-size key rotations,
-                        // pinned checkpoints, and fraud/freeze changes even at fraud_log cap!).
+                        // M-01 / C-08: Commit `staged_lc` whenever version and pre-I/O invariants
+                        // match, including freeze-only / equivocation-only transitions!
                         if guard.state_version == version_before
                             && guard.light_client.tip_height() == tip_before
                             && guard.light_client.guard().fraud_log().len() == fraud_len_before
@@ -924,14 +1056,20 @@ fn sync_upstream_headers_paginated(
                             && guard.light_client.guard().slashed_equivocators().len()
                                 == slashed_before
                         {
-                            let n = verified_batch.len();
                             guard.light_client = staged_lc;
                             guard.state_version = guard.state_version.wrapping_add(1);
-                            (n, guard.light_client.tip_height())
+                            (
+                                accepted_count,
+                                guard.light_client.tip_height(),
+                                guard.light_client.is_safety_frozen(),
+                            )
                         } else {
+                            let fb = guard.light_client.is_safety_frozen();
+                            let sb = guard.light_client.guard().slashed_equivocators().len();
+                            let flb = guard.light_client.guard().fraud_log().len();
                             let mut n = 0usize;
                             let st_mut = &mut *guard;
-                            for (hdr, qc) in verified_batch {
+                            for (hdr, qc) in replay_batch {
                                 if st_mut
                                     .light_client
                                     .verify_and_accept_header(&hdr, &qc, &st_mut.auth_registry)
@@ -940,14 +1078,22 @@ fn sync_upstream_headers_paginated(
                                     n += 1;
                                 }
                             }
-                            if n > 0 {
+                            let fallback_safety_changed = st_mut.light_client.is_safety_frozen()
+                                != fb
+                                || st_mut.light_client.guard().slashed_equivocators().len() != sb
+                                || st_mut.light_client.guard().fraud_log().len() != flb;
+                            if n > 0 || fallback_safety_changed {
                                 st_mut.state_version = st_mut.state_version.wrapping_add(1);
                             }
-                            (n, st_mut.light_client.tip_height())
+                            (
+                                n,
+                                st_mut.light_client.tip_height(),
+                                st_mut.light_client.is_safety_frozen(),
+                            )
                         }
                     };
                     total += accepted;
-                    if accepted == 0 || tip_after <= tip_before {
+                    if now_frozen || accepted == 0 || tip_after <= tip_before {
                         break;
                     }
                 }
@@ -3288,6 +3434,194 @@ mod tests {
 
         gw2.stop();
         m02_running.store(false, Ordering::Relaxed);
+        let _ = up_handle.join();
+    }
+
+    #[test]
+    fn test_r14_c08_h15_m10_rpc_gateway_regressions() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let vkeys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0x51 + id as u8; 32], 5))
+            .collect();
+        let pks: Vec<HashOtsPublicKey> = vkeys.iter().map(|k| k.public_key()).collect();
+
+        let make_hdr = |height: u64, prev: [u8; 32], sr: u8| BlockHeader {
+            shard_id: 0,
+            height,
+            epoch: 0,
+            view: height,
+            proposer_id: 0,
+            prev_header_hash: prev,
+            tx_root: [0x11u8; 32],
+            state_root: [sr; 32],
+            validator_set_root: [0x22u8; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 1_000_000,
+            total_burned: 0,
+            circulating_supply: 1_000_000,
+            timestamp_secs: 1_700_000_000 + height,
+        };
+        let make_qc = |hdr: &BlockHeader, signers: &[usize]| -> QuorumCertificate {
+            let msg = hdr.vote_sign_bytes(VotePhase::Commit);
+            QuorumCertificate {
+                height: hdr.height,
+                view: hdr.view,
+                header_hash: hdr.header_hash(),
+                phase: VotePhase::Commit,
+                signatures: signers.iter().map(|&i| vkeys[i].sign_message(&msg)).collect(),
+            }
+        };
+
+        // 1. H-15: bind and set_validator_pubkeys MUST reject < 4 distinct validator keys!
+        assert!(
+            StatelessRpcGateway::bind(
+                RpcGatewayConfig {
+                    bind_addr: "127.0.0.1:0".into(),
+                    upstream_nodes: Vec::new(),
+                    committee_size: 4,
+                    checkpoints: Vec::new(),
+                },
+                pks[0..3].to_vec(),
+            )
+            .is_err(),
+            "H-15: bind must reject < 4 distinct validator keys"
+        );
+
+        // 2. C-08: Upstream serving conflicting QC at locked height 1 (when verified_batch is
+        //    EMPTY!) MUST commit Emergency Safety Freeze and extracted equivocation proofs!
+        let h1_a = make_hdr(1, [0u8; 32], 0xAA);
+        let qc1_a = make_qc(&h1_a, &[0, 1, 2]);
+        let h1_b = make_hdr(1, [0u8; 32], 0xBB);
+        let qc1_b = make_qc(&h1_b, &[0, 1, 3]); // V0 & V1 equivocated (> f = 1 -> SafetyFreeze!)
+
+        let conflict_body = format!(
+            "{{\"headers\":[{{\"header_hex\":\"{}\",\"qc_hex\":\"{}\"}}]}}",
+            encode_hex_gateway(&h1_b.to_bytes()),
+            encode_hex_gateway(&qc1_b.to_bytes()),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap().to_string();
+        up_listener.set_nonblocking(true).unwrap();
+        let up_running = Arc::new(AtomicBool::new(true));
+        let up_flag = Arc::clone(&up_running);
+        let body_clone = conflict_body.clone();
+        let up_handle = thread::spawn(move || {
+            while up_flag.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = up_listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![up_addr.clone()],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            pks.clone(),
+        )
+        .unwrap();
+        // Lock height 1 with h1_a first.
+        {
+            let st_arc = gw.state();
+            let mut st = st_arc.lock().unwrap();
+            let reg_clone = {
+                let mut r = ValidatorAuthRegistry::new();
+                for pk in st.auth_registry.ots_keys.values() {
+                    r.register_public_key(pk.clone());
+                }
+                r
+            };
+            st.light_client
+                .verify_and_accept_header(&h1_a, &qc1_a, &reg_clone)
+                .unwrap();
+            assert_eq!(st.light_client.tip_height(), 1);
+            assert!(!st.light_client.is_safety_frozen());
+        }
+        // Trigger paginated sync: upstream returns conflicting (h1_b, qc1_b) at height 1!
+        let _ = gw.sync_upstream_headers_once();
+        {
+            let st_arc = gw.state();
+            let st = st_arc.lock().unwrap();
+            assert!(
+                st.light_client.is_safety_frozen(),
+                "C-08: conflicting QC during sync_upstream_headers_paginated MUST latch Emergency Safety Freeze!"
+            );
+            assert!(
+                st.light_client.guard().slashed_equivocators().len() >= 2,
+                "C-08: extracted equivocators must be committed to live light_client!"
+            );
+            assert!(
+                !st.light_client.guard().fraud_log().is_empty(),
+                "C-08: extracted EquivocationProofs must be persisted in fraud_log!"
+            );
+        }
+
+        // 3. H-15: Rotating validator keys (even removing slashed equivocators 0 & 1!) MUST NEVER
+        //    unfreeze Emergency Safety Freeze or wipe locked headers/tip_height!
+        let rotated_keys: Vec<HashOtsPublicKey> = (10..14u64)
+            .map(|id| {
+                HashOtsValidatorKey::from_seed_with_height(id, [0x90 + id as u8; 32], 5)
+                    .public_key()
+            })
+            .collect();
+        gw.set_validator_pubkeys(rotated_keys).unwrap();
+        {
+            let st_arc = gw.state();
+            let st = st_arc.lock().unwrap();
+            assert!(
+                st.light_client.is_safety_frozen(),
+                "H-15: set_validator_pubkeys MUST NOT silently unfreeze Emergency Safety Freeze!"
+            );
+            assert_eq!(
+                st.light_client.tip_height(),
+                1,
+                "H-15: set_validator_pubkeys MUST preserve locked headers and tip_height!"
+            );
+            assert!(
+                st.light_client.guard().slashed_equivocators().len() >= 2,
+                "H-15: set_validator_pubkeys MUST preserve slashed_equivocators!"
+            );
+        }
+
+        // 4. M-10: Network::Testnet configures chain_id == 1001 and survives key rotation, while
+        //    pin_checkpoint_with_supply is exposed on StatelessGatewayState.
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let mut st_test = StatelessGatewayState::new_for_network(
+                &RpcGatewayConfig::default(),
+                Network::Testnet,
+            )
+            .unwrap();
+            assert_eq!(st_test.network(), Network::Testnet);
+            assert_eq!(st_test.chain_id(), Network::Testnet.chain_id());
+            st_test.set_validator_pubkeys(pks.clone()).unwrap();
+            assert_eq!(st_test.chain_id(), Network::Testnet.chain_id());
+            let cp = SubjectiveCheckpoint {
+                height: 1,
+                header_hash: h1_a.header_hash(),
+                state_root: h1_a.state_root,
+                validator_set_root: h1_a.validator_set_root,
+            };
+            st_test
+                .pin_checkpoint_with_supply(cp, 0, 1_000_000)
+                .expect("H-15: pin_checkpoint_with_supply must succeed");
+        }
+
+        gw.stop();
+        up_running.store(false, Ordering::Relaxed);
         let _ = up_handle.join();
     }
 }

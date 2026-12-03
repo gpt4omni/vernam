@@ -1543,6 +1543,64 @@ impl BilateralDeliveryReceipt {
         )
     }
 
+    /// H-27: Pair-bound variant of [`Self::issue_from_peer_batch`] committing to
+    /// `sha3_page_digest_for_pair` and `sha3_triple_digest_for_pair` for `(provider_id, counterparty_id, epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_from_peer_batch_for_pair(
+        provider_id: ValidatorId,
+        counterparty_id: ValidatorId,
+        epoch: u64,
+        peer_pad_pages: &[Vec<u8>],
+        peer_beaver_triples: &[BeaverTriple],
+        observed_qkd: QkdTelemetry,
+        peer_key: &PeerReceiptKey,
+    ) -> Result<Self, PopError> {
+        Self::issue_from_peer_batch_with_policy_excluding_own_for_pair(
+            provider_id,
+            counterparty_id,
+            epoch,
+            peer_pad_pages,
+            peer_beaver_triples,
+            observed_qkd,
+            peer_key,
+            &PopAuditPolicy::default(),
+            None,
+            None,
+        )
+    }
+
+    /// H-27: Pair-bound + counterparty-protected variant of
+    /// [`Self::issue_from_peer_batch_with_policy_excluding_own`] computing pair-bound SHA3-256
+    /// digests (`sha3_page_digest_for_pair` / `sha3_triple_digest_for_pair`) over the exact
+    /// assigned `(provider_id, counterparty_id, epoch)` tuple.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_from_peer_batch_with_policy_excluding_own_for_pair(
+        provider_id: ValidatorId,
+        counterparty_id: ValidatorId,
+        epoch: u64,
+        peer_pad_pages: &[Vec<u8>],
+        peer_beaver_triples: &[BeaverTriple],
+        observed_qkd: QkdTelemetry,
+        peer_key: &PeerReceiptKey,
+        policy: &PopAuditPolicy,
+        own_page_digests: Option<&BTreeSet<[u8; 32]>>,
+        own_beaver_digests: Option<&BTreeSet<[u8; 32]>>,
+    ) -> Result<Self, PopError> {
+        Self::issue_from_peer_batch_inner(
+            provider_id,
+            counterparty_id,
+            epoch,
+            peer_pad_pages,
+            peer_beaver_triples,
+            observed_qkd,
+            peer_key,
+            policy,
+            own_page_digests,
+            own_beaver_digests,
+            true,
+        )
+    }
+
     /// C-02: Counterparty-protected variant of [`Self::issue_from_peer_batch_with_policy`] that
     /// rejects any incoming peer pad page or Beaver triple whose digest overlaps the counterparty's
     /// own mined batch (`own_page_digests` / `own_beaver_digests`), preventing colluding neighbor
@@ -1560,6 +1618,35 @@ impl BilateralDeliveryReceipt {
         own_page_digests: Option<&BTreeSet<[u8; 32]>>,
         own_beaver_digests: Option<&BTreeSet<[u8; 32]>>,
     ) -> Result<Self, PopError> {
+        Self::issue_from_peer_batch_inner(
+            provider_id,
+            counterparty_id,
+            epoch,
+            peer_pad_pages,
+            peer_beaver_triples,
+            observed_qkd,
+            peer_key,
+            policy,
+            own_page_digests,
+            own_beaver_digests,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_from_peer_batch_inner(
+        provider_id: ValidatorId,
+        counterparty_id: ValidatorId,
+        epoch: u64,
+        peer_pad_pages: &[Vec<u8>],
+        peer_beaver_triples: &[BeaverTriple],
+        observed_qkd: QkdTelemetry,
+        peer_key: &PeerReceiptKey,
+        policy: &PopAuditPolicy,
+        own_page_digests: Option<&BTreeSet<[u8; 32]>>,
+        own_beaver_digests: Option<&BTreeSet<[u8; 32]>>,
+        pair_bound_digests: bool,
+    ) -> Result<Self, PopError> {
         if peer_beaver_triples.is_empty() {
             return Err(PopError::EmptyBatch(
                 "peer_beaver_triples must be non-empty",
@@ -1574,8 +1661,13 @@ impl BilateralDeliveryReceipt {
         let mut seen_triples = BTreeSet::new();
         for triple in peer_beaver_triples {
             triple.verify()?;
-            let d = sha3_triple_digest(triple);
-            if own_beaver_digests.is_some_and(|own| own.contains(&d)) {
+            let raw_d = sha3_triple_digest(triple);
+            let d = if pair_bound_digests {
+                sha3_triple_digest_for_pair(provider_id, counterparty_id, epoch, triple)
+            } else {
+                raw_d
+            };
+            if own_beaver_digests.is_some_and(|own| own.contains(&raw_d) || own.contains(&d)) {
                 return Err(PopError::CrossEpochPadReplay {
                     validator_id: provider_id,
                     prior_validator_id: counterparty_id,
@@ -1593,7 +1685,9 @@ impl BilateralDeliveryReceipt {
         }
         if let Some(own_pages) = own_page_digests {
             for page in peer_pad_pages {
-                if own_pages.contains(&sha3_page_digest(page)) {
+                let raw_p = sha3_page_digest(page);
+                let pair_p = sha3_page_digest_for_pair(provider_id, counterparty_id, epoch, page);
+                if own_pages.contains(&raw_p) || own_pages.contains(&pair_p) {
                     return Err(PopError::CrossEpochPadReplay {
                         validator_id: provider_id,
                         prior_validator_id: counterparty_id,
@@ -1615,6 +1709,7 @@ impl BilateralDeliveryReceipt {
             observed_qkd,
             peer_key,
             policy,
+            pair_bound_digests,
         )
     }
 
@@ -1651,6 +1746,7 @@ impl BilateralDeliveryReceipt {
             observed_qkd,
             peer_key,
             policy,
+            false,
         )
     }
 
@@ -1665,6 +1761,7 @@ impl BilateralDeliveryReceipt {
         observed_qkd: QkdTelemetry,
         peer_key: &PeerReceiptKey,
         policy: &PopAuditPolicy,
+        pair_bound_digests: bool,
     ) -> Result<Self, PopError> {
         if provider_id == counterparty_id {
             return Err(PopError::SelfCoSignForbidden(provider_id));
@@ -1705,7 +1802,11 @@ impl BilateralDeliveryReceipt {
             // C-04: Counterparty MUST run extended entropy audit on every received pad page
             // before co-signing, defeating bilateral low-entropy pad poisoning.
             audit_pad_entropy_extended(page, policy)?;
-            let d = sha3_page_digest(page);
+            let d = if pair_bound_digests {
+                sha3_page_digest_for_pair(provider_id, counterparty_id, epoch, page)
+            } else {
+                sha3_page_digest(page)
+            };
             if !seen_pages.insert(d) {
                 return Err(PopError::DuplicatePadPages {
                     unique_pages: seen_pages.len(),
@@ -1933,6 +2034,146 @@ impl PopReplayRegistry {
             self.seen_receipt_macs
                 .retain(|_, &mut (_, ep)| ep > evict_ep);
         }
+    }
+
+    /// H-22: Non-mutating read-only replay check against currently committed history in `self`
+    /// (ignoring expired epochs `< current_epoch - max_history_epochs`). Used by HTTP staging
+    /// before batch directed-Sattolo intra-epoch attribution so arrival order can NEVER let an
+    /// attacker poison `PopReplayRegistry` and slash an honest provider!
+    pub fn check_without_recording(
+        &self,
+        current_epoch: u64,
+        commitment: &PopCommitment,
+        proof: &PopProof,
+        receipt: &BilateralDeliveryReceipt,
+    ) -> Result<(), PopError> {
+        let min_retained = current_epoch.saturating_sub(self.max_history_epochs);
+        let is_active = |prior_ep: u64| prior_ep >= min_retained;
+
+        if let Some(&(prior_validator_id, prior_epoch)) =
+            self.seen_batch_commitments.get(&commitment.batch_commitment)
+            && is_active(prior_epoch)
+        {
+            return Err(PopError::CrossEpochPadReplay {
+                validator_id: proof.validator_id,
+                prior_validator_id,
+                prior_epoch,
+                current_epoch,
+            });
+        }
+        if let Some(&(prior_validator_id, prior_epoch)) =
+            self.seen_beaver_commitments.get(&commitment.beaver_commitment)
+            && is_active(prior_epoch)
+        {
+            return Err(PopError::CrossEpochPadReplay {
+                validator_id: proof.validator_id,
+                prior_validator_id,
+                prior_epoch,
+                current_epoch,
+            });
+        }
+        if let Some(&(prior_validator_id, prior_epoch)) =
+            self.seen_receipt_macs.get(&receipt.counterparty_mac)
+            && is_active(prior_epoch)
+        {
+            return Err(PopError::CrossEpochPadReplay {
+                validator_id: proof.validator_id,
+                prior_validator_id,
+                prior_epoch,
+                current_epoch,
+            });
+        }
+        if commitment.pad_pages_mined > MAX_POP_PAD_PAGES
+            || commitment.page_digests.len() > MAX_POP_PAD_PAGES
+            || proof.audited_pad_samples.len() > MAX_POP_PAD_PAGES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: pad_pages_mined exceeds MAX_POP_PAD_PAGES",
+            ));
+        }
+        if commitment.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || commitment.beaver_triple_digests.len() > MAX_POP_BEAVER_TRIPLES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: beaver_triples_mined exceeds MAX_POP_BEAVER_TRIPLES",
+            ));
+        }
+        let mut intra_page_digests = BTreeSet::new();
+        for &digest in &commitment.page_digests {
+            if let Some(&(prior_validator_id, prior_epoch)) = self.seen_page_digests.get(&digest)
+                && is_active(prior_epoch)
+            {
+                return Err(PopError::CrossEpochPadReplay {
+                    validator_id: proof.validator_id,
+                    prior_validator_id,
+                    prior_epoch,
+                    current_epoch,
+                });
+            }
+            if !intra_page_digests.insert(digest) {
+                return Err(PopError::DuplicatePadPages {
+                    unique_pages: intra_page_digests.len(),
+                    claimed_pages: commitment.page_digests.len(),
+                });
+            }
+        }
+        let mut intra_beaver_digests = BTreeSet::new();
+        for &digest in &commitment.beaver_triple_digests {
+            if let Some(&(prior_validator_id, prior_epoch)) = self
+                .seen_sacrificed_beaver_fingerprints
+                .get(&digest)
+                .or_else(|| self.seen_beaver_fingerprints.get(&digest))
+                && is_active(prior_epoch)
+            {
+                return Err(PopError::CrossEpochPadReplay {
+                    validator_id: proof.validator_id,
+                    prior_validator_id,
+                    prior_epoch,
+                    current_epoch,
+                });
+            }
+            if !intra_beaver_digests.insert(digest) {
+                return Err(PopError::DuplicateBeaverTriples {
+                    unique_triples: intra_beaver_digests.len(),
+                    claimed_triples: commitment.beaver_triple_digests.len(),
+                });
+            }
+        }
+        let beaver_fp = sha3_triple_digest(&proof.sacrificed_triple);
+        if let Some(&(prior_validator_id, prior_epoch)) = self
+            .seen_sacrificed_beaver_fingerprints
+            .get(&beaver_fp)
+            .or_else(|| self.seen_beaver_fingerprints.get(&beaver_fp))
+            && is_active(prior_epoch)
+        {
+            return Err(PopError::CrossEpochPadReplay {
+                validator_id: proof.validator_id,
+                prior_validator_id,
+                prior_epoch,
+                current_epoch,
+            });
+        }
+        let mut intra_proof = BTreeSet::new();
+        for (_, sample) in &proof.audited_pad_samples {
+            let fp = self.sample_fingerprint(sample);
+            if let Some(&(prior_validator_id, prior_epoch)) = self.seen_pad_fingerprints.get(&fp)
+                && is_active(prior_epoch)
+            {
+                return Err(PopError::CrossEpochPadReplay {
+                    validator_id: proof.validator_id,
+                    prior_validator_id,
+                    prior_epoch,
+                    current_epoch,
+                });
+            }
+            if !intra_proof.insert(fp) {
+                return Err(PopError::DuplicatePadPages {
+                    unique_pages: intra_proof.len(),
+                    claimed_pages: proof.audited_pad_samples.len(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Atomically verify that neither the batch commitment, the Beaver commitment, ANY committed
@@ -3245,10 +3486,16 @@ impl PopMiner {
         Ok((batch, commitment, receipt))
     }
 
-    /// C-02 / H-07: Epoch- and pair-salted bilateral QKD mining helper binding every pad page
-    /// (`derive_salted_pad_page`) and every Beaver triple (`derive_salted_beaver_triple`) to
-    /// `(provider_id, counterparty_id, epoch, pairing_gamma)` and enforcing counterparty self-overlap
-    /// rejection (`issue_from_peer_batch_with_policy_excluding_own`).
+    /// C-02 / H-07 / H-27: Epoch- and pair-salted bilateral QKD mining helper binding every
+    /// delivered pad page (`derive_salted_pad_page`) and every delivered Beaver triple
+    /// (`derive_salted_beaver_triple`) to `(provider_id, counterparty_id, epoch, pairing_gamma)`
+    /// under pair-bound SHA3-256 commitments (`sha3_page_digest_for_pair` /
+    /// `sha3_triple_digest_for_pair`), enforcing counterparty self-overlap rejection.
+    ///
+    /// Returns `(raw_batch, commitment, receipt)`: the counterparty receives ONLY the
+    /// Toeplitz-salted batch and co-signs its pair-bound SHA3-256 roots, while the provider
+    /// retains `raw_batch` so `PopMiner::answer_challenge` opens raw pages/triples that the
+    /// auditor Toeplitz-salts and verifies against the pair-bound commitment (`H-27`).
     #[allow(clippy::too_many_arguments)]
     pub fn mine_bilateral_pad_batch_salted<E: EntropySource>(
         provider_id: ValidatorId,
@@ -3262,7 +3509,7 @@ impl PopMiner {
         counterparty_own_pages: Option<&BTreeSet<[u8; 32]>>,
         counterparty_own_triples: Option<&BTreeSet<[u8; 32]>>,
     ) -> Result<(MinedPadBatch, PopCommitment, BilateralDeliveryReceipt), PopError> {
-        let (mut batch, _raw_commit, _raw_rcpt) = Self::mine_bilateral_pad_batch_with_channel(
+        let (raw_batch, _raw_commit, _raw_rcpt) = Self::mine_bilateral_pad_batch_with_channel(
             provider_id,
             counterparty_id,
             epoch,
@@ -3272,12 +3519,12 @@ impl PopMiner {
             channel,
         )?;
         let pair_salt = derive_pair_epoch_salt(provider_id, counterparty_id, epoch);
-        let mut salted_pages = Vec::with_capacity(batch.pad_pages.len());
-        for page in &batch.pad_pages {
+        let mut salted_pages = Vec::with_capacity(raw_batch.pad_pages.len());
+        for page in &raw_batch.pad_pages {
             salted_pages.push(derive_salted_pad_page(page, pairing_gamma, pair_salt)?);
         }
-        let mut salted_triples = Vec::with_capacity(batch.beaver_triples.len());
-        for (idx, triple) in batch.beaver_triples.iter().enumerate() {
+        let mut salted_triples = Vec::with_capacity(raw_batch.beaver_triples.len());
+        for (idx, triple) in raw_batch.beaver_triples.iter().enumerate() {
             salted_triples.push(derive_salted_beaver_triple(
                 triple,
                 pairing_gamma,
@@ -3285,25 +3532,30 @@ impl PopMiner {
                 idx as u64,
             )?);
         }
-        for page in &mut batch.pad_pages {
+        let mut salted_batch = MinedPadBatch::from_raw_parts(
+            provider_id,
+            salted_pages,
+            salted_triples,
+            raw_batch.qkd_telemetry,
+        );
+        let commitment = Self::commit_batch_for_pair(&salted_batch, counterparty_id, epoch);
+        let receipt =
+            BilateralDeliveryReceipt::issue_from_peer_batch_with_policy_excluding_own_for_pair(
+                provider_id,
+                counterparty_id,
+                epoch,
+                &salted_batch.pad_pages,
+                &salted_batch.beaver_triples,
+                salted_batch.qkd_telemetry,
+                peer_key,
+                &PopAuditPolicy::default(),
+                counterparty_own_pages,
+                counterparty_own_triples,
+            )?;
+        for page in &mut salted_batch.pad_pages {
             zeroize_slice(page);
         }
-        batch.pad_pages = salted_pages;
-        batch.beaver_triples = salted_triples;
-        let commitment = Self::commit_batch_for_epoch(&batch, epoch);
-        let receipt = BilateralDeliveryReceipt::issue_from_peer_batch_with_policy_excluding_own(
-            provider_id,
-            counterparty_id,
-            epoch,
-            &batch.pad_pages,
-            &batch.beaver_triples,
-            batch.qkd_telemetry,
-            peer_key,
-            &PopAuditPolicy::default(),
-            counterparty_own_pages,
-            counterparty_own_triples,
-        )?;
-        Ok((batch, commitment, receipt))
+        Ok((raw_batch, commitment, receipt))
     }
 
     /// Commit to a mined pad & Beaver triple batch BEFORE receiving [`PopAuditor::issue_challenge`].
@@ -3326,6 +3578,48 @@ impl PopMiner {
         let mut beaver_triple_digests = Vec::with_capacity(batch.beaver_triples.len());
         for triple in &batch.beaver_triples {
             beaver_triple_digests.push(sha3_triple_digest(triple));
+        }
+        let beaver_commitment =
+            compute_beaver_sha3_root(batch.validator_id, epoch, &beaver_triple_digests);
+        PopCommitment {
+            validator_id: batch.validator_id,
+            epoch,
+            pad_pages_mined: batch.pad_pages.len(),
+            beaver_triples_mined: batch.beaver_triples.len(),
+            page_digests,
+            batch_commitment,
+            beaver_triple_digests,
+            beaver_commitment,
+        }
+    }
+
+    /// H-27: Pair-and-epoch-bound variant of [`Self::commit_batch_for_epoch`] committing to
+    /// `sha3_page_digest_for_pair` and `sha3_triple_digest_for_pair` bound strictly to
+    /// `(batch.validator_id, counterparty_id, epoch)`, eliminating non-adjacent intra-epoch
+    /// digest collisions across distinct validator pairs.
+    pub fn commit_batch_for_pair(
+        batch: &MinedPadBatch,
+        counterparty_id: ValidatorId,
+        epoch: u64,
+    ) -> PopCommitment {
+        let mut page_digests = Vec::with_capacity(batch.pad_pages.len());
+        for page in &batch.pad_pages {
+            page_digests.push(sha3_page_digest_for_pair(
+                batch.validator_id,
+                counterparty_id,
+                epoch,
+                page,
+            ));
+        }
+        let batch_commitment = compute_pages_sha3_root(batch.validator_id, epoch, &page_digests);
+        let mut beaver_triple_digests = Vec::with_capacity(batch.beaver_triples.len());
+        for triple in &batch.beaver_triples {
+            beaver_triple_digests.push(sha3_triple_digest_for_pair(
+                batch.validator_id,
+                counterparty_id,
+                epoch,
+                triple,
+            ));
         }
         let beaver_commitment =
             compute_beaver_sha3_root(batch.validator_id, epoch, &beaver_triple_digests);
@@ -3621,6 +3915,7 @@ impl PopAuditor {
             challenge,
             proof,
             &PopAuditPolicy::default(),
+            None,
         )
     }
 
@@ -3635,7 +3930,7 @@ impl PopAuditor {
         proof: &PopProof,
         policy: &PopAuditPolicy,
     ) -> Result<PopVerificationReceipt, PopError> {
-        Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy)
+        Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy, None)
     }
 
     fn verify_proof_with_policy_inner(
@@ -3643,6 +3938,7 @@ impl PopAuditor {
         challenge: &PopChallenge,
         proof: &PopProof,
         policy: &PopAuditPolicy,
+        pair_salt_ctx: Option<(ValidatorId, Option<u128>)>,
     ) -> Result<PopVerificationReceipt, PopError> {
         // 1. Identity, epoch, pre-commitment binding, and batch structural checks.
         if commitment.validator_id != challenge.validator_id {
@@ -3803,7 +4099,21 @@ impl PopAuditor {
 
         // Verify EVERY opened challenged pad sample against BOTH the collision-resistant SHA3-256
         // pre-challenge commitment AND the interactive challenge-round CW digest, and audit
-        // entropy on ALL of them (C-04).
+        // entropy on ALL of them (C-04, H-27).
+        //
+        // H-27: Support and enforce a single consistent commitment digest mode across all opened
+        // pad samples and the sacrificed Beaver triple:
+        // - `SaltedPairBound`: auditor Toeplitz-salts raw opened sample with `(pairing_gamma,
+        //   derive_pair_epoch_salt(vid, cp, epoch))` and verifies `sha3_page_digest_for_pair`,
+        // - `DirectPairBound`: verifies `sha3_page_digest_for_pair(vid, cp, epoch, sample)`,
+        // - `LegacyUnbound`: verifies `sha3_page_digest(sample)` (backward compatibility).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CommitDigestMode {
+            SaltedPairBound,
+            DirectPairBound,
+            LegacyUnbound,
+        }
+        let mut commit_mode: Option<CommitDigestMode> = None;
         let mut primary_entropy_stats = None;
         for (i, (slot_idx, sample)) in proof.audited_pad_samples.iter().enumerate() {
             // H-41: Every audited pad page MUST be exact PAD_PAGE_BYTES (256 B >= 128 B)
@@ -3817,9 +4127,52 @@ impl PopAuditor {
                     stats: None,
                 });
             }
-            let pre_digest = sha3_page_digest(sample);
-            if !ct_eq_32(&pre_digest, &commitment.page_digests[*slot_idx]) {
+            let expected_digest = &commitment.page_digests[*slot_idx];
+            let mut matched_mode = None;
+            let mut salted_for_entropy: Option<Vec<u8>> = None;
+            if let Some((cp_id, gamma_opt)) = pair_salt_ctx {
+                if let Some(pairing_gamma) = gamma_opt {
+                    let pair_salt =
+                        derive_pair_epoch_salt(commitment.validator_id, cp_id, commitment.epoch);
+                    let salted = derive_salted_pad_page(sample, pairing_gamma, pair_salt)?;
+                    let salted_digest = sha3_page_digest_for_pair(
+                        commitment.validator_id,
+                        cp_id,
+                        commitment.epoch,
+                        &salted,
+                    );
+                    if ct_eq_32(&salted_digest, expected_digest) {
+                        matched_mode = Some(CommitDigestMode::SaltedPairBound);
+                        salted_for_entropy = Some(salted);
+                    }
+                }
+                if matched_mode.is_none() {
+                    let pair_digest = sha3_page_digest_for_pair(
+                        commitment.validator_id,
+                        cp_id,
+                        commitment.epoch,
+                        sample,
+                    );
+                    if ct_eq_32(&pair_digest, expected_digest) {
+                        matched_mode = Some(CommitDigestMode::DirectPairBound);
+                    }
+                }
+            }
+            if matched_mode.is_none() {
+                let pre_digest = sha3_page_digest(sample);
+                if ct_eq_32(&pre_digest, expected_digest) {
+                    matched_mode = Some(CommitDigestMode::LegacyUnbound);
+                }
+            }
+            let Some(mode) = matched_mode else {
                 return Err(PopError::InvalidCommitmentTag("pre_committed_page_digest"));
+            };
+            if let Some(prev_mode) = commit_mode {
+                if prev_mode != mode {
+                    return Err(PopError::InvalidCommitmentTag("pre_committed_page_digest"));
+                }
+            } else {
+                commit_mode = Some(mode);
             }
 
             let recomputed_digest = cw_poly_digest(sample, challenge.challenge_r).to_le_bytes();
@@ -3828,9 +4181,12 @@ impl PopAuditor {
                 return Err(PopError::InvalidCommitmentTag("audited_page_digest"));
             }
 
-            // H-20: Invoke PoP v2 extended entropy audit (chi-square, lag-1..8 autocorr,
-            // 16-bit bigrams, NIST SP 800-90B RCT & APT) on EVERY challenged pad sample!
+            // H-20 / H-27: Invoke PoP v2 extended entropy audit on EVERY challenged pad sample
+            // (and also on the Toeplitz-salted output in `SaltedPairBound` mode).
             let ext_stats = audit_pad_entropy_extended(sample, policy)?;
+            if let Some(ref salted) = salted_for_entropy {
+                audit_pad_entropy_extended(salted, policy)?;
+            }
             if i == 0 {
                 primary_entropy_stats = Some(ext_stats.base);
             }
@@ -3860,16 +4216,42 @@ impl PopAuditor {
             return Err(PopError::InvalidCommitmentTag("challenged_slots_tag"));
         }
 
-        // 3. Sacrificed Beaver triple SHA3-256 pre-challenge commitment check (C-04, C-05)
-        //    + algebraic check over F_(2^127 - 1).
-        let triple_digest = sha3_triple_digest(&proof.sacrificed_triple);
+        // 3. Sacrificed Beaver triple SHA3-256 pre-challenge commitment check (C-04, C-05, H-27)
+        //    + algebraic check over F_(2^127 - 1), matching the exact `CommitDigestMode` of pads!
+        proof.sacrificed_triple.verify()?;
+        let triple_digest = match (commit_mode, pair_salt_ctx) {
+            (Some(CommitDigestMode::SaltedPairBound), Some((cp_id, Some(pairing_gamma)))) => {
+                let pair_salt =
+                    derive_pair_epoch_salt(commitment.validator_id, cp_id, commitment.epoch);
+                let salted_triple = derive_salted_beaver_triple(
+                    &proof.sacrificed_triple,
+                    pairing_gamma,
+                    pair_salt,
+                    proof.audited_triple_index as u64,
+                )?;
+                sha3_triple_digest_for_pair(
+                    commitment.validator_id,
+                    cp_id,
+                    commitment.epoch,
+                    &salted_triple,
+                )
+            }
+            (Some(CommitDigestMode::DirectPairBound), Some((cp_id, _))) => {
+                sha3_triple_digest_for_pair(
+                    commitment.validator_id,
+                    cp_id,
+                    commitment.epoch,
+                    &proof.sacrificed_triple,
+                )
+            }
+            _ => sha3_triple_digest(&proof.sacrificed_triple),
+        };
         if !ct_eq_32(
             &triple_digest,
             &commitment.beaver_triple_digests[proof.audited_triple_index],
         ) {
             return Err(PopError::InvalidCommitmentTag("pre_committed_beaver_triple"));
         }
-        proof.sacrificed_triple.verify()?;
 
         // 4. Reject batches that clone identical pad pages OR identical Beaver triples across
         //    multiple slots (C-05).
@@ -3971,6 +4353,7 @@ impl PopAuditor {
             peer_key,
             Some(replay_registry),
             &PopAuditPolicy::default(),
+            None,
         )
     }
 
@@ -3995,9 +4378,11 @@ impl PopAuditor {
             peer_key,
             Some(replay_registry),
             policy,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_bilateral_proof_with_policy_inner(
         commitment: &PopCommitment,
         challenge: &PopChallenge,
@@ -4006,6 +4391,7 @@ impl PopAuditor {
         peer_key: Option<&PeerReceiptKey>,
         replay_registry: Option<&mut PopReplayRegistry>,
         policy: &PopAuditPolicy,
+        pairing_gamma: Option<u128>,
     ) -> Result<PopVerificationReceipt, PopError> {
         // 1. Require a counterparty bilateral delivery receipt and verification key.
         let receipt = peer_receipt.ok_or(PopError::MissingPeerReceipt(
@@ -4096,9 +4482,15 @@ impl PopAuditor {
             ));
         }
 
-        // 7. Run full commit-then-challenge, entropy, Beaver triple, duplicate-page, and QKD checks.
-        let mut verified =
-            Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy)?;
+        // 7. Run full commit-then-challenge, entropy, Beaver triple, duplicate-page, and QKD checks,
+        //    passing `(counterparty_id, pairing_gamma)` for H-27 pair-bound + Toeplitz verification.
+        let mut verified = Self::verify_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            policy,
+            Some((receipt.counterparty_id, pairing_gamma)),
+        )?;
 
         // 8. Enforce cross-epoch & cross-validator anti-replay sliding window when recording.
         if let Some(reg) = replay_registry {
@@ -4136,6 +4528,39 @@ impl PopAuditor {
             Some(replay_registry),
             &PopAuditPolicy::default(),
         )
+    }
+
+    /// H-22: Verify a beacon-paired bilateral PoP proof WITHOUT mutating `replay_registry`,
+    /// running read-only anti-replay checks against committed prior-epoch history so HTTP epoch
+    /// staging can perform batch directed-Sattolo intra-epoch attribution before committing!
+    #[cfg(not(feature = "mainnet"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_beacon_bilateral_proof_read_only(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        challenge_beacon_gamma: u128,
+        replay_registry: &PopReplayRegistry,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        let verified = Self::verify_beacon_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            pairing_schedule,
+            challenge_beacon_gamma,
+            None,
+            &PopAuditPolicy::default(),
+        )?;
+        let receipt = peer_receipt.ok_or(PopError::MissingPeerReceipt(
+            "counterparty bilateral delivery receipt is required (solo mining rejected)",
+        ))?;
+        replay_registry.check_without_recording(proof.epoch, commitment, proof, receipt)?;
+        Ok(verified)
     }
 
     /// Anti-collusion beacon-paired bilateral Proof-of-Pad verification against an explicit
@@ -4239,6 +4664,7 @@ impl PopAuditor {
             peer_key,
             replay_registry,
             policy,
+            Some(pairing_schedule.beacon_gamma),
         )
     }
 
@@ -8929,5 +9355,201 @@ mod tests {
             assert_ne!(sha3_triple_digest(&t1), sha3_triple_digest(&t2));
             assert_ne!(sha3_triple_digest(&t1), sac_fp);
         }
+    }
+
+    #[test]
+    fn test_r14_h27_pair_bound_salted_defeats_non_adjacent_relay() {
+        use crate::qkd::Bb84Channel;
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig};
+        use crate::tokenomics::{TokenomicsConfig, TokenomicsEngine};
+
+        let sign_ac = |commitment: PopCommitment, key: &HashOtsValidatorKey| {
+            let mut ac = AuthenticatedPopCommitment {
+                commitment,
+                validator_sig: ValidatorVoteSig {
+                    validator_id: key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            };
+            ac.validator_sig = key.sign_message(&ac.canonical_sign_bytes());
+            ac
+        };
+        let sign_sub = |ac: AuthenticatedPopCommitment,
+                        proof: PopProof,
+                        peer_receipt: BilateralDeliveryReceipt,
+                        prov_key: &HashOtsValidatorKey,
+                        cp_key: &HashOtsValidatorKey| {
+            let mut sub = AuthenticatedPopSubmission {
+                authenticated_commitment: ac,
+                proof,
+                proof_sig: ValidatorVoteSig {
+                    validator_id: prov_key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+                peer_receipt,
+                counterparty_sig: ValidatorVoteSig {
+                    validator_id: cp_key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+                provenance: PopTransportProvenance::Tier1EtsiQkd,
+            };
+            sub.proof_sig = prov_key.sign_message(&sub.proof_sign_bytes());
+            sub.counterparty_sig = cp_key.sign_message(&sub.receipt_sign_bytes());
+            sub
+        };
+
+        // N = 7 BFT committee (f = 2 < N/3):
+        // Sattolo cycle: V0 -> V1 (Byz) -> V2 (Byz) -> V3 (Honest) -> ...
+        // Honest V0 mines with `mine_bilateral_pad_batch_salted` (pair-bound Toeplitz-salted
+        // commitment + raw challenge opening). Byzantine V1 relays V0's delivered salted pages
+        // out-of-band to non-adjacent Byzantine V2, which delivers them to honest V3 and commits!
+        // Because V0 committed pair-bound digests `sha3_page_digest_for_pair(V0, V1, epoch, salted)`
+        // and opens raw pages unknown to V1/V2, honest V0 MUST suffer 0% slashing AND 0% reward
+        // censorship!
+        let epoch = 1u64;
+        let pairing_gamma = 0x55AA_1234_5678_9ABC_u128;
+        let challenge_gamma = 0x11EE_44DD_88CC_BB22_u128;
+        let validators: Vec<u64> = (0..7).collect();
+        let schedule = BeaconPairingSchedule::derive(epoch, &validators, pairing_gamma).unwrap();
+        let v0 = 0u64;
+        let v1_byz = schedule.expected_counterparty(v0).unwrap();
+        let v2_byz = schedule.expected_counterparty(v1_byz).unwrap();
+        let v3_honest = schedule.expected_counterparty(v2_byz).unwrap();
+        assert_ne!(v0, v2_byz);
+        assert_ne!(schedule.expected_counterparty(v0), Some(v2_byz));
+        assert_ne!(schedule.expected_counterparty(v2_byz), Some(v0));
+
+        let mut vkeys: BTreeMap<u64, HashOtsValidatorKey> = BTreeMap::new();
+        let mut auth = ValidatorAuthRegistry::new();
+        for &vid in &validators {
+            let vk = HashOtsValidatorKey::from_seed_with_height(vid, [0x60 + vid as u8; 32], 5);
+            auth.register_public_key(vk.public_key());
+            vkeys.insert(vid, vk);
+        }
+        let mut peer_keys = BTreeMap::new();
+        for &v in &validators {
+            let cp = schedule.expected_counterparty(v).unwrap();
+            peer_keys.insert((v, cp), PeerReceiptKey::generate());
+        }
+
+        let tok_cfg = TokenomicsConfig::default();
+        let req_bond = tok_cfg.required_bond;
+        let mut tok = TokenomicsEngine::new(tok_cfg).unwrap();
+        for &v in &validators {
+            tok.register_genesis_validator(v).unwrap();
+        }
+        let _ = tok.settle_epoch();
+
+        // Honest V0 mines salted + pair-bound batch for (V0, V1, epoch).
+        let mut ch_v0 = Bb84Channel::default_channel();
+        let (mut raw_batch_v0, commit_v0, rcpt_v0) = PopMiner::mine_bilateral_pad_batch_salted(
+            v0,
+            v1_byz,
+            epoch,
+            pairing_gamma,
+            16,
+            8,
+            peer_keys.get(&(v0, v1_byz)).unwrap(),
+            &mut ch_v0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Reconstruct the exact salted pages/triples that Byzantine V1 actually received from V0.
+        let salt_01 = derive_pair_epoch_salt(v0, v1_byz, epoch);
+        let delivered_to_v1_pages: Vec<Vec<u8>> = raw_batch_v0
+            .pad_pages
+            .iter()
+            .map(|p| derive_salted_pad_page(p, pairing_gamma, salt_01).unwrap())
+            .collect();
+        let delivered_to_v1_triples: Vec<BeaverTriple> = raw_batch_v0
+            .beaver_triples
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| derive_salted_beaver_triple(t, pairing_gamma, salt_01, idx as u64).unwrap())
+            .collect();
+
+        // Byzantine V1 relays V0's delivered pages/triples out-of-band to non-adjacent Byzantine V2!
+        // V2 tries to submit them (with tiny batch size 5 to maximize opening probability) to frame V0.
+        let mut batch_v2 = MinedPadBatch::from_raw_parts(
+            v2_byz,
+            delivered_to_v1_pages[0..5].to_vec(),
+            delivered_to_v1_triples[0..4].to_vec(),
+            raw_batch_v0.qkd_telemetry,
+        );
+        let commit_v2 = PopMiner::commit_batch_for_pair(&batch_v2, v3_honest, epoch);
+        let rcpt_v2 = BilateralDeliveryReceipt::issue_from_peer_batch_for_pair(
+            v2_byz,
+            v3_honest,
+            epoch,
+            &batch_v2.pad_pages,
+            &batch_v2.beaver_triples,
+            batch_v2.qkd_telemetry,
+            peer_keys.get(&(v2_byz, v3_honest)).unwrap(),
+        )
+        .unwrap();
+
+        let ac_v0 = sign_ac(commit_v0, &vkeys[&v0]);
+        let ac_v2 = sign_ac(commit_v2, &vkeys[&v2_byz]);
+        let mut win = PopPreBeaconCommitWindow::open(epoch, pairing_gamma).unwrap();
+        win.register_commitment(ac_v2.clone(), &auth).unwrap();
+        win.register_commitment(ac_v0.clone(), &auth).unwrap();
+        win.seal_with_challenge_beacon(challenge_gamma).unwrap();
+
+        let ch_0 = win.issue_challenge_for(v0).unwrap();
+        let ch_2 = win.issue_challenge_for(v2_byz).unwrap();
+        let proof_0 = PopMiner::answer_challenge(&mut raw_batch_v0, &ch_0);
+        let proof_2 = PopMiner::answer_challenge(&mut batch_v2, &ch_2);
+
+        let sub_0 = sign_sub(ac_v0, proof_0, rcpt_v0, &vkeys[&v0], &vkeys[&v1_byz]);
+        let sub_2 = sign_sub(ac_v2, proof_2, rcpt_v2, &vkeys[&v2_byz], &vkeys[&v3_honest]);
+
+        let mut liveness = BTreeMap::new();
+        liveness.insert(v0, (10u64, 1u64));
+        liveness.insert(v2_byz, (10u64, 1u64));
+
+        let mut replay = PopReplayRegistry::default();
+        // Submit V2 BEFORE V0 to confirm V2 cannot race-frame honest V0!
+        let report =
+            PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch_with_policy(
+                &win,
+                &validators,
+                &peer_keys,
+                &liveness,
+                &mut tok,
+                &mut replay,
+                &[
+                    AuthenticatedBeaconPopSubmission {
+                        challenge: ch_2,
+                        submission: sub_2,
+                    },
+                    AuthenticatedBeaconPopSubmission {
+                        challenge: ch_0,
+                        submission: sub_0,
+                    },
+                ],
+                &PopAuditPolicy::default(),
+                &auth,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            tok.vault(v0).unwrap().bond,
+            req_bond,
+            "H-27: honest V0 MUST suffer 0% slashing under f=2 non-adjacent relay"
+        );
+        assert!(
+            report.accepted.iter().any(|r| r.validator_id == v0),
+            "H-27: honest V0 MUST be accepted and earn full epoch rewards without censorship"
+        );
+        assert!(
+            tok.vault(v0).unwrap().reward_balance > 0,
+            "H-27: honest V0 MUST receive positive epoch reward"
+        );
     }
 }

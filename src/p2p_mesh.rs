@@ -614,6 +614,10 @@ pub struct PeerBanManager {
     banned_until: BTreeMap<String, u64>,
     /// Per-subnet `(strike_count, expires_at_secs)` so transient subnet strikes expire cleanly (M-22).
     subnet_strikes: BTreeMap<FinePrefix, (u32, u64)>,
+    /// M-14: Distinct actively banned peer keys per `FinePrefix` (`peer_key -> expiry_secs`) so
+    /// re-banning 1-2 staggered IPs after expiry can NEVER accumulate premature `/24` or `/48`
+    /// subnet-wide bans (`SUBNET_BAN_STRIKE_THRESHOLD = 4` requires 4 distinct active peers).
+    subnet_strike_peers: BTreeMap<FinePrefix, BTreeMap<String, u64>>,
     allow_loopback_multi: bool,
 }
 
@@ -632,6 +636,7 @@ impl PeerBanManager {
             last_offense_secs: BTreeMap::new(),
             banned_until: BTreeMap::new(),
             subnet_strikes: BTreeMap::new(),
+            subnet_strike_peers: BTreeMap::new(),
             allow_loopback_multi,
         }
     }
@@ -679,10 +684,18 @@ impl PeerBanManager {
                 }
             }
         }
-        let was_banned = self
-            .banned_until
-            .get(&key)
-            .is_some_and(|&until| now_secs < until);
+        // M-14: If this peer's prior ban has expired (`now_secs >= until`), clear the expired ban
+        // AND reset its score to 0 so a single minor offense (+10) after ban expiry NEVER triggers
+        // an instant re-ban or inflates subnet strike counts!
+        let mut was_banned = false;
+        if let Some(&until) = self.banned_until.get(&key) {
+            if now_secs < until {
+                was_banned = true;
+            } else {
+                self.banned_until.remove(&key);
+                self.scores.remove(&key);
+            }
+        }
         self.last_offense_secs.insert(key.clone(), now_secs);
         let entry = self.scores.entry(key.clone()).or_insert(0);
         *entry = entry.saturating_add(reason.penalty());
@@ -696,7 +709,7 @@ impl PeerBanManager {
                     self.allow_loopback_multi,
                 ) {
                     Ok(opt) => opt,
-                    Err(_) => Some(FinePrefix::Host(key)),
+                    Err(_) => Some(FinePrefix::Host(key.clone())),
                 };
                 if let Some(prefix) = prefix_opt {
                     if self.subnet_strikes.len() >= MAX_BAN_TRACKED_PEERS
@@ -709,15 +722,17 @@ impl PeerBanManager {
                             .map(|(k, _)| k.clone())
                         {
                             self.subnet_strikes.remove(&oldest_k);
+                            self.subnet_strike_peers.remove(&oldest_k);
                         }
                     }
-                    let slot = self.subnet_strikes.entry(prefix).or_insert((0, expiry));
-                    if now_secs >= slot.1 {
-                        slot.0 = 1;
-                    } else {
-                        slot.0 = slot.0.saturating_add(1);
-                    }
-                    slot.1 = slot.1.max(expiry);
+                    // M-14: Track DISTINCT actively banned peer keys per FinePrefix (pruning
+                    // expired peers first) instead of blindly incrementing a raw counter.
+                    let peers_map = self.subnet_strike_peers.entry(prefix.clone()).or_default();
+                    peers_map.retain(|_, exp| now_secs < *exp);
+                    peers_map.insert(key, expiry);
+                    let distinct_count = peers_map.len() as u32;
+                    let max_exp = peers_map.values().copied().max().unwrap_or(expiry);
+                    self.subnet_strikes.insert(prefix, (distinct_count, max_exp));
                 }
             }
             true
@@ -821,6 +836,10 @@ impl PeerBanManager {
             self.last_offense_secs.remove(&k);
         }
         self.subnet_strikes.retain(|_, &mut (_, exp)| now_secs < exp);
+        self.subnet_strike_peers.retain(|_, peers| {
+            peers.retain(|_, exp| now_secs < *exp);
+            !peers.is_empty()
+        });
     }
 
     /// Serialize ban scores, active bans, and subnet strikes into a bounded binary format (`VP2PBAN1`)
@@ -993,6 +1012,20 @@ impl PeerBanManager {
         self.last_offense_secs = new_last;
         self.banned_until = new_banned;
         self.subnet_strikes = new_subnets;
+        self.subnet_strike_peers.clear();
+        for (k, &until) in &self.banned_until {
+            let ip_opt = k.parse::<IpAddr>().ok();
+            let prefix_opt = match fine_prefix_of_peer(k, ip_opt, self.allow_loopback_multi) {
+                Ok(opt) => opt,
+                Err(_) => Some(FinePrefix::Host(k.clone())),
+            };
+            if let Some(prefix) = prefix_opt {
+                self.subnet_strike_peers
+                    .entry(prefix)
+                    .or_default()
+                    .insert(k.clone(), until);
+            }
+        }
         Ok(())
     }
 }
@@ -1086,6 +1119,7 @@ impl AntiEclipsePeerTable {
     }
 
     /// Pin an anchor peer (survives gossip floods and restart rotation).
+    /// L-12: Removes any prior `tried` / `k_buckets` slot first if `node_id` changed.
     pub fn pin_anchor(&mut self, mut peer: MeshPeer) {
         if peer.resolved_ip.is_none() {
             peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
@@ -1094,8 +1128,19 @@ impl AntiEclipsePeerTable {
         peer.dialback_verified = true;
         let addr = peer.addr.clone();
         self.anchors.insert(addr.clone());
+        self.remove_from_tried(&addr);
         self.insert_into_tried_unchecked(peer.clone());
         self.outbound.insert(addr, peer);
+    }
+
+    /// H-17: Returns `true` if `addr` is tracked in any active peer table (`new_table`, `tried`,
+    /// `inbound`, `outbound`, or `anchors`).
+    pub fn contains_addr(&self, addr: &str) -> bool {
+        self.new_table.contains_key(addr)
+            || self.tried.contains_key(addr)
+            || self.inbound.contains_key(addr)
+            || self.outbound.contains_key(addr)
+            || self.anchors.contains(addr)
     }
 
     /// Insert an unverified gossiped/announced peer into `NewTable` ONLY.
@@ -1103,10 +1148,23 @@ impl AntiEclipsePeerTable {
     /// Unsolicited announcements can NEVER enter `TriedTable` or evict `outbound` / `anchors`.
     pub fn insert_unverified(
         &mut self,
-        mut peer: MeshPeer,
+        peer: MeshPeer,
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<bool, String> {
+        self.insert_unverified_returning_evicted(peer, bans, now_secs)
+            .map(|(is_new, _)| is_new)
+    }
+
+    /// H-17: Variant of [`Self::insert_unverified`] that also returns any evicted `new_table`
+    /// address so callers (`P2pNodeState`) can immediately prune `peer_resolved_ips` without
+    /// unbounded memory leaks.
+    pub fn insert_unverified_returning_evicted(
+        &mut self,
+        mut peer: MeshPeer,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) -> Result<(bool, Option<String>), String> {
         // M-04: Preserve any previously stored `resolved_ip` across table entries so expiring
         // `peer_ip_cache` never overwrites a known IP with `None`!
         if peer.resolved_ip.is_none() {
@@ -1123,14 +1181,15 @@ impl AntiEclipsePeerTable {
             return Err("peer is banned".to_string());
         }
         if ct_eq_32(&peer.node_id, &self.self_id) {
-            return Ok(false);
+            return Ok((false, None));
         }
         if self.tried.contains_key(&peer.addr) {
-            return Ok(false);
+            return Ok((false, None));
         }
         peer.dialback_verified = false;
         peer.is_anchor = false;
 
+        let mut evicted_addr = None;
         // Enforce fine subnet cap even inside NewTable using permanently stored resolved_ip (H-29, L-19, L-2).
         if !self.new_table.contains_key(&peer.addr) {
             if let Some(fine) =
@@ -1163,10 +1222,11 @@ impl AntiEclipsePeerTable {
                     .map(|(k, _)| k.clone())
             {
                 self.new_table.remove(&oldest);
+                evicted_addr = Some(oldest);
             }
         }
         let is_new = self.new_table.insert(peer.addr.clone(), peer).is_none();
-        Ok(is_new)
+        Ok((is_new, evicted_addr))
     }
 
     /// Promote a peer to `TriedTable` AFTER successful outbound dial-back + [`HandshakeResponse`].
@@ -1273,6 +1333,11 @@ impl AntiEclipsePeerTable {
         }
 
         self.new_table.remove(&peer.addr);
+        // L-12: Refresh `self.outbound` if this peer is already in `outbound` so `outbound` never
+        // retains a stale `MeshPeer` copy (e.g. old `node_id`, `resolved_ip`, or `verified_height`).
+        if self.outbound.contains_key(&peer.addr) {
+            self.outbound.insert(peer.addr.clone(), peer.clone());
+        }
         self.insert_into_tried_unchecked(peer);
         Ok(!already_tried)
     }
@@ -1412,7 +1477,7 @@ impl AntiEclipsePeerTable {
     /// Remove a banned peer AND any non-anchor entries sharing its exact resolved IP (without
     /// collateral `/24` or `/48` subnet eviction on a single strike, `M-03`).
     pub fn evict_banned(&mut self, addr: &str) {
-        self.evict_banned_inner(addr, false);
+        self.evict_banned_inner(addr, None, false);
     }
 
     /// M-03: Remove a banned peer (and exact-IP aliases), purging same-`/24` (IPv4) / `/48` (IPv6)
@@ -1424,26 +1489,45 @@ impl AntiEclipsePeerTable {
         bans: &PeerBanManager,
         now_secs: u64,
     ) {
-        let target_ip = self
-            .new_table
-            .get(addr)
-            .or_else(|| self.tried.get(addr))
-            .or_else(|| self.inbound.get(addr))
-            .or_else(|| self.outbound.get(addr))
-            .and_then(|p| p.resolved_ip)
-            .or_else(|| cached_or_literal_peer_ip(addr));
-        let subnet_banned = bans.is_subnet_banned_with_ip(addr, target_ip, now_secs);
-        self.evict_banned_inner(addr, subnet_banned);
+        self.evict_banned_with_manager_and_ip(addr, None, bans, now_secs);
     }
 
-    fn evict_banned_inner(&mut self, addr: &str, purge_subnet: bool) {
-        let target_ip = self
-            .new_table
-            .get(addr)
-            .or_else(|| self.tried.get(addr))
-            .or_else(|| self.inbound.get(addr))
-            .or_else(|| self.outbound.get(addr))
-            .and_then(|p| p.resolved_ip)
+    /// L-11: Variant of [`Self::evict_banned_with_manager`] accepting `effective_ip` (the live
+    /// `connected_ip` observed at ban time) so DNS peers that drifted to a different IP still
+    /// trigger exact-IP alias and subnet eviction!
+    pub fn evict_banned_with_manager_and_ip(
+        &mut self,
+        addr: &str,
+        effective_ip: Option<IpAddr>,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) {
+        let target_ip = effective_ip
+            .map(canonicalize_ip)
+            .or_else(|| {
+                self.new_table
+                    .get(addr)
+                    .or_else(|| self.tried.get(addr))
+                    .or_else(|| self.inbound.get(addr))
+                    .or_else(|| self.outbound.get(addr))
+                    .and_then(|p| p.resolved_ip)
+            })
+            .or_else(|| cached_or_literal_peer_ip(addr));
+        let subnet_banned = bans.is_subnet_banned_with_ip(addr, target_ip, now_secs);
+        self.evict_banned_inner(addr, target_ip, subnet_banned);
+    }
+
+    fn evict_banned_inner(&mut self, addr: &str, effective_ip: Option<IpAddr>, purge_subnet: bool) {
+        let target_ip = effective_ip
+            .map(canonicalize_ip)
+            .or_else(|| {
+                self.new_table
+                    .get(addr)
+                    .or_else(|| self.tried.get(addr))
+                    .or_else(|| self.inbound.get(addr))
+                    .or_else(|| self.outbound.get(addr))
+                    .and_then(|p| p.resolved_ip)
+            })
             .or_else(|| cached_or_literal_peer_ip(addr));
         let target_fine = if purge_subnet {
             fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi)
@@ -2219,5 +2303,131 @@ mod tests {
         // H-09: resolve_peer_ips_all returns canonical IP for literals cleanly.
         let ips = resolve_peer_ips_all("127.0.0.1:8080");
         assert_eq!(ips, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn test_r14_m14_l11_l12_h17_p2p_mesh_regressions() {
+        // 1. M-14: Expired ban scores MUST reset on new minor offense (+10), and 2 staggered IPs
+        //    in the same /24 MUST NEVER accumulate 4 subnet strikes!
+        let mut bans = PeerBanManager::new(100, 3_600, false);
+        assert!(bans.record_offense("203.0.113.10:8080", BanReason::InvalidBlockHeader, 1_000));
+        assert!(bans.is_banned("203.0.113.10:8080", 1_000));
+        assert_eq!(bans.subnet_ban_strikes("203.0.113.10:8080"), 1);
+        // After expiry (1000 + 3600 = 4600), a single minor offense (+10) must NOT re-ban!
+        assert!(
+            !bans.record_offense("203.0.113.10:8080", BanReason::MalformedMessage, 5_000),
+            "M-14: minor offense after ban expiry must reset stale >=100 score instead of instant re-ban"
+        );
+        assert!(!bans.is_banned("203.0.113.10:8080", 5_000));
+        assert_eq!(
+            bans.score_of("203.0.113.10:8080"),
+            BanReason::MalformedMessage.penalty()
+        );
+
+        // Repeatedly banning only 2 staggered IPs in 203.0.113.0/24 across cycles must stay <= 2 strikes!
+        let mut bans2 = PeerBanManager::new(100, 100, false);
+        assert!(bans2.record_offense("203.0.113.1:8080", BanReason::InvalidBlockHeader, 1_000));
+        assert!(bans2.record_offense("203.0.113.2:8080", BanReason::InvalidBlockHeader, 1_050));
+        assert!(bans2.record_offense("203.0.113.1:8080", BanReason::InvalidBlockHeader, 1_110));
+        assert!(bans2.record_offense("203.0.113.2:8080", BanReason::InvalidBlockHeader, 1_160));
+        assert!(
+            bans2.subnet_ban_strikes("203.0.113.99:8080") <= 2,
+            "M-14: 2 staggered IPs must never accumulate 4 subnet strikes"
+        );
+        assert!(!bans2.is_banned("203.0.113.99:8080", 1_160));
+
+        // 2. H-17: insert_unverified_returning_evicted returns the exact evicted key when full!
+        let self_id = derive_node_id(b"self", 99);
+        let mut table = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        table.max_new = 2;
+        let bans_empty = PeerBanManager::default();
+        let make_peer = |ip: &str, id: u64, ts: u64| MeshPeer {
+            node_id: derive_node_id(b"peer", id),
+            addr: format!("{ip}:8080"),
+            resolved_ip: Some(ip.parse().unwrap()),
+            validator_id: None,
+            verified_height: 0,
+            verified_tip_hash: [0u8; 32],
+            last_seen_secs: ts,
+            dialback_verified: false,
+            is_anchor: false,
+        };
+        let (_, ev1) = table
+            .insert_unverified_returning_evicted(make_peer("198.51.100.1", 1, 100), &bans_empty, 100)
+            .unwrap();
+        assert!(ev1.is_none());
+        let (_, ev2) = table
+            .insert_unverified_returning_evicted(make_peer("203.0.113.1", 2, 200), &bans_empty, 200)
+            .unwrap();
+        assert!(ev2.is_none());
+        let (_, ev3) = table
+            .insert_unverified_returning_evicted(make_peer("192.0.2.1", 3, 300), &bans_empty, 300)
+            .unwrap();
+        assert_eq!(ev3.as_deref(), Some("198.51.100.1:8080"));
+        assert!(!table.contains_addr("198.51.100.1:8080"));
+
+        // 3. L-11: evict_banned_with_manager_and_ip evicts exact-IP aliases using effective_ip!
+        let drift_ip: IpAddr = "198.51.100.77".parse().unwrap();
+        let mut t_l11 = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        t_l11
+            .insert_unverified(
+                MeshPeer {
+                    node_id: derive_node_id(b"alias", 1),
+                    addr: "alias-peer.example:8080".into(),
+                    resolved_ip: Some(drift_ip),
+                    validator_id: None,
+                    verified_height: 0,
+                    verified_tip_hash: [0u8; 32],
+                    last_seen_secs: 100,
+                    dialback_verified: false,
+                    is_anchor: false,
+                },
+                &bans_empty,
+                100,
+            )
+            .unwrap();
+        let mut bans_l11 = PeerBanManager::default();
+        bans_l11.record_offense_with_ip(
+            "drifted.example:8080",
+            Some(drift_ip),
+            BanReason::InvalidBlockHeader,
+            100,
+        );
+        t_l11.evict_banned_with_manager_and_ip("drifted.example:8080", Some(drift_ip), &bans_l11, 100);
+        assert!(
+            !t_l11.contains_addr("alias-peer.example:8080"),
+            "L-11: exact-IP alias must be evicted when effective_ip is supplied"
+        );
+
+        // 4. L-12: pin_anchor cleans stale k_buckets on node_id change, and
+        //    promote_verified_dialback refreshes `self.outbound`!
+        let mut t_l12 = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        let p_old = make_peer("198.51.100.5", 10, 100);
+        let old_id = p_old.node_id;
+        t_l12.pin_anchor(p_old);
+        let mut p_rot = make_peer("198.51.100.5", 20, 200);
+        p_rot.verified_height = 42;
+        let new_id = p_rot.node_id;
+        assert_ne!(old_id, new_id);
+        t_l12.pin_anchor(p_rot.clone());
+        let old_bucket = kademlia_bucket_index(&self_id, &old_id);
+        let new_bucket = kademlia_bucket_index(&self_id, &new_id);
+        if old_bucket != new_bucket {
+            assert!(
+                !t_l12
+                    .k_buckets
+                    .get(&old_bucket)
+                    .is_some_and(|b| b.contains(&"198.51.100.5:8080".to_string())),
+                "L-12: pin_anchor must clean stale k_buckets slot on node_id rotation"
+            );
+        }
+        let mut p_upd = p_rot;
+        p_upd.verified_height = 99;
+        t_l12.promote_verified_dialback(p_upd, &bans_empty, 300).unwrap();
+        assert_eq!(
+            t_l12.outbound.get("198.51.100.5:8080").unwrap().verified_height,
+            99,
+            "L-12: promote_verified_dialback must refresh outbound MeshPeer copy"
+        );
     }
 }
