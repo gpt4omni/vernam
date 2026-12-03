@@ -7188,16 +7188,19 @@ fn execute_daemon_transfer(
         complete_degree2_share(&mut beta_z_shares.0, miss)?;
     }
 
+    let mut rtt2a_used_3of4 = missing_rtt2a.is_some();
     let (alpha_z, beta_z) = match (
         reconstruct_4_verified(&alpha_z_shares.0),
         reconstruct_4_verified(&beta_z_shares.0),
     ) {
         (Ok(a), Ok(b)) => (a, b),
         _ => {
-            // R16 HIGH-12: Byzantine peer sent corrupted `RTT2A'` to us while sending honest
-            // `RTT2A` to the other 2 honest peers. Wait (without popping `ROUND_RTT2B`) until
+            // R16 HIGH-12 / R17 CRIT-04: Byzantine peer sent corrupted `RTT2A'` to us while sending
+            // honest `RTT2A` to the other 2 honest peers. Wait (without popping `ROUND_RTT2B`) until
             // peers' `RTT2B` shares identify the unique excluded peer `cand_bad` whose recovered
-            // `(alpha_z, beta_z)` yields `Z_blind(0) == 0`!
+            // `(alpha_z, beta_z)` yields `Z_blind(0) == 0`, and mark `rtt2a_used_3of4 = true` so
+            // Bracha runs strictly in `passive_only = true` mode!
+            rtt2a_used_3of4 = true;
             let recover_deadline = Instant::now() + inner.io_timeout;
             let mut map = lock_recover(&inner.mailboxes);
             loop {
@@ -7346,13 +7349,15 @@ fn execute_daemon_transfer(
         complete_degree2_share(&mut z_blind_shares.0, miss)?;
     }
 
-    // C-06 / R16 CRIT-09: Byzantine-tolerant 3-of-4 recovery before Bracha in RTT #2b!
-    // If 1 Byzantine peer sent honest `z_blind` to the other 2 honest peers and a corrupted
-    // `z_blind'` to us, 4-of-4 `reconstruct_4_verified` fails. Test the 3 subsets excluding each
-    // peer: when a unique subset yields `z_blind == 0`, reconstruct its exact 4th share and
-    // participate actively in Bracha (`passive_tx_bracha = false`) so ALL 3 honest validators
-    // emit `TX_ECHO` and `TX_READY` and a single Byzantine validator can NEVER force quarantine!
-    let passive_tx_bracha = false;
+    // C-06 / R17 CRIT-04: Byzantine-tolerant 3-of-4 recovery before Bracha in RTT #2b!
+    // Whenever ANY 3-of-4 subset recovery is used (`rtt2a_used_3of4`, `missing_rtt2b.is_some()`,
+    // or 4-of-4 `reconstruct_4_verified` fails), keep `passive_tx_bracha = true` so a rushing
+    // 1-of-4 Byzantine validator forging `z_{3,fake} = 6*z_1 - 8*z_0` can NEVER trick honest peers
+    // into emitting active `TX_ECHO`/`TX_READY` for a nonzero-residual fraudulent transfer!
+    // Genuine 1-victim Byzantine equivocation on a valid transfer still converges cleanly because
+    // the other 2 honest peers pass 4-of-4 actively (`passive_tx_bracha = false`) and Bracha
+    // amplifies ECHO+READY on the passive peer once `echo_total >= DIST_THRESHOLD`.
+    let mut passive_tx_bracha = rtt2a_used_3of4 || missing_rtt2b.is_some();
     match reconstruct_4_verified(&z_blind_shares.0) {
         Ok(0) => {}
         Ok(z_nonzero) => {
@@ -7361,6 +7366,7 @@ fn execute_daemon_transfer(
             });
         }
         Err(_) => {
+            passive_tx_bracha = true;
             let mut matched_cand: Option<[u128; DIST_NUM_VALIDATORS]> = None;
             let mut match_count = 0usize;
             for cand_bad in 0..DIST_NUM_VALIDATORS {
@@ -7844,11 +7850,15 @@ fn handle_client_pss_refresh(
             break;
         }
     }
-    // R16 CRIT-09: After unique C-06 3-of-4 degree-2 zero-check recovery (`match_count == 1`),
-    // keep `passive_pss_bracha = false` so ALL 3 honest validators broadcast `PSS_ECHO` and
-    // commit cleanly without allowing a single Byzantine peer to freeze the entire cluster!
-    let passive_pss_bracha = false;
+    // R17 CRIT-03: Whenever 4-of-4 `PSS_VERIFY` fails or a peer was missing (`missing_verify`),
+    // keep `passive_pss_bracha = true` so a 1-of-4 Byzantine validator dealing an inflationary
+    // polynomial + forged `y_{4,fake} = 6*R_3(2) - 8*R_3(1)` can NEVER cause honest peers to emit
+    // active `PSS_ECHO`/`PSS_READY`. Genuine 1-victim equivocation on an honest zero-sum refresh
+    // still converges because the other 2 honest validators pass 4-of-4 actively and amplify
+    // ECHO+READY on the passive peer once `echo_total >= DIST_THRESHOLD`.
+    let mut passive_pss_bracha = missing_verify.is_some();
     if !all_four_ok {
+        passive_pss_bracha = true;
         let mut matched_mat: Option<[[u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS]> = None;
         let mut match_count = 0usize;
         for cand_bad in 0..DIST_NUM_VALIDATORS {
@@ -12960,6 +12970,214 @@ mod tests {
             missing_ok,
             Some(3),
             "HIGH-12: genuine 3-of-4 honest withholding shortcut in RTT2A must still succeed immediately!"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r17_crit03_crit04_byzantine_algebraic_forgery_blocked_by_passive_bracha() {
+        // =====================================================================
+        // R17 CRIT-03 (PSS_VERIFY) & CRIT-04 (RTT2B) adversarial regression:
+        // 1 Byzantine validator V_3 computes the exact degree-2 Lagrange forgery
+        // `y_{4,fake} = 6*y_2 - 8*y_1 (mod PRIME_P)` so 3-of-4 subset recovery
+        // excluding V_2 uniquely hits `match_count == 1` (`Ok(0)`) on BOTH V_0
+        // and V_1 despite true constant term != 0, AND injects Byzantine
+        // ECHO + READY for the forged digest!
+        // Because 3-of-4 recovery MUST keep `passive_*_bracha = true`, NEITHER
+        // V_0 nor V_1 emits ECHO or READY and NEITHER commits (zero inflation,
+        // zero overdraft, zero cluster split)!
+        // =====================================================================
+        let config = DistributedClusterConfig {
+            num_buckets: 2,
+            beaver_tx_capacity: 8,
+            num_clients: 1,
+            io_timeout: Duration::from_millis(250),
+        };
+        let (cluster, _clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        // Stop Byzantine V_3 daemon so we drive V_3's forged messages directly.
+        cluster.stop_daemon(3);
+
+        // ---- Part A: CRIT-03 (PSS_VERIFY algebraic forgery with Delta != 0) ----
+        // Degree-2 polynomial R_3(x) = r0 + r1*x + r2*x^2 with nonzero r0 = 1_000_000.
+        let r0 = 1_000_000u128;
+        let r1 = 123_456_789u128;
+        let r2 = 987_654_321u128;
+        let eval_poly = |x: u128| -> u128 {
+            add_mod(r0, add_mod(mul_mod(r1, x), mul_mod(r2, mul_mod(x, x))))
+        };
+        let r3_1 = eval_poly(1);
+        let r3_2 = eval_poly(2);
+        let r3_3 = eval_poly(3);
+        let y4_fake = sub_mod(mul_mod(6, r3_2), mul_mod(8, r3_1));
+
+        // Verify the exact CRIT-03 algebraic trap:
+        // On V_0 and V_1, 4-of-4 fails AND unique 3-of-4 recovery selects cand_bad = 2!
+        let forged_col = [r3_1, r3_2, r3_3, y4_fake];
+        assert!(reconstruct_4_verified(&forged_col).is_err());
+        let mut recovered_v0 = None;
+        let mut recovered_v1 = None;
+        for my_id in [0usize, 1usize] {
+            let mut match_count = 0usize;
+            let mut matched = None;
+            for cand_bad in 0..DIST_NUM_VALIDATORS {
+                if cand_bad == my_id {
+                    continue;
+                }
+                let mut col = forged_col;
+                if complete_degree2_share(&mut col, cand_bad).is_ok()
+                    && matches!(reconstruct_4_verified(&col), Ok(0))
+                {
+                    matched = Some((cand_bad, col));
+                    match_count += 1;
+                }
+            }
+            assert_eq!(match_count, 1);
+            let (bad_idx, col) = matched.unwrap();
+            assert_eq!(bad_idx, 2);
+            if my_id == 0 {
+                recovered_v0 = Some(col);
+            } else {
+                recovered_v1 = Some(col);
+            }
+        }
+        assert_eq!(
+            recovered_v0, recovered_v1,
+            "V_0 and V_1 recover the identical forged column (which used to trigger active Bracha!)"
+        );
+
+        let refresh_id = 917_003u64;
+        let mut forged_mat = [[0u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS];
+        let col_recovered = recovered_v0.unwrap();
+        for pid in 0..DIST_NUM_VALIDATORS {
+            forged_mat[pid][3] = col_recovered[pid];
+        }
+        let forged_pss_digest = compute_pss_decision_digest(refresh_id, &forged_mat);
+        let epoch_before = cluster.daemon(0).inner.epoch.load(Ordering::Acquire);
+
+        // Byzantine V_3 injects BOTH PSS_ECHO and PSS_READY for the forged digest into V_0 and V_1.
+        for vid in [0usize, 1usize] {
+            deposit_peer_round_msg(
+                &cluster.daemon(vid).inner,
+                refresh_id,
+                ROUND_PSS_ECHO,
+                3,
+                PeerRoundMsg::BrachaDigest(forged_pss_digest),
+            );
+            deposit_peer_round_msg(
+                &cluster.daemon(vid).inner,
+                refresh_id,
+                ROUND_PSS_READY,
+                3,
+                PeerRoundMsg::BrachaDigest(forged_pss_digest),
+            );
+        }
+
+        // V_0 and V_1 enter Bracha strictly with `passive_pss_bracha = true` (V_2 aborted!).
+        let mut pss_handles = Vec::new();
+        for vid in [0usize, 1usize] {
+            let d = Arc::clone(&cluster.daemon(vid).inner);
+            pss_handles.push(thread::spawn(move || {
+                bracha_commit_agreement_ex(
+                    &d,
+                    refresh_id,
+                    MSG_PEER_PSS_ECHO,
+                    MSG_PEER_PSS_READY,
+                    ROUND_PSS_ECHO,
+                    ROUND_PSS_READY,
+                    forged_pss_digest,
+                    PendingBrachaDelta::PssRefresh {
+                        total_deltas: vec![r0; 32],
+                    },
+                    None,
+                    true, // R17 CRIT-03: MUST be passive_only = true after 3-of-4 recovery!
+                )
+            }));
+        }
+        for (vid, h) in pss_handles.into_iter().enumerate() {
+            assert!(
+                h.join().unwrap().is_err(),
+                "R17 CRIT-03: honest V{vid} MUST NOT commit forged inflationary PSS refresh!"
+            );
+            assert_eq!(
+                cluster.daemon(vid).inner.epoch.load(Ordering::Acquire),
+                epoch_before,
+                "R17 CRIT-03: honest V{vid} epoch MUST remain unchanged (no cluster split)!"
+            );
+        }
+
+        // ---- Part B: CRIT-04 (RTT2B rushing algebraic forgery with Z_blind(0) != 0) ----
+        let z0 = eval_poly(1);
+        let z1 = eval_poly(2);
+        let z2 = eval_poly(3);
+        let z3_fake = sub_mod(mul_mod(6, z1), mul_mod(8, z0));
+        let forged_z = [z0, z1, z2, z3_fake];
+        assert!(reconstruct_4_verified(&forged_z).is_err());
+        let mut cand_z = forged_z;
+        complete_degree2_share(&mut cand_z, 2).unwrap();
+        assert_eq!(reconstruct_4_verified(&cand_z), Ok(0));
+
+        let tx_id = 917_004u64;
+        let forged_tx_digest = compute_tx_decision_digest(tx_id, 0, 0, 0, 1, &cand_z);
+        let bal_before_v0 = lock_recover(&cluster.daemon(0).inner.buckets[0]).shares[0];
+        let bal_before_v1 = lock_recover(&cluster.daemon(1).inner.buckets[0]).shares[0];
+
+        // Byzantine V_3 injects BOTH TX_ECHO and TX_READY for the forged transfer digest!
+        for vid in [0usize, 1usize] {
+            deposit_peer_round_msg(
+                &cluster.daemon(vid).inner,
+                tx_id,
+                ROUND_TX_ECHO,
+                3,
+                PeerRoundMsg::BrachaDigest(forged_tx_digest),
+            );
+            deposit_peer_round_msg(
+                &cluster.daemon(vid).inner,
+                tx_id,
+                ROUND_TX_READY,
+                3,
+                PeerRoundMsg::BrachaDigest(forged_tx_digest),
+            );
+        }
+
+        let mut tx_handles = Vec::new();
+        for vid in [0usize, 1usize] {
+            let d = Arc::clone(&cluster.daemon(vid).inner);
+            tx_handles.push(thread::spawn(move || {
+                bracha_commit_agreement_ex(
+                    &d,
+                    tx_id,
+                    MSG_PEER_TX_ECHO,
+                    MSG_PEER_TX_READY,
+                    ROUND_TX_ECHO,
+                    ROUND_TX_READY,
+                    forged_tx_digest,
+                    PendingBrachaDelta::Transfer {
+                        bucket_id: 0,
+                        sender_slot: 0,
+                        v_i: 50_000,
+                        credit_deltas: [50_000; DIST_BUCKET_SIZE],
+                    },
+                    None,
+                    true, // R17 CRIT-04: MUST be passive_only = true after 3-of-4 recovery!
+                )
+            }));
+        }
+        for (vid, h) in tx_handles.into_iter().enumerate() {
+            assert!(
+                h.join().unwrap().is_err(),
+                "R17 CRIT-04: honest V{vid} MUST NOT commit forged RTT2B 16x-mint/overdraft tx!"
+            );
+        }
+        assert_eq!(
+            lock_recover(&cluster.daemon(0).inner.buckets[0]).shares[0],
+            bal_before_v0
+        );
+        assert_eq!(
+            lock_recover(&cluster.daemon(1).inner.buckets[0]).shares[0],
+            bal_before_v1
         );
 
         cluster.stop_all();

@@ -753,6 +753,38 @@ pub const MAX_VSW3_SIGNED_TX_BYTES: usize = 6_144;
 /// Maximum committee signatures committed in a single `VSW3` quorum Merkle tree.
 pub const MAX_VSW3_COMMITTEE_SIGS: usize = 256;
 
+/// Strict consensus maximum byte length for a single committee signature inside a `VSW3` payload
+/// (`CRIT-02`), comfortably covering every valid `h = 12..=20` WOTS+ signature (`<= 2,822 B`)
+/// while guaranteeing that ANY Mode `0x01` single-signature fraud witness fits strictly inside
+/// [`MAX_VSW3_COMPACT_WITNESS_BYTES`] and [`COMPACT_FRAUD_MAX_BYTES`] without ever falling back
+/// to signature-skipping Mode `0x02`.
+pub const MAX_VSW3_COMMITTEE_SIG_BYTES: usize = 3_072;
+
+/// Strict consensus maximum byte length for a compact `O(log N)` Mode `0x01` `VSW3` single-sig
+/// fraud witness (`CRIT-02`).
+pub const MAX_VSW3_COMPACT_WITNESS_BYTES: usize = 12_288;
+
+/// Maximum possible `VSW3` canonical header byte length (`4 + 4 + 4 + 6,144 + 4 + 32 + 256*8 = 8,240 B`).
+const MAX_VSW3_HEADER_BYTES: usize =
+    4 + 4 + 4 + MAX_VSW3_SIGNED_TX_BYTES + 4 + 32 + MAX_VSW3_COMMITTEE_SIGS * 8;
+
+/// Maximum possible `VSW3` Mode `0x01` single-sig fraud witness length
+/// (`8,240 + 1 + 4 + 4 + 3,072 + 1 + 8*32 = 11,578 B`).
+const MAX_VSW3_MODE1_WITNESS_BYTES: usize =
+    MAX_VSW3_HEADER_BYTES + 1 + 4 + 4 + MAX_VSW3_COMMITTEE_SIG_BYTES + 1 + 8 * 32;
+
+// Compile-time proof (CRIT-02): worst-case Mode 0x01 single-sig witness ALWAYS fits inside both
+// `MAX_VSW3_COMPACT_WITNESS_BYTES` and a full `StateFraudProof::InvalidSignature` wire frame
+// (`<= COMPACT_FRAUD_MAX_BYTES`), and Mode 0x02 header-only always fits inside
+// `MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`.
+const _: () = {
+    assert!(MAX_VSW3_MODE1_WITNESS_BYTES <= MAX_VSW3_COMPACT_WITNESS_BYTES);
+    assert!(MAX_VSW3_HEADER_BYTES + 1 <= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
+    // 468 B fixed VRMF v3 header + 92 B ValidatedTx fixed fields + witness + 42 B + 32*32 B tx_witness
+    assert!(468 + 92 + MAX_VSW3_MODE1_WITNESS_BYTES + 42 + 32 * 32 <= COMPACT_FRAUD_MAX_BYTES);
+    assert!(468 + 92 + MAX_VSW3_COMPACT_WITNESS_BYTES + 42 + 4 * 32 <= COMPACT_FRAUD_MAX_BYTES);
+};
+
 /// High-bit flag on `CompactTxSummary::auth_payload_len` marking a canonical `VSW3` `ShieldWithdraw`
 /// leaf so stateless `O(log N)` oversized-payload fraud proofs apply the exact `512 KiB` vs `10 KiB` cap.
 pub const VSW3_LEN_FLAG: u32 = 0x8000_0000;
@@ -895,7 +927,7 @@ pub fn parse_vsw3_canonical_header(payload: &[u8]) -> Option<(&[u8], u32, u8)> {
                 let sig_len = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
                 off += 4;
                 if sig_len == 0
-                    || sig_len > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+                    || sig_len > MAX_VSW3_COMMITTEE_SIG_BYTES
                     || off.checked_add(sig_len)? > payload.len()
                 {
                     return None;
@@ -914,7 +946,7 @@ pub fn parse_vsw3_canonical_header(payload: &[u8]) -> Option<(&[u8], u32, u8)> {
             Some((header_bytes, full_payload_len, 0))
         }
         1 => {
-            if payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES || off + 9 > payload.len() {
+            if payload.len() > MAX_VSW3_COMPACT_WITNESS_BYTES || off + 9 > payload.len() {
                 return None;
             }
             let bad_idx = u32::from_le_bytes(payload[off..off + 4].try_into().ok()?) as usize;
@@ -923,7 +955,7 @@ pub fn parse_vsw3_canonical_header(payload: &[u8]) -> Option<(&[u8], u32, u8)> {
             off += 4;
             if bad_idx >= sig_count
                 || bad_sig_len == 0
-                || bad_sig_len > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+                || bad_sig_len > MAX_VSW3_COMMITTEE_SIG_BYTES
                 || off.checked_add(bad_sig_len)?.checked_add(1)? > payload.len()
             {
                 return None;
@@ -6551,5 +6583,153 @@ mod tests {
             &verifier,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_r17_crit02_vsw3_sig_len_and_compact_witness_alignment() {
+        // 1. Forged Mode 0x00 VSW3 payload with padded 9,000 B committee signatures (> 3,072 B cap,
+        //    <= 10,240 B old cap, total ~29 KiB <= 524,288 B) MUST fail `parse_vsw3_canonical_header`
+        //    so `tx_exceeds_auth_payload_cap` catches it immediately as an oversized-payload fraud proof!
+        let build_mode0 = |stx_len: usize, sig_count: usize, sig_len: usize| -> Vec<u8> {
+            let stx = vec![0xAAu8; stx_len];
+            let sig_bytes = vec![0xBBu8; sig_len];
+            let leaves: Vec<[u8; 32]> = (0..sig_count)
+                .map(|i| vsw3_sig_leaf(i as u32, i as u64, &sig_bytes))
+                .collect();
+            let root = vsw3_merkle_root(&leaves);
+            let header_len = 4 + 4 + 4 + stx_len + 4 + 32 + sig_count * 8;
+            let full_len = header_len + 1 + sig_count * (4 + sig_len);
+            let mut out = Vec::with_capacity(full_len);
+            out.extend_from_slice(SHIELD_WITHDRAW_MERKLE_MAGIC);
+            out.extend_from_slice(&(full_len as u32).to_le_bytes());
+            out.extend_from_slice(&(stx_len as u32).to_le_bytes());
+            out.extend_from_slice(&stx);
+            out.extend_from_slice(&(sig_count as u32).to_le_bytes());
+            out.extend_from_slice(&root);
+            for i in 0..sig_count {
+                out.extend_from_slice(&(i as u64).to_le_bytes());
+            }
+            out.push(0u8);
+            for _ in 0..sig_count {
+                out.extend_from_slice(&(sig_len as u32).to_le_bytes());
+                out.extend_from_slice(&sig_bytes);
+            }
+            out
+        };
+
+        let padded_mode0 = build_mode0(2_300, 3, 9_000);
+        assert!(padded_mode0.len() <= MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES);
+        assert!(
+            parse_vsw3_canonical_header(&padded_mode0).is_none(),
+            "CRIT-02: Mode 0x00 VSW3 with sig_len > MAX_VSW3_COMMITTEE_SIG_BYTES MUST be rejected!"
+        );
+        let padded_tx = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: [0x11; 32],
+            recipient_addr: [0x22; 32],
+            amount: 1_000,
+            fee_burn: 0,
+            ots_leaf_index: 1,
+            auth_payload: padded_mode0,
+        };
+        assert!(
+            tx_exceeds_auth_payload_cap(&padded_tx),
+            "CRIT-02: padded forged Mode 0x00 VSW3 (> 10 KiB) MUST trigger oversized-payload cap!"
+        );
+
+        // 2. Worst-case Mode 0x01 single-sig fraud witness (MAX_VSW3_SIGNED_TX_BYTES = 6,144 B,
+        //    MAX_VSW3_COMMITTEE_SIGS = 256, MAX_VSW3_COMMITTEE_SIG_BYTES = 3,072 B -> 11,578 B)
+        //    MUST parse cleanly under MAX_VSW3_COMPACT_WITNESS_BYTES (12,288 B) AND match the exact
+        //    Mode 0x00 leaf hash without ever falling back to Mode 0x02!
+        let stx = vec![0x55u8; MAX_VSW3_SIGNED_TX_BYTES];
+        let sig_bytes = vec![0x66u8; MAX_VSW3_COMMITTEE_SIG_BYTES];
+        let sig_count = MAX_VSW3_COMMITTEE_SIGS;
+        let leaves: Vec<[u8; 32]> = (0..sig_count)
+            .map(|i| vsw3_sig_leaf(i as u32, i as u64, &sig_bytes))
+            .collect();
+        let root = vsw3_merkle_root(&leaves);
+        let path = vsw3_merkle_path(&leaves, 17).unwrap();
+        let header_len = 4 + 4 + 4 + stx.len() + 4 + 32 + sig_count * 8;
+        let fake_full_len = (header_len + 1 + 171 * (4 + 2_182)) as u32;
+        let mut mode1 = Vec::new();
+        mode1.extend_from_slice(SHIELD_WITHDRAW_MERKLE_MAGIC);
+        mode1.extend_from_slice(&fake_full_len.to_le_bytes());
+        mode1.extend_from_slice(&(stx.len() as u32).to_le_bytes());
+        mode1.extend_from_slice(&stx);
+        mode1.extend_from_slice(&(sig_count as u32).to_le_bytes());
+        mode1.extend_from_slice(&root);
+        for i in 0..sig_count {
+            mode1.extend_from_slice(&(i as u64).to_le_bytes());
+        }
+        mode1.push(1u8);
+        mode1.extend_from_slice(&17u32.to_le_bytes());
+        mode1.extend_from_slice(&(sig_bytes.len() as u32).to_le_bytes());
+        mode1.extend_from_slice(&sig_bytes);
+        mode1.push(path.len() as u8);
+        for sib in &path {
+            mode1.extend_from_slice(sib);
+        }
+        assert_eq!(mode1.len(), MAX_VSW3_MODE1_WITNESS_BYTES);
+        assert!(mode1.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
+        assert!(mode1.len() <= MAX_VSW3_COMPACT_WITNESS_BYTES);
+        let (_, parsed_full_len, parsed_mode) = parse_vsw3_canonical_header(&mode1)
+            .expect("CRIT-02: worst-case Mode 0x01 witness MUST parse cleanly!");
+        assert_eq!(parsed_full_len, fake_full_len);
+        assert_eq!(parsed_mode, 1);
+
+        // Verify a full StateFraudProof::InvalidSignature carrying this worst-case 11,578 B Mode 0x01
+        // witness fits strictly inside COMPACT_FRAUD_MAX_BYTES (15,360 B) and round-trips losslessly.
+        let worst_tx = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: [0x11; 32],
+            recipient_addr: [0x22; 32],
+            amount: 500,
+            fee_burn: 10,
+            ots_leaf_index: 1,
+            auth_payload: mode1,
+        };
+        let leaf_h = worst_tx
+            .vsw3_compact_witness_leaf_hash::<DefaultFieldSpongeHash256>()
+            .unwrap();
+        let dummy_hdr = BlockValidityHeader {
+            height: 2,
+            epoch: 1,
+            prev_block_hash: [0x01; 32],
+            state_root: [0x02; 32],
+            tx_root: leaf_h,
+            nullifier_root: [0x03; 32],
+            supply: SupplySnapshot::default(),
+        };
+        let sfp = StateFraudProof {
+            kind: FraudProofKind::InvalidSignature,
+            offending_height: 2,
+            offending_block_hash: [0x04; 32],
+            prev_header: dummy_hdr.clone(),
+            bad_header: dummy_hdr,
+            tx_index: 0,
+            tx: Some(worst_tx.clone()),
+            tx_witness: Some(MerkleWitness {
+                leaf_index: 0,
+                leaf_hash: leaf_h,
+                siblings: vec![[0xAA; 32]; 4],
+            }),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let wire = sfp
+            .try_to_compact_fraud_bytes()
+            .expect("CRIT-02: worst-case Mode 0x01 fraud proof MUST fit under COMPACT_FRAUD_MAX_BYTES");
+        assert!(wire.len() <= COMPACT_FRAUD_MAX_BYTES);
+        let decoded = StateFraudProof::from_compact_fraud_bytes(&wire).unwrap();
+        assert_eq!(decoded.tx.unwrap().auth_payload, worst_tx.auth_payload);
     }
 }

@@ -550,7 +550,7 @@ fn shrink_vsw3_tx_for_fraud_proof(
             for sib in &path {
                 shrunk.extend_from_slice(sib);
             }
-            if shrunk.len() <= crate::state_validity::MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES {
+            if shrunk.len() <= crate::state_validity::MAX_VSW3_COMPACT_WITNESS_BYTES {
                 let mut out = tx.clone();
                 out.auth_payload = shrunk;
                 return out;
@@ -4526,6 +4526,197 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered_bal, slot_bal);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_r17_crit02_forged_vsw3_shield_withdraw_never_falls_back_to_mode02() {
+        use crate::ots_sig::{OtsSecretSeed, UnsignedTx};
+        use crate::safety_finality::{
+            HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig, bft_quorum_size,
+        };
+        use crate::state_validity::{
+            BlockValidityHeader, COMPACT_FRAUD_MAX_BYTES, DeterministicStateEngine, FraudProofKind,
+            MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, MAX_VSW3_COMMITTEE_SIG_BYTES,
+            MAX_VSW3_COMPACT_WITNESS_BYTES, StateFraudProof, TxKind, ValidatedTx,
+            compute_merkle_root, epoch_reward, parse_vsw3_canonical_header,
+            verify_state_fraud_proof,
+        };
+
+        let chain_id = Network::Mainnet.chain_id();
+        let shard_id = 3u16;
+        let epoch = 2u64;
+        let height = 3u64;
+        let tmp = temp_dir("r17_crit02_vsw3");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &tmp,
+            OtsSecretSeed::from_master_seed(&[0x73; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let sender = ks.address();
+        let recipient = VernamAddress::from_bytes([0x99; 32]);
+
+        let setup_verifier = UnifiedTxAuthVerifier::public_ots(chain_id, 2).with_shard_id(shard_id);
+        let mut engine = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let mint_tx = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: *sender.as_bytes(),
+            amount: epoch_reward(1),
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        engine
+            .apply_block_verified_at_epoch(1, &[mint_tx], &setup_verifier)
+            .unwrap();
+        let mut dep_utx = UnsignedTx::shielded(Network::Mainnet, sender, [0u8; 32], 0, 0, 10);
+        dep_utx.recipient = VernamAddress::from_bytes([0u8; 32]);
+        dep_utx.amount = 5_000;
+        let dep_signed = ks.sign_tx_crash_safe(&dep_utx, None).unwrap();
+        let dep_vtx = signed_tx_to_validated_tx(&dep_signed).unwrap();
+        engine
+            .apply_block_verified_at_epoch(2, &[dep_vtx], &setup_verifier)
+            .unwrap();
+        assert_eq!(engine.supply().shielded_pool_locked, 5_000);
+
+        // User OTS tx attempting ShieldWithdraw draining shielded_pool_locked.
+        let mut wd_utx = UnsignedTx::shielded(Network::Mainnet, sender, [0x44; 32], 10, 1, 10);
+        wd_utx.recipient = recipient;
+        wd_utx.amount = 5_000;
+        let signed = ks.sign_tx_crash_safe(&wd_utx, None).unwrap();
+
+        // Trace 1 (Exact Audit CRIT-02): N = 4 committee, malicious proposer builds Mode 0x00 VSW3
+        // with 3 distinct valid committee ValidatorIds each carrying 9,000 B of forged sig bytes
+        // (~29.4 KiB <= 524,288 B). Must produce a verifiable compact fraud proof (NEVER immunized!).
+        let mut reg4 = ValidatorAuthRegistry::new();
+        let mut comm4 = BTreeSet::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 1) as u8; 32], 4);
+            reg4.register_public_key(k.public_key());
+            comm4.insert(vid);
+        }
+        let verifier4 = UnifiedTxAuthVerifier::public_ots(chain_id, height)
+            .with_shard_id(shard_id)
+            .with_shield_withdraw_committee(comm4, std::sync::Arc::new(reg4));
+
+        let padded_forged_sigs: Vec<ValidatorVoteSig> = (0..3u64)
+            .map(|vid| ValidatorVoteSig {
+                validator_id: vid,
+                ots_sig_bytes: vec![0xDE; 9_000],
+                uss_tag: None,
+            })
+            .collect();
+        let padded_vsw3 = encode_shield_withdraw_auth_payload(&signed, &padded_forged_sigs);
+        let mut padded_vtx = signed_tx_to_validated_tx(&signed).unwrap();
+        padded_vtx.kind = TxKind::ShieldWithdraw;
+        padded_vtx.auth_payload = padded_vsw3;
+        let padded_hdr = BlockValidityHeader {
+            height,
+            epoch,
+            prev_block_hash: engine.tip_header().header_hash::<Sha3StateHash256>(),
+            state_root: [0x11; 32],
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&[
+                padded_vtx.leaf_hash::<Sha3StateHash256>(),
+            ]),
+            nullifier_root: [0x22; 32],
+            supply: engine.supply(),
+        };
+        let fp_padded = engine
+            .audit_proposed_block(&padded_hdr, &[padded_vtx], &verifier4)
+            .expect_err("CRIT-02: 9,000 B padded forged VSW3 MUST emit fraud proof!");
+        assert_eq!(fp_padded.kind, FraudProofKind::InvalidStateRoot);
+        let wire_padded = fp_padded
+            .try_to_compact_fraud_bytes()
+            .expect("CRIT-02: padded VSW3 fraud proof MUST fit under COMPACT_FRAUD_MAX_BYTES");
+        assert!(wire_padded.len() <= COMPACT_FRAUD_MAX_BYTES);
+        verify_state_fraud_proof::<Sha3StateHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire_padded).unwrap(),
+            &verifier4,
+        )
+        .expect("CRIT-02: padded forged VSW3 fraud proof MUST verify statelessly!");
+
+        // Trace 2 (Large committee + max-valid sig size): N = 256 committee (quorum = 171),
+        // forged sigs at exact MAX_VSW3_COMMITTEE_SIG_BYTES (3,072 B) so Mode 0x01 witness would
+        // exceed the old 10,240 B cap if combined with large SignedTx/signer_ids.
+        // Verify shrink_vsw3_tx_for_fraud_proof ALWAYS emits Mode 0x01 (NEVER falls back to Mode 0x02)
+        // and the resulting InvalidSignature fraud proof fits strictly inside COMPACT_FRAUD_MAX_BYTES!
+        let mut reg256 = ValidatorAuthRegistry::new();
+        let mut comm256 = BTreeSet::new();
+        for vid in 0..256u64 {
+            let mut seed = [0u8; 32];
+            seed[0..8].copy_from_slice(&vid.to_le_bytes());
+            seed[8] = 0x5A;
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, seed, 2);
+            reg256.register_public_key(k.public_key());
+            comm256.insert(vid);
+        }
+        let q256 = bft_quorum_size(256);
+        assert_eq!(q256, 171);
+        let verifier256 = UnifiedTxAuthVerifier::public_ots(chain_id, height)
+            .with_shard_id(shard_id)
+            .with_shield_withdraw_committee(comm256, std::sync::Arc::new(reg256));
+
+        // 171 forged signatures: slot 0 is 3,072 B (MAX_VSW3_COMMITTEE_SIG_BYTES), slots 1..171
+        // are 2,500 B so total Mode 0x00 fits inside MAX_SHIELD_WITHDRAW_AUTH_PAYLOAD_BYTES (512 KiB).
+        let mut forged_sigs_256 = Vec::with_capacity(q256);
+        for vid in 0..q256 as u64 {
+            let len = if vid == 0 {
+                MAX_VSW3_COMMITTEE_SIG_BYTES
+            } else {
+                2_500
+            };
+            forged_sigs_256.push(ValidatorVoteSig {
+                validator_id: vid,
+                ots_sig_bytes: vec![0xEE; len],
+                uss_tag: None,
+            });
+        }
+        let vsw3_256 = encode_shield_withdraw_auth_payload(&signed, &forged_sigs_256);
+        assert!(parse_vsw3_canonical_header(&vsw3_256).is_some());
+        let mut vtx256 = signed_tx_to_validated_tx(&signed).unwrap();
+        vtx256.kind = TxKind::ShieldWithdraw;
+        vtx256.auth_payload = vsw3_256;
+        let hdr256 = BlockValidityHeader {
+            height,
+            epoch,
+            prev_block_hash: engine.tip_header().header_hash::<Sha3StateHash256>(),
+            state_root: [0x33; 32],
+            tx_root: compute_merkle_root::<Sha3StateHash256>(&[
+                vtx256.leaf_hash::<Sha3StateHash256>(),
+            ]),
+            nullifier_root: [0x44; 32],
+            supply: engine.supply(),
+        };
+        let fp256 = engine
+            .audit_proposed_block(&hdr256, &[vtx256], &verifier256)
+            .expect_err("CRIT-02: N=256 forged VSW3 MUST produce InvalidSignature fraud proof!");
+        assert_eq!(fp256.kind, FraudProofKind::InvalidSignature);
+        let shrunk_payload = &fp256.tx.as_ref().unwrap().auth_payload;
+        let (_, _, shrunk_mode) = parse_vsw3_canonical_header(shrunk_payload)
+            .expect("CRIT-02: shrunk Mode 0x01 witness MUST parse cleanly");
+        assert_eq!(
+            shrunk_mode, 1,
+            "CRIT-02: forged committee sig MUST shrink to Mode 0x01, NEVER sig-skipping Mode 0x02!"
+        );
+        assert!(shrunk_payload.len() <= MAX_VSW3_COMPACT_WITNESS_BYTES);
+        let wire256 = fp256
+            .try_to_compact_fraud_bytes()
+            .expect("CRIT-02: N=256 Mode 0x01 fraud proof MUST fit inside COMPACT_FRAUD_MAX_BYTES");
+        assert!(wire256.len() <= COMPACT_FRAUD_MAX_BYTES);
+        verify_state_fraud_proof::<Sha3StateHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire256).unwrap(),
+            &verifier256,
+        )
+        .expect("CRIT-02: N=256 Mode 0x01 fraud proof MUST verify statelessly!");
+        // Also ensure shrunk payload exceeding old 10,240 B cap is verified via Mode 0x01 when header
+        // is large (assert MAX_VSW3_COMPACT_WITNESS_BYTES > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES).
+        assert!(MAX_VSW3_COMPACT_WITNESS_BYTES > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
 
         let _ = fs::remove_dir_all(&tmp);
     }

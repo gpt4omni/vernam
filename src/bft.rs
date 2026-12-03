@@ -1399,10 +1399,11 @@ pub struct BftValidator {
     pub certificates: BTreeMap<u64, BlockCertificate>,
     /// Cryptographic equivocation records detected during Prepare/Commit rounds.
     pub detected_equivocations: Vec<BftEquivocationRecord>,
-    /// Cache of `(height, view) -> block_tag` seals already verified during `on_pre_prepare` so
+    /// Cache of `(height, view, block_tag)` seals already verified during `on_pre_prepare` so
     /// a validator that drops offline before Commit can still rejoin via `sync_validator_from_quorum`
-    /// after its single-use `seal_deck` key was consumed (M-14).
-    verified_seals: BTreeMap<(u64, u64), [u8; 16]>,
+    /// or `catch_up_block_with_commit_qc` after its single-use `seal_deck` key was consumed, without
+    /// allowing an equivocating leader's stale `PrePrepare` to poison Commit QC catch-up (M-14, HIGH-01).
+    verified_seals: BTreeSet<(u64, u64, [u8; 16])>,
     outbound_links: BTreeMap<u32, OtpLinkDeck>,
     inbound_links: BTreeMap<u32, OtpLinkDeck>,
     seal_deck: BlockSealDeck,
@@ -1557,7 +1558,7 @@ impl BftValidator {
             seal_key,
             self.config.max_batch_txs,
         )?;
-        self.verified_seals.insert((height, view), block.block_tag);
+        self.verified_seals.insert((height, view, block.block_tag));
 
         self.round.clear_for_view(view);
         self.round.proposed_block = Some(block.clone());
@@ -1767,9 +1768,9 @@ impl BftValidator {
         if !self.seal_deck.verify_and_consume_block_seal(height, view, &block)? {
             return Err(BftError::InvalidBlockSeal { height, view });
         }
-        // M-14: Cache verified (height, view) -> block_tag seal so offline-before-commit rejoin
-        // succeeds in `sync_validator_from_quorum` without MissingBlockSealKey!
-        self.verified_seals.insert((height, view), block.block_tag);
+        // M-14 / HIGH-01: Cache verified `(height, view, block_tag)` seal so offline-before-commit
+        // rejoin succeeds without `MissingBlockSealKey` while never blocking Commit QC catch-up.
+        self.verified_seals.insert((height, view, block.block_tag));
 
         let block_tag = block.block_tag;
         let prev_tag = block.prev_tag;
@@ -2323,7 +2324,7 @@ impl BftValidator {
         };
         self.committed_blocks.insert(block.height, block);
         self.certificates.insert(cert.height, cert.clone());
-        self.verified_seals.retain(|&(h, _), _| h > self.ledger.height);
+        self.verified_seals.retain(|&(h, _, _)| h > self.ledger.height);
         self.current_view = 0;
         self.locked_view = None;
         self.locked_block_tag = None;
@@ -2394,18 +2395,15 @@ impl BftValidator {
             )
             .map_err(|_| BftError::InvalidMac)?;
 
-        // R16-CRIT-03: `build_prepare_qc_header` cryptographically commits `block.block_tag` into
-        // `commit_hdr.state_root[..16]` (verified above under >= 2f+1 non-repudiable WOTS+ sigs).
-        // Additionally check `verified_seals` for tag mismatch when cached for the same `(h, v)`,
-        // and verify local `seal_deck` when still unconsumed.
-        if let Some(cached_tag) = self.verified_seals.get(&(block.height, block.view)) {
-            if !ct_eq_16(cached_tag, &block.block_tag) {
-                return Err(BftError::InvalidBlockSeal {
-                    height: block.height,
-                    view: block.view,
-                });
-            }
-        } else if self.seal_deck.contains(block.height, block.view) {
+        // R16-CRIT-03 / R17-HIGH-01: `build_prepare_qc_header` cryptographically commits
+        // `block.block_tag` into `commit_hdr.state_root[..16]` (verified above under >= 2f+1
+        // non-repudiable WOTS+ signatures). Only verify local `seal_deck` when `(h, v)` is still
+        // unconsumed and `(h, v, block_tag)` is not already in `verified_seals`; NEVER reject a
+        // Commit-QC-certified block due to an equivocating leader's stale `PrePrepare` seal entry!
+        let already_verified = self.verified_seals.iter().any(|&(sh, sv, ref tag)| {
+            sh == block.height && sv == block.view && ct_eq_16(tag, &block.block_tag)
+        });
+        if !already_verified && self.seal_deck.contains(block.height, block.view) {
             if !self
                 .seal_deck
                 .verify_and_consume_block_seal(block.height, block.view, &block)?
@@ -2435,7 +2433,7 @@ impl BftValidator {
         let h = block.height;
         self.committed_blocks.insert(h, block);
         self.certificates.insert(h, cert.clone());
-        self.verified_seals.retain(|&(sh, _), _| sh > h);
+        self.verified_seals.retain(|&(sh, _, _)| sh > h);
         self.current_view = 0;
         self.locked_view = None;
         self.locked_block_tag = None;
@@ -2915,10 +2913,9 @@ pub fn sync_validator_from_quorum(
         // M-14 / H-23: Verify the local seal key if still present; if already burned during an
         // equivocating PrePrepare at (h, cert_view), accept the quorum-certified block backed by
         // >= 2f + 1 pairwise-authenticated SyncCerts and >= f + 1 matching block bodies.
-        let already_verified = validators[idx]
-            .verified_seals
-            .get(&(h, cert_view))
-            .is_some_and(|cached_tag| ct_eq_16(cached_tag, &block.block_tag));
+        let already_verified = validators[idx].verified_seals.iter().any(|&(sh, sv, ref tag)| {
+            sh == h && sv == cert_view && ct_eq_16(tag, &block.block_tag)
+        });
         if !already_verified && validators[idx].seal_deck.contains(h, cert_view) {
             if !validators[idx]
                 .seal_deck
@@ -2942,7 +2939,7 @@ pub fn sync_validator_from_quorum(
         validators[idx].locked_prepare_qc = None;
         validators[idx].round.highest_vc_sent_view = None;
         validators[idx].round.clear();
-        validators[idx].verified_seals.retain(|&(sh, _), _| sh > h);
+        validators[idx].verified_seals.retain(|&(sh, _, _)| sh > h);
         // H-21: Synchronize quorum-attested account_pubkeys (>= f + 1 attesting peers agree)
         // so rejoined validators never diverge from online peers on account ownership.
         let mut pk_tallies: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
@@ -3148,7 +3145,7 @@ impl BftCluster {
                 committed_blocks: BTreeMap::new(),
                 certificates: BTreeMap::new(),
                 detected_equivocations: Vec::new(),
-                verified_seals: BTreeMap::new(),
+                verified_seals: BTreeSet::new(),
                 outbound_links,
                 inbound_links,
                 seal_deck,
@@ -6772,5 +6769,105 @@ mod tests {
             None,
             "R16-HIGH-06: single Byzantine peer MUST NOT poison immutable account_pubkeys during catch-up!"
         );
+    }
+
+    #[test]
+    fn test_r17_high01_equivocating_leader_cannot_brick_commit_qc_catch_up() {
+        // Exact R17 HIGH-01 trace (N = 4, f = 1, quorum = 3):
+        // 1. Byzantine leader V1 at (height = 1, view = 0) seals TWO conflicting valid blocks:
+        //    block_A (sent ONLY to victim honest follower V3) and block_B (finalized with a
+        //    non-repudiable 3-of-4 Commit QC by {V1, V0, V2}).
+        // 2. V3 runs on_pre_prepare(block_A), consuming seal_deck[(1, 0)] and caching
+        //    (1, 0, block_A.block_tag) in verified_seals.
+        // 3. V1 goes offline (so sync_validator_from_quorum only sees 2 online peers at h=1).
+        // 4. V3 calls catch_up_block_with_commit_qc(block_B, commit_qc_B): MUST SUCCEED cleanly
+        //    instead of failing with InvalidBlockSeal, and honest trio {V0, V2, V3} immediately
+        //    produces height 2 with zero liveness halt!
+        let config = BftConfig::default();
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 128, 16, 8);
+        let online = cluster.online_ids();
+
+        // Duplicate V1's single-use seal key before proposing so Byzantine V1 can validly seal
+        // a second conflicting block_B at the exact same (height = 1, view = 0).
+        let seal_key_b = cluster.validators[1]
+            .seal_deck
+            .byzantine_duplicate_key(1, 0)
+            .unwrap();
+        let saved_v1_prev_tag = cluster.validators[1].ledger.tip_tag;
+
+        // V1 proposes block_A (tx 0 -> 1 for 5,000) and sends PrePrepare(block_A) ONLY to V3.
+        let batch_a = vec![BinaryTx::new(0, 1, 5_000, 1, 1)];
+        let (block_a, pp_frames_a, _prep_a) = cluster.validators[1]
+            .leader_propose(batch_a, &online)
+            .unwrap();
+        let frame_for_v3 = pp_frames_a.into_iter().find(|f| f.to == 3).unwrap();
+        let _ = on_pre_prepare_auth_test(&mut cluster, 3, &frame_for_v3, block_a.clone(), &online)
+            .unwrap();
+        assert!(
+            !cluster.validators[3].seal_deck.contains(1, 0),
+            "V3's seal_deck[(1, 0)] was consumed by equivocating PrePrepare(block_A)"
+        );
+
+        // Byzantine V1 constructs conflicting valid block_B (tx 2 -> 3 for 7,000) using the same
+        // (1, 0) seal key, and {V1, V0, V2} finalize block_B with a transferable Commit QC.
+        let batch_b = vec![BinaryTx::new(2, 3, 7_000, 1, 1)];
+        let block_b = TxBatchBlock::seal_with_limit(
+            1,
+            0,
+            1,
+            saved_v1_prev_tag,
+            batch_b,
+            seal_key_b,
+            config.max_batch_txs,
+        )
+        .unwrap();
+        assert_ne!(block_a.block_tag, block_b.block_tag);
+
+        let hdr_b = BftValidator::build_prepare_qc_header(&block_b);
+        let commit_sigs_b: Vec<_> = [0usize, 1, 2]
+            .iter()
+            .map(|&v| BftValidator::sign_commit_qc_vote(&block_b, &cluster.consensus_keys[v]).unwrap())
+            .collect();
+        let commit_qc_b = QuorumCertificate {
+            height: 1,
+            view: 0,
+            phase: VotePhase::Commit,
+            header_hash: hdr_b.header_hash(),
+            signatures: commit_sigs_b,
+        };
+
+        // Honest V0 and V2 finalize block_B.
+        cluster.validators[0]
+            .catch_up_block_with_commit_qc(block_b.clone(), commit_qc_b.clone(), &cluster.consensus_auth)
+            .unwrap();
+        cluster.validators[2]
+            .catch_up_block_with_commit_qc(block_b.clone(), commit_qc_b.clone(), &cluster.consensus_auth)
+            .unwrap();
+
+        // Byzantine leader V1 goes offline!
+        cluster.set_online(1, false).unwrap();
+
+        // Victim honest follower V3 catches up via transferable Commit QC despite having cached
+        // equivocating block_A in verified_seals!
+        let cert_v3 = cluster.validators[3]
+            .catch_up_block_with_commit_qc(block_b.clone(), commit_qc_b, &cluster.consensus_auth)
+            .expect("R17-HIGH-01: equivocating leader PrePrepare MUST NOT brick Commit QC catch-up!");
+        assert_eq!(cert_v3.height, 1);
+        assert_eq!(cert_v3.block_tag, block_b.block_tag);
+        assert_eq!(cluster.validators[3].ledger.height, 1);
+        assert_eq!(cluster.validators[3].ledger.tip_tag, block_b.block_tag);
+        assert_eq!(cluster.validators[3].ledger.balance_of(3), 1_007_000);
+
+        // Honest trio {V0, V2, V3} immediately advances to height 2 (liveness intact!).
+        let cert_h2 = propose_auth_test_batch(
+            &mut cluster,
+            vec![BinaryTx::new(3, 0, 2_000, 2, 2)],
+        )
+        .expect("R17-HIGH-01: honest trio {V0, V2, V3} MUST retain liveness after catch-up!");
+        assert_eq!(cert_h2.height, 2);
+        for &vid in &[0usize, 2, 3] {
+            assert_eq!(cluster.validators[vid].ledger.height, 2);
+            assert_eq!(cluster.validators[vid].ledger.balance_of(0), 1_002_000);
+        }
     }
 }

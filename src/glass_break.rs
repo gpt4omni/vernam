@@ -2069,11 +2069,21 @@ impl GlassBreakCoordinator {
 
     /// Record any observed pre-recovery consensus epoch (e.g. from `FinalityGuard::current_epoch`)
     /// so `propose_reconstitution` selects `recovery_epoch > max_observed_epoch` (`R15-CRIT-04`).
-    /// Bounded to `<= current_epoch + 1` and `< u64::MAX` (`R16-CRIT-04`).
+    /// Bounded to `<= current_epoch + 1` and `< u64::MAX` (`R16-CRIT-04`). If already in
+    /// `Reconstituting` with `plan.recovery_epoch <= epoch`, reverts `Reconstituting -> Frozen`
+    /// monotonically (at most once per cycle) so skewed partitions converge on `E + 2` (`HIGH-02`).
     pub fn observe_epoch(&mut self, epoch: u64) {
         let max_allowed = self.current_epoch.saturating_add(1);
         if epoch > self.max_observed_epoch && epoch <= max_allowed && epoch < u64::MAX {
             self.max_observed_epoch = epoch;
+            if let GlassBreakState::Reconstituting { plan } = &self.state
+                && epoch >= plan.recovery_epoch
+            {
+                self.state = GlassBreakState::Frozen {
+                    compromised_epoch: plan.compromised_epoch,
+                    last_safe_checkpoint: plan.last_safe_checkpoint.clone(),
+                };
+            }
         }
     }
 
@@ -2471,18 +2481,33 @@ impl GlassBreakCoordinator {
             _ => false,
         };
         let in_reconstituting = matches!(self.state, GlassBreakState::Reconstituting { .. });
+        // R17-HIGH-02: If already in `Reconstituting` at `plan.recovery_epoch` and a verified
+        // active-committee fraud cert arrives at a strictly higher allowed epoch (`E + 1 <= current + 1`)
+        // that collides with `plan.recovery_epoch`, advance `max_observed_epoch` and revert
+        // `Reconstituting -> Frozen` monotonically (at most once per cycle) so partitions with
+        // skewed cert epochs (`E` vs `E + 1`) deterministically converge on `recovery_epoch = E + 2`.
+        let raises_reconstituting_epoch = match &self.state {
+            GlassBreakState::Reconstituting { plan } => {
+                touches_active_committee
+                    && cert.epoch > self.max_observed_epoch
+                    && cert.epoch >= plan.recovery_epoch
+            }
+            _ => false,
+        };
         let will_store_secondary = !in_reconstituting
             && !will_store_primary
             && touches_active_committee
             && self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS / 2;
 
-        // C-03, C-05 & R15-MED-03: Gate ALL state mutation strictly behind primary active/bond
-        // slashing, reconstituting-candidate disqualification, or secondary active-committee cert
-        // storage. Zero-bond / already-ejected unrelated outsider certs remain no-ops.
+        // C-03, C-05, R15-MED-03 & R17-HIGH-02: Gate ALL state mutation strictly behind primary
+        // active/bond slashing, reconstituting-candidate disqualification, monotonic
+        // reconstituting-epoch advancement, or secondary active-committee cert storage.
+        // Zero-bond / already-ejected unrelated outsider certs remain no-ops.
         if !will_store_primary
             && !will_slash_bond
             && !will_store_secondary
             && !touches_reconstituting
+            && !raises_reconstituting_epoch
         {
             return Ok((0, self.is_frozen()));
         }
@@ -2519,7 +2544,8 @@ impl GlassBreakCoordinator {
         let store_active_recovery_cert =
             newly_proven_active_offenders > 0
                 || (total_slashed > 0 && touches_active_committee)
-                || will_store_secondary;
+                || will_store_secondary
+                || raises_reconstituting_epoch;
         if store_active_recovery_cert {
             for &vid in &cert.offenders {
                 if self.active_committee.contains(&vid) {
@@ -2531,6 +2557,9 @@ impl GlassBreakCoordinator {
             }
             for k in per_offender_keys {
                 self.proven_offense_keys.insert(k);
+            }
+            if raises_reconstituting_epoch && cert.epoch > self.max_observed_epoch {
+                self.max_observed_epoch = cert.epoch;
             }
             if self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS {
                 // R15-CRIT-04 & R16-CRIT-04: Only advance `max_observed_epoch` after passing ALL
@@ -2562,11 +2591,13 @@ impl GlassBreakCoordinator {
             .filter(|vid| self.active_committee.contains(vid))
             .count();
 
-        // H-22 & R12 H-01: If a pending Reconstituting plan contains ANY proven offender OR
-        // `active_recovery_offenders` grew during Reconstituting (invalidating `plan.slashed_offenders`),
-        // immediately revert `Reconstituting -> Frozen` so `propose_reconstitution()` can re-run cleanly!
+        // H-22, R12 H-01 & R17-HIGH-02: If a pending Reconstituting plan contains ANY proven
+        // offender, `active_recovery_offenders` grew during Reconstituting, OR a verified higher-
+        // epoch (`E + 1`) active-committee cert raised `max_observed_epoch >= plan.recovery_epoch`,
+        // immediately revert `Reconstituting -> Frozen` so `propose_reconstitution()` re-runs cleanly!
         if let GlassBreakState::Reconstituting { plan } = &self.state
             && (active_recovery_offenders_changed
+                || raises_reconstituting_epoch
                 || plan
                     .reconstituted_committee
                     .iter()
@@ -5821,5 +5852,173 @@ mod tests {
             Some(pre_h1.header_hash()),
             "R16-LOW-02: record_recovery_parent_anchor MUST populate pre_recovery_parent_hash"
         );
+    }
+
+    #[test]
+    fn test_r17_high02_skewed_reconstituting_epoch_converges_without_split_brain() {
+        // Exact R17 HIGH-02 trace:
+        // - Active committee {0, 1, 2, 3} at current_epoch = E (5).
+        // - Offenders {2, 3} equivocate at epoch 5 (delivered to Partition A) AND at epoch 6 = E + 1
+        //   (delivered to Partition B).
+        // - Partition A enters Reconstituting with recovery_epoch = 6; Partition B enters
+        //   Reconstituting with recovery_epoch = 7.
+        // - Partition heals: Partition B gossips epoch-6 cert for already-slashed offender 2 to
+        //   Partition A -> Partition A MUST update max_observed_epoch = 6 and revert
+        //   Reconstituting -> Frozen so re-running propose_reconstitution converges monotonically
+        //   with Partition B on recovery_epoch = 7!
+        // - A second epoch-6 cert (offender 3) MUST NOT grief-revert Partition A again.
+        // - observe_epoch(6) while in Reconstituting(6) MUST also revert cleanly to Frozen -> 7.
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 0..8u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 60) as u8; 32], 10);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let cp = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: GENESIS_HEADER_HASH,
+            state_root: [0x11; 32],
+            validator_set_root: [0x22; 32],
+        };
+        let make_coord = || {
+            GlassBreakCoordinator::new(
+                0,
+                5,
+                vec![0, 1, 2, 3],
+                cp.clone(),
+                QuorumDiversityPolicy::default(),
+            )
+            .unwrap()
+        };
+        let mut coord_a = make_coord();
+        let mut coord_b = make_coord();
+        let mut coord_c = make_coord();
+
+        let make_tok = || {
+            let mut tok = TokenomicsEngine::with_defaults();
+            tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+            for vid in 0..8u64 {
+                tok.register_genesis_validator(vid).unwrap();
+            }
+            tok
+        };
+        let mut tok_a = make_tok();
+        let mut tok_b = make_tok();
+        let mut tok_c = make_tok();
+
+        let make_eq_cert = |vid: u64, ep: u64, tag: u8| -> UniversalFraudCert {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                epoch: ep,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [tag; 32],
+                state_root: [0x11; 32],
+                validator_set_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_100 + ep,
+            };
+            let mut hb = ha.clone();
+            hb.tx_root = [tag ^ 0xFF; 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[&vid].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[&vid].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap()
+        };
+
+        let cert2_e5 = make_eq_cert(2, 5, 0x12);
+        let cert3_e5 = make_eq_cert(3, 5, 0x13);
+        let cert2_e6 = make_eq_cert(2, 6, 0x22);
+        let cert3_e6 = make_eq_cert(3, 6, 0x23);
+
+        // Partition A and C ingest epoch-5 certs; Partition B ingests epoch-6 certs.
+        coord_a.ingest_fraud_cert(cert2_e5.clone(), &auth, &mut tok_a).unwrap();
+        coord_a.ingest_fraud_cert(cert3_e5.clone(), &auth, &mut tok_a).unwrap();
+        coord_c.ingest_fraud_cert(cert2_e5, &auth, &mut tok_c).unwrap();
+        coord_c.ingest_fraud_cert(cert3_e5, &auth, &mut tok_c).unwrap();
+
+        coord_b.ingest_fraud_cert(cert2_e6.clone(), &auth, &mut tok_b).unwrap();
+        coord_b.ingest_fraud_cert(cert3_e6.clone(), &auth, &mut tok_b).unwrap();
+
+        let prof = |i: usize| QuorumDiversityProfile {
+            os_family: (i % 4) as u8,
+            cpu_isa: (i % 4) as u8,
+            compiler_lineage: (i % 4) as u8,
+            asn: 65_300 + i as u32,
+            geo_cell_id: (400 + i) as u16,
+        };
+        let cands: Vec<RecoveryCandidate> = [0u64, 1, 4, 5, 6, 7]
+            .into_iter()
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                was_honest_core_survivor: vid < 4,
+                verified_pop_epochs: 10,
+                diversity: prof(vid as usize),
+            })
+            .collect();
+
+        let plan_a1 = coord_a.propose_reconstitution(&cands, 4).unwrap();
+        let plan_b = coord_b.propose_reconstitution(&cands, 4).unwrap();
+        let plan_c1 = coord_c.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(plan_a1.recovery_epoch, 6);
+        assert_eq!(plan_b.recovery_epoch, 7);
+        assert_eq!(plan_c1.recovery_epoch, 6);
+
+        // Partition heals: gossiping epoch-6 cert for ALREADY-SLASHED offender 2 to Partition A
+        // MUST revert Partition A from Reconstituting(6) -> Frozen and raise max_observed_epoch!
+        coord_a.ingest_fraud_cert(cert2_e6, &auth, &mut tok_a).unwrap();
+        assert!(
+            matches!(coord_a.state(), GlassBreakState::Frozen { .. }),
+            "R17-HIGH-02: late epoch E+1 active-committee cert MUST revert Reconstituting(E+1) -> Frozen!"
+        );
+        let plan_a2 = coord_a.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(plan_a2.recovery_epoch, 7);
+        assert_eq!(plan_a2.reconstituted_committee, plan_b.reconstituted_committee);
+        assert_eq!(plan_a2.new_validator_set_root(), plan_b.new_validator_set_root());
+        assert_eq!(
+            plan_a2.build_genesis_header().slashed_offenders_root,
+            plan_b.build_genesis_header().slashed_offenders_root
+        );
+
+        // Anti-griefing check: a SECOND epoch-6 cert (offender 3) MUST NOT revert Reconstituting(7)!
+        coord_a.ingest_fraud_cert(cert3_e6, &auth, &mut tok_a).unwrap();
+        assert!(
+            matches!(coord_a.state(), GlassBreakState::Reconstituting { .. }),
+            "R17-HIGH-02: second epoch E+1 cert MUST be a no-op once already converged at E+2!"
+        );
+
+        // observe_epoch(6) on Partition C while in Reconstituting(6) MUST also revert cleanly -> 7!
+        coord_c.observe_epoch(6);
+        assert!(matches!(coord_c.state(), GlassBreakState::Frozen { .. }));
+        let plan_c2 = coord_c.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(plan_c2.recovery_epoch, 7);
+
+        // Both Partition A and Partition B activate the EXACT SAME RecoveryGenesisHeader at epoch 7!
+        let mut shared_hdr = plan_b.build_genesis_header();
+        let sign_bytes = shared_hdr.sign_bytes();
+        for &vid in &plan_b.reconstituted_committee {
+            shared_hdr.signatures.push(keys[&vid].sign_message(&sign_bytes));
+        }
+        coord_a.activate_recovery(shared_hdr.clone(), &auth).unwrap();
+        coord_b.activate_recovery(shared_hdr.clone(), &auth).unwrap();
+        coord_c.activate_recovery(shared_hdr, &auth).unwrap();
+        assert!(matches!(coord_a.state(), GlassBreakState::Recovered { .. }));
+        assert!(matches!(coord_b.state(), GlassBreakState::Recovered { .. }));
+        assert!(matches!(coord_c.state(), GlassBreakState::Recovered { .. }));
     }
 }

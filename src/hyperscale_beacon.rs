@@ -192,6 +192,10 @@ pub enum HyperscaleBeaconError {
         now: u64,
         deadline: u64,
     },
+    RevealWindowClosed {
+        now: u64,
+        deadline: u64,
+    },
     InvalidAbortReport(&'static str),
     DealerSlashed {
         subcommittee_id: u8,
@@ -1668,6 +1672,7 @@ pub struct HyperscaleBeaconCluster {
     retry_nonce: u64,
     phase: BeaconRoundPhase,
     reveal_deadline_secs: u64,
+    consensus_time_secs: u64,
     subcommittees: Vec<Vec<HashOtsPublicKey>>,
     subcommittee_key_roots: Vec<Vec<[u8; 32]>>,
     auth_registry: ValidatorAuthRegistry,
@@ -1735,6 +1740,7 @@ impl HyperscaleBeaconCluster {
             retry_nonce: 0,
             phase: BeaconRoundPhase::CommitPhase,
             reveal_deadline_secs: 0,
+            consensus_time_secs: 0,
             subcommittees,
             subcommittee_key_roots,
             auth_registry,
@@ -1787,6 +1793,18 @@ impl HyperscaleBeaconCluster {
 
     pub const fn reveal_deadline_secs(&self) -> u64 {
         self.reveal_deadline_secs
+    }
+
+    pub const fn consensus_time_secs(&self) -> u64 {
+        self.consensus_time_secs
+    }
+
+    /// Monotonically advance the beacon cluster's consensus clock (`R17-CRIT-06`) so direct
+    /// dealer reveals arriving at or after `reveal_deadline_secs` are strictly rejected.
+    pub fn advance_consensus_time(&mut self, now_secs: u64) {
+        if now_secs > self.consensus_time_secs {
+            self.consensus_time_secs = now_secs;
+        }
     }
 
     pub fn finalized_count(&self) -> usize {
@@ -2108,16 +2126,37 @@ impl HyperscaleBeaconCluster {
         Ok(())
     }
 
-    /// Phase 2a (`HIGH-02`): Verify a committed dealer's WOTS+-signed secret reveal against its
-    /// locked Phase-1 commitment.
+    /// Phase 2a (`HIGH-02`, `R17-CRIT-06`): Verify a committed dealer's WOTS+-signed secret reveal
+    /// against its locked Phase-1 commitment using the cluster's current `consensus_time_secs`,
+    /// rejecting any reveal once consensus time reaches `reveal_deadline_secs`.
     pub fn submit_dealer_reveal(
         &mut self,
         msg: SignedDealerReveal,
+    ) -> Result<(), HyperscaleBeaconError> {
+        self.submit_dealer_reveal_at(msg, self.consensus_time_secs)
+    }
+
+    /// Phase 2a (`HIGH-02`, `R17-CRIT-06`): Verify a committed dealer's WOTS+-signed secret reveal
+    /// at explicit consensus timestamp `now_secs`, strictly rejecting any direct reveal once
+    /// `now_secs >= self.reveal_deadline_secs` or `self.consensus_time_secs >= self.reveal_deadline_secs`
+    /// so a single Byzantine dealer can NEVER split partitions against `abort_and_retry` or
+    /// `submit_recovery_share`.
+    pub fn submit_dealer_reveal_at(
+        &mut self,
+        msg: SignedDealerReveal,
+        now_secs: u64,
     ) -> Result<(), HyperscaleBeaconError> {
         if self.phase != BeaconRoundPhase::RevealPhase {
             return Err(HyperscaleBeaconError::InvalidPhase(
                 "dealer reveals are only accepted during RevealPhase",
             ));
+        }
+        let effective_now = now_secs.max(self.consensus_time_secs);
+        if effective_now >= self.reveal_deadline_secs {
+            return Err(HyperscaleBeaconError::RevealWindowClosed {
+                now: effective_now,
+                deadline: self.reveal_deadline_secs,
+            });
         }
         let cid = msg.subcommittee_id as usize;
         if cid >= BEACON_SUBCOMMITTEES_K {
@@ -2196,6 +2235,9 @@ impl HyperscaleBeaconCluster {
             }
         }
         self.used_wots_leaves.extend(pending_leaves);
+        if effective_now > self.consensus_time_secs {
+            self.consensus_time_secs = effective_now;
+        }
         self.dealer_reveals[cid][msg.member_index as usize] = Some(msg.secret);
         Ok(())
     }
@@ -2448,6 +2490,9 @@ impl HyperscaleBeaconCluster {
 
         // Atomic commit ONLY after all degree-consistency & commitment-binding checks succeed!
         self.used_wots_leaves.extend(pending_leaves);
+        if now_secs > self.consensus_time_secs {
+            self.consensus_time_secs = now_secs;
+        }
         self.dealer_recovery_shares[cid][msg.dealer_index as usize]
             .insert(msg.holder_index, share_tuple);
 
@@ -2455,20 +2500,20 @@ impl HyperscaleBeaconCluster {
             return Ok(None);
         };
 
-        // If the dealer did not directly reveal before the deadline, populate its secret and
-        // slash/ban it for forcing threshold recovery.
-        if self.dealer_reveals[cid][msg.dealer_index as usize].is_none() {
-            self.dealer_reveals[cid][msg.dealer_index as usize] = Some(reconstructed);
-            if !self.slashed_members[cid][msg.dealer_index as usize] {
-                self.slashed_members[cid][msg.dealer_index as usize] = true;
-                self.slash_log.push(BeaconSlashRecord {
-                    rotation_epoch: self.rotation_epoch,
-                    retry_nonce: self.retry_nonce,
-                    subcommittee_id: msg.subcommittee_id,
-                    member_index: msg.dealer_index,
-                    offender_pubkey: self.subcommittee_key_roots[cid][msg.dealer_index as usize],
-                });
-            }
+        // R17-CRIT-06: `>= 2f + 1` (171, including `>= f + 1` honest) unslashed holders signed
+        // valid post-deadline recovery shares for `dealer_index`. Deterministically populate the
+        // reconstructed secret AND slash/ban the dealer even if a selective reveal had populated
+        // `dealer_reveals` locally, guaranteeing identical slashing across all partitions!
+        self.dealer_reveals[cid][msg.dealer_index as usize] = Some(reconstructed);
+        if !self.slashed_members[cid][msg.dealer_index as usize] {
+            self.slashed_members[cid][msg.dealer_index as usize] = true;
+            self.slash_log.push(BeaconSlashRecord {
+                rotation_epoch: self.rotation_epoch,
+                retry_nonce: self.retry_nonce,
+                subcommittee_id: msg.subcommittee_id,
+                member_index: msg.dealer_index,
+                offender_pubkey: self.subcommittee_key_roots[cid][msg.dealer_index as usize],
+            });
         }
         Ok(Some(reconstructed))
     }
@@ -2903,6 +2948,9 @@ impl HyperscaleBeaconCluster {
         }
         self.phase = BeaconRoundPhase::CommitPhase;
         self.reveal_deadline_secs = 0;
+        if now_secs > self.consensus_time_secs {
+            self.consensus_time_secs = now_secs;
+        }
         self.retry_nonce = next_retry;
         self.slash_log.extend(newly_slashed.iter().copied());
 
@@ -3999,6 +4047,7 @@ impl InboundClaimsSumFraudWitness {
     fn verify_and_derive_root(
         &self,
         dst_shard_id: u16,
+        prev_ckpt: &GlobalCheckpointRoot,
         curr_ckpt: &GlobalCheckpointRoot,
         prev_shard_state_root: Option<&[u8; 32]>,
         src_global_ckpt: Option<(&GlobalCheckpointRoot, &[u8; 32])>,
@@ -4262,21 +4311,23 @@ impl InboundClaimsSumFraudWitness {
                         let fields_mismatch = src_outbox_record.src_shard_id != claim.src_shard_id
                             || src_outbox_record.dst_shard_id != dst_shard_id
                             || src_outbox_record.src_checkpoint_seq.0 != claim.src_checkpoint_seq
+                            || src_outbox_record.src_timestamp_secs != src_ckpt.timestamp_secs
                             || src_outbox_record.outbox_index != claim.outbox_index
                             || src_outbox_record.amount != claim.amount;
-                        let pause_delta = curr_ckpt
-                            .cumulative_freeze_paused_secs
-                            .saturating_sub(src_ckpt.cumulative_freeze_paused_secs);
-                        let min_claim_ts = src_ckpt
-                            .timestamp_secs
-                            .saturating_add(T_MATURITY_SECS)
-                            .saturating_add(pause_delta);
-                        let max_claim_ts = src_ckpt
-                            .timestamp_secs
-                            .saturating_add(MAX_TELEPORT_TTL_SECS)
-                            .saturating_add(pause_delta);
+                        // R17-CRIT-05: Match `hyperscale_das.rs::claim_matured_teleport` and
+                        // `refund_expired_outbound_teleport` bit-for-bit! Maturity and TTL windows
+                        // are NEVER extended by `cumulative_freeze_paused_secs` (only bitmap
+                        // retention is). Because an honest claim executes at some
+                        // `now_secs in [prev_ckpt.timestamp_secs, curr_ckpt.timestamp_secs]` inside
+                        // `[src_ts + T_MATURITY_SECS, src_ts + MAX_TELEPORT_TTL_SECS]`, the
+                        // checkpoint interval `[prev_ckpt.ts, curr_ckpt.ts]` is disjoint from the
+                        // valid claim window iff `curr_ckpt.ts < min_claim_ts` (immature) OR
+                        // `prev_ckpt.ts > max_claim_ts` (post-TTL / post-refund double-mint!).
+                        let min_claim_ts = src_ckpt.timestamp_secs.saturating_add(T_MATURITY_SECS);
+                        let max_claim_ts =
+                            src_ckpt.timestamp_secs.saturating_add(MAX_TELEPORT_TTL_SECS);
                         let window_violated = curr_ckpt.timestamp_secs < min_claim_ts
-                            || curr_ckpt.timestamp_secs > max_claim_ts;
+                            || prev_ckpt.timestamp_secs > max_claim_ts;
                         if !fields_mismatch && !window_violated {
                             return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
                                 "inbound claim matches matured L1 outbox record; no fraud",
@@ -5833,6 +5884,7 @@ impl WatchtowerChallengeVerifier {
                 let effective_src_ckpt = src_global_ckpt.or(l1_ctx.prev_global_ckpt);
                 let inbound_claims_root = inbound_claims_proof.verify_and_derive_root(
                     challenge.shard_id,
+                    prev_ckpt,
                     l1_ctx.anchored_global_ckpt,
                     Some(&prev_proof.shard_state_root),
                     effective_src_ckpt,
@@ -10345,5 +10397,402 @@ mod tests {
         )
         .expect("R16-HIGH-11: unbacked fabricated cum_in claim MUST freeze rogue shard 42!");
         assert_eq!(order_fab.shard_id, 42);
+    }
+
+    #[test]
+    fn test_r17_crit05_outbox_window_matches_das_no_false_freeze_and_catches_double_mint() {
+        // Reproduce ALL 3 exact R17 CRIT-05 traces from the audit report:
+        // 1. Honest shard at pause_delta == 0: src_ts = 10_000, prev_ts = 10_500, curr_ts = 10_532
+        //    (valid claim executed at now = 10_510 <= 10_512) -> MUST reject challenge as TrivialNoFault!
+        // 2. Honest shard at pause_delta == 32 (unrelated shard 99 froze): src_ts = 10_000,
+        //    prev_ts = 10_048, curr_ts = 10_080 (valid claim at now = 10_064) -> MUST reject as TrivialNoFault!
+        // 3. Malicious double-mint of refunded teleport at pause_delta == 256: src_ts = 10_000,
+        //    prev_ts = 10_544 (> 10_512), curr_ts = 10_600 -> MUST freeze malicious shard 42!
+        let (_beacon, assign, auth_registry, wt_idx, wt_key) = setup_test_watchtower(970_500, 42);
+        let vrnm = VERN_PER_VRNM as u128;
+        use crate::hyperscale_das::{ShardTurnstileState, compute_inbound_claims_sum_root};
+
+        let s0_supply = FractalSupplyVectorV3 {
+            express: 5_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 5_000 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let s42_base = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let s0_ts =
+            ShardTurnstileState::new(0, CheckpointSeq(1), s0_supply, 500 * vrnm, 2_048).unwrap();
+        let valid_outbox_rec = TeleportOutboxRecord {
+            src_shard_id: 0,
+            dst_shard_id: 42,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 45_000,
+            outbox_index: 0,
+            sender: [0x01u8; 32],
+            recipient: [0x42u8; 32],
+            amount: 500 * vrnm,
+        };
+        let s0_outbox_root =
+            TeleportOutboxRecord::compute_outbox_root(&[valid_outbox_rec]).unwrap();
+        let s0_state_root = s0_ts
+            .compute_state_root(&[0x00u8; 32], &s0_outbox_root)
+            .unwrap();
+        let s42_outbox_root = TeleportOutboxRecord::compute_outbox_root(&[]).unwrap();
+        let s42_pre_state = compute_shard_state_root_v4(
+            &[0x42u8; 32],
+            &s42_outbox_root,
+            &[0x02u8; 32],
+            &empty_inbound_claims_root(),
+        );
+        let claim = InboundClaimLeaf {
+            src_shard_id: 0,
+            src_checkpoint_seq: 1,
+            outbox_index: 0,
+            amount: 500 * vrnm,
+        };
+        let claim_levels = build_inbound_sum_tree_levels(&[claim]);
+        let claim_root = compute_inbound_claims_sum_root(&[claim]);
+        let s42_post_state = compute_shard_state_root_v4(
+            &[0x42u8; 32],
+            &s42_outbox_root,
+            &[0x02u8; 32],
+            &claim_root,
+        );
+        let s42_post_supply = FractalSupplyVectorV3 {
+            express: 10_500 * vrnm,
+            cum_in: 500 * vrnm,
+            ..s42_base
+        };
+
+        let run_case = |prev_ts: u64,
+                        curr_ts: u64,
+                        freeze_unrelated_during_prev_to_curr: bool,
+                        freeze_unrelated_before_prev: bool,
+                        leaf_nonce: u64|
+         -> Result<ShardFreezeOrder, HyperscaleBeaconError> {
+            let mut tree = FractalSumTree::new();
+            tree.update_shard(0, s0_state_root, s0_supply).unwrap();
+            tree.update_shard(42, s42_pre_state, s42_base).unwrap();
+            let ckpt_src = tree
+                .finalize_checkpoint(CheckpointSeq(1), 45_000, EmissionEpoch(0))
+                .unwrap();
+            let s0_src_incl = tree.build_shard_inclusion_proof(0).unwrap();
+
+            if freeze_unrelated_before_prev {
+                tree.freeze_shard(99).unwrap();
+            }
+            let ckpt_prev = tree
+                .finalize_checkpoint(CheckpointSeq(2), prev_ts, EmissionEpoch(0))
+                .unwrap();
+            let s42_prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+            if freeze_unrelated_during_prev_to_curr {
+                tree.freeze_shard(99).unwrap();
+            }
+            tree.update_shard(42, s42_post_state, s42_post_supply).unwrap();
+            let ckpt_curr = tree
+                .finalize_checkpoint(CheckpointSeq(3), curr_ts, EmissionEpoch(0))
+                .unwrap();
+            let s42_curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+            let witness = InboundClaimsSumFraudWitness::UnbackedClaimViolation {
+                leaf_index: 0,
+                claim,
+                claimed_leaf: claim_levels[0][0],
+                path: Vec::new(),
+                proof: Box::new(
+                    UnbackedClaimProofKind::OutboxRecordMismatchOrWindowViolation {
+                        src_shard_inclusion_proof: Box::new(s0_src_incl),
+                        src_accounts_root: [0x00u8; 32],
+                        src_spent_nullifiers_root: s0_ts.spent_nullifiers_root().unwrap(),
+                        src_inbound_claims_root: s0_ts.inbound_claims_root(),
+                        src_outbox_len: 1,
+                        src_outbox_record: valid_outbox_rec,
+                        src_outbox_merkle_path: Vec::new(),
+                    },
+                ),
+            };
+            let ctx = WatchtowerL1Context {
+                expected_global_root: &ckpt_curr.global_root,
+                anchored_global_ckpt: &ckpt_curr,
+                prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
+                l1_now_secs: curr_ts + 8,
+                prev_shard_total_bond: Some(500 * vrnm),
+                expected_wave_header_digest: None,
+            };
+            let ch = WatchtowerFraudChallenge::create_signed(
+                &assign,
+                wt_idx,
+                &wt_key,
+                3,
+                curr_ts,
+                curr_ts + 4,
+                leaf_nonce,
+                WatchtowerFaultKind::ForgedCumIn {
+                    claimed_cum_in: 500 * vrnm,
+                    verified_cum_in: 0,
+                },
+                [0xDD; 32],
+                WatchtowerFaultWitness::ForgedCumInMerkle {
+                    curr_shard_inclusion_proof: Box::new(s42_curr_incl),
+                    prev_shard_inclusion_proof: Some(Box::new(s42_prev_incl)),
+                    accounts_root: [0x42u8; 32],
+                    outbox_root: s42_outbox_root,
+                    spent_nullifiers_root: [0x02u8; 32],
+                    inbound_claims_proof: witness,
+                },
+            )
+            .unwrap();
+            WatchtowerChallengeVerifier::verify_challenge_with_src_ckpt(
+                &assign,
+                &auth_registry,
+                &ctx,
+                Some((&ckpt_src, &ckpt_src.global_root)),
+                &ch,
+            )
+        };
+
+        // Case 1: Honest shard (pause_delta == 0), valid claim at now = 45_510 finalized at 45_532!
+        let res1 = run_case(45_500, 45_532, false, false, 1);
+        assert!(
+            matches!(res1, Err(HyperscaleBeaconError::TrivialNoFaultChallenge(_))),
+            "R17-CRIT-05 Case 1: honest shard finalizing valid claim at curr_ts = 45_532 MUST NOT be falsely frozen, got {res1:?}"
+        );
+
+        // Case 2: Honest shard (pause_delta == 32 from unrelated shard 99), valid claim at now = 45_064 finalized at 45_080!
+        let res2 = run_case(45_048, 45_080, true, false, 2);
+        assert!(
+            matches!(res2, Err(HyperscaleBeaconError::TrivialNoFaultChallenge(_))),
+            "R17-CRIT-05 Case 2: unrelated pause_delta = 32 MUST NOT shift min_claim_ts and falsely freeze honest shard, got {res2:?}"
+        );
+
+        // Case 3: Malicious double-mint of refunded teleport at pause_delta == 256 (prev_ts = 45_544 > 45_512, curr_ts = 45_600)!
+        let freeze = run_case(45_544, 45_600, true, true, 3)
+            .expect("R17-CRIT-05 Case 3: post-TTL double-mint during pause_delta > 0 MUST freeze malicious shard!");
+        assert_eq!(freeze.shard_id, 42);
+    }
+
+    #[test]
+    fn test_r17_crit06_beacon_reveal_deadline_prevents_abort_and_recovery_split() {
+        // Trace A: Late direct reveal at now_secs >= reveal_deadline_secs MUST be rejected so
+        // Partition A and Partition B converge identically on BeaconAbortCertificate + retry_nonce!
+        let (sks, pks) = make_10x256_keys(980_000);
+        let mut part_a = HyperscaleBeaconCluster::new(1, RotationEpoch(31), pks.clone()).unwrap();
+        let mut part_b = HyperscaleBeaconCluster::new(1, RotationEpoch(31), pks.clone()).unwrap();
+
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            for m in 0..BEACON_THRESHOLD_T {
+                let (secret, blinding) = dealer_secret_and_blinding(c as u8, m, 31);
+                let commit = compute_dealer_commitment(
+                    1,
+                    RotationEpoch(31),
+                    0,
+                    c as u8,
+                    &sks[c][m].public_commitment,
+                    secret,
+                    &blinding,
+                );
+                let sc = SignedDealerCommitment::sign(
+                    1,
+                    RotationEpoch(31),
+                    0,
+                    c as u8,
+                    m as u16,
+                    commit,
+                    &sks[c][m],
+                )
+                .unwrap();
+                part_a.submit_dealer_commitment(sc.clone()).unwrap();
+                part_b.submit_dealer_commitment(sc).unwrap();
+            }
+        }
+        part_a.open_reveal_phase(20_000).unwrap();
+        part_b.open_reveal_phase(20_000).unwrap();
+
+        // All dealers except Byzantine dealer (7, 85) reveal on time at now_secs = 19_500.
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            let limit = if c == 7 {
+                BEACON_THRESHOLD_T - 1
+            } else {
+                BEACON_THRESHOLD_T
+            };
+            for m in 0..limit {
+                let (secret, blinding) = dealer_secret_and_blinding(c as u8, m, 31);
+                let sr = SignedDealerReveal::sign(
+                    1,
+                    RotationEpoch(31),
+                    0,
+                    c as u8,
+                    m as u16,
+                    secret,
+                    blinding,
+                    &sks[c][m],
+                )
+                .unwrap();
+                part_a.submit_dealer_reveal_at(sr.clone(), 19_500).unwrap();
+                part_b.submit_dealer_reveal_at(sr, 19_500).unwrap();
+            }
+        }
+
+        // At now_secs = 20_000 (== reveal_deadline_secs), Byzantine dealer (7, 85) sends a late reveal
+        // to Partition B while honest quorum signs BeaconAbortCertificate accusing [85].
+        let (late_sec, late_blind) = dealer_secret_and_blinding(7, 85, 31);
+        let late_reveal = SignedDealerReveal::sign(
+            1,
+            RotationEpoch(31),
+            0,
+            7,
+            85,
+            late_sec,
+            late_blind,
+            &sks[7][85],
+        )
+        .unwrap();
+        assert_eq!(
+            part_b.submit_dealer_reveal_at(late_reveal.clone(), 20_000),
+            Err(HyperscaleBeaconError::RevealWindowClosed {
+                now: 20_000,
+                deadline: 20_000,
+            }),
+            "R17-CRIT-06 Trace A: late reveal at deadline MUST be rejected!"
+        );
+        part_b.advance_consensus_time(20_000);
+        assert_eq!(
+            part_b.submit_dealer_reveal(late_reveal),
+            Err(HyperscaleBeaconError::RevealWindowClosed {
+                now: 20_000,
+                deadline: 20_000,
+            }),
+            "R17-CRIT-06 Trace A: 1-arg submit_dealer_reveal MUST also reject once consensus clock >= deadline!"
+        );
+
+        let abort_msg = compute_abort_cert_signing_message(1, RotationEpoch(31), 0, 7, 20_000, &[85]);
+        let mut signer_indices = Vec::with_capacity(BEACON_BFT_QUORUM);
+        let mut signatures = Vec::with_capacity(BEACON_BFT_QUORUM);
+        for i in 0..BEACON_BFT_QUORUM {
+            signer_indices.push(i as u16);
+            signatures.push(sks[7][i].try_sign_message(&abort_msg).unwrap());
+        }
+        let abort_cert = BeaconAbortCertificate {
+            chain_id: 1,
+            rotation_epoch: RotationEpoch(31),
+            retry_nonce: 0,
+            subcommittee_id: 7,
+            reveal_deadline_secs: 20_000,
+            accused_non_revealers: vec![85],
+            signer_indices,
+            signatures,
+        };
+        let ra = part_a.abort_and_retry(&abort_cert, 20_000).unwrap();
+        let rb = part_b.abort_and_retry(&abort_cert, 20_000).unwrap();
+        assert_eq!(ra.next_retry_nonce, 1);
+        assert_eq!(rb.next_retry_nonce, 1);
+        assert_eq!(part_a.phase(), BeaconRoundPhase::CommitPhase);
+        assert_eq!(part_b.phase(), BeaconRoundPhase::CommitPhase);
+        assert!(part_a.is_member_slashed(7, 85));
+        assert!(part_b.is_member_slashed(7, 85));
+
+        // Trace B: Selective pre-deadline reveal to Partition B vs 171 post-deadline VSS recovery shares!
+        let mut vss_a = HyperscaleBeaconCluster::new(1, RotationEpoch(32), pks.clone()).unwrap();
+        let mut vss_b = HyperscaleBeaconCluster::new(1, RotationEpoch(32), pks).unwrap();
+        let mut deal_0_0 = None;
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            for m in 0..BEACON_THRESHOLD_T {
+                let (secret, blinding) = dealer_secret_and_blinding(c as u8, m, 32);
+                if c == 0 && m == 0 {
+                    let deal = VssDealerDealOutput::deal(
+                        1,
+                        RotationEpoch(32),
+                        0,
+                        0,
+                        0,
+                        secret,
+                        &blinding,
+                        &[0x32u8; 32],
+                        &sks[0][0],
+                    )
+                    .unwrap();
+                    vss_a
+                        .submit_dealer_vss_commitment_verified(&deal)
+                        .unwrap();
+                    vss_b
+                        .submit_dealer_vss_commitment_verified(&deal)
+                        .unwrap();
+                    deal_0_0 = Some((secret, blinding, deal));
+                } else {
+                    let commit = compute_dealer_commitment(
+                        1,
+                        RotationEpoch(32),
+                        0,
+                        c as u8,
+                        &sks[c][m].public_commitment,
+                        secret,
+                        &blinding,
+                    );
+                    let sc = SignedDealerCommitment::sign(
+                        1,
+                        RotationEpoch(32),
+                        0,
+                        c as u8,
+                        m as u16,
+                        commit,
+                        &sks[c][m],
+                    )
+                    .unwrap();
+                    vss_a.submit_dealer_commitment(sc.clone()).unwrap();
+                    vss_b.submit_dealer_commitment(sc).unwrap();
+                }
+            }
+        }
+        vss_a.open_reveal_phase(40_000).unwrap();
+        vss_b.open_reveal_phase(40_000).unwrap();
+
+        let (sec0, blind0, deal0) = deal_0_0.unwrap();
+        let selective_reveal = SignedDealerReveal::sign(
+            1,
+            RotationEpoch(32),
+            0,
+            0,
+            0,
+            sec0,
+            blind0,
+            &sks[0][0],
+        )
+        .unwrap();
+        // Dealer (0, 0) selectively sends its reveal right before deadline ONLY to Partition B!
+        vss_b
+            .submit_dealer_reveal_at(selective_reveal, 39_999)
+            .unwrap();
+        // 171 honest holders never saw it and submit post-deadline recovery shares at 40_000 to BOTH.
+        for h in 0..BEACON_BFT_QUORUM {
+            let rs = SignedDealerRecoveryShare::sign(
+                1,
+                RotationEpoch(32),
+                0,
+                0,
+                0,
+                &deal0.shares[h],
+                &sks[0][h],
+            )
+            .unwrap();
+            let _ = vss_a.submit_recovery_share(rs.clone(), 40_000).unwrap();
+            let _ = vss_b.submit_recovery_share(rs, 40_000).unwrap();
+        }
+        assert!(
+            vss_a.is_member_slashed(0, 0) && vss_b.is_member_slashed(0, 0),
+            "R17-CRIT-06 Trace B: 171 verified post-deadline recovery shares MUST slash dealer identically on ALL partitions!"
+        );
     }
 }
