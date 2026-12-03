@@ -34,8 +34,7 @@ use crate::fractal_wan_mesh::ShardDeltaFraudProof;
 use crate::glass_break::{
     ChannelAnchorRecord, GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
     RecoveryGenesisHeader, UniversalFraudCert, UniversalFraudKind, encode_authenticated_evidence,
-    encode_dcbq_evidence, encode_delegated_spend_request, shard_delta_sign_bytes,
-    unilateral_close_claim_sign_bytes,
+    encode_chdq_evidence, encode_dcbq_evidence, encode_delegated_spend_request,
 };
 use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
@@ -1196,18 +1195,16 @@ pub fn bridge_capability_breach_to_universal_cert(
 }
 
 /// Verify and bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] against an anchored
-/// [`ChannelAnchorRecord`] into a cryptographically authenticated [`UniversalFraudCert`] (`CHDQ`, H-25, C-11).
+/// [`ChannelAnchorRecord`] into a self-authenticating [`UniversalFraudCert`] (`CHDQ`, M-07).
 ///
-/// Verifies the cheating payer's ORIGINAL `UnilateralCloseClaim` signature (signed on-chain to
-/// attempt the stale close) rather than demanding a voluntary post-hoc signature over the dispute.
-#[allow(clippy::too_many_arguments)]
-pub fn bridge_channel_dispute_to_universal_cert(
+/// Relies strictly on `dispute.verify_dispute(...)`, which verifies the payer's embedded
+/// `VRNM_STR_UCLOSE_V4` close-claim WOTS+ signature and newer-checkpoint WOTS+ signature against
+/// `anchor.payer_hash_anchor`, requiring ZERO consensus-validator signature!
+pub fn bridge_channel_dispute_self_authenticated(
     dispute: &ChannelDisputeProof,
     anchor: &ChannelAnchorRecord,
     shard_id: u16,
     epoch: u64,
-    payer_close_claim_sig: &ValidatorVoteSig,
-    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     let is_stale_dispute = dispute.newer_cumulative > dispute.stale_cumulative
         || (dispute.newer_seq > dispute.stale_seq
@@ -1226,33 +1223,8 @@ pub fn bridge_channel_dispute_to_universal_cert(
             "ChannelDisputeProof failed anchored cryptographic verification".into(),
         ));
     }
-    let claim_msg = unilateral_close_claim_sign_bytes(
-        shard_id,
-        dispute.channel_id,
-        dispute.stale_seq,
-        dispute.stale_cumulative,
-    );
-    if payer_close_claim_sig.validator_id != anchor.counterparty_id {
-        return Err(GlassBreakError::InvalidProof(
-            "ChannelDispute requires anchored counterparty unilateral-close claim signature".into(),
-        ));
-    }
-    if !consensus_verifier.verify_validator_vote_non_repudiable(
-        anchor.counterparty_id,
-        &claim_msg,
-        payer_close_claim_sig,
-    ) {
-        return Err(GlassBreakError::InvalidProof(
-            "ChannelDispute payer unilateral-close claim signature failed verification".into(),
-        ));
-    }
     let inner = dispute.to_compact_fraud_bytes();
-    let evidence = encode_authenticated_evidence(
-        b"CHDQ",
-        &[],
-        &inner,
-        std::slice::from_ref(payer_close_claim_sig),
-    )?;
+    let evidence = encode_chdq_evidence(&inner)?;
     let digest_a = domain_digest_256(
         b"VRNM_CHAN_STALE_V4",
         &[&dispute.channel_id.to_le_bytes(), &dispute.stale_seq.to_le_bytes()],
@@ -1268,6 +1240,20 @@ pub fn bridge_channel_dispute_to_universal_cert(
         digest_b,
         evidence,
     )
+}
+
+/// Compatibility wrapper forwarding to [`bridge_channel_dispute_self_authenticated`] (M-07: no
+/// longer requires an unobtainable `VRNM_CHAN_UNILATERAL_CLOSE_V3` consensus validator signature).
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_channel_dispute_to_universal_cert(
+    dispute: &ChannelDisputeProof,
+    anchor: &ChannelAnchorRecord,
+    shard_id: u16,
+    epoch: u64,
+    _payer_close_claim_sig: &ValidatorVoteSig,
+    _consensus_verifier: &dyn ConsensusAuthVerifier,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    bridge_channel_dispute_self_authenticated(dispute, anchor, shard_id, epoch)
 }
 
 /// Verify and bridge an offline-delegated OTS session [`DelegationCapBreachProof`] into a
@@ -1338,7 +1324,9 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
         .verify_fraud(derived_gamma)
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
     let hdr_bytes = proof.bad_header.to_bytes();
-    let sign_msg = shard_delta_sign_bytes(proof.bad_header.shard_id, proof.bad_header.epoch, &hdr_bytes);
+    // C-11: Verify offender signatures directly against `ShardCheckpointHeader::signing_bytes()`
+    // (`VRNM_SHARD_CHECKPOINT_V4`) so real production shard committee signatures bridge cleanly!
+    let sign_msg = proof.bad_header.signing_bytes();
     // C-07: Canonicalize offender signatures in strictly ascending validator_id order (reject duplicates).
     let mut canonical_sigs: Vec<ValidatorVoteSig> = offender_sigs.to_vec();
     canonical_sigs.sort_by_key(|s| s.validator_id);
@@ -2585,5 +2573,117 @@ mod tests {
             "H-17: replaying SPDZ Glass-Break handover MUST be rejected"
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_c11_m07_shard_delta_v4_domain_and_self_authenticated_channel_dispute() {
+        // 1. C-11: Real production `ShardCheckpointHeader::signing_bytes()` (`VRNM_SHARD_CHECKPOINT_V4`)
+        // signatures MUST bridge via `bridge_shard_delta_fraud_to_universal_cert` AND verify in
+        // `UniversalFraudCert::verify`!
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let k0 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0x41; 32], 4);
+        let k1 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(1, [0x42; 32], 4);
+        auth.register_public_key(k0.public_key());
+        auth.register_public_key(k1.public_key());
+
+        let bad_deltas = vec![
+            crate::fractal_wan_mesh::AccountNetDelta {
+                account_id: 1,
+                net_delta: 500,
+            },
+            crate::fractal_wan_mesh::AccountNetDelta {
+                account_id: 2,
+                net_delta: -400, // +100 supply inflation!
+            },
+        ];
+        let bad_digest =
+            crate::fractal_wan_mesh::HomomorphicDeltaNetter::compute_deltas_digest(&bad_deltas);
+        let bad_state_root =
+            crate::fractal_wan_mesh::HomomorphicDeltaNetter::compute_state_commit(
+                &[0u8; 32],
+                &bad_digest,
+            );
+        let bad_hdr = crate::fractal_wan_mesh::ShardCheckpointHeader {
+            shard_id: 3,
+            flags: 1,
+            tx_count: 2,
+            epoch: 9,
+            net_delta_count: 2,
+            da_k: 8,
+            da_n: 12,
+            prev_root: [0u8; 32],
+            new_root: bad_state_root,
+            delta_cw_digest: bad_digest,
+            rlc_proof_tag: [0u8; 16],
+            da_root: [0u8; 32],
+            supply_zero_tag: [0u8; 8],
+        };
+        let derived_gamma = crate::fractal_wan_mesh::derive_shard_rlc_gamma(&bad_hdr);
+        let prod_sign_msg = bad_hdr.signing_bytes();
+        let sigs = vec![
+            k0.sign_message(&prod_sign_msg),
+            k1.sign_message(&prod_sign_msg),
+        ];
+        let sdfp = ShardDeltaFraudProof {
+            bad_header: bad_hdr,
+            claimed_supply_sum_mod_p: 100,
+            sample_deltas: bad_deltas,
+            merkle_sum_proof: None,
+        };
+        let cert = bridge_shard_delta_fraud_to_universal_cert(&sdfp, derived_gamma, &sigs, &auth)
+            .expect("C-11: real VRNM_SHARD_CHECKPOINT_V4 shard signatures must bridge");
+        cert.verify(&auth)
+            .expect("C-11: bridged ShardDeltaFraud cert must verify cleanly");
+
+        // 2. M-07: Real `ItStreamChannel` unilateral-close dispute from a non-validator payer
+        // (ZERO consensus validator key!) MUST bridge and verify with `ChannelAnchorRecord`!
+        let ots_hdr = OtsSessionHeader::new(
+            1,
+            3,
+            1,
+            50,
+            1_000_000,
+            10_000,
+            SessionLane::ItStreamChannel,
+            crate::address::VernamAddress::from_bytes([0x10u8; 32]),
+            [0x20u8; 32],
+        )
+        .unwrap();
+        let agent_hdr: AgentSessionHeader = (&ots_hdr).into();
+        let mut ch = crate::it_stream_channel::ItStreamChannel::open(
+            777,
+            agent_hdr,
+            5,
+            [0x20u8; 32],
+            [0x10u8; 32],
+            500_000,
+            100_000,
+            64,
+        )
+        .unwrap();
+        let t1 = ch.emit_tick(5, 1, 100).unwrap();
+        ch.accept_tick(5, t1).unwrap();
+        let t2 = ch.emit_tick(5, 2, 600).unwrap();
+        ch.accept_tick(5, t2).unwrap();
+        let stale_claim = ch.initiate_unilateral_close(5, t1, 1).unwrap();
+        let (disp, _) = ch.contest_stale_close(stale_claim).unwrap();
+        let anchor = ChannelAnchorRecord {
+            channel_id: disp.channel_id,
+            expected_r: disp.revealed_r,
+            payer_hash_anchor: disp.payer_hash_anchor,
+            counterparty_id: 9999, // NOT registered in consensus ValidatorAuthRegistry!
+        };
+        let ch_cert = bridge_channel_dispute_self_authenticated(&disp, &anchor, 0, 5)
+            .expect("M-07: real ItStreamChannel dispute must bridge without validator sig");
+        let mut anchors = BTreeMap::new();
+        anchors.insert(anchor.channel_id, anchor);
+        let ctx = crate::glass_break::UniversalFraudVerifyContext {
+            chain_id: 1,
+            channel_anchors: Some(&anchors),
+            ..Default::default()
+        };
+        ch_cert
+            .verify_with_context(&auth, &ctx)
+            .expect("M-07: self-authenticated ChannelDispute cert must verify for non-validator payer");
     }
 }
