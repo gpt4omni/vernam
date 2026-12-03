@@ -137,6 +137,17 @@ const FRACTAL_BUCKET_DOMAIN: &[u8] = b"VRNM_FRACTAL_BUCKET_V3";
 const FRACTAL_REGION_DOMAIN: &[u8] = b"VRNM_FRACTAL_REGION_V3";
 const FRACTAL_GLOBAL_DOMAIN: &[u8] = b"VRNM_FRACTAL_GLOBAL_V3";
 const GLASS_BREAK_RECONST_DOMAIN: &[u8] = b"VRNM_LIVENESS_GLASSBREAK_V3";
+const SHARD_STATE_ROOT_DOMAIN: &[u8] = b"VRNM_SHARD_STATE_ROOT_V3";
+const TELEPORT_OUTBOX_LEAF_DOMAIN: &[u8] = b"VRNM_TELEPORT_OUTBOX_LEAF_V3";
+const TELEPORT_OUTBOX_ROOT_DOMAIN: &[u8] = b"VRNM_TELEPORT_OUTBOX_ROOT_V3";
+const TELEPORT_NULLIFIER_DOMAIN: &[u8] = b"VRNM_TELEPORT_NULLIFIER_V3";
+const BITMAP_WORD_LEAF_DOMAIN: &[u8] = b"VRNM_BITMAP_WORD_LEAF_V3";
+const BITMAP_WORDS_ROOT_DOMAIN: &[u8] = b"VRNM_BITMAP_WORDS_ROOT_V3";
+const SPENT_MAP_ENTRY_DOMAIN: &[u8] = b"VRNM_SPENT_MAP_ENTRY_V3";
+const SPENT_MAP_ROOT_DOMAIN: &[u8] = b"VRNM_SPENT_MAP_ROOT_V3";
+
+/// Maximum supported Merkle depth for teleport outbox / bitmap / spent-map proofs (`2^21 > MAX_TELEPORT_BITMAP_BITS`).
+pub const MAX_TELEPORT_MERKLE_DEPTH: usize = 21;
 
 // ============================================================================
 // Errors
@@ -219,11 +230,38 @@ pub enum HyperscaleDasError {
         retention_end: u64,
     },
     TeleportNullifierReplayed(u64),
+    ScopedTeleportNullifierReplayed {
+        src_shard_id: u16,
+        src_checkpoint_seq: u64,
+        outbox_index: u64,
+    },
     BitmapIndexOutOfRange {
         index: u64,
         capacity: usize,
     },
     InvalidGlassBreakProof(&'static str),
+    StaleCheckpoint {
+        required_min_seq: u64,
+        required_min_ts: u64,
+        actual_seq: u64,
+        actual_ts: u64,
+    },
+    SelfTeleportForbidden(u16),
+    WrongDestinationShard {
+        expected: u16,
+        actual: u16,
+    },
+    InvalidOutboxProof(&'static str),
+    InvalidNonClaimProof(&'static str),
+    RefundExceedsOutboundSupply {
+        projected_refunded: u128,
+        cum_out: u128,
+    },
+    TurnstileAccountingMismatch {
+        field: &'static str,
+        expected: u128,
+        claimed: u128,
+    },
 }
 
 impl fmt::Display for HyperscaleDasError {
@@ -1016,6 +1054,9 @@ impl DasCellSample {
         &self,
         expected_da_matrices_root: &[u8; 32],
     ) -> Result<(), HyperscaleDasError> {
+        if (self.shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(self.shard_id));
+        }
         if (self.matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
             || (self.row as usize) >= DAS_2R
             || (self.col as usize) >= DAS_2R
@@ -1117,6 +1158,9 @@ impl DasCellSample {
             });
         }
         let shard_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
         let wave_height = u64::from_le_bytes(bytes[2..10].try_into().expect("8 bytes"));
         let matrix_idx = bytes[10];
         let row = bytes[11];
@@ -1443,6 +1487,23 @@ impl DaCodingFraudProof {
         parity_idx: u8,
         pair_idx: u8,
     ) -> Result<Self, HyperscaleDasError> {
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
+        if (matrix_idx as usize) >= MAX_MATRICES_PER_WAVE {
+            return Err(HyperscaleDasError::InvalidFraudProof(
+                "matrix_idx must be < MAX_MATRICES_PER_WAVE",
+            ));
+        }
+        let _axis_idx = axis.axis_tree_index()?;
+        if commitment.shard_id != shard_id
+            || commitment.wave_height != wave_height
+            || commitment.matrix_idx != matrix_idx
+        {
+            return Err(HyperscaleDasError::InvalidFraudProof(
+                "commitment metadata mismatch with build_from_grid parameters",
+            ));
+        }
         if cells.len() != DAS_2R || cells.iter().any(|r| r.len() != DAS_2R) {
             return Err(HyperscaleDasError::InvalidDimension("grid must be 32 x 32"));
         }
@@ -1510,6 +1571,9 @@ impl DaCodingFraudProof {
         rs: &TwoDimRsDas,
         expected_da_matrices_root: &[u8; 32],
     ) -> Result<(), HyperscaleDasError> {
+        if (self.shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(self.shard_id));
+        }
         if (self.matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
             || !(DAS_R..DAS_2R).contains(&(self.parity_idx as usize))
             || (self.pair_idx as usize) >= DAS_CELL_PAIRS
@@ -1645,8 +1709,16 @@ impl DaCodingFraudProof {
             ));
         }
         let shard_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
         let wave_height = u64::from_le_bytes(bytes[10..18].try_into().expect("8 bytes"));
         let matrix_idx = bytes[18];
+        if (matrix_idx as usize) >= MAX_MATRICES_PER_WAVE {
+            return Err(HyperscaleDasError::InvalidFraudProof(
+                "DaCodingFraudProof matrix_idx out of range",
+            ));
+        }
         let axis_kind = bytes[19];
         let axis_idx = bytes[20];
         let axis = match axis_kind {
@@ -1660,6 +1732,12 @@ impl DaCodingFraudProof {
         };
         let parity_idx = bytes[21];
         let pair_idx = bytes[22];
+        if !(DAS_R..DAS_2R).contains(&(parity_idx as usize)) || (pair_idx as usize) >= DAS_CELL_PAIRS
+        {
+            return Err(HyperscaleDasError::InvalidFraudProof(
+                "DaCodingFraudProof parity_idx or pair_idx out of range",
+            ));
+        }
 
         let mut off = 23usize;
         let mut sys_pairs = [(PublicField::ZERO, PublicField::ZERO); DAS_R];
@@ -1742,6 +1820,9 @@ impl AxisMismatchFraudProof {
     /// Verify that `row_cell_root != col_cell_root` while both authenticate to
     /// `expected_da_matrices_root`.
     pub fn verify(&self, expected_da_matrices_root: &[u8; 32]) -> Result<(), HyperscaleDasError> {
+        if (self.shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(self.shard_id));
+        }
         if (self.matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
             || (self.row as usize) >= DAS_2R
             || (self.col as usize) >= DAS_2R
@@ -1840,10 +1921,23 @@ impl AxisMismatchFraudProof {
             ));
         }
         let shard_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
         let wave_height = u64::from_le_bytes(bytes[10..18].try_into().expect("8 bytes"));
         let matrix_idx = bytes[18];
         let row = bytes[19];
         let col = bytes[20];
+        if (matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
+            || (row as usize) >= DAS_2R
+            || (col as usize) >= DAS_2R
+        {
+            return Err(HyperscaleDasError::InvalidCoordinate {
+                matrix_idx,
+                row,
+                col,
+            });
+        }
         let mut off = 21usize;
         let mut row_cell_root = [0u8; 32];
         row_cell_root.copy_from_slice(&bytes[off..off + 32]);
@@ -1905,6 +1999,9 @@ impl NonCanonicalSymbolFraudProof {
     /// Verify that at least one of `(s_even_le, s_odd_le)` encodes `>= PRIME_P` and is
     /// Merkle-committed under `expected_da_matrices_root`.
     pub fn verify(&self, expected_da_matrices_root: &[u8; 32]) -> Result<(), HyperscaleDasError> {
+        if (self.shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(self.shard_id));
+        }
         if (self.matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
             || (self.row as usize) >= DAS_2R
             || (self.col as usize) >= DAS_2R
@@ -1997,11 +2094,25 @@ impl NonCanonicalSymbolFraudProof {
             ));
         }
         let shard_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
         let wave_height = u64::from_le_bytes(bytes[10..18].try_into().expect("8 bytes"));
         let matrix_idx = bytes[18];
         let row = bytes[19];
         let col = bytes[20];
         let pair_idx = bytes[21];
+        if (matrix_idx as usize) >= MAX_MATRICES_PER_WAVE
+            || (row as usize) >= DAS_2R
+            || (col as usize) >= DAS_2R
+            || (pair_idx as usize) >= DAS_CELL_PAIRS
+        {
+            return Err(HyperscaleDasError::InvalidCoordinate {
+                matrix_idx,
+                row,
+                col,
+            });
+        }
         let via_col_axis = match bytes[22] {
             0 => false,
             1 => true,
@@ -2186,6 +2297,20 @@ impl FractalSupplyVectorV3 {
         out[112..128].copy_from_slice(&self.cum_refunded.to_le_bytes());
         out
     }
+
+    /// Decode canonical 128-byte little-endian supply vector.
+    pub fn from_canonical_bytes(bytes: &[u8; 128]) -> Self {
+        Self {
+            express: u128::from_le_bytes(bytes[0..16].try_into().expect("16 bytes")),
+            shielded: u128::from_le_bytes(bytes[16..32].try_into().expect("16 bytes")),
+            bonded: u128::from_le_bytes(bytes[32..48].try_into().expect("16 bytes")),
+            burned: u128::from_le_bytes(bytes[48..64].try_into().expect("16 bytes")),
+            minted: u128::from_le_bytes(bytes[64..80].try_into().expect("16 bytes")),
+            cum_out: u128::from_le_bytes(bytes[80..96].try_into().expect("16 bytes")),
+            cum_in: u128::from_le_bytes(bytes[96..112].try_into().expect("16 bytes")),
+            cum_refunded: u128::from_le_bytes(bytes[112..128].try_into().expect("16 bytes")),
+        }
+    }
 }
 
 /// Global Level-3 checkpoint root committing all `4,096` shards via `64` buckets and `8` regions.
@@ -2262,15 +2387,27 @@ pub fn hash_fractal_region_node(
     h.finalize()
 }
 
-/// Hash the Level-3 global commitment `(regions_merkle_root, global_supply)`.
+/// Hash the Level-3 global commitment committing ALL header metadata (`checkpoint_seq`,
+/// `timestamp_secs`, `emission_epoch`), `regions_merkle_root`, `global_supply`, AND
+/// `frozen_shard_bitmap` into `GlobalCheckpointRoot::global_root`.
 pub fn hash_fractal_global_node(
+    checkpoint_seq: CheckpointSeq,
+    timestamp_secs: u64,
+    emission_epoch: EmissionEpoch,
     regions_merkle_root: &[u8; 32],
     global_supply: &FractalSupplyVectorV3,
+    frozen_shard_bitmap: &[u64; HYPERSCALE_BUCKETS],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(FRACTAL_GLOBAL_DOMAIN);
+    h.update(&checkpoint_seq.0.to_le_bytes());
+    h.update(&timestamp_secs.to_le_bytes());
+    h.update(&emission_epoch.0.to_le_bytes());
     h.update(regions_merkle_root);
     h.update(&global_supply.to_canonical_bytes());
+    for word in frozen_shard_bitmap {
+        h.update(&word.to_le_bytes());
+    }
     h.finalize()
 }
 
@@ -2289,6 +2426,10 @@ pub struct FractalSumTree {
     global_regions_root: [u8; 32],
     global_root: [u8; 32],
     frozen_shard_bitmap: [u64; HYPERSCALE_BUCKETS],
+    checkpoint_seq: CheckpointSeq,
+    timestamp_secs: u64,
+    emission_epoch: EmissionEpoch,
+    has_finalized: bool,
 }
 
 impl Default for FractalSumTree {
@@ -2313,6 +2454,10 @@ impl FractalSumTree {
             global_regions_root: [0u8; 32],
             global_root: [0u8; 32],
             frozen_shard_bitmap: [0u64; HYPERSCALE_BUCKETS],
+            checkpoint_seq: CheckpointSeq(0),
+            timestamp_secs: 0,
+            emission_epoch: EmissionEpoch(0),
+            has_finalized: false,
         };
         tree.recompute_all().expect("zero tree never overflows");
         tree
@@ -2359,7 +2504,14 @@ impl FractalSumTree {
         let mroot = merkle_root_das(&self.region_nodes)?;
         self.global_sum = sum;
         self.global_regions_root = mroot;
-        self.global_root = hash_fractal_global_node(&mroot, &sum);
+        self.global_root = hash_fractal_global_node(
+            self.checkpoint_seq,
+            self.timestamp_secs,
+            self.emission_epoch,
+            &mroot,
+            &sum,
+            &self.frozen_shard_bitmap,
+        );
         Ok(())
     }
 
@@ -2373,8 +2525,18 @@ impl FractalSumTree {
         self.recompute_global()
     }
 
+    /// Returns `true` iff `shard_id` is currently marked frozen in this tree.
+    pub fn is_shard_frozen(&self, shard_id: u16) -> Result<bool, HyperscaleDasError> {
+        let sid = shard_id as usize;
+        if sid >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
+        Ok(((self.frozen_shard_bitmap[sid / 64] >> (sid % 64)) & 1) == 1)
+    }
+
     /// Update shard `shard_id`'s state root and locally conserved supply vector, incrementally
     /// rolling up only its parent bucket, parent region, and global root.
+    /// Rejects any update to a frozen shard (`HIGH-01`).
     pub fn update_shard(
         &mut self,
         shard_id: u16,
@@ -2384,6 +2546,9 @@ impl FractalSumTree {
         let sid = shard_id as usize;
         if sid >= HYPERSCALE_SHARDS {
             return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
+        if self.is_shard_frozen(shard_id)? {
+            return Err(HyperscaleDasError::ShardFrozen(shard_id));
         }
         supply.check_local_conservation(shard_id)?;
         let prev_supply = self.shards[sid];
@@ -2408,29 +2573,62 @@ impl FractalSumTree {
         Ok(())
     }
 
-    /// Mark a shard frozen (e.g., due to a verified watchtower challenge or stall).
+    /// Mark a shard frozen (e.g., due to a verified watchtower challenge or stall) and
+    /// immediately re-commit `frozen_shard_bitmap` into `self.global_root`.
     pub fn freeze_shard(&mut self, shard_id: u16) -> Result<(), HyperscaleDasError> {
         let idx = shard_id as usize;
         if idx >= HYPERSCALE_SHARDS {
             return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
         }
         self.frozen_shard_bitmap[idx / 64] |= 1u64 << (idx % 64);
-        Ok(())
+        self.recompute_global()
     }
 
-    /// Verify exact global conservation at `emission_epoch` and emit a [`GlobalCheckpointRoot`].
+    /// Verify exact global conservation at `emission_epoch`, bind `(checkpoint_seq,
+    /// timestamp_secs, emission_epoch, frozen_shard_bitmap)` into `global_root`, and emit a
+    /// [`GlobalCheckpointRoot`].
     pub fn finalize_checkpoint(
-        &self,
+        &mut self,
         checkpoint_seq: CheckpointSeq,
         timestamp_secs: u64,
         emission_epoch: EmissionEpoch,
     ) -> Result<GlobalCheckpointRoot, HyperscaleDasError> {
+        if self.has_finalized {
+            if checkpoint_seq.0 <= self.checkpoint_seq.0 {
+                return Err(HyperscaleDasError::NonMonotonicCounter(
+                    "checkpoint_seq must strictly increase across finalized checkpoints",
+                ));
+            }
+            if timestamp_secs < self.timestamp_secs {
+                return Err(HyperscaleDasError::NonMonotonicCounter(
+                    "checkpoint timestamp_secs must not regress",
+                ));
+            }
+            if emission_epoch.0 < self.emission_epoch.0 {
+                return Err(HyperscaleDasError::NonMonotonicCounter(
+                    "emission_epoch must not regress",
+                ));
+            }
+        }
         let _in_flight = self.global_sum.check_global_conservation(emission_epoch)?;
+        let global_root = hash_fractal_global_node(
+            checkpoint_seq,
+            timestamp_secs,
+            emission_epoch,
+            &self.global_regions_root,
+            &self.global_sum,
+            &self.frozen_shard_bitmap,
+        );
+        self.checkpoint_seq = checkpoint_seq;
+        self.timestamp_secs = timestamp_secs;
+        self.emission_epoch = emission_epoch;
+        self.global_root = global_root;
+        self.has_finalized = true;
         Ok(GlobalCheckpointRoot {
             checkpoint_seq,
             timestamp_secs,
             emission_epoch,
-            global_root: self.global_root,
+            global_root,
             global_supply: self.global_sum,
             frozen_shard_bitmap: self.frozen_shard_bitmap,
         })
@@ -2456,7 +2654,8 @@ impl FractalSumTree {
         self.global_root
     }
 
-    /// Build a 3-level inclusion proof anchoring `shard_id` into `self.global_root`.
+    /// Build a 3-level inclusion proof anchoring `shard_id` (and the full checkpoint metadata
+    /// and `frozen_shard_bitmap`) into `self.global_root`.
     pub fn build_shard_inclusion_proof(
         &self,
         shard_id: u16,
@@ -2488,6 +2687,10 @@ impl FractalSumTree {
 
         Ok(FractalShardInclusionProof {
             shard_id,
+            checkpoint_seq: self.checkpoint_seq,
+            timestamp_secs: self.timestamp_secs,
+            emission_epoch: self.emission_epoch,
+            frozen_shard_bitmap: self.frozen_shard_bitmap,
             shard_state_root: self.shard_state_roots[sid],
             shard_supply: self.shards[sid],
             shard_in_bucket_path,
@@ -2500,10 +2703,20 @@ impl FractalSumTree {
     }
 }
 
-/// 3-level inclusion proof authenticating a shard leaf up to [`GlobalCheckpointRoot::global_root`].
+/// Exact canonical wire size of [`FractalShardInclusionProof`]:
+/// `shard(2) + ckpt_seq(8) + ts(8) + epoch(8) + frozen_bitmap(512) + state_root(32)
+/// + 4*supply(512) + 12*hash(384) = 1,466 B`.
+pub const FRACTAL_SHARD_INCLUSION_WIRE_BYTES: usize = 2 + 8 + 8 + 8 + (HYPERSCALE_BUCKETS * 8) + 32 + (4 * 128) + (12 * 32);
+
+/// 3-level inclusion proof authenticating a shard leaf AND full checkpoint metadata +
+/// `frozen_shard_bitmap` up to [`GlobalCheckpointRoot::global_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FractalShardInclusionProof {
     pub shard_id: u16,
+    pub checkpoint_seq: CheckpointSeq,
+    pub timestamp_secs: u64,
+    pub emission_epoch: EmissionEpoch,
+    pub frozen_shard_bitmap: [u64; HYPERSCALE_BUCKETS],
     pub shard_state_root: [u8; 32],
     pub shard_supply: FractalSupplyVectorV3,
     pub shard_in_bucket_path: [[u8; 32]; 6],
@@ -2515,7 +2728,9 @@ pub struct FractalShardInclusionProof {
 }
 
 impl FractalShardInclusionProof {
-    /// Verify inclusion against `expected_global_root` in constant time.
+    /// Verify inclusion against `expected_global_root` in constant time, binding
+    /// `checkpoint_seq`, `timestamp_secs`, `emission_epoch`, `frozen_shard_bitmap`,
+    /// `global_supply`, and the shard leaf into `expected_global_root`.
     pub fn verify(&self, expected_global_root: &[u8; 32]) -> Result<(), HyperscaleDasError> {
         let sid = self.shard_id as usize;
         if sid >= HYPERSCALE_SHARDS {
@@ -2534,7 +2749,14 @@ impl FractalShardInclusionProof {
         let region_node = hash_fractal_region_node(region_id as u8, &region_mroot, &self.region_supply);
         let global_regions_root =
             fold_merkle_path(region_node, region_id, &self.region_in_global_path);
-        let global_root = hash_fractal_global_node(&global_regions_root, &self.global_supply);
+        let global_root = hash_fractal_global_node(
+            self.checkpoint_seq,
+            self.timestamp_secs,
+            self.emission_epoch,
+            &global_regions_root,
+            &self.global_supply,
+            &self.frozen_shard_bitmap,
+        );
 
         if !ct_eq_32(&global_root, expected_global_root) {
             return Err(HyperscaleDasError::MerkleProofMismatch(
@@ -2542,6 +2764,140 @@ impl FractalShardInclusionProof {
             ));
         }
         Ok(())
+    }
+
+    /// Verify that BOTH `self` AND every metadata/bitmap/supply field of `ckpt` match the
+    /// trusted `expected_global_root` in constant time.
+    pub fn verify_against_checkpoint(
+        &self,
+        ckpt: &GlobalCheckpointRoot,
+        expected_global_root: &[u8; 32],
+    ) -> Result<(), HyperscaleDasError> {
+        if !ct_eq_32(&ckpt.global_root, expected_global_root) {
+            return Err(HyperscaleDasError::MerkleProofMismatch(
+                "GlobalCheckpointRoot global_root does not match trusted root",
+            ));
+        }
+        if self.checkpoint_seq != ckpt.checkpoint_seq
+            || self.timestamp_secs != ckpt.timestamp_secs
+            || self.emission_epoch != ckpt.emission_epoch
+            || self.global_supply != ckpt.global_supply
+            || self.frozen_shard_bitmap != ckpt.frozen_shard_bitmap
+        {
+            return Err(HyperscaleDasError::MerkleProofMismatch(
+                "FractalShardInclusionProof metadata or frozen_shard_bitmap disagrees with GlobalCheckpointRoot",
+            ));
+        }
+        self.verify(expected_global_root)
+    }
+
+    /// Exact canonical wire serialization (`FRACTAL_SHARD_INCLUSION_WIRE_BYTES` bytes).
+    pub fn to_wire_bytes(&self) -> [u8; FRACTAL_SHARD_INCLUSION_WIRE_BYTES] {
+        let mut out = [0u8; FRACTAL_SHARD_INCLUSION_WIRE_BYTES];
+        let mut off = 0usize;
+        out[off..off + 2].copy_from_slice(&self.shard_id.to_le_bytes());
+        off += 2;
+        out[off..off + 8].copy_from_slice(&self.checkpoint_seq.0.to_le_bytes());
+        off += 8;
+        out[off..off + 8].copy_from_slice(&self.timestamp_secs.to_le_bytes());
+        off += 8;
+        out[off..off + 8].copy_from_slice(&self.emission_epoch.0.to_le_bytes());
+        off += 8;
+        for w in &self.frozen_shard_bitmap {
+            out[off..off + 8].copy_from_slice(&w.to_le_bytes());
+            off += 8;
+        }
+        out[off..off + 32].copy_from_slice(&self.shard_state_root);
+        off += 32;
+        out[off..off + 128].copy_from_slice(&self.shard_supply.to_canonical_bytes());
+        off += 128;
+        for n in &self.shard_in_bucket_path {
+            out[off..off + 32].copy_from_slice(n);
+            off += 32;
+        }
+        out[off..off + 128].copy_from_slice(&self.bucket_supply.to_canonical_bytes());
+        off += 128;
+        for n in &self.bucket_in_region_path {
+            out[off..off + 32].copy_from_slice(n);
+            off += 32;
+        }
+        out[off..off + 128].copy_from_slice(&self.region_supply.to_canonical_bytes());
+        off += 128;
+        for n in &self.region_in_global_path {
+            out[off..off + 32].copy_from_slice(n);
+            off += 32;
+        }
+        out[off..off + 128].copy_from_slice(&self.global_supply.to_canonical_bytes());
+        off += 128;
+        debug_assert_eq!(off, FRACTAL_SHARD_INCLUSION_WIRE_BYTES);
+        out
+    }
+
+    /// Strictly bounded wire decoder validating `shard_id < HYPERSCALE_SHARDS`.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, HyperscaleDasError> {
+        if bytes.len() != FRACTAL_SHARD_INCLUSION_WIRE_BYTES {
+            return Err(HyperscaleDasError::WireLengthMismatch {
+                expected: FRACTAL_SHARD_INCLUSION_WIRE_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        let mut off = 0usize;
+        let shard_id = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        off += 2;
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
+        }
+        let checkpoint_seq =
+            CheckpointSeq(u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes")));
+        off += 8;
+        let timestamp_secs = u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"));
+        off += 8;
+        let emission_epoch =
+            EmissionEpoch(u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes")));
+        off += 8;
+        let mut frozen_shard_bitmap = [0u64; HYPERSCALE_BUCKETS];
+        for w in &mut frozen_shard_bitmap {
+            *w = u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"));
+            off += 8;
+        }
+        let mut shard_state_root = [0u8; 32];
+        shard_state_root.copy_from_slice(&bytes[off..off + 32]);
+        off += 32;
+        let shard_supply = FractalSupplyVectorV3::from_canonical_bytes(
+            bytes[off..off + 128].try_into().expect("128 bytes"),
+        );
+        off += 128;
+        let shard_in_bucket_path = read_hash_array::<6>(bytes, &mut off);
+        let bucket_supply = FractalSupplyVectorV3::from_canonical_bytes(
+            bytes[off..off + 128].try_into().expect("128 bytes"),
+        );
+        off += 128;
+        let bucket_in_region_path = read_hash_array::<3>(bytes, &mut off);
+        let region_supply = FractalSupplyVectorV3::from_canonical_bytes(
+            bytes[off..off + 128].try_into().expect("128 bytes"),
+        );
+        off += 128;
+        let region_in_global_path = read_hash_array::<3>(bytes, &mut off);
+        let global_supply = FractalSupplyVectorV3::from_canonical_bytes(
+            bytes[off..off + 128].try_into().expect("128 bytes"),
+        );
+        off += 128;
+        debug_assert_eq!(off, FRACTAL_SHARD_INCLUSION_WIRE_BYTES);
+        Ok(Self {
+            shard_id,
+            checkpoint_seq,
+            timestamp_secs,
+            emission_epoch,
+            frozen_shard_bitmap,
+            shard_state_root,
+            shard_supply,
+            shard_in_bucket_path,
+            bucket_supply,
+            bucket_in_region_path,
+            region_supply,
+            region_in_global_path,
+            global_supply,
+        })
     }
 }
 
@@ -2636,6 +2992,53 @@ impl TeleportNullifierBitmap {
         h.finalize()
     }
 
+    /// Compute the canonical word-level Merkle root committing every 64-bit word of this bitmap
+    /// alongside `capacity_bits` for succinct non-claim proofs (`CRIT-01`).
+    pub fn word_merkle_root(&self) -> Result<[u8; 32], HyperscaleDasError> {
+        let mut leaves = Vec::with_capacity(self.words.len());
+        for (word_idx, &word) in self.words.iter().enumerate() {
+            leaves.push(hash_bitmap_word_leaf(word_idx as u64, word));
+        }
+        let tree_root = merkle_root_padded(&leaves)?;
+        Ok(hash_bitmap_words_root(
+            self.capacity_bits as u64,
+            self.words.len() as u64,
+            &tree_root,
+        ))
+    }
+
+    /// Build a succinct Merkle proof that bit `index` is unset (`0`) in this bitmap.
+    pub fn prove_bit_unset(&self, index: u64) -> Result<BitmapBitUnsetProof, HyperscaleDasError> {
+        let idx = usize::try_from(index).map_err(|_| HyperscaleDasError::BitmapIndexOutOfRange {
+            index,
+            capacity: self.capacity_bits,
+        })?;
+        if idx >= self.capacity_bits {
+            return Ok(BitmapBitUnsetProof::IndexOutOfCapacity {
+                capacity_bits: self.capacity_bits as u64,
+            });
+        }
+        let word_idx = idx / 64;
+        let word = self.words[word_idx];
+        if ((word >> (idx % 64)) & 1) != 0 {
+            return Err(HyperscaleDasError::InvalidNonClaimProof(
+                "bit is already set (claimed) in destination bitmap",
+            ));
+        }
+        let mut leaves = Vec::with_capacity(self.words.len());
+        for (wi, &w) in self.words.iter().enumerate() {
+            leaves.push(hash_bitmap_word_leaf(wi as u64, w));
+        }
+        let word_merkle_path = merkle_path_padded(&leaves, word_idx)?;
+        Ok(BitmapBitUnsetProof::WordProvenUnset {
+            capacity_bits: self.capacity_bits as u64,
+            num_words: self.words.len() as u64,
+            word_index: word_idx as u64,
+            word_value: word,
+            word_merkle_path,
+        })
+    }
+
     /// Bounded wire serialization: `capacity_bits(u32) || words(le_u64...)`.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + self.words.len() * 8);
@@ -2694,11 +3097,649 @@ impl TeleportNullifierBitmap {
     }
 }
 
+/// Compose a shard's canonical `shard_state_root` from its accounts Merkle root,
+/// outbound teleport outbox Merkle root, and destination spent-nullifier map root.
+pub fn compute_shard_state_root(
+    accounts_root: &[u8; 32],
+    outbox_root: &[u8; 32],
+    spent_nullifiers_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(SHARD_STATE_ROOT_DOMAIN);
+    h.update(accounts_root);
+    h.update(outbox_root);
+    h.update(spent_nullifiers_root);
+    h.finalize()
+}
+
+/// Fold a variable-depth Merkle proof slice (`len <= MAX_TELEPORT_MERKLE_DEPTH`) using `hash_das_node`.
+pub fn fold_merkle_path_slice(
+    mut current: [u8; 32],
+    mut index: usize,
+    path: &[[u8; 32]],
+) -> Result<[u8; 32], HyperscaleDasError> {
+    if path.len() > MAX_TELEPORT_MERKLE_DEPTH {
+        return Err(HyperscaleDasError::InvalidDimension(
+            "merkle proof depth exceeds MAX_TELEPORT_MERKLE_DEPTH",
+        ));
+    }
+    for sibling in path {
+        current = if (index & 1) == 0 {
+            hash_das_node(&current, sibling)
+        } else {
+            hash_das_node(sibling, &current)
+        };
+        index >>= 1;
+    }
+    if index != 0 {
+        return Err(HyperscaleDasError::MerkleProofMismatch(
+            "leaf index exceeds tree capacity for proof depth",
+        ));
+    }
+    Ok(current)
+}
+
+/// Compute the expected binary Merkle depth for `count` leaves (`0` if `count <= 1`).
+#[inline]
+pub fn padded_merkle_depth(count: usize) -> Result<usize, HyperscaleDasError> {
+    if count <= 1 {
+        return Ok(0);
+    }
+    let pow2 = count
+        .checked_next_power_of_two()
+        .ok_or(HyperscaleDasError::ArithmeticOverflow("merkle next_power_of_two"))?;
+    let depth = pow2.trailing_zeros() as usize;
+    if depth > MAX_TELEPORT_MERKLE_DEPTH {
+        return Err(HyperscaleDasError::InvalidDimension(
+            "merkle leaf count exceeds 2^MAX_TELEPORT_MERKLE_DEPTH",
+        ));
+    }
+    Ok(depth)
+}
+
+/// Compute a zero-padded power-of-two binary Merkle root over `leaves` (`leaves.len() >= 1`).
+pub fn merkle_root_padded(leaves: &[[u8; 32]]) -> Result<[u8; 32], HyperscaleDasError> {
+    if leaves.is_empty() {
+        return Err(HyperscaleDasError::InvalidDimension(
+            "merkle_root_padded requires at least one leaf",
+        ));
+    }
+    let depth = padded_merkle_depth(leaves.len())?;
+    let size = 1usize << depth;
+    let mut level = vec![[0u8; 32]; size];
+    level[..leaves.len()].copy_from_slice(leaves);
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            next.push(hash_das_node(&pair[0], &pair[1]));
+        }
+        level = next;
+    }
+    Ok(level[0])
+}
+
+/// Build a zero-padded power-of-two binary Merkle path for `index` in `leaves`.
+pub fn merkle_path_padded(
+    leaves: &[[u8; 32]],
+    mut index: usize,
+) -> Result<Vec<[u8; 32]>, HyperscaleDasError> {
+    if leaves.is_empty() || index >= leaves.len() {
+        return Err(HyperscaleDasError::InvalidDimension(
+            "merkle_path_padded index out of range",
+        ));
+    }
+    let depth = padded_merkle_depth(leaves.len())?;
+    let size = 1usize << depth;
+    let mut level = vec![[0u8; 32]; size];
+    level[..leaves.len()].copy_from_slice(leaves);
+    let mut path = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        path.push(level[index ^ 1]);
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            next.push(hash_das_node(&pair[0], &pair[1]));
+        }
+        level = next;
+        index >>= 1;
+    }
+    Ok(path)
+}
+
+fn hash_bitmap_word_leaf(word_idx: u64, word_value: u64) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(BITMAP_WORD_LEAF_DOMAIN);
+    h.update(&word_idx.to_le_bytes());
+    h.update(&word_value.to_le_bytes());
+    h.finalize()
+}
+
+fn hash_bitmap_words_root(capacity_bits: u64, num_words: u64, tree_root: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(BITMAP_WORDS_ROOT_DOMAIN);
+    h.update(&capacity_bits.to_le_bytes());
+    h.update(&num_words.to_le_bytes());
+    h.update(tree_root);
+    h.finalize()
+}
+
+/// Cryptographic proof that a specific bit `index` is unset (`0`) inside a committed
+/// [`TeleportNullifierBitmap::word_merkle_root`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BitmapBitUnsetProof {
+    /// `index >= capacity_bits`, so the bitmap could never have marked `index` spent.
+    IndexOutOfCapacity { capacity_bits: u64 },
+    /// `index < capacity_bits` and the Merkle-authenticated 64-bit word has bit `index % 64 == 0`.
+    WordProvenUnset {
+        capacity_bits: u64,
+        num_words: u64,
+        word_index: u64,
+        word_value: u64,
+        word_merkle_path: Vec<[u8; 32]>,
+    },
+}
+
+impl BitmapBitUnsetProof {
+    /// Verify this bit-unset proof against `(expected_capacity_bits, expected_word_root)`.
+    pub fn verify(
+        &self,
+        index: u64,
+        expected_capacity_bits: u64,
+        expected_word_root: &[u8; 32],
+    ) -> Result<(), HyperscaleDasError> {
+        if expected_capacity_bits == 0 || expected_capacity_bits > MAX_TELEPORT_BITMAP_BITS as u64 {
+            return Err(HyperscaleDasError::InvalidNonClaimProof(
+                "bitmap capacity_bits out of bounds",
+            ));
+        }
+        match self {
+            Self::IndexOutOfCapacity { capacity_bits } => {
+                if *capacity_bits != expected_capacity_bits || index < expected_capacity_bits {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "IndexOutOfCapacity proof does not cover index",
+                    ));
+                }
+                Ok(())
+            }
+            Self::WordProvenUnset {
+                capacity_bits,
+                num_words,
+                word_index,
+                word_value,
+                word_merkle_path,
+            } => {
+                if *capacity_bits != expected_capacity_bits {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "bitmap capacity_bits mismatch",
+                    ));
+                }
+                if index >= expected_capacity_bits {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "WordProvenUnset used for out-of-capacity index",
+                    ));
+                }
+                let expected_num_words = expected_capacity_bits.div_ceil(64);
+                if *num_words != expected_num_words {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "bitmap num_words mismatch",
+                    ));
+                }
+                let expected_word_idx = index / 64;
+                if *word_index != expected_word_idx {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "bitmap word_index mismatch",
+                    ));
+                }
+                if ((*word_value >> (index % 64)) & 1) != 0 {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "destination bitmap bit is SET (teleport was already claimed)",
+                    ));
+                }
+                let expected_depth = padded_merkle_depth(expected_num_words as usize)?;
+                if word_merkle_path.len() != expected_depth {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "bitmap word_merkle_path depth mismatch",
+                    ));
+                }
+                let leaf = hash_bitmap_word_leaf(*word_index, *word_value);
+                let tree_root =
+                    fold_merkle_path_slice(leaf, *word_index as usize, word_merkle_path)?;
+                let computed = hash_bitmap_words_root(*capacity_bits, *num_words, &tree_root);
+                if !ct_eq_32(&computed, expected_word_root) {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "bitmap word_merkle_root mismatch",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Canonical outbound teleport record committed inside a source shard's `outbox_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeleportOutboxRecord {
+    pub src_shard_id: u16,
+    pub dst_shard_id: u16,
+    pub src_checkpoint_seq: CheckpointSeq,
+    pub src_timestamp_secs: u64,
+    pub outbox_index: u64,
+    pub sender: [u8; 32],
+    pub recipient: [u8; 32],
+    pub amount: u128,
+}
+
+impl TeleportOutboxRecord {
+    /// Domain-separated SHA3-256 leaf digest for inclusion in `outbox_root`.
+    pub fn hash_leaf(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(TELEPORT_OUTBOX_LEAF_DOMAIN);
+        h.update(&self.src_shard_id.to_le_bytes());
+        h.update(&self.dst_shard_id.to_le_bytes());
+        h.update(&self.src_checkpoint_seq.0.to_le_bytes());
+        h.update(&self.src_timestamp_secs.to_le_bytes());
+        h.update(&self.outbox_index.to_le_bytes());
+        h.update(&self.sender);
+        h.update(&self.recipient);
+        h.update(&self.amount.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Domain/shard/checkpoint/index-scoped canonical nullifier digest.
+    pub fn nullifier_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(TELEPORT_NULLIFIER_DOMAIN);
+        h.update(&self.src_shard_id.to_le_bytes());
+        h.update(&self.dst_shard_id.to_le_bytes());
+        h.update(&self.src_checkpoint_seq.0.to_le_bytes());
+        h.update(&self.outbox_index.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Compute the canonical `outbox_root` over a shard's ordered outbound teleport records.
+    pub fn compute_outbox_root(records: &[Self]) -> Result<[u8; 32], HyperscaleDasError> {
+        let mut h = Sha3_256::new();
+        h.update(TELEPORT_OUTBOX_ROOT_DOMAIN);
+        h.update(&(records.len() as u64).to_le_bytes());
+        if !records.is_empty() {
+            let leaves: Vec<[u8; 32]> = records.iter().map(Self::hash_leaf).collect();
+            let tree_root = merkle_root_padded(&leaves)?;
+            h.update(&tree_root);
+        }
+        Ok(h.finalize())
+    }
+}
+
+/// Merkle inclusion proof authenticating a [`TeleportOutboxRecord`] inside a source shard's
+/// `outbox_root` -> `shard_state_root` -> [`GlobalCheckpointRoot::global_root`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeleportOutboxInclusionProof {
+    pub record: TeleportOutboxRecord,
+    pub outbox_len: u64,
+    pub outbox_merkle_path: Vec<[u8; 32]>,
+    pub src_accounts_root: [u8; 32],
+    pub src_spent_nullifiers_root: [u8; 32],
+    pub src_shard_inclusion_proof: FractalShardInclusionProof,
+}
+
+impl TeleportOutboxInclusionProof {
+    /// Construct an outbox inclusion proof for `records[record_pos]`.
+    pub fn build(
+        records: &[TeleportOutboxRecord],
+        record_pos: usize,
+        src_accounts_root: [u8; 32],
+        src_spent_nullifiers_root: [u8; 32],
+        src_shard_inclusion_proof: FractalShardInclusionProof,
+    ) -> Result<Self, HyperscaleDasError> {
+        let record = *records.get(record_pos).ok_or(
+            HyperscaleDasError::InvalidOutboxProof("record_pos out of range"),
+        )?;
+        if record.outbox_index != record_pos as u64 {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "record.outbox_index must equal its positional index in outbox",
+            ));
+        }
+        let leaves: Vec<[u8; 32]> = records.iter().map(TeleportOutboxRecord::hash_leaf).collect();
+        let outbox_merkle_path = merkle_path_padded(&leaves, record_pos)?;
+        Ok(Self {
+            record,
+            outbox_len: records.len() as u64,
+            outbox_merkle_path,
+            src_accounts_root,
+            src_spent_nullifiers_root,
+            src_shard_inclusion_proof,
+        })
+    }
+
+    /// Cryptographically verify that `self.record` is included in `src_global_ckpt` anchored
+    /// at `expected_src_global_root`.
+    pub fn verify(
+        &self,
+        src_global_ckpt: &GlobalCheckpointRoot,
+        expected_src_global_root: &[u8; 32],
+    ) -> Result<(), HyperscaleDasError> {
+        if (self.record.src_shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(
+                self.record.src_shard_id,
+            ));
+        }
+        if (self.record.dst_shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleDasError::ShardOutOfRange(
+                self.record.dst_shard_id,
+            ));
+        }
+        if self.record.src_shard_id == self.record.dst_shard_id {
+            return Err(HyperscaleDasError::SelfTeleportForbidden(
+                self.record.src_shard_id,
+            ));
+        }
+        if self.record.amount == 0 {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "teleport record amount must be > 0",
+            ));
+        }
+        if self.outbox_len == 0 || self.record.outbox_index >= self.outbox_len {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "outbox_index out of bounds for outbox_len",
+            ));
+        }
+        if self.src_shard_inclusion_proof.shard_id != self.record.src_shard_id {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "src_shard_inclusion_proof shard_id mismatch",
+            ));
+        }
+        if self.record.src_checkpoint_seq != src_global_ckpt.checkpoint_seq
+            || self.record.src_timestamp_secs != src_global_ckpt.timestamp_secs
+        {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "teleport record checkpoint metadata disagrees with src_global_ckpt",
+            ));
+        }
+
+        let expected_depth = padded_merkle_depth(self.outbox_len as usize)?;
+        if self.outbox_merkle_path.len() != expected_depth {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "outbox_merkle_path depth mismatch",
+            ));
+        }
+        let leaf = self.record.hash_leaf();
+        let tree_root = fold_merkle_path_slice(
+            leaf,
+            self.record.outbox_index as usize,
+            &self.outbox_merkle_path,
+        )?;
+        let mut h = Sha3_256::new();
+        h.update(TELEPORT_OUTBOX_ROOT_DOMAIN);
+        h.update(&self.outbox_len.to_le_bytes());
+        h.update(&tree_root);
+        let outbox_root = h.finalize();
+
+        let expected_state_root = compute_shard_state_root(
+            &self.src_accounts_root,
+            &outbox_root,
+            &self.src_spent_nullifiers_root,
+        );
+        if !ct_eq_32(
+            &expected_state_root,
+            &self.src_shard_inclusion_proof.shard_state_root,
+        ) {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "outbox_root does not match committed src shard_state_root",
+            ));
+        }
+
+        self.src_shard_inclusion_proof
+            .verify_against_checkpoint(src_global_ckpt, expected_src_global_root)
+    }
+}
+
+/// One sorted entry in a destination shard's `spent_nullifiers` commitment tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpentBitmapMapEntry {
+    pub src_shard_id: u16,
+    pub src_checkpoint_seq: u64,
+    pub capacity_bits: u64,
+    pub word_merkle_root: [u8; 32],
+}
+
+impl SpentBitmapMapEntry {
+    #[inline]
+    pub const fn key(&self) -> (u16, u64) {
+        (self.src_shard_id, self.src_checkpoint_seq)
+    }
+
+    pub fn hash_leaf(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(SPENT_MAP_ENTRY_DOMAIN);
+        h.update(&self.src_shard_id.to_le_bytes());
+        h.update(&self.src_checkpoint_seq.to_le_bytes());
+        h.update(&self.capacity_bits.to_le_bytes());
+        h.update(&self.word_merkle_root);
+        h.finalize()
+    }
+}
+
+fn hash_spent_map_root(len: u64, tree_root: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(SPENT_MAP_ROOT_DOMAIN);
+    h.update(&len.to_le_bytes());
+    if let Some(root) = tree_root {
+        h.update(root);
+    }
+    h.finalize()
+}
+
+/// Witness proving either key absence from a destination shard's sorted `spent_nullifiers` map
+/// or bit `outbox_index == 0` in the matching bitmap entry (`CRIT-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationNonClaimWitness {
+    EmptySpentMap,
+    KeyBeforeFirst {
+        first_entry: SpentBitmapMapEntry,
+        first_path: Vec<[u8; 32]>,
+    },
+    KeyAfterLast {
+        last_entry: SpentBitmapMapEntry,
+        last_path: Vec<[u8; 32]>,
+    },
+    KeyBetweenAdjacent {
+        left_index: u64,
+        left_entry: SpentBitmapMapEntry,
+        left_path: Vec<[u8; 32]>,
+        right_entry: SpentBitmapMapEntry,
+        right_path: Vec<[u8; 32]>,
+    },
+    KeyPresentBitUnset {
+        entry_index: u64,
+        entry: SpentBitmapMapEntry,
+        entry_path: Vec<[u8; 32]>,
+        bit_unset_proof: BitmapBitUnsetProof,
+    },
+}
+
+/// Complete cryptographic proof anchored in a post-TTL [`GlobalCheckpointRoot`] that
+/// `(src_shard_id, src_checkpoint_seq, outbox_index)` was NEVER claimed on `dst_shard_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationNonClaimProof {
+    pub dst_shard_id: u16,
+    pub spent_map_len: u64,
+    pub witness: DestinationNonClaimWitness,
+    pub dst_accounts_root: [u8; 32],
+    pub dst_outbox_root: [u8; 32],
+    pub dst_shard_inclusion_proof: FractalShardInclusionProof,
+}
+
+impl DestinationNonClaimProof {
+    /// Verify non-claim against `post_ttl_global_ckpt` anchored at `expected_post_ttl_global_root`.
+    pub fn verify(
+        &self,
+        expected_dst_shard_id: u16,
+        expected_src_shard_id: u16,
+        expected_src_checkpoint_seq: CheckpointSeq,
+        expected_outbox_index: u64,
+        post_ttl_global_ckpt: &GlobalCheckpointRoot,
+        expected_post_ttl_global_root: &[u8; 32],
+    ) -> Result<(), HyperscaleDasError> {
+        if self.dst_shard_id != expected_dst_shard_id {
+            return Err(HyperscaleDasError::InvalidNonClaimProof(
+                "non-claim proof dst_shard_id mismatch",
+            ));
+        }
+        if self.dst_shard_inclusion_proof.shard_id != expected_dst_shard_id {
+            return Err(HyperscaleDasError::InvalidNonClaimProof(
+                "dst_shard_inclusion_proof shard_id mismatch",
+            ));
+        }
+        let target_key = (expected_src_shard_id, expected_src_checkpoint_seq.0);
+
+        let spent_nullifiers_root = match &self.witness {
+            DestinationNonClaimWitness::EmptySpentMap => {
+                if self.spent_map_len != 0 {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "EmptySpentMap requires spent_map_len == 0",
+                    ));
+                }
+                hash_spent_map_root(0, None)
+            }
+            DestinationNonClaimWitness::KeyBeforeFirst {
+                first_entry,
+                first_path,
+            } => {
+                if self.spent_map_len == 0 || target_key >= first_entry.key() {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBeforeFirst ordering violation",
+                    ));
+                }
+                let expected_depth = padded_merkle_depth(self.spent_map_len as usize)?;
+                if first_path.len() != expected_depth {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBeforeFirst path depth mismatch",
+                    ));
+                }
+                let tree_root = fold_merkle_path_slice(first_entry.hash_leaf(), 0, first_path)?;
+                hash_spent_map_root(self.spent_map_len, Some(&tree_root))
+            }
+            DestinationNonClaimWitness::KeyAfterLast {
+                last_entry,
+                last_path,
+            } => {
+                if self.spent_map_len == 0 || target_key <= last_entry.key() {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyAfterLast ordering violation",
+                    ));
+                }
+                let expected_depth = padded_merkle_depth(self.spent_map_len as usize)?;
+                if last_path.len() != expected_depth {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyAfterLast path depth mismatch",
+                    ));
+                }
+                let last_idx = (self.spent_map_len - 1) as usize;
+                let tree_root =
+                    fold_merkle_path_slice(last_entry.hash_leaf(), last_idx, last_path)?;
+                hash_spent_map_root(self.spent_map_len, Some(&tree_root))
+            }
+            DestinationNonClaimWitness::KeyBetweenAdjacent {
+                left_index,
+                left_entry,
+                left_path,
+                right_entry,
+                right_path,
+            } => {
+                if self.spent_map_len < 2 || *left_index + 1 >= self.spent_map_len {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBetweenAdjacent index out of bounds",
+                    ));
+                }
+                if !(left_entry.key() < target_key && target_key < right_entry.key()) {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBetweenAdjacent key ordering violation",
+                    ));
+                }
+                let expected_depth = padded_merkle_depth(self.spent_map_len as usize)?;
+                if left_path.len() != expected_depth || right_path.len() != expected_depth {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBetweenAdjacent path depth mismatch",
+                    ));
+                }
+                let root_left = fold_merkle_path_slice(
+                    left_entry.hash_leaf(),
+                    *left_index as usize,
+                    left_path,
+                )?;
+                let root_right = fold_merkle_path_slice(
+                    right_entry.hash_leaf(),
+                    (*left_index + 1) as usize,
+                    right_path,
+                )?;
+                if !ct_eq_32(&root_left, &root_right) {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBetweenAdjacent roots do not match",
+                    ));
+                }
+                hash_spent_map_root(self.spent_map_len, Some(&root_left))
+            }
+            DestinationNonClaimWitness::KeyPresentBitUnset {
+                entry_index,
+                entry,
+                entry_path,
+                bit_unset_proof,
+            } => {
+                if self.spent_map_len == 0 || *entry_index >= self.spent_map_len {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyPresentBitUnset entry_index out of bounds",
+                    ));
+                }
+                if entry.key() != target_key {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyPresentBitUnset key mismatch",
+                    ));
+                }
+                bit_unset_proof.verify(
+                    expected_outbox_index,
+                    entry.capacity_bits,
+                    &entry.word_merkle_root,
+                )?;
+                let expected_depth = padded_merkle_depth(self.spent_map_len as usize)?;
+                if entry_path.len() != expected_depth {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyPresentBitUnset path depth mismatch",
+                    ));
+                }
+                let tree_root = fold_merkle_path_slice(
+                    entry.hash_leaf(),
+                    *entry_index as usize,
+                    entry_path,
+                )?;
+                hash_spent_map_root(self.spent_map_len, Some(&tree_root))
+            }
+        };
+
+        let expected_dst_state_root = compute_shard_state_root(
+            &self.dst_accounts_root,
+            &self.dst_outbox_root,
+            &spent_nullifiers_root,
+        );
+        if !ct_eq_32(
+            &expected_dst_state_root,
+            &self.dst_shard_inclusion_proof.shard_state_root,
+        ) {
+            return Err(HyperscaleDasError::InvalidNonClaimProof(
+                "spent_nullifiers_root does not match committed dst shard_state_root",
+            ));
+        }
+
+        self.dst_shard_inclusion_proof
+            .verify_against_checkpoint(post_ttl_global_ckpt, expected_post_ttl_global_root)
+    }
+}
+
 /// Per-shard strictly GROSS `Delta_out` Supply Turnstile state (Blueprint v3 section 3.2).
 ///
 /// Never subtracts self-reported `Delta_in`: `cum_out(C) - cum_out(C-1) <= TurnstileCap(s, C-1)`.
-/// Enforces monotonic `cum_out`, `cum_in`, `cum_refunded`, EIP-1559 exponential fee ramp above
-/// 50% utilization, 20% per-account sub-cap, and `T_maturity = 64 s` matured teleport windows.
+/// Enforces monotonic `minted`, `burned`, `cum_out`, `cum_in`, `cum_refunded`, exact staged
+/// accounting reconciliation across checkpoint transitions, EIP-1559 exponential fee ramp above
+/// 50% utilization, 20% per-account sub-cap, `T_maturity = 64 s` matured teleport windows,
+/// domain/shard-scoped anti-replay bitmaps, and post-TTL non-claim refund proofs.
 #[derive(Debug, Clone)]
 pub struct ShardTurnstileState {
     pub shard_id: u16,
@@ -2706,10 +3747,15 @@ pub struct ShardTurnstileState {
     pub prev_supply: FractalSupplyVectorV3,
     pub shard_total_bond: u128,
     pub gross_out_this_ckpt: u128,
+    pub staged_in_this_ckpt: u128,
+    pub staged_refunded_this_ckpt: u128,
     pub per_account_out_this_ckpt: BTreeMap<[u8; 32], u128>,
     pub frozen: bool,
-    pub spent_teleport_bitmap: TeleportNullifierBitmap,
-    pub refunded_outbox_bitmap: TeleportNullifierBitmap,
+    bitmap_capacity_bits: usize,
+    /// Domain/shard-scoped spent inbound teleport bitmaps keyed by `(src_shard_id, src_checkpoint_seq)`.
+    pub spent_nullifiers: BTreeMap<(u16, u64), TeleportNullifierBitmap>,
+    /// Checkpoint-scoped refunded outbound outbox bitmaps keyed by `src_checkpoint_seq`.
+    pub refunded_outbox_bitmaps: BTreeMap<u64, TeleportNullifierBitmap>,
 }
 
 impl ShardTurnstileState {
@@ -2724,17 +3770,132 @@ impl ShardTurnstileState {
         if (shard_id as usize) >= HYPERSCALE_SHARDS {
             return Err(HyperscaleDasError::ShardOutOfRange(shard_id));
         }
+        if bitmap_capacity_bits == 0 || bitmap_capacity_bits > MAX_TELEPORT_BITMAP_BITS {
+            return Err(HyperscaleDasError::InvalidDimension(
+                "bitmap capacity_bits must be in 1..=1_638_400",
+            ));
+        }
         initial_supply.check_local_conservation(shard_id)?;
+        if initial_supply.cum_refunded > initial_supply.cum_out {
+            return Err(HyperscaleDasError::RefundExceedsOutboundSupply {
+                projected_refunded: initial_supply.cum_refunded,
+                cum_out: initial_supply.cum_out,
+            });
+        }
         Ok(Self {
             shard_id,
             prev_checkpoint_seq: initial_ckpt,
             prev_supply: initial_supply,
             shard_total_bond,
             gross_out_this_ckpt: 0,
+            staged_in_this_ckpt: 0,
+            staged_refunded_this_ckpt: 0,
             per_account_out_this_ckpt: BTreeMap::new(),
             frozen: false,
-            spent_teleport_bitmap: TeleportNullifierBitmap::new(bitmap_capacity_bits)?,
-            refunded_outbox_bitmap: TeleportNullifierBitmap::new(bitmap_capacity_bits)?,
+            bitmap_capacity_bits,
+            spent_nullifiers: BTreeMap::new(),
+            refunded_outbox_bitmaps: BTreeMap::new(),
+        })
+    }
+
+    /// Compute the sorted Merkle commitment root over this shard's `spent_nullifiers` map.
+    pub fn spent_nullifiers_root(&self) -> Result<[u8; 32], HyperscaleDasError> {
+        if self.spent_nullifiers.is_empty() {
+            return Ok(hash_spent_map_root(0, None));
+        }
+        let mut leaves = Vec::with_capacity(self.spent_nullifiers.len());
+        for (&(src_shard_id, src_checkpoint_seq), bm) in &self.spent_nullifiers {
+            let entry = SpentBitmapMapEntry {
+                src_shard_id,
+                src_checkpoint_seq,
+                capacity_bits: bm.capacity_bits() as u64,
+                word_merkle_root: bm.word_merkle_root()?,
+            };
+            leaves.push(entry.hash_leaf());
+        }
+        let tree_root = merkle_root_padded(&leaves)?;
+        Ok(hash_spent_map_root(
+            self.spent_nullifiers.len() as u64,
+            Some(&tree_root),
+        ))
+    }
+
+    /// Build a [`DestinationNonClaimProof`] proving `(src_shard_id, src_checkpoint_seq, outbox_index)`
+    /// has NOT been claimed on this destination shard (`self.shard_id`).
+    pub fn build_non_claim_proof(
+        &self,
+        src_shard_id: u16,
+        src_checkpoint_seq: CheckpointSeq,
+        outbox_index: u64,
+        dst_accounts_root: [u8; 32],
+        dst_outbox_root: [u8; 32],
+        dst_shard_inclusion_proof: FractalShardInclusionProof,
+    ) -> Result<DestinationNonClaimProof, HyperscaleDasError> {
+        let entries: Vec<SpentBitmapMapEntry> = self
+            .spent_nullifiers
+            .iter()
+            .map(|(&(s, seq), bm)| {
+                Ok(SpentBitmapMapEntry {
+                    src_shard_id: s,
+                    src_checkpoint_seq: seq,
+                    capacity_bits: bm.capacity_bits() as u64,
+                    word_merkle_root: bm.word_merkle_root()?,
+                })
+            })
+            .collect::<Result<_, HyperscaleDasError>>()?;
+        let spent_map_len = entries.len() as u64;
+        if entries.is_empty() {
+            return Ok(DestinationNonClaimProof {
+                dst_shard_id: self.shard_id,
+                spent_map_len: 0,
+                witness: DestinationNonClaimWitness::EmptySpentMap,
+                dst_accounts_root,
+                dst_outbox_root,
+                dst_shard_inclusion_proof,
+            });
+        }
+
+        let leaves: Vec<[u8; 32]> = entries.iter().map(SpentBitmapMapEntry::hash_leaf).collect();
+        let target_key = (src_shard_id, src_checkpoint_seq.0);
+        let witness = match entries.binary_search_by_key(&target_key, SpentBitmapMapEntry::key) {
+            Ok(pos) => {
+                let bm = self
+                    .spent_nullifiers
+                    .get(&target_key)
+                    .expect("present in BTreeMap");
+                let bit_unset_proof = bm.prove_bit_unset(outbox_index)?;
+                let entry_path = merkle_path_padded(&leaves, pos)?;
+                DestinationNonClaimWitness::KeyPresentBitUnset {
+                    entry_index: pos as u64,
+                    entry: entries[pos],
+                    entry_path,
+                    bit_unset_proof,
+                }
+            }
+            Err(0) => DestinationNonClaimWitness::KeyBeforeFirst {
+                first_entry: entries[0],
+                first_path: merkle_path_padded(&leaves, 0)?,
+            },
+            Err(pos) if pos == entries.len() => DestinationNonClaimWitness::KeyAfterLast {
+                last_entry: entries[entries.len() - 1],
+                last_path: merkle_path_padded(&leaves, entries.len() - 1)?,
+            },
+            Err(pos) => DestinationNonClaimWitness::KeyBetweenAdjacent {
+                left_index: (pos - 1) as u64,
+                left_entry: entries[pos - 1],
+                left_path: merkle_path_padded(&leaves, pos - 1)?,
+                right_entry: entries[pos],
+                right_path: merkle_path_padded(&leaves, pos)?,
+            },
+        };
+
+        Ok(DestinationNonClaimProof {
+            dst_shard_id: self.shard_id,
+            spent_map_len,
+            witness,
+            dst_accounts_root,
+            dst_outbox_root,
+            dst_shard_inclusion_proof,
         })
     }
 
@@ -2829,8 +3990,10 @@ impl ShardTurnstileState {
     /// Validate and commit a checkpoint transition (`C - 1 -> C`) enforcing:
     /// 1. Contiguous `CheckpointSeq`,
     /// 2. Deficit-free local conservation,
-    /// 3. Strictly monotonic `cum_out`, `cum_in`, and `cum_refunded`,
-    /// 4. Strictly GROSS `cum_out(C) - cum_out(C - 1) <= TurnstileCap(s, C - 1)` (ignoring `Delta_in`!).
+    /// 3. Strictly monotonic `minted`, `burned`, `cum_out`, `cum_in`, and `cum_refunded` (`HIGH-01`),
+    /// 4. Strictly GROSS `cum_out(C) - cum_out(C - 1) <= TurnstileCap(s, C - 1)` (ignoring `Delta_in`!),
+    /// 5. Exact reconciliation with `gross_out_this_ckpt`, `staged_in_this_ckpt`, and
+    ///    `staged_refunded_this_ckpt`, and `cum_refunded <= cum_out`.
     pub fn apply_checkpoint_transition(
         &mut self,
         next_ckpt: CheckpointSeq,
@@ -2853,6 +4016,16 @@ impl ShardTurnstileState {
         }
         next_supply.check_local_conservation(self.shard_id)?;
 
+        if next_supply.minted < self.prev_supply.minted {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "minted decreased across checkpoints",
+            ));
+        }
+        if next_supply.burned < self.prev_supply.burned {
+            return Err(HyperscaleDasError::NonMonotonicCounter(
+                "burned decreased across checkpoints",
+            ));
+        }
         if next_supply.cum_out < self.prev_supply.cum_out {
             return Err(HyperscaleDasError::NonMonotonicCounter(
                 "cum_out decreased across checkpoints",
@@ -2868,6 +4041,12 @@ impl ShardTurnstileState {
                 "cum_refunded decreased across checkpoints",
             ));
         }
+        if next_supply.cum_refunded > next_supply.cum_out {
+            return Err(HyperscaleDasError::RefundExceedsOutboundSupply {
+                projected_refunded: next_supply.cum_refunded,
+                cum_out: next_supply.cum_out,
+            });
+        }
 
         // R2-CRIT-02: Strictly GROSS Delta_out cap (NEVER subtract Delta_in!).
         let delta_out = next_supply.cum_out - self.prev_supply.cum_out;
@@ -2875,35 +4054,81 @@ impl ShardTurnstileState {
         if delta_out > cap {
             return Err(HyperscaleDasError::TurnstileCapExceeded { delta_out, cap });
         }
+        if delta_out != self.gross_out_this_ckpt {
+            return Err(HyperscaleDasError::TurnstileAccountingMismatch {
+                field: "delta_out",
+                expected: self.gross_out_this_ckpt,
+                claimed: delta_out,
+            });
+        }
+        let delta_in = next_supply.cum_in - self.prev_supply.cum_in;
+        if delta_in != self.staged_in_this_ckpt {
+            return Err(HyperscaleDasError::TurnstileAccountingMismatch {
+                field: "delta_in",
+                expected: self.staged_in_this_ckpt,
+                claimed: delta_in,
+            });
+        }
+        let delta_refunded = next_supply.cum_refunded - self.prev_supply.cum_refunded;
+        if delta_refunded != self.staged_refunded_this_ckpt {
+            return Err(HyperscaleDasError::TurnstileAccountingMismatch {
+                field: "delta_refunded",
+                expected: self.staged_refunded_this_ckpt,
+                claimed: delta_refunded,
+            });
+        }
 
         self.prev_checkpoint_seq = next_ckpt;
         self.prev_supply = next_supply;
         self.shard_total_bond = next_bond;
         self.gross_out_this_ckpt = 0;
+        self.staged_in_this_ckpt = 0;
+        self.staged_refunded_this_ckpt = 0;
         self.per_account_out_this_ckpt.clear();
         Ok(())
     }
 
-    /// Claim an incoming matured teleport on destination shard `self.shard_id`, enforcing:
-    /// - `now >= src_timestamp_secs + T_MATURITY_SECS` (`64 s`),
-    /// - `now <= src_timestamp_secs + MAX_TELEPORT_TTL_SECS` (`512 s`),
-    /// - Source shard is NOT frozen in `matured_global_ckpt`,
-    /// - Nullifier index has NOT been spent in `self.spent_teleport_bitmap`.
+    /// Claim an incoming matured teleport on destination shard `self.shard_id` (`CRIT-02`), enforcing:
+    /// - `src_shard_id != self.shard_id` and `dst_shard_id == self.shard_id`,
+    /// - `now >= src_timestamp_secs + T_MATURITY_SECS` (`64 s`) and `now <= src_timestamp_secs + MAX_TELEPORT_TTL_SECS` (`512 s`),
+    /// - Authenticated `matured_global_ckpt` (verified against `expected_matured_global_root`) with
+    ///   `matured_global_ckpt.timestamp_secs >= matures_at` and `checkpoint_seq >= self.prev_checkpoint_seq`,
+    /// - Neither `src_shard_id` nor `self.shard_id` is frozen in `matured_global_ckpt` (or `src_global_ckpt`),
+    /// - Real Merkle outbox inclusion proof authenticated against `expected_src_global_root`,
+    /// - Domain/shard/checkpoint-scoped anti-replay nullifier `(src_shard_id, src_checkpoint_seq, outbox_index)`,
+    /// - Atomic check-before-burn staging into `self.staged_in_this_ckpt` (never mutates `prev_supply`).
+    #[allow(clippy::too_many_arguments)]
     pub fn claim_matured_teleport(
         &mut self,
-        src_shard_id: u16,
-        src_timestamp_secs: u64,
-        now_secs: u64,
-        nullifier_index: u64,
+        outbox_proof: &TeleportOutboxInclusionProof,
+        src_global_ckpt: &GlobalCheckpointRoot,
+        expected_src_global_root: &[u8; 32],
         matured_global_ckpt: &GlobalCheckpointRoot,
-    ) -> Result<(), HyperscaleDasError> {
+        matured_ckpt_proof: &FractalShardInclusionProof,
+        expected_matured_global_root: &[u8; 32],
+        now_secs: u64,
+    ) -> Result<u128, HyperscaleDasError> {
         if self.frozen {
             return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
         }
-        if matured_global_ckpt.is_shard_frozen(src_shard_id)? {
-            return Err(HyperscaleDasError::ShardFrozen(src_shard_id));
+        let rec = outbox_proof.record;
+        if rec.src_shard_id == self.shard_id {
+            return Err(HyperscaleDasError::SelfTeleportForbidden(self.shard_id));
         }
-        let matures_at = src_timestamp_secs
+        if rec.dst_shard_id != self.shard_id {
+            return Err(HyperscaleDasError::WrongDestinationShard {
+                expected: self.shard_id,
+                actual: rec.dst_shard_id,
+            });
+        }
+        if rec.amount == 0 {
+            return Err(HyperscaleDasError::InvalidDimension(
+                "claim amount must be > 0",
+            ));
+        }
+
+        let matures_at = rec
+            .src_timestamp_secs
             .checked_add(T_MATURITY_SECS)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("matures_at"))?;
         if now_secs < matures_at {
@@ -2912,7 +4137,8 @@ impl ShardTurnstileState {
                 matures_at,
             });
         }
-        let expires_at = src_timestamp_secs
+        let expires_at = rec
+            .src_timestamp_secs
             .checked_add(MAX_TELEPORT_TTL_SECS)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("expires_at"))?;
         if now_secs > expires_at {
@@ -2921,33 +4147,135 @@ impl ShardTurnstileState {
                 expired_at: expires_at,
             });
         }
-        self.spent_teleport_bitmap.mark_spent(nullifier_index)?;
-        Ok(())
-    }
 
-    /// Reclaim an expired unspent outbound teleport on source shard `self.shard_id`, enforcing:
-    /// - `now >= src_timestamp_secs + RECLAIM_DEADLINE_SECS` (`768 s`, disjoint from `512 s` TTL),
-    /// - `now <= src_timestamp_secs + BITMAP_RETENTION_SECS` (`1,024 s`),
-    /// - Source shard is NOT frozen (paused on GlassBreak),
-    /// - Outbox slot not already refunded (`refunded_outbox_bitmap`),
-    /// - Monotonic increment of `cum_refunded`.
-    pub fn refund_expired_outbound_teleport(
-        &mut self,
-        src_timestamp_secs: u64,
-        now_secs: u64,
-        outbox_index: u64,
-        amount: u128,
-        global_ckpt: &GlobalCheckpointRoot,
-    ) -> Result<u128, HyperscaleDasError> {
-        if self.frozen || global_ckpt.is_shard_frozen(self.shard_id)? {
+        // CRIT-02: Authenticate matured_global_ckpt metadata + frozen_shard_bitmap against trusted root
+        // and reject stale pre-freeze / pre-maturity checkpoints.
+        matured_ckpt_proof
+            .verify_against_checkpoint(matured_global_ckpt, expected_matured_global_root)?;
+        if matured_global_ckpt.checkpoint_seq.0 < self.prev_checkpoint_seq.0
+            || matured_global_ckpt.timestamp_secs < matures_at
+        {
+            return Err(HyperscaleDasError::StaleCheckpoint {
+                required_min_seq: self.prev_checkpoint_seq.0,
+                required_min_ts: matures_at,
+                actual_seq: matured_global_ckpt.checkpoint_seq.0,
+                actual_ts: matured_global_ckpt.timestamp_secs,
+            });
+        }
+        if src_global_ckpt.checkpoint_seq.0 > matured_global_ckpt.checkpoint_seq.0
+            || src_global_ckpt.timestamp_secs > matured_global_ckpt.timestamp_secs
+        {
+            return Err(HyperscaleDasError::StaleCheckpoint {
+                required_min_seq: src_global_ckpt.checkpoint_seq.0,
+                required_min_ts: src_global_ckpt.timestamp_secs,
+                actual_seq: matured_global_ckpt.checkpoint_seq.0,
+                actual_ts: matured_global_ckpt.timestamp_secs,
+            });
+        }
+        if matured_global_ckpt.is_shard_frozen(self.shard_id)? {
             return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
         }
-        if amount == 0 {
+        if matured_global_ckpt.is_shard_frozen(rec.src_shard_id)?
+            || src_global_ckpt.is_shard_frozen(rec.src_shard_id)?
+        {
+            return Err(HyperscaleDasError::ShardFrozen(rec.src_shard_id));
+        }
+
+        // Verify real Merkle outbox inclusion proof against expected_src_global_root.
+        outbox_proof.verify(src_global_ckpt, expected_src_global_root)?;
+
+        // Complete all checked arithmetic BEFORE mutating any bitmap.
+        let next_staged_in = self
+            .staged_in_this_ckpt
+            .checked_add(rec.amount)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("staged_in_this_ckpt"))?;
+        let projected_cum_in = self
+            .prev_supply
+            .cum_in
+            .checked_add(next_staged_in)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("projected cum_in"))?;
+
+        let scope_key = (rec.src_shard_id, rec.src_checkpoint_seq.0);
+        if let Some(bm) = self.spent_nullifiers.get(&scope_key) {
+            if bm.is_set(rec.outbox_index)? {
+                return Err(HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                    src_shard_id: rec.src_shard_id,
+                    src_checkpoint_seq: rec.src_checkpoint_seq.0,
+                    outbox_index: rec.outbox_index,
+                });
+            }
+        } else if rec.outbox_index >= self.bitmap_capacity_bits as u64 {
+            return Err(HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            });
+        }
+
+        // Atomic state mutation only after every check and arithmetic guard succeeds.
+        let bm = match self.spent_nullifiers.get_mut(&scope_key) {
+            Some(existing) => existing,
+            None => {
+                let fresh = TeleportNullifierBitmap::new(self.bitmap_capacity_bits)?;
+                self.spent_nullifiers.entry(scope_key).or_insert(fresh)
+            }
+        };
+        bm.mark_spent(rec.outbox_index).map_err(|e| match e {
+            HyperscaleDasError::TeleportNullifierReplayed(idx) => {
+                HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                    src_shard_id: rec.src_shard_id,
+                    src_checkpoint_seq: rec.src_checkpoint_seq.0,
+                    outbox_index: idx,
+                }
+            }
+            other => other,
+        })?;
+        self.staged_in_this_ckpt = next_staged_in;
+        Ok(projected_cum_in)
+    }
+
+    /// Reclaim an expired unspent outbound teleport on source shard `self.shard_id` (`CRIT-01`), enforcing:
+    /// - `now >= src_timestamp_secs + RECLAIM_DEADLINE_SECS` (`768 s`, disjoint from `512 s` TTL),
+    /// - `now <= src_timestamp_secs + BITMAP_RETENTION_SECS` (`1,024 s`),
+    /// - Real Merkle outbox inclusion proof against `expected_src_global_root`,
+    /// - Cryptographic destination non-claim proof anchored in `post_ttl_global_ckpt` with
+    ///   `post_ttl_global_ckpt.timestamp_secs > src_timestamp_secs + MAX_TELEPORT_TTL_SECS` and
+    ///   `post_ttl_global_ckpt.checkpoint_seq >= self.prev_checkpoint_seq`,
+    /// - Source shard is NOT frozen (paused on GlassBreak),
+    /// - `projected_cum_refunded <= self.prev_supply.cum_out` (never exceeds gross outbound),
+    /// - Stages refund in `self.staged_refunded_this_ckpt` WITHOUT mutating `prev_supply` or
+    ///   inflating `gross_turnstile_cap()`,
+    /// - Completes all checked arithmetic strictly BEFORE burning `refunded_outbox_bitmaps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refund_expired_outbound_teleport(
+        &mut self,
+        outbox_proof: &TeleportOutboxInclusionProof,
+        src_global_ckpt: &GlobalCheckpointRoot,
+        expected_src_global_root: &[u8; 32],
+        non_claim_proof: &DestinationNonClaimProof,
+        post_ttl_global_ckpt: &GlobalCheckpointRoot,
+        expected_post_ttl_global_root: &[u8; 32],
+        now_secs: u64,
+    ) -> Result<u128, HyperscaleDasError> {
+        if self.frozen {
+            return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
+        }
+        let rec = outbox_proof.record;
+        if rec.src_shard_id != self.shard_id {
+            return Err(HyperscaleDasError::InvalidOutboxProof(
+                "refund record src_shard_id does not match this shard",
+            ));
+        }
+        if rec.dst_shard_id == self.shard_id {
+            return Err(HyperscaleDasError::SelfTeleportForbidden(self.shard_id));
+        }
+        if rec.amount == 0 {
             return Err(HyperscaleDasError::InvalidDimension(
                 "refund amount must be > 0",
             ));
         }
-        let opens_at = src_timestamp_secs
+
+        let opens_at = rec
+            .src_timestamp_secs
             .checked_add(RECLAIM_DEADLINE_SECS)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("reclaim opens_at"))?;
         if now_secs < opens_at {
@@ -2956,7 +4284,8 @@ impl ShardTurnstileState {
                 opens_at,
             });
         }
-        let retention_end = src_timestamp_secs
+        let retention_end = rec
+            .src_timestamp_secs
             .checked_add(BITMAP_RETENTION_SECS)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("bitmap retention_end"))?;
         if now_secs > retention_end {
@@ -2965,21 +4294,113 @@ impl ShardTurnstileState {
                 retention_end,
             });
         }
-        self.refunded_outbox_bitmap.mark_spent(outbox_index)?;
-        let next_refunded = self
+        let ttl_end = rec
+            .src_timestamp_secs
+            .checked_add(MAX_TELEPORT_TTL_SECS)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("ttl_end"))?;
+        let min_post_ttl_ts = ttl_end
+            .checked_add(1)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow("min_post_ttl_ts"))?;
+
+        // CRIT-01: Verify post-TTL destination non-claim proof against trusted root, which also
+        // cryptographically authenticates post_ttl_global_ckpt.timestamp_secs and frozen_shard_bitmap.
+        if post_ttl_global_ckpt.checkpoint_seq.0 < self.prev_checkpoint_seq.0
+            || post_ttl_global_ckpt.timestamp_secs < min_post_ttl_ts
+        {
+            return Err(HyperscaleDasError::StaleCheckpoint {
+                required_min_seq: self.prev_checkpoint_seq.0,
+                required_min_ts: min_post_ttl_ts,
+                actual_seq: post_ttl_global_ckpt.checkpoint_seq.0,
+                actual_ts: post_ttl_global_ckpt.timestamp_secs,
+            });
+        }
+        if src_global_ckpt.checkpoint_seq.0 > self.prev_checkpoint_seq.0
+            || src_global_ckpt.checkpoint_seq.0 > post_ttl_global_ckpt.checkpoint_seq.0
+        {
+            return Err(HyperscaleDasError::StaleCheckpoint {
+                required_min_seq: src_global_ckpt.checkpoint_seq.0,
+                required_min_ts: min_post_ttl_ts,
+                actual_seq: post_ttl_global_ckpt.checkpoint_seq.0,
+                actual_ts: post_ttl_global_ckpt.timestamp_secs,
+            });
+        }
+        non_claim_proof.verify(
+            rec.dst_shard_id,
+            rec.src_shard_id,
+            rec.src_checkpoint_seq,
+            rec.outbox_index,
+            post_ttl_global_ckpt,
+            expected_post_ttl_global_root,
+        )?;
+        if post_ttl_global_ckpt.is_shard_frozen(self.shard_id)?
+            || src_global_ckpt.is_shard_frozen(self.shard_id)?
+        {
+            return Err(HyperscaleDasError::ShardFrozen(self.shard_id));
+        }
+
+        // Verify source outbox Merkle inclusion proof.
+        outbox_proof.verify(src_global_ckpt, expected_src_global_root)?;
+
+        // Complete ALL checked arithmetic and gross_out bounds BEFORE touching any bitmap.
+        let next_staged_refunded = self
+            .staged_refunded_this_ckpt
+            .checked_add(rec.amount)
+            .ok_or(HyperscaleDasError::ArithmeticOverflow(
+                "staged_refunded_this_ckpt",
+            ))?;
+        let projected_cum_refunded = self
             .prev_supply
             .cum_refunded
-            .checked_add(amount)
+            .checked_add(next_staged_refunded)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("cum_refunded"))?;
-        let next_express = self
+        if projected_cum_refunded > self.prev_supply.cum_out {
+            return Err(HyperscaleDasError::RefundExceedsOutboundSupply {
+                projected_refunded: projected_cum_refunded,
+                cum_out: self.prev_supply.cum_out,
+            });
+        }
+        let _check_express_no_overflow = self
             .prev_supply
             .express
-            .checked_add(amount)
+            .checked_add(next_staged_refunded)
             .ok_or(HyperscaleDasError::ArithmeticOverflow("express refund"))?;
-        self.prev_supply.cum_refunded = next_refunded;
-        self.prev_supply.express = next_express;
-        self.prev_supply.check_local_conservation(self.shard_id)?;
-        Ok(next_refunded)
+
+        let ckpt_key = rec.src_checkpoint_seq.0;
+        if let Some(bm) = self.refunded_outbox_bitmaps.get(&ckpt_key) {
+            if bm.is_set(rec.outbox_index)? {
+                return Err(HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                    src_shard_id: self.shard_id,
+                    src_checkpoint_seq: ckpt_key,
+                    outbox_index: rec.outbox_index,
+                });
+            }
+        } else if rec.outbox_index >= self.bitmap_capacity_bits as u64 {
+            return Err(HyperscaleDasError::BitmapIndexOutOfRange {
+                index: rec.outbox_index,
+                capacity: self.bitmap_capacity_bits,
+            });
+        }
+
+        // Atomic burn & stage (prev_supply untouched so gross_turnstile_cap stays anchored to C - 1!).
+        let bm = match self.refunded_outbox_bitmaps.get_mut(&ckpt_key) {
+            Some(existing) => existing,
+            None => {
+                let fresh = TeleportNullifierBitmap::new(self.bitmap_capacity_bits)?;
+                self.refunded_outbox_bitmaps.entry(ckpt_key).or_insert(fresh)
+            }
+        };
+        bm.mark_spent(rec.outbox_index).map_err(|e| match e {
+            HyperscaleDasError::TeleportNullifierReplayed(idx) => {
+                HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                    src_shard_id: self.shard_id,
+                    src_checkpoint_seq: ckpt_key,
+                    outbox_index: idx,
+                }
+            }
+            other => other,
+        })?;
+        self.staged_refunded_this_ckpt = next_staged_refunded;
+        Ok(projected_cum_refunded)
     }
 }
 
@@ -3030,16 +4451,24 @@ pub struct LivenessGlassBreakProof {
 
 impl LivenessGlassBreakProof {
     /// Verify that this Liveness-GlassBreak reconstitution proof satisfies all Blueprint v3
-    /// section 6.2 safety invariants:
+    /// section 6.2 safety invariants (`CRIT-03` hardened):
     /// 1. Strictly next `RotationEpoch` (`reconstitution_epoch > stalled_epoch`, zero mid-epoch
     ///    asynchronous view-change split),
     /// 2. Fixed committee size (`committee_size == expected_fixed_m`, no `m -> 2m` expansion)
     ///    and non-downgradable `alpha = 0.70` quorum (`q == floor(0.70 * m) + 1`),
-    /// 3. Stalled shard is marked frozen in `anchored_global_ckpt`,
-    /// 4. 3-level Fractal Sum-Tree inclusion proof authenticates the shard's state root directly
-    ///    into `anchored_global_ckpt.global_root`,
-    /// 5. New committee binding matches `(beacon_randomness, reconstitution_epoch, shard, C_last)`.
-    pub fn verify(&self, expected_fixed_m: u16) -> Result<(), HyperscaleDasError> {
+    /// 3. `beacon_randomness` matches trusted `expected_beacon_randomness`,
+    /// 4. `anchored_global_ckpt` metadata (`checkpoint_seq`, `timestamp_secs`, `emission_epoch`),
+    ///    `global_supply`, `frozen_shard_bitmap`, and shard leaf ALL authenticate directly into
+    ///    trusted `expected_global_root`,
+    /// 5. Stalled shard is genuinely frozen in the committed `frozen_shard_bitmap`,
+    /// 6. Global and local supply conservation hold,
+    /// 7. New committee binding matches `(expected_beacon_randomness, reconstitution_epoch, shard, expected_global_root)`.
+    pub fn verify(
+        &self,
+        expected_fixed_m: u16,
+        expected_global_root: &[u8; 32],
+        expected_beacon_randomness: &[u8; 32],
+    ) -> Result<(), HyperscaleDasError> {
         if expected_fixed_m != 384 && expected_fixed_m != 768 {
             return Err(HyperscaleDasError::InvalidGlassBreakProof(
                 "fixed committee size must be 384 or 768",
@@ -3061,11 +4490,23 @@ impl LivenessGlassBreakProof {
                 "reconstitution must occur strictly on a subsequent RotationEpoch",
             ));
         }
+        if !ct_eq_32(&self.beacon_randomness, expected_beacon_randomness) {
+            return Err(HyperscaleDasError::InvalidGlassBreakProof(
+                "beacon_randomness does not match trusted expected_beacon_randomness",
+            ));
+        }
         if self.shard_inclusion_proof.shard_id != self.stalled_shard_id {
             return Err(HyperscaleDasError::InvalidGlassBreakProof(
                 "inclusion proof shard_id mismatch",
             ));
         }
+        if self.anchored_global_ckpt.global_supply != self.shard_inclusion_proof.global_supply {
+            return Err(HyperscaleDasError::InvalidGlassBreakProof(
+                "anchored_global_ckpt.global_supply disagrees with shard_inclusion_proof",
+            ));
+        }
+        self.shard_inclusion_proof
+            .verify_against_checkpoint(&self.anchored_global_ckpt, expected_global_root)?;
         if !self.anchored_global_ckpt.is_shard_frozen(self.stalled_shard_id)? {
             return Err(HyperscaleDasError::InvalidGlassBreakProof(
                 "stalled shard is not frozen in anchored GlobalCheckpointRoot",
@@ -3075,13 +4516,14 @@ impl LivenessGlassBreakProof {
             .global_supply
             .check_global_conservation(self.anchored_global_ckpt.emission_epoch)?;
         self.shard_inclusion_proof
-            .verify(&self.anchored_global_ckpt.global_root)?;
+            .shard_supply
+            .check_local_conservation(self.stalled_shard_id)?;
 
         let expected_binding = derive_reconstitution_binding(
-            &self.beacon_randomness,
+            expected_beacon_randomness,
             self.reconstitution_rotation_epoch,
             self.stalled_shard_id,
-            &self.anchored_global_ckpt.global_root,
+            expected_global_root,
             &self.shard_inclusion_proof.shard_state_root,
         );
         if !ct_eq_32(&self.new_committee_binding, &expected_binding) {
@@ -3914,84 +5356,301 @@ mod tests {
             Err(HyperscaleDasError::TurnstileCapExceeded { .. })
         ));
 
-        // Valid transition within gross cap succeeds.
+        // Valid transition within gross cap succeeds (matches gross_out_this_ckpt == 500 VRNM).
         let valid_next = FractalSupplyVectorV3 {
-            express: 9_600 * vrnm,
+            express: 9_500 * vrnm,
             shielded: 0,
             bonded: 500 * vrnm,
             burned: 0,
             minted: 10_500 * vrnm,
             cum_out: 500 * vrnm,
             cum_in: 0,
-            cum_refunded: 100 * vrnm,
+            cum_refunded: 0,
         };
         st.apply_checkpoint_transition(CheckpointSeq(11), valid_next, 500 * vrnm)
             .unwrap();
 
-        // Decreasing cum_refunded on the next checkpoint MUST be rejected (strict monotonicity).
-        let regressing_refund = FractalSupplyVectorV3 {
-            express: 9_550 * vrnm,
+        // Build real FractalSumTree + outbox commitments for Shard 7 (sender) and Shard 42 (receiver/sender).
+        let mut tree = FractalSumTree::new();
+        let s7_supply = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_000 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let s9_supply = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_000 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let s7_records = vec![
+            TeleportOutboxRecord {
+                src_shard_id: 7,
+                dst_shard_id: 42,
+                src_checkpoint_seq: CheckpointSeq(11),
+                src_timestamp_secs: 1_000,
+                outbox_index: 0,
+                sender: [0x11u8; 32],
+                recipient: [0x22u8; 32],
+                amount: 10 * vrnm,
+            },
+            TeleportOutboxRecord {
+                src_shard_id: 7,
+                dst_shard_id: 42,
+                src_checkpoint_seq: CheckpointSeq(11),
+                src_timestamp_secs: 1_000,
+                outbox_index: 1,
+                sender: [0x12u8; 32],
+                recipient: [0x23u8; 32],
+                amount: 20 * vrnm,
+            },
+        ];
+        let s9_records = vec![TeleportOutboxRecord {
+            src_shard_id: 9,
+            dst_shard_id: 42,
+            src_checkpoint_seq: CheckpointSeq(11),
+            src_timestamp_secs: 1_000,
+            outbox_index: 0,
+            sender: [0x19u8; 32],
+            recipient: [0x29u8; 32],
+            amount: 15 * vrnm,
+        }];
+        let s42_records = vec![TeleportOutboxRecord {
+            src_shard_id: 42,
+            dst_shard_id: 7,
+            src_checkpoint_seq: CheckpointSeq(11),
+            src_timestamp_secs: 1_000,
+            outbox_index: 0,
+            sender: [0x42u8; 32],
+            recipient: [0x77u8; 32],
+            amount: 10 * vrnm,
+        }];
+        let empty_spent = ShardTurnstileState::new(7, CheckpointSeq(11), s7_supply, 500 * vrnm, 4_096)
+            .unwrap()
+            .spent_nullifiers_root()
+            .unwrap();
+        let s7_state_root = compute_shard_state_root(
+            &[0xA7u8; 32],
+            &TeleportOutboxRecord::compute_outbox_root(&s7_records).unwrap(),
+            &empty_spent,
+        );
+        let s9_state_root = compute_shard_state_root(
+            &[0xA9u8; 32],
+            &TeleportOutboxRecord::compute_outbox_root(&s9_records).unwrap(),
+            &empty_spent,
+        );
+        let s42_state_root = compute_shard_state_root(
+            &[0x42u8; 32],
+            &TeleportOutboxRecord::compute_outbox_root(&s42_records).unwrap(),
+            &st.spent_nullifiers_root().unwrap(),
+        );
+        tree.update_shard(7, s7_state_root, s7_supply).unwrap();
+        tree.update_shard(9, s9_state_root, s9_supply).unwrap();
+        tree.update_shard(42, s42_state_root, valid_next).unwrap();
+        let src_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(11), 1_000, EmissionEpoch(0))
+            .unwrap();
+        let s7_incl = tree.build_shard_inclusion_proof(7).unwrap();
+        let s9_incl = tree.build_shard_inclusion_proof(9).unwrap();
+        let s42_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+        let outbox_s7_0 =
+            TeleportOutboxInclusionProof::build(&s7_records, 0, [0xA7u8; 32], empty_spent, s7_incl.clone())
+                .unwrap();
+        let outbox_s7_1 =
+            TeleportOutboxInclusionProof::build(&s7_records, 1, [0xA7u8; 32], empty_spent, s7_incl)
+                .unwrap();
+        let outbox_s9_0 =
+            TeleportOutboxInclusionProof::build(&s9_records, 0, [0xA9u8; 32], empty_spent, s9_incl)
+                .unwrap();
+        let outbox_s42_0 = TeleportOutboxInclusionProof::build(
+            &s42_records,
+            0,
+            [0x42u8; 32],
+            st.spent_nullifiers_root().unwrap(),
+            s42_incl,
+        )
+        .unwrap();
+
+        // Advance global checkpoint past T_maturity (t = 1,064) and freeze Shard 9.
+        tree.freeze_shard(9).unwrap();
+        let matured_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(12), 1_064, EmissionEpoch(0))
+            .unwrap();
+        let matured_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+        // Premature claim at +63 s MUST fail (`T_maturity = 64 s`).
+        assert!(matches!(
+            st.claim_matured_teleport(
+                &outbox_s7_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &matured_ckpt,
+                &matured_incl,
+                &matured_ckpt.global_root,
+                1_063,
+            ),
+            Err(HyperscaleDasError::TeleportNotMatured { .. })
+        ));
+        // Claim at +64 s succeeds, and replay of same scoped nullifier MUST fail.
+        let claimed = st
+            .claim_matured_teleport(
+                &outbox_s7_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &matured_ckpt,
+                &matured_incl,
+                &matured_ckpt.global_root,
+                1_064,
+            )
+            .unwrap();
+        assert_eq!(claimed, 10 * vrnm);
+        assert_eq!(
+            st.claim_matured_teleport(
+                &outbox_s7_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &matured_ckpt,
+                &matured_incl,
+                &matured_ckpt.global_root,
+                1_065,
+            ),
+            Err(HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                src_shard_id: 7,
+                src_checkpoint_seq: 11,
+                outbox_index: 0,
+            })
+        );
+        // Claim from frozen source shard 9 MUST fail.
+        assert_eq!(
+            st.claim_matured_teleport(
+                &outbox_s9_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &matured_ckpt,
+                &matured_incl,
+                &matured_ckpt.global_root,
+                1_064,
+            ),
+            Err(HyperscaleDasError::ShardFrozen(9))
+        );
+        // Expired claim at +513 s MUST fail.
+        assert!(matches!(
+            st.claim_matured_teleport(
+                &outbox_s7_1,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &matured_ckpt,
+                &matured_incl,
+                &matured_ckpt.global_root,
+                1_513,
+            ),
+            Err(HyperscaleDasError::TeleportExpired { .. })
+        ));
+
+        // Build post-TTL checkpoint (t = 1,520 > 1,000 + 512) proving Shard 7 never claimed s42_records[0].
+        let dst_s7_turnstile =
+            ShardTurnstileState::new(7, CheckpointSeq(12), s7_supply, 500 * vrnm, 4_096).unwrap();
+        let post_ttl_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(13), 1_520, EmissionEpoch(0))
+            .unwrap();
+        let dst_s7_post_incl = tree.build_shard_inclusion_proof(7).unwrap();
+        let non_claim_proof = dst_s7_turnstile
+            .build_non_claim_proof(
+                42,
+                CheckpointSeq(11),
+                0,
+                [0xA7u8; 32],
+                TeleportOutboxRecord::compute_outbox_root(&s7_records).unwrap(),
+                dst_s7_post_incl,
+            )
+            .unwrap();
+
+        // Refund before 768 s MUST fail; at 768 s succeeds and stages refund without mutating prev_supply!
+        let cap_before_refund = st.gross_turnstile_cap().unwrap();
+        assert!(matches!(
+            st.refund_expired_outbound_teleport(
+                &outbox_s42_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &non_claim_proof,
+                &post_ttl_ckpt,
+                &post_ttl_ckpt.global_root,
+                1_767,
+            ),
+            Err(HyperscaleDasError::RefundWindowNotOpen { .. })
+        ));
+        let new_ref = st
+            .refund_expired_outbound_teleport(
+                &outbox_s42_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &non_claim_proof,
+                &post_ttl_ckpt,
+                &post_ttl_ckpt.global_root,
+                1_768,
+            )
+            .unwrap();
+        assert_eq!(new_ref, 10 * vrnm);
+        assert_eq!(st.gross_turnstile_cap().unwrap(), cap_before_refund);
+        assert_eq!(st.prev_supply.cum_refunded, 0);
+        assert_eq!(st.staged_refunded_this_ckpt, 10 * vrnm);
+        // Replaying outbox refund index 0 MUST fail.
+        assert_eq!(
+            st.refund_expired_outbound_teleport(
+                &outbox_s42_0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &non_claim_proof,
+                &post_ttl_ckpt,
+                &post_ttl_ckpt.global_root,
+                1_770,
+            ),
+            Err(HyperscaleDasError::ScopedTeleportNullifierReplayed {
+                src_shard_id: 42,
+                src_checkpoint_seq: 11,
+                outbox_index: 0,
+            })
+        );
+
+        // Commit checkpoint 12 reconciling staged_in = 10 VRNM and staged_refunded = 10 VRNM.
+        let ckpt12_supply = FractalSupplyVectorV3 {
+            express: 9_520 * vrnm,
             shielded: 0,
             bonded: 500 * vrnm,
             burned: 0,
             minted: 10_500 * vrnm,
             cum_out: 500 * vrnm,
-            cum_in: 0,
-            cum_refunded: 50 * vrnm, // < 100 VRNM!
+            cum_in: 10 * vrnm,
+            cum_refunded: 10 * vrnm,
+        };
+        st.apply_checkpoint_transition(CheckpointSeq(12), ckpt12_supply, 500 * vrnm)
+            .unwrap();
+
+        // Decreasing cum_refunded on checkpoint 13 MUST be rejected (strict monotonicity).
+        let regressing_refund = FractalSupplyVectorV3 {
+            express: 9_515 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 10 * vrnm,
+            cum_refunded: 5 * vrnm,
         };
         assert!(matches!(
-            st.apply_checkpoint_transition(CheckpointSeq(12), regressing_refund, 500 * vrnm),
+            st.apply_checkpoint_transition(CheckpointSeq(13), regressing_refund, 500 * vrnm),
             Err(HyperscaleDasError::NonMonotonicCounter(_))
         ));
-
-        // Matured teleport window (`T_maturity = 64 s`, `TTL = 512 s`) and refund window (`768..=1024 s`).
-        let mut global_ckpt = GlobalCheckpointRoot {
-            checkpoint_seq: CheckpointSeq(11),
-            timestamp_secs: 1_000,
-            emission_epoch: EmissionEpoch(0),
-            global_root: [0x55u8; 32],
-            global_supply: FractalSupplyVectorV3::zero(),
-            frozen_shard_bitmap: [0u64; HYPERSCALE_BUCKETS],
-        };
-
-        // Premature claim at +63 s MUST fail (`T_maturity = 64 s`).
-        assert!(matches!(
-            st.claim_matured_teleport(7, 1_000, 1_063, 99, &global_ckpt),
-            Err(HyperscaleDasError::TeleportNotMatured { .. })
-        ));
-        // Claim at +64 s succeeds, and replay of same nullifier 99 MUST fail.
-        st.claim_matured_teleport(7, 1_000, 1_064, 99, &global_ckpt)
-            .unwrap();
-        assert_eq!(
-            st.claim_matured_teleport(7, 1_000, 1_065, 99, &global_ckpt),
-            Err(HyperscaleDasError::TeleportNullifierReplayed(99))
-        );
-        // Claim from frozen source shard MUST fail.
-        global_ckpt.mark_shard_frozen(9).unwrap();
-        assert_eq!(
-            st.claim_matured_teleport(9, 1_000, 1_064, 100, &global_ckpt),
-            Err(HyperscaleDasError::ShardFrozen(9))
-        );
-        // Expired claim at +513 s MUST fail.
-        assert!(matches!(
-            st.claim_matured_teleport(7, 1_000, 1_513, 101, &global_ckpt),
-            Err(HyperscaleDasError::TeleportExpired { .. })
-        ));
-
-        // Refund before 768 s MUST fail; at 768 s succeeds and monotonically increments cum_refunded.
-        assert!(matches!(
-            st.refund_expired_outbound_teleport(1_000, 1_767, 5, 10 * vrnm, &global_ckpt),
-            Err(HyperscaleDasError::RefundWindowNotOpen { .. })
-        ));
-        let new_ref = st
-            .refund_expired_outbound_teleport(1_000, 1_768, 5, 10 * vrnm, &global_ckpt)
-            .unwrap();
-        assert_eq!(new_ref, 110 * vrnm);
-        // Replaying outbox refund index 5 MUST fail.
-        assert_eq!(
-            st.refund_expired_outbound_teleport(1_000, 1_770, 5, 10 * vrnm, &global_ckpt),
-            Err(HyperscaleDasError::TeleportNullifierReplayed(5))
-        );
     }
 
     #[test]
@@ -4065,22 +5724,22 @@ mod tests {
             beacon_randomness: beacon_rand,
             new_committee_binding: binding,
         };
-        proof.verify(768).unwrap();
+        proof.verify(768, &ckpt.global_root, &beacon_rand).unwrap();
 
         // Mid-epoch reconstitution (same RotationEpoch) MUST fail!
         let mut mid_epoch = proof.clone();
         mid_epoch.reconstitution_rotation_epoch = RotationEpoch(7);
-        assert!(mid_epoch.verify(768).is_err());
+        assert!(mid_epoch.verify(768, &ckpt.global_root, &beacon_rand).is_err());
 
         // Legacy m -> 2m expansion MUST fail!
         let mut expanded = proof.clone();
         expanded.committee_size = 768;
-        assert!(expanded.verify(384).is_err());
+        assert!(expanded.verify(384, &ckpt.global_root, &beacon_rand).is_err());
 
         // Quorum downgrade below alpha = 0.70 MUST fail!
         let mut downgraded = proof.clone();
         downgraded.quorum_size = 513;
-        assert!(downgraded.verify(768).is_err());
+        assert!(downgraded.verify(768, &ckpt.global_root, &beacon_rand).is_err());
     }
 
     #[test]
@@ -4256,5 +5915,684 @@ mod tests {
             NonCanonicalSymbolFraudProof::from_wire_bytes(&wire).unwrap(),
             nc_col_proof
         );
+    }
+
+    #[test]
+    fn test_crit01_claim_then_refund_double_spend_turnstile_inflation_and_atomic_bitmap_blocked() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let src_supply = FractalSupplyVectorV3 {
+            express: 9_900 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 100 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let dst_supply = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let mut src_ts =
+            ShardTurnstileState::new(10, CheckpointSeq(1), src_supply, 500 * vrnm, 1_024).unwrap();
+        let mut dst_ts =
+            ShardTurnstileState::new(20, CheckpointSeq(1), dst_supply, 500 * vrnm, 1_024).unwrap();
+
+        let rec_claimed = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 2_000,
+            outbox_index: 0,
+            sender: [0x10u8; 32],
+            recipient: [0x20u8; 32],
+            amount: 40 * vrnm,
+        };
+        let rec_unclaimed = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 2_000,
+            outbox_index: 1,
+            sender: [0x11u8; 32],
+            recipient: [0x21u8; 32],
+            amount: 60 * vrnm,
+        };
+        let rec_over_cum_out = TeleportOutboxRecord {
+            src_shard_id: 10,
+            dst_shard_id: 20,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 2_000,
+            outbox_index: 2,
+            sender: [0x12u8; 32],
+            recipient: [0x22u8; 32],
+            amount: 200 * vrnm, // exceeds src_supply.cum_out = 100 VRNM!
+        };
+        let src_records = vec![rec_claimed, rec_unclaimed, rec_over_cum_out];
+        let src_outbox_root = TeleportOutboxRecord::compute_outbox_root(&src_records).unwrap();
+        let dst_empty_outbox = TeleportOutboxRecord::compute_outbox_root(&[]).unwrap();
+
+        let mut tree = FractalSumTree::new();
+        tree.update_shard(
+            10,
+            compute_shard_state_root(
+                &[0x10u8; 32],
+                &src_outbox_root,
+                &src_ts.spent_nullifiers_root().unwrap(),
+            ),
+            src_supply,
+        )
+        .unwrap();
+        tree.update_shard(
+            20,
+            compute_shard_state_root(
+                &[0x20u8; 32],
+                &dst_empty_outbox,
+                &dst_ts.spent_nullifiers_root().unwrap(),
+            ),
+            dst_supply,
+        )
+        .unwrap();
+        let src_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(1), 2_000, EmissionEpoch(0))
+            .unwrap();
+        let src_incl = tree.build_shard_inclusion_proof(10).unwrap();
+
+        let outbox_p0 = TeleportOutboxInclusionProof::build(
+            &src_records,
+            0,
+            [0x10u8; 32],
+            src_ts.spent_nullifiers_root().unwrap(),
+            src_incl.clone(),
+        )
+        .unwrap();
+        let outbox_p1 = TeleportOutboxInclusionProof::build(
+            &src_records,
+            1,
+            [0x10u8; 32],
+            src_ts.spent_nullifiers_root().unwrap(),
+            src_incl.clone(),
+        )
+        .unwrap();
+        let outbox_p2 = TeleportOutboxInclusionProof::build(
+            &src_records,
+            2,
+            [0x10u8; 32],
+            src_ts.spent_nullifiers_root().unwrap(),
+            src_incl,
+        )
+        .unwrap();
+
+        // Advance to matured checkpoint at t = 2,064 and claim outbox_index 0 on dst Shard 20.
+        let mat_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(2), 2_064, EmissionEpoch(0))
+            .unwrap();
+        let mat_incl = tree.build_shard_inclusion_proof(20).unwrap();
+        dst_ts
+            .claim_matured_teleport(
+                &outbox_p0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &mat_ckpt,
+                &mat_incl,
+                &mat_ckpt.global_root,
+                2_064,
+            )
+            .unwrap();
+
+        // Commit dst Shard 20's updated spent_nullifiers_root into post-TTL checkpoint (t = 2,520 > 2,000 + 512).
+        let dst_supply_after = FractalSupplyVectorV3 {
+            express: 10_040 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 40 * vrnm,
+            cum_refunded: 0,
+        };
+        tree.update_shard(
+            20,
+            compute_shard_state_root(
+                &[0x20u8; 32],
+                &dst_empty_outbox,
+                &dst_ts.spent_nullifiers_root().unwrap(),
+            ),
+            dst_supply_after,
+        )
+        .unwrap();
+        let post_ttl_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(3), 2_520, EmissionEpoch(0))
+            .unwrap();
+        let dst_post_incl = tree.build_shard_inclusion_proof(20).unwrap();
+
+        // 1. CRIT-01: Claim-then-refund double-spend on outbox_index 0 MUST fail!
+        assert!(matches!(
+            dst_ts.build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                0,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_post_incl.clone(),
+            ),
+            Err(HyperscaleDasError::InvalidNonClaimProof(_))
+        ));
+        // Even if attacker tries to pass stale pre-claim checkpoint (t = 2,000 <= 2,512) as post_ttl_ckpt:
+        let stale_dst_ts =
+            ShardTurnstileState::new(20, CheckpointSeq(1), dst_supply, 500 * vrnm, 1_024).unwrap();
+        let stale_nc = stale_dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                0,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                tree.build_shard_inclusion_proof(20).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_p0,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &stale_nc,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                2_768,
+            ),
+            Err(HyperscaleDasError::StaleCheckpoint { .. })
+        ));
+
+        // 2. CRIT-01: Refund exceeding prev_supply.cum_out MUST fail WITHOUT burning bitmap bit 2!
+        let nc_p2 = dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                2,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_post_incl.clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            src_ts.refund_expired_outbound_teleport(
+                &outbox_p2,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &nc_p2,
+                &post_ttl_ckpt,
+                &post_ttl_ckpt.global_root,
+                2_768,
+            ),
+            Err(HyperscaleDasError::RefundExceedsOutboundSupply { .. })
+        ));
+        // Atomic check: bit 2 was NOT burned on failed refund!
+        assert!(
+            src_ts
+                .refunded_outbox_bitmaps
+                .get(&1)
+                .map_or(true, |bm| !bm.is_set(2).unwrap())
+        );
+
+        // 3. Valid unclaimed outbox_index 1 (KeyPresentBitUnset path!) succeeds and NEVER inflates TurnstileCap!
+        let cap_before = src_ts.gross_turnstile_cap().unwrap();
+        let nc_p1 = dst_ts
+            .build_non_claim_proof(
+                10,
+                CheckpointSeq(1),
+                1,
+                [0x20u8; 32],
+                dst_empty_outbox,
+                dst_post_incl,
+            )
+            .unwrap();
+        let proj = src_ts
+            .refund_expired_outbound_teleport(
+                &outbox_p1,
+                &src_ckpt,
+                &src_ckpt.global_root,
+                &nc_p1,
+                &post_ttl_ckpt,
+                &post_ttl_ckpt.global_root,
+                2_768,
+            )
+            .unwrap();
+        assert_eq!(proj, 60 * vrnm);
+        assert_eq!(src_ts.gross_turnstile_cap().unwrap(), cap_before);
+        assert_eq!(src_ts.prev_supply.express, 9_900 * vrnm);
+    }
+
+    #[test]
+    fn test_crit02_stale_ckpt_freeze_bypass_self_teleport_and_cross_shard_nullifier_isolation() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let base_supply = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_000 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let mut dst_ts =
+            ShardTurnstileState::new(30, CheckpointSeq(1), base_supply, 500 * vrnm, 1_024).unwrap();
+        let empty_spent = dst_ts.spent_nullifiers_root().unwrap();
+
+        let rec_s1 = TeleportOutboxRecord {
+            src_shard_id: 1,
+            dst_shard_id: 30,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 5_000,
+            outbox_index: 0,
+            sender: [0x01u8; 32],
+            recipient: [0x30u8; 32],
+            amount: 50 * vrnm,
+        };
+        let rec_s2 = TeleportOutboxRecord {
+            src_shard_id: 2,
+            dst_shard_id: 30,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 5_000,
+            outbox_index: 0, // Same outbox_index = 0 on DIFFERENT source shard!
+            sender: [0x02u8; 32],
+            recipient: [0x30u8; 32],
+            amount: 50 * vrnm,
+        };
+        let rec_self = TeleportOutboxRecord {
+            src_shard_id: 30,
+            dst_shard_id: 30,
+            src_checkpoint_seq: CheckpointSeq(1),
+            src_timestamp_secs: 5_000,
+            outbox_index: 0,
+            sender: [0x30u8; 32],
+            recipient: [0x30u8; 32],
+            amount: 50 * vrnm,
+        };
+
+        let mut tree = FractalSumTree::new();
+        for (sid, recs) in [(1u16, vec![rec_s1]), (2u16, vec![rec_s2]), (30u16, vec![rec_self])] {
+            let root = compute_shard_state_root(
+                &[sid as u8; 32],
+                &TeleportOutboxRecord::compute_outbox_root(&recs).unwrap(),
+                &empty_spent,
+            );
+            tree.update_shard(sid, root, base_supply).unwrap();
+        }
+        let ckpt1 = tree
+            .finalize_checkpoint(CheckpointSeq(1), 5_000, EmissionEpoch(0))
+            .unwrap();
+        let incl1_s1 = tree.build_shard_inclusion_proof(1).unwrap();
+        let incl1_s2 = tree.build_shard_inclusion_proof(2).unwrap();
+        let incl1_s30 = tree.build_shard_inclusion_proof(30).unwrap();
+
+        let p_s1 =
+            TeleportOutboxInclusionProof::build(&[rec_s1], 0, [1u8; 32], empty_spent, incl1_s1)
+                .unwrap();
+        let p_s2 =
+            TeleportOutboxInclusionProof::build(&[rec_s2], 0, [2u8; 32], empty_spent, incl1_s2)
+                .unwrap();
+        let p_self =
+            TeleportOutboxInclusionProof::build(&[rec_self], 0, [30u8; 32], empty_spent, incl1_s30.clone())
+                .unwrap();
+
+        // Watchtower freezes Shard 1 at t = 5,012 before T_maturity (5,064)!
+        tree.freeze_shard(1).unwrap();
+        let ckpt2 = tree
+            .finalize_checkpoint(CheckpointSeq(2), 5_064, EmissionEpoch(0))
+            .unwrap();
+        let incl2_s30 = tree.build_shard_inclusion_proof(30).unwrap();
+
+        // 1. CRIT-02: Passing stale pre-freeze ckpt1 (t = 5,000 < 5,064) as matured_global_ckpt MUST FAIL!
+        assert!(matches!(
+            dst_ts.claim_matured_teleport(
+                &p_s1,
+                &ckpt1,
+                &ckpt1.global_root,
+                &ckpt1,
+                &incl1_s30,
+                &ckpt1.global_root,
+                5_064,
+            ),
+            Err(HyperscaleDasError::StaleCheckpoint { .. })
+        ));
+
+        // 2. CRIT-02: Passing matured ckpt2 rejects frozen Shard 1; clearing frozen bit fails Merkle check!
+        assert_eq!(
+            dst_ts.claim_matured_teleport(
+                &p_s1,
+                &ckpt1,
+                &ckpt1.global_root,
+                &ckpt2,
+                &incl2_s30,
+                &ckpt2.global_root,
+                5_064,
+            ),
+            Err(HyperscaleDasError::ShardFrozen(1))
+        );
+        let mut tampered_ckpt2 = ckpt2;
+        tampered_ckpt2.frozen_shard_bitmap = [0u64; HYPERSCALE_BUCKETS];
+        assert!(matches!(
+            dst_ts.claim_matured_teleport(
+                &p_s1,
+                &ckpt1,
+                &ckpt1.global_root,
+                &tampered_ckpt2,
+                &incl2_s30,
+                &ckpt2.global_root,
+                5_064,
+            ),
+            Err(HyperscaleDasError::MerkleProofMismatch(_))
+        ));
+
+        // 3. CRIT-02: Self-teleport MUST be rejected!
+        assert_eq!(
+            dst_ts.claim_matured_teleport(
+                &p_self,
+                &ckpt1,
+                &ckpt1.global_root,
+                &ckpt2,
+                &incl2_s30,
+                &ckpt2.global_root,
+                5_064,
+            ),
+            Err(HyperscaleDasError::SelfTeleportForbidden(30))
+        );
+
+        // 4. CRIT-02: Unfrozen Shard 2 outbox_index 0 succeeds cleanly (no collision with other shards!).
+        assert_eq!(
+            dst_ts
+                .claim_matured_teleport(
+                    &p_s2,
+                    &ckpt1,
+                    &ckpt1.global_root,
+                    &ckpt2,
+                    &incl2_s30,
+                    &ckpt2.global_root,
+                    5_064,
+                )
+                .unwrap(),
+            50 * vrnm
+        );
+    }
+
+    #[test]
+    fn test_crit03_global_root_commits_frozen_bitmap_and_metadata_against_glass_break_hijack() {
+        let mut tree = FractalSumTree::new();
+        let vrnm = VERN_PER_VRNM as u128;
+        let vec_s77 = FractalSupplyVectorV3 {
+            express: 100 * vrnm,
+            shielded: 0,
+            bonded: 0,
+            burned: 0,
+            minted: 100 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        tree.update_shard(77, [0x77u8; 32], vec_s77).unwrap();
+        // Shard 77 is LIVE (NOT frozen!).
+        let live_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(5), 500, EmissionEpoch(1))
+            .unwrap();
+        let live_incl = tree.build_shard_inclusion_proof(77).unwrap();
+        let trusted_root = live_ckpt.global_root;
+        let trusted_beacon = [0xEEu8; 32];
+
+        // Attacker flips Shard 77's frozen bit on anchored_global_ckpt (and even on inclusion proof!)
+        // trying to hijack live Shard 77 against trusted_root!
+        let mut forged_ckpt = live_ckpt;
+        forged_ckpt.mark_shard_frozen(77).unwrap();
+        let mut forged_incl = live_incl;
+        forged_incl.frozen_shard_bitmap = forged_ckpt.frozen_shard_bitmap;
+        let binding = derive_reconstitution_binding(
+            &trusted_beacon,
+            RotationEpoch(2),
+            77,
+            &trusted_root,
+            &forged_incl.shard_state_root,
+        );
+        let hijack_proof = LivenessGlassBreakProof {
+            stalled_shard_id: 77,
+            anchored_global_ckpt: forged_ckpt,
+            shard_inclusion_proof: forged_incl,
+            stalled_rotation_epoch: RotationEpoch(1),
+            reconstitution_rotation_epoch: RotationEpoch(2),
+            committee_size: 384,
+            quorum_size: non_downgradable_quorum(384),
+            beacon_randomness: trusted_beacon,
+            new_committee_binding: binding,
+        };
+        assert!(matches!(
+            hijack_proof.verify(384, &trusted_root, &trusted_beacon),
+            Err(HyperscaleDasError::MerkleProofMismatch(_))
+        ));
+
+        // Now legitimately freeze Shard 77 in the tree and finalize checkpoint 6 -> verify succeeds,
+        // while spoofing beacon_randomness or emission_epoch MUST fail!
+        tree.freeze_shard(77).unwrap();
+        let frozen_ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(6), 532, EmissionEpoch(1))
+            .unwrap();
+        let frozen_incl = tree.build_shard_inclusion_proof(77).unwrap();
+        let valid_binding = derive_reconstitution_binding(
+            &trusted_beacon,
+            RotationEpoch(2),
+            77,
+            &frozen_ckpt.global_root,
+            &frozen_incl.shard_state_root,
+        );
+        let valid_proof = LivenessGlassBreakProof {
+            stalled_shard_id: 77,
+            anchored_global_ckpt: frozen_ckpt,
+            shard_inclusion_proof: frozen_incl,
+            stalled_rotation_epoch: RotationEpoch(1),
+            reconstitution_rotation_epoch: RotationEpoch(2),
+            committee_size: 384,
+            quorum_size: non_downgradable_quorum(384),
+            beacon_randomness: trusted_beacon,
+            new_committee_binding: valid_binding,
+        };
+        valid_proof
+            .verify(384, &frozen_ckpt.global_root, &trusted_beacon)
+            .unwrap();
+
+        // Wrong expected beacon randomness MUST fail!
+        assert!(
+            valid_proof
+                .verify(384, &frozen_ckpt.global_root, &[0x11u8; 32])
+                .is_err()
+        );
+        // Spoofed emission_epoch MUST fail!
+        let mut spoofed_epoch = valid_proof;
+        spoofed_epoch.anchored_global_ckpt.emission_epoch = EmissionEpoch(999);
+        assert!(
+            spoofed_epoch
+                .verify(384, &frozen_ckpt.global_root, &trusted_beacon)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_high01_turnstile_reconciliation_monotonic_minted_burned_and_frozen_tree_update_blocked() {
+        let vrnm = VERN_PER_VRNM as u128;
+        let initial = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 500 * vrnm,
+            minted: 10_000 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let mut ts =
+            ShardTurnstileState::new(5, CheckpointSeq(1), initial, 500 * vrnm, 1_024).unwrap();
+
+        // 1. HIGH-01: Claiming delta_out > 0 without matching record_outbound_teleport MUST fail!
+        let bypassed_subcap = FractalSupplyVectorV3 {
+            express: 8_900 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 500 * vrnm,
+            minted: 10_000 * vrnm,
+            cum_out: 100 * vrnm, // gross_out_this_ckpt == 0!
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        assert!(matches!(
+            ts.apply_checkpoint_transition(CheckpointSeq(2), bypassed_subcap, 500 * vrnm),
+            Err(HyperscaleDasError::TurnstileAccountingMismatch {
+                field: "delta_out",
+                ..
+            })
+        ));
+
+        // 2. HIGH-01: Paired decrement of minted and burned (un-burning supply) MUST fail!
+        let unburned = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 400 * vrnm,  // decreased!
+            minted: 9_900 * vrnm, // decreased!
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        assert!(matches!(
+            ts.apply_checkpoint_transition(CheckpointSeq(2), unburned, 500 * vrnm),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 3. HIGH-01: Decreasing burned alone (converting burned into express) MUST fail!
+        let burned_regressed = FractalSupplyVectorV3 {
+            express: 9_100 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 400 * vrnm,
+            minted: 10_000 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        assert!(matches!(
+            ts.apply_checkpoint_transition(CheckpointSeq(2), burned_regressed, 500 * vrnm),
+            Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+
+        // 4. HIGH-01: FractalSumTree::update_shard MUST reject updates on a frozen shard!
+        let mut tree = FractalSumTree::new();
+        tree.update_shard(5, [0x05u8; 32], initial).unwrap();
+        tree.freeze_shard(5).unwrap();
+        assert_eq!(
+            tree.update_shard(5, [0x06u8; 32], initial),
+            Err(HyperscaleDasError::ShardFrozen(5))
+        );
+    }
+
+    #[test]
+    fn test_med01_invalid_axis_no_panic_and_wire_decode_upfront_bounds() {
+        let rs = TwoDimRsDas::new();
+        let data = deterministic_data_square(55);
+        let honest = rs.encode_square(5, 200, 2, &data).unwrap();
+        let mut bad_cells = honest.cells.clone();
+        bad_cells[3][21][22] = bad_cells[3][21][22].add(PublicField::from_u64(7));
+        let bad_commit = DaSquareCommitment::from_cells(5, 200, 2, &bad_cells).unwrap();
+        let da_roots = [[0u8; 32], [0u8; 32], bad_commit.da_root, [0u8; 32]];
+        let wave_path = compute_da_matrices_path(&da_roots, 2).unwrap();
+
+        // MED-01: Invalid DaAxis::Row(32) / DaAxis::Col(255) MUST return Err, NEVER panic!
+        assert!(
+            DaCodingFraudProof::build_from_grid(
+                &rs,
+                5,
+                200,
+                2,
+                &bad_cells,
+                &bad_commit,
+                wave_path,
+                DaAxis::Row(32),
+                21,
+                11,
+            )
+            .is_err()
+        );
+        assert!(
+            DaCodingFraudProof::build_from_grid(
+                &rs,
+                5,
+                200,
+                2,
+                &bad_cells,
+                &bad_commit,
+                wave_path,
+                DaAxis::Col(255),
+                21,
+                11,
+            )
+            .is_err()
+        );
+
+        // MED-01: Valid wire bytes mutated to out-of-range shard_id / coordinates MUST fail at decode time!
+        let coding = DaCodingFraudProof::build_from_grid(
+            &rs,
+            5,
+            200,
+            2,
+            &bad_cells,
+            &bad_commit,
+            wave_path,
+            DaAxis::Row(3),
+            21,
+            11,
+        )
+        .unwrap();
+        let mut coding_wire = coding.to_wire_bytes();
+        coding_wire[8..10].copy_from_slice(&4096u16.to_le_bytes());
+        assert_eq!(
+            DaCodingFraudProof::from_wire_bytes(&coding_wire),
+            Err(HyperscaleDasError::ShardOutOfRange(4096))
+        );
+        let mut bad_parity = coding.to_wire_bytes();
+        bad_parity[21] = 15; // parity_idx < 16
+        assert!(DaCodingFraudProof::from_wire_bytes(&bad_parity).is_err());
+
+        // AxisMismatchFraudProof upfront shard_id and row/col decode bounds.
+        let mut axis_wire = [0u8; AXIS_MISMATCH_FRAUD_WIRE_BYTES];
+        axis_wire[0..8].copy_from_slice(&DOMAIN_TAG_DA_AXIS_MISMATCH_FRAUD.to_le_bytes());
+        axis_wire[8..10].copy_from_slice(&4096u16.to_le_bytes());
+        assert_eq!(
+            AxisMismatchFraudProof::from_wire_bytes(&axis_wire),
+            Err(HyperscaleDasError::ShardOutOfRange(4096))
+        );
+        axis_wire[8..10].copy_from_slice(&1u16.to_le_bytes());
+        axis_wire[19] = 32; // row >= 32
+        assert!(matches!(
+            AxisMismatchFraudProof::from_wire_bytes(&axis_wire),
+            Err(HyperscaleDasError::InvalidCoordinate { row: 32, .. })
+        ));
+
+        // NonCanonicalSymbolFraudProof upfront shard_id and pair_idx decode bounds.
+        let mut nc_wire = [0u8; NON_CANONICAL_FRAUD_WIRE_BYTES];
+        nc_wire[0..8].copy_from_slice(&DOMAIN_TAG_DA_NON_CANONICAL_FRAUD.to_le_bytes());
+        nc_wire[8..10].copy_from_slice(&4096u16.to_le_bytes());
+        assert_eq!(
+            NonCanonicalSymbolFraudProof::from_wire_bytes(&nc_wire),
+            Err(HyperscaleDasError::ShardOutOfRange(4096))
+        );
+        nc_wire[8..10].copy_from_slice(&1u16.to_le_bytes());
+        nc_wire[21] = 32; // pair_idx >= 32
+        assert!(matches!(
+            NonCanonicalSymbolFraudProof::from_wire_bytes(&nc_wire),
+            Err(HyperscaleDasError::InvalidCoordinate { .. })
+        ));
     }
 }
