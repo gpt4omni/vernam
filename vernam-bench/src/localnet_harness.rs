@@ -96,6 +96,9 @@ pub struct FuzzSuiteReport {
     pub dag_headers_rejected: usize,
     pub fraud_certs_rejected: usize,
     pub json_bombs_survived: usize,
+    /// B-06: Count of mutated/forged/truncated valid artifacts unexpectedly accepted (`Ok`).
+    /// Must ALWAYS be `0`!
+    pub forged_or_truncated_accepted: usize,
     pub panics: usize,
 }
 
@@ -112,6 +115,7 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
     let mut dag_headers_rejected = 0usize;
     let mut fraud_certs_rejected = 0usize;
     let mut json_bombs_survived = 0usize;
+    let mut forged_or_truncated_accepted = 0usize;
     let mut panics = 0usize;
 
     // L-26: Helper that actually catches panics via `catch_unwind` instead of hardcoding `panics: 0`.
@@ -182,27 +186,28 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
         rng.fill_bytes(&mut junk);
 
         // 1. Fuzz VRM3 WireFrameV3 decoder with junk, truncated valid frames, bit-flipped MACs,
-        //    and u32::MAX payload_len bombs (L-26: all wrapped in catch_unwind)!
-        if run_checked(&mut || WireFrameV3::decode_and_verify(&junk, &link_key).is_err())
-            == Some(true)
-        {
-            wire_frames_rejected += 1;
+        //    and u32::MAX payload_len bombs (L-26: catch_unwind; B-06: NEVER ignore unexpected Ok!).
+        match run_checked(&mut || WireFrameV3::decode_and_verify(&junk, &link_key).is_err()) {
+            Some(true) => wire_frames_rejected += 1,
+            Some(false) if junk != valid_wire => forged_or_truncated_accepted += 1,
+            _ => {}
         }
         if !valid_wire.is_empty() {
             let mut mutated = valid_wire.clone();
             let idx = (rng.next_u64() as usize) % mutated.len();
             mutated[idx] ^= 1u8 << ((rng.next_u64() as u8) % 8);
-            if run_checked(&mut || WireFrameV3::decode_and_verify(&mutated, &link_key).is_err())
-                == Some(true)
-            {
-                wire_frames_rejected += 1;
+            match run_checked(&mut || WireFrameV3::decode_and_verify(&mutated, &link_key).is_err()) {
+                Some(true) => wire_frames_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
             let trunc = (rng.next_u64() as usize) % valid_wire.len();
-            if run_checked(&mut || {
+            match run_checked(&mut || {
                 WireFrameV3::decode_and_verify(&valid_wire[..trunc], &link_key).is_err()
-            }) == Some(true)
-            {
-                wire_frames_rejected += 1;
+            }) {
+                Some(true) => wire_frames_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
         }
         if i % 8 == 0 {
@@ -212,8 +217,10 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
             oom_hdr[4] = WIRE_VERSION;
             oom_hdr[5] = ((i % 13) as u8) + 1;
             oom_hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-            if run_checked(&mut || WireHeader::from_bytes(&oom_hdr).is_err()) == Some(true) {
-                wire_frames_rejected += 1;
+            match run_checked(&mut || WireHeader::from_bytes(&oom_hdr).is_err()) {
+                Some(true) => wire_frames_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
         }
 
@@ -223,10 +230,10 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
         }
         if !valid_batch.is_empty() {
             let trunc = (rng.next_u64() as usize) % valid_batch.len();
-            if run_checked(&mut || DagBatchPayload::from_bytes(&valid_batch[..trunc]).is_err())
-                == Some(true)
-            {
-                dag_batches_rejected += 1;
+            match run_checked(&mut || DagBatchPayload::from_bytes(&valid_batch[..trunc]).is_err()) {
+                Some(true) => dag_batches_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
         }
         if run_checked(&mut || DagBatchHeader::from_bytes(&junk).is_err()) == Some(true) {
@@ -234,10 +241,10 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
         }
         if !valid_hdr.is_empty() {
             let trunc = (rng.next_u64() as usize) % valid_hdr.len();
-            if run_checked(&mut || DagBatchHeader::from_bytes(&valid_hdr[..trunc]).is_err())
-                == Some(true)
-            {
-                dag_headers_rejected += 1;
+            match run_checked(&mut || DagBatchHeader::from_bytes(&valid_hdr[..trunc]).is_err()) {
+                Some(true) => dag_headers_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
         }
 
@@ -247,10 +254,10 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
         }
         if !valid_cert.is_empty() {
             let trunc = (rng.next_u64() as usize) % valid_cert.len();
-            if run_checked(&mut || UniversalFraudCert::from_bytes(&valid_cert[..trunc]).is_err())
-                == Some(true)
-            {
-                fraud_certs_rejected += 1;
+            match run_checked(&mut || UniversalFraudCert::from_bytes(&valid_cert[..trunc]).is_err()) {
+                Some(true) => fraud_certs_rejected += 1,
+                Some(false) => forged_or_truncated_accepted += 1,
+                None => {}
             }
         }
 
@@ -287,6 +294,7 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
         dag_headers_rejected,
         fraud_certs_rejected,
         json_bombs_survived,
+        forged_or_truncated_accepted,
         panics,
     }
 }
@@ -481,19 +489,25 @@ fn encode_signed_phase1_vote(
     wave_id: u64,
     state_checksum: &[u8; 32],
     sig: &ValidatorVoteSig,
+    hdr_bytes: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 1 + 32 + 8 + 4 + sig.ots_sig_bytes.len());
+    let mut out =
+        Vec::with_capacity(8 + 1 + 32 + 8 + 4 + sig.ots_sig_bytes.len() + 4 + hdr_bytes.len());
     out.extend_from_slice(&wave_id.to_le_bytes());
     out.push(1u8);
     out.extend_from_slice(state_checksum);
     out.extend_from_slice(&sig.validator_id.to_le_bytes());
     out.extend_from_slice(&(sig.ots_sig_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&sig.ots_sig_bytes);
+    out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(hdr_bytes);
     out
 }
 
-fn decode_signed_phase1_vote(payload: &[u8]) -> Result<(u64, [u8; 32], ValidatorVoteSig), String> {
-    if payload.len() < 53 || payload[8] != 1u8 {
+fn decode_signed_phase1_vote(
+    payload: &[u8],
+) -> Result<(u64, [u8; 32], ValidatorVoteSig, DagBatchHeader), String> {
+    if payload.len() < 57 || payload[8] != 1u8 {
         return Err("malformed signed Phase-1 DagVote".into());
     }
     let wave_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
@@ -501,17 +515,30 @@ fn decode_signed_phase1_vote(payload: &[u8]) -> Result<(u64, [u8; 32], Validator
     checksum.copy_from_slice(&payload[9..41]);
     let validator_id = u64::from_le_bytes(payload[41..49].try_into().unwrap());
     let sig_len = u32::from_le_bytes(payload[49..53].try_into().unwrap()) as usize;
-    if 53 + sig_len != payload.len() {
+    let sig_end = 53usize
+        .checked_add(sig_len)
+        .ok_or_else(|| "Phase-1 vote sig_len overflow".to_string())?;
+    if sig_end + 4 > payload.len() {
+        return Err("signed Phase-1 DagVote truncated before DagBatchHeader".into());
+    }
+    let hdr_len = u32::from_le_bytes(payload[sig_end..sig_end + 4].try_into().unwrap()) as usize;
+    let hdr_start = sig_end + 4;
+    let hdr_end = hdr_start
+        .checked_add(hdr_len)
+        .ok_or_else(|| "Phase-1 vote hdr_len overflow".to_string())?;
+    if hdr_end != payload.len() {
         return Err("signed Phase-1 DagVote length mismatch".into());
     }
+    let hdr = DagBatchHeader::from_bytes(&payload[hdr_start..hdr_end]).map_err(|e| e.to_string())?;
     Ok((
         wave_id,
         checksum,
         ValidatorVoteSig {
             validator_id,
-            ots_sig_bytes: payload[53..].to_vec(),
+            ots_sig_bytes: payload[53..sig_end].to_vec(),
             uss_tag: None,
         },
+        hdr,
     ))
 }
 
@@ -628,6 +655,7 @@ impl LocalnetController {
         let link_keys: Vec<WireLinkKey> = (0..4).map(|_| WireLinkKey::generate()).collect();
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let v0_phase2_ready = Arc::new(AtomicBool::new(false));
         let live_corrupt_rejected = Arc::new(AtomicUsize::new(0));
         let recorded_ban_peer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let ban_mgr = Arc::new(Mutex::new(PeerBanManager::default()));
@@ -640,6 +668,7 @@ impl LocalnetController {
             addrs.push(listener.local_addr().map_err(|e| e.to_string())?);
             let k = link_keys[vid as usize].clone();
             let stop = Arc::clone(&shutdown);
+            let p2_ready = Arc::clone(&v0_phase2_ready);
             let corrupt_counter = Arc::clone(&live_corrupt_rejected);
             let bans = Arc::clone(&ban_mgr);
             let ban_peer_slot = Arc::clone(&recorded_ban_peer);
@@ -744,11 +773,12 @@ impl LocalnetController {
                 }
                 drop(reader);
                 drop(writer);
-                // Phase 2 live TCP corrupted-frame handler on V0 recording REAL peer_addr() (B-03):
+                // Phase 2 live TCP corrupted-frame handler on V0 recording REAL peer_addr() (B-03, L-09):
                 if vid == 0 && !stop.load(Ordering::Acquire) {
+                    p2_ready.store(true, Ordering::Release);
                     if let Ok(bad_stream) = accept_nonblocking_with_stop(
                         &listener,
-                        Duration::from_secs(3),
+                        Duration::from_secs(10),
                         &stop,
                         Duration::from_secs(2),
                     ) {
@@ -864,6 +894,34 @@ impl LocalnetController {
             return Err("BENCH-03: expected live TCP disconnect error from crashed V3".into());
         }
 
+        // L-09: Run Phase 2 (bit-flipped VRM3 frame to V0) IMMEDIATELY after Phase 1 once V0
+        // signals readiness, BEFORE Phase 3, eliminating any 3-second accept timeout race!
+        {
+            use std::io::Read;
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !v0_phase2_ready.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut bad_wire = WireFrameV3::seal(
+                WireMsgKind::DagBatch,
+                0,
+                2,
+                99,
+                b"corrupted-payload".to_vec(),
+                &link_keys[0],
+            )
+            .map_err(|e| e.to_string())?
+            .encode_to_vec();
+            bad_wire[28] ^= 0x80;
+            let mut client = TcpStream::connect(addrs[0]).map_err(|e| e.to_string())?;
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            client.write_all(&bad_wire).map_err(|e| e.to_string())?;
+            client.flush().map_err(|e| e.to_string())?;
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let mut eof_buf = [0u8; 1];
+            let _ = client.read(&mut eof_buf);
+        }
+
         // Phase 3 (live over TCP to surviving honest validator V2 BEFORE closing sockets, B-03):
         // Transmit 2 equivocating WOTS+ DagBatchHeaders to V2 over TCP; V2's MysticetiDagEngine
         // detects equivocation on-thread and sends serialized < 4 KB UniversalFraudCert frames back!
@@ -931,30 +989,6 @@ impl LocalnetController {
                 .ingest_fraud_cert(fraud_cert, auth_arc.as_ref(), &mut tok)
                 .map_err(|e| e.to_string())?;
             cartel_bonds_burned_vern = cartel_bonds_burned_vern.saturating_add(slashed);
-        }
-
-        // Phase 2: Send a bit-flipped VRM3 frame over a LIVE TCP socket to V0 BEFORE shutdown,
-        // verifying real wire-level InvalidMac rejection AND PeerBanManager strike on real peer_addr!
-        {
-            use std::io::Read;
-            let mut bad_wire = WireFrameV3::seal(
-                WireMsgKind::DagBatch,
-                0,
-                2,
-                99,
-                b"corrupted-payload".to_vec(),
-                &link_keys[0],
-            )
-            .map_err(|e| e.to_string())?
-            .encode_to_vec();
-            bad_wire[28] ^= 0x80;
-            let mut client = TcpStream::connect(addrs[0]).map_err(|e| e.to_string())?;
-            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
-            client.write_all(&bad_wire).map_err(|e| e.to_string())?;
-            client.flush().map_err(|e| e.to_string())?;
-            let _ = client.shutdown(std::net::Shutdown::Write);
-            let mut eof_buf = [0u8; 1];
-            let _ = client.read(&mut eof_buf);
         }
 
         drop(conns);
@@ -1081,7 +1115,12 @@ pub struct WanSolProofReport {
     pub wan_100ms_bench: DagTcpBenchReport,
     /// Matched sliding-window pipeline depth used for BOTH `0 ms` and `100 ms` runs (BENCH-02).
     pub matched_pipeline_window: usize,
-    /// Raw single-link wire bandwidth at 1,000,000 TPS (Mbps, before 3x fanout or RS-DA).
+    /// Per-link wire bytes/tx (unsigned 16 B/tx folded payload + WOTS+ headers/votes/cert/ACK, B-04).
+    pub per_link_bytes_per_tx: f64,
+    /// Total 4-validator hub fanout wire bytes/tx INCLUDING outbound batches/headers/certs AND
+    /// inbound WOTS+ votes + signed headers + Phase-2 ACKs (`B-04`).
+    pub total_fanout_bytes_per_tx: f64,
+    /// Raw single-link wire bandwidth at 1,000,000 TPS (Mbps, unsigned 16 B/tx folded payload + WOTS+ consensus framing, before 3x fanout or RS-DA).
     pub per_shard_1m_tps_single_link_mbps: f64,
     /// Exact 3-peer validator fanout bandwidth at 1,000,000 TPS for a 4-validator shard (Mbps).
     pub per_shard_1m_tps_3x_fanout_mbps: f64,
@@ -1178,9 +1217,15 @@ fn run_fresh_wave_tcp_dag_bench(
     let mut cleanup: HarnessCleanupGuard<Result<(u128, [u8; 32]), String>> =
         HarnessCleanupGuard::new(Arc::clone(&shutdown));
 
+    let eff_win = in_flight_window.clamp(8, 32);
+
     let mut server_addrs = Vec::with_capacity(num_validators);
 
-    for (vid_idx, my_vote_key) in vote_keys.into_iter().enumerate() {
+    // B-04: Move BOTH `my_hdr_key` AND `my_vote_key` into each validator's OWN thread!
+    // The driver thread holds ZERO private validator WOTS+ signing keys!
+    for (vid_idx, (my_hdr_key, my_vote_key)) in
+        hdr_keys.into_iter().zip(vote_keys.into_iter()).enumerate()
+    {
         let vid = vid_idx as u32;
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("bind validator {vid} failed: {e}"))?;
@@ -1214,9 +1259,14 @@ fn run_fresh_wave_tcp_dag_bench(
                 .map_err(|e| format!("validator {vid} clone failed: {e}"))?;
             let mut reader = BufReader::with_capacity(256 * 1024, read_stream);
             let mut writer = BufWriter::with_capacity(64 * 1024, stream);
-            // B-01: Real per-validator MysticetiDagEngine verifying 100% of WOTS+ headers!
-            let mut val_dag = MysticetiDagEngine::new(0, 1, val_committee)
-                .map_err(|e| format!("validator {vid} DAG init failed: {e}"))?;
+            // B-01 / B-04: `eff_win` parallel MysticetiDagEngine lanes so all `eff_win` waves
+            // pipeline simultaneously while every validator signs ONLY with its own private `my_hdr_key`!
+            let mut val_lane_dags: Vec<MysticetiDagEngine> = (0..eff_win)
+                .map(|_| {
+                    MysticetiDagEngine::new(0, 1, val_committee.clone())
+                        .map_err(|e| format!("validator {vid} DAG init failed: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             // B-02: Separate committed_balances vs speculative_balances (committed_balances is
             // NEVER mutated during Phase 1; diffs apply ONLY after verified Phase-2 DagCert QC!).
             let mut committed_balances = vec![INITIAL_ACCOUNT_BALANCE; NUM_ACCOUNTS];
@@ -1242,6 +1292,9 @@ fn run_fresh_wave_tcp_dag_bench(
                         if next_batch_wave >= num_waves {
                             return Err(format!("validator {vid} unexpected extra DagBatch"));
                         }
+                        let w_u64 = next_batch_wave as u64;
+                        let lane = next_batch_wave % eff_win;
+                        let lane_round = (next_batch_wave / eff_win) as u64;
                         let (r_w, s_w) = cw_keys[next_batch_wave];
                         let batch = DagBatchPayload::from_bytes(&frame.payload)
                             .map_err(|e| format!("validator {vid} bad DagBatchPayload: {e}"))?;
@@ -1280,46 +1333,33 @@ fn run_fresh_wave_tcp_dag_bench(
                         }
                         let checksum =
                             compute_balances_checksum(std::hint::black_box(&speculative_balances));
-                        let w_u64 = next_batch_wave as u64;
                         batch_digests_by_wave.insert(w_u64, b_digest);
                         phase1_checksums.insert(w_u64, checksum);
                         staged_diffs.insert(w_u64, diff);
                         next_batch_wave += 1;
-                    }
-                    WireMsgKind::DagHeader => {
-                        if next_hdr_wave >= num_waves {
-                            return Err(format!("validator {vid} unexpected extra DagHeader"));
-                        }
-                        let w_u64 = next_hdr_wave as u64;
-                        let exp_digest = batch_digests_by_wave.remove(&w_u64).ok_or_else(|| {
-                            format!("validator {vid} DagHeader arrived before DagBatch for wave {w_u64}")
-                        })?;
-                        let checksum = *phase1_checksums.get(&w_u64).ok_or_else(|| {
-                            format!("validator {vid} missing phase1 checksum for wave {w_u64}")
-                        })?;
-                        // B-01: Decode AND cryptographically verify 100% of WOTS+ signatures on
-                        // ALL `num_validators` wire-carried DagBatchHeaders via MysticetiDagEngine!
-                        let wire_hdrs = decode_dag_headers_wire(
-                            &frame.payload,
-                            num_validators,
-                            w_u64,
-                            &exp_digest,
-                        )?;
-                        for hdr in wire_hdrs {
-                            val_dag
-                                .ingest_header(hdr, val_hdr_auth.as_ref())
-                                .map_err(|e| {
-                                    format!(
-                                        "B-01: validator {vid} WOTS+ DagBatchHeader verification failed on wave {w_u64}: {e}"
-                                    )
-                                })?;
-                        }
-                        phase1_digests_by_wave.insert(w_u64, exp_digest);
-                        next_hdr_wave += 1;
-                        // B-02: Sign Phase-1 Prepare DagVote with this validator's private WOTS+ key!
-                        let vote_msg = phase1_vote_sign_bytes(w_u64, &exp_digest, &checksum);
+
+                        // B-04: Validator signs its OWN `DagBatchHeader` on its OWN thread using
+                        // `my_hdr_key` AND its Phase-1 `DagVote` using `my_vote_key`!
+                        let parents = if lane_round == 0 {
+                            Vec::new()
+                        } else {
+                            val_lane_dags[lane].round_digests(lane_round - 1)
+                        };
+                        let my_hdr = DagBatchHeader::new_signed(
+                            0,
+                            vid as u64,
+                            lane_round,
+                            1,
+                            b_digest,
+                            batch.amounts.len() as u32,
+                            parents,
+                            &my_hdr_key,
+                        );
+                        let my_hdr_bytes = my_hdr.to_bytes().map_err(|e| e.to_string())?;
+                        let vote_msg = phase1_vote_sign_bytes(w_u64, &b_digest, &checksum);
                         let vote_sig = my_vote_key.sign_message(&vote_msg);
-                        let vote_payload = encode_signed_phase1_vote(w_u64, &checksum, &vote_sig);
+                        let vote_payload =
+                            encode_signed_phase1_vote(w_u64, &checksum, &vote_sig, &my_hdr_bytes);
                         write_frame_vectored(
                             &mut writer,
                             WireMsgKind::DagVote,
@@ -1329,10 +1369,40 @@ fn run_fresh_wave_tcp_dag_bench(
                             &vote_payload,
                             &srv_key,
                         )
-                        .map_err(|e| format!("validator {vid} write phase1 vote failed: {e}"))?;
+                        .map_err(|e| format!("validator {vid} write phase1 vote+hdr failed: {e}"))?;
                         writer
                             .flush()
-                            .map_err(|e| format!("validator {vid} flush phase1 vote failed: {e}"))?;
+                            .map_err(|e| format!("validator {vid} flush phase1 vote+hdr failed: {e}"))?;
+                    }
+                    WireMsgKind::DagHeader => {
+                        if next_hdr_wave >= num_waves {
+                            return Err(format!("validator {vid} unexpected extra DagHeader"));
+                        }
+                        let w_u64 = next_hdr_wave as u64;
+                        let lane = next_hdr_wave % eff_win;
+                        let lane_round = (next_hdr_wave / eff_win) as u64;
+                        let exp_digest = batch_digests_by_wave.remove(&w_u64).ok_or_else(|| {
+                            format!("validator {vid} DagHeader arrived before DagBatch for wave {w_u64}")
+                        })?;
+                        // B-01 / B-04: Decode AND cryptographically verify 100% of WOTS+ signatures on
+                        // ALL `num_validators` peer-signed wire-carried DagBatchHeaders!
+                        let wire_hdrs = decode_dag_headers_wire(
+                            &frame.payload,
+                            num_validators,
+                            lane_round,
+                            &exp_digest,
+                        )?;
+                        for hdr in wire_hdrs {
+                            val_lane_dags[lane]
+                                .ingest_header(hdr, val_hdr_auth.as_ref())
+                                .map_err(|e| {
+                                    format!(
+                                        "B-01: validator {vid} WOTS+ DagBatchHeader verification failed on wave {w_u64}: {e}"
+                                    )
+                                })?;
+                        }
+                        phase1_digests_by_wave.insert(w_u64, exp_digest);
+                        next_hdr_wave += 1;
                     }
                     WireMsgKind::DagCert => {
                         if frame.payload.len() < 8 {
@@ -1413,6 +1483,8 @@ fn run_fresh_wave_tcp_dag_bench(
         key: WireLinkKey,
         seq: u64,
         bytes_sent: u64,
+        /// B-04: Track ALL inbound wire bytes (WOTS+ DagVote + signed DagBatchHeader + Phase-2 ACKs)!
+        bytes_received: u64,
     }
     let mut links: Vec<BenchPeerLink> = Vec::with_capacity(num_validators);
     for (idx, &addr) in server_addrs.iter().enumerate() {
@@ -1427,11 +1499,13 @@ fn run_fresh_wave_tcp_dag_bench(
             key: link_keys[idx].clone(),
             seq: 0,
             bytes_sent: 0,
+            bytes_received: 0,
         });
     }
 
-    let eff_win = in_flight_window.clamp(8, 32);
-    let mut dag = MysticetiDagEngine::new(0, 1, committee).map_err(|e| e.to_string())?;
+    let mut driver_lane_dags: Vec<MysticetiDagEngine> = (0..eff_win)
+        .map(|_| MysticetiDagEngine::new(0, 1, committee.clone()).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let base_senders: Vec<u32> = (0..txs_per_wave)
         .map(|i| ((i * 17) % NUM_ACCOUNTS) as u32)
@@ -1472,36 +1546,8 @@ fn run_fresh_wave_tcp_dag_bench(
             let batch_digest = batch.digest().map_err(|e| e.to_string())?;
             wave_digests[w] = Some(batch_digest);
 
-            // B-01 / B-2: Build, sign, ingest, and serialize ALL `num_validators` (4) WOTS+
-            // DagBatchHeaders and transmit the full bundle over real TCP!
-            let round = w as u64;
-            let parents = if round == 0 {
-                Vec::new()
-            } else {
-                dag.round_digests(round - 1)
-            };
-            let mut wave_headers = Vec::with_capacity(num_validators);
-            for author in 0..num_validators as u64 {
-                let hdr = DagBatchHeader::new_signed(
-                    0,
-                    author,
-                    round,
-                    1,
-                    batch_digest,
-                    txs_per_wave as u32,
-                    parents.clone(),
-                    &hdr_keys[author as usize],
-                );
-                let _ = dag
-                    .ingest_header(hdr.clone(), hdr_auth_arc.as_ref())
-                    .map_err(|e| e.to_string())?;
-                wave_headers.push(hdr);
-            }
-            let headers_wire = encode_dag_headers_wire(&wave_headers)?;
-
             total_single_link_wire_bytes = total_single_link_wire_bytes
-                .saturating_add(VRM3_FRAMING_BYTES + batch_bytes.len() as u64)
-                .saturating_add(VRM3_FRAMING_BYTES + headers_wire.len() as u64);
+                .saturating_add(VRM3_FRAMING_BYTES + batch_bytes.len() as u64);
 
             sent_times[w] = Some(Instant::now());
             for link in &mut links {
@@ -1517,18 +1563,6 @@ fn run_fresh_wave_tcp_dag_bench(
                 )
                 .map_err(|e| e.to_string())?;
                 link.bytes_sent += VRM3_FRAMING_BYTES + batch_bytes.len() as u64;
-                link.seq += 1;
-                write_frame_vectored(
-                    &mut link.writer,
-                    WireMsgKind::DagHeader,
-                    0,
-                    u32::MAX,
-                    link.seq,
-                    &headers_wire,
-                    &link.key,
-                )
-                .map_err(|e| e.to_string())?;
-                link.bytes_sent += VRM3_FRAMING_BYTES + headers_wire.len() as u64;
             }
             sent_waves += 1;
         }
@@ -1536,17 +1570,22 @@ fn run_fresh_wave_tcp_dag_bench(
             link.writer.flush().map_err(|e| e.to_string())?;
         }
 
-        // B-02: Receive one response frame (signed Phase-1 Prepare DagVote OR Phase-2 Commit ACK)
-        // from every validator, verifying WOTS+ vote signatures and unanimous state agreement!
+        // B-02 / B-04: Receive one response frame (signed Phase-1 Prepare DagVote + validator's OWN
+        // WOTS+-signed DagBatchHeader OR Phase-2 Commit ACK) from every validator, counting 100% of
+        // inbound wire bytes!
         let mut agreed_wave: Option<u64> = None;
         let mut agreed_phase: Option<u8> = None;
         let mut agreed_checksum: Option<[u8; 32]> = None;
         let mut collected_p1_sigs: Vec<ValidatorVoteSig> = Vec::with_capacity(num_validators);
+        let mut collected_p1_hdrs: Vec<DagBatchHeader> = Vec::with_capacity(num_validators);
         let mut quorum_bitmask = 0u32;
         let mut resp_payload_len_single = 0u64;
 
         for (vid_idx, link) in links.iter_mut().enumerate() {
             let f = read_frame_bounded(&mut link.reader, &link.key).map_err(|e| e.to_string())?;
+            link.bytes_received = link
+                .bytes_received
+                .saturating_add(VRM3_FRAMING_BYTES + f.payload.len() as u64);
             if f.payload.len() < 9 {
                 return Err("truncated validator vote response".into());
             }
@@ -1555,12 +1594,30 @@ fn run_fresh_wave_tcp_dag_bench(
             }
             let resp_phase = f.payload[8];
             let (resp_wave, resp_checksum) = if resp_phase == 1 {
-                let (w, ck, sig) = decode_signed_phase1_vote(&f.payload)?;
+                let (w, ck, sig, hdr) = decode_signed_phase1_vote(&f.payload)?;
                 let w_idx = usize::try_from(w).map_err(|_| "wave index overflow".to_string())?;
+                let lane = w_idx % eff_win;
+                let lane_round = (w_idx / eff_win) as u64;
                 let exp_bd = wave_digests
                     .get(w_idx)
                     .and_then(|d| *d)
                     .ok_or_else(|| format!("unknown wave {w_idx} in Phase-1 vote"))?;
+                if hdr.author != vid_idx as u64
+                    || hdr.round != lane_round
+                    || hdr.batch_digest != exp_bd
+                {
+                    return Err(format!(
+                        "B-04: validator {vid_idx} returned mismatched DagBatchHeader on wave {w_idx}"
+                    ));
+                }
+                driver_lane_dags[lane]
+                    .ingest_header(hdr.clone(), hdr_auth_arc.as_ref())
+                    .map_err(|e| {
+                        format!(
+                            "B-04: driver WOTS+ DagBatchHeader verification failed for validator {vid_idx} wave {w_idx}: {e}"
+                        )
+                    })?;
+                collected_p1_hdrs.push(hdr);
                 let sign_msg = phase1_vote_sign_bytes(w, &exp_bd, &ck);
                 if sig.validator_id != vid_idx as u64
                     || !vote_auth_arc.verify_validator_vote(sig.validator_id, &sign_msg, &sig)
@@ -1618,7 +1675,9 @@ fn run_fresh_wave_tcp_dag_bench(
 
         if resp_phase == 1 {
             phase1_verified_checksums[w_idx] = Some(resp_checksum);
-            // B-02: Broadcast REAL WOTS+ quorum-signed Phase-2 DagCert over TCP to all validators!
+            // B-02 / B-04: Relay all 4 validator-signed DagBatchHeaders + REAL WOTS+ quorum-signed
+            // Phase-2 DagCert over TCP to all validators!
+            let headers_wire = encode_dag_headers_wire(&collected_p1_hdrs)?;
             let cert_payload = encode_signed_phase2_cert(
                 resp_wave,
                 &resp_checksum,
@@ -1626,6 +1685,18 @@ fn run_fresh_wave_tcp_dag_bench(
                 &collected_p1_sigs,
             );
             for link in &mut links {
+                link.seq += 1;
+                write_frame_vectored(
+                    &mut link.writer,
+                    WireMsgKind::DagHeader,
+                    0,
+                    u32::MAX,
+                    link.seq,
+                    &headers_wire,
+                    &link.key,
+                )
+                .map_err(|e| e.to_string())?;
+                link.bytes_sent += VRM3_FRAMING_BYTES + headers_wire.len() as u64;
                 link.seq += 1;
                 write_frame_vectored(
                     &mut link.writer,
@@ -1641,6 +1712,7 @@ fn run_fresh_wave_tcp_dag_bench(
                 link.writer.flush().map_err(|e| e.to_string())?;
             }
             total_single_link_wire_bytes = total_single_link_wire_bytes
+                .saturating_add(VRM3_FRAMING_BYTES + headers_wire.len() as u64)
                 .saturating_add(VRM3_FRAMING_BYTES + cert_payload.len() as u64);
         } else if resp_phase == 2 {
             let expected = phase1_verified_checksums[w_idx].ok_or_else(|| {
@@ -1661,7 +1733,12 @@ fn run_fresh_wave_tcp_dag_bench(
 
     let elapsed_secs = start.elapsed().as_secs_f64().max(1e-6);
     let total_txs = (committed_waves as u64) * (txs_per_wave as u64);
-    let total_wire_bytes: u64 = links.iter().map(|l| l.bytes_sent).sum();
+    // B-04: Include BOTH outbound (`bytes_sent`) AND inbound (`bytes_received`: WOTS+ Phase-1
+    // DagVotes + signed DagBatchHeaders + Phase-2 Commit ACKs) in `total_wire_bytes`!
+    let total_wire_bytes: u64 = links
+        .iter()
+        .map(|l| l.bytes_sent.saturating_add(l.bytes_received))
+        .sum();
     let avg_wave_latency_ms = if wave_latencies_ms.is_empty() {
         0.0
     } else {
@@ -1753,11 +1830,16 @@ pub fn run_wan_sol_tcp_proof() -> Result<WanSolProofReport, String> {
     )
     .map_err(|e| format!("100ms emulated loopback delay-queue TCP DAG bench failed: {e}"))?;
 
-    // Exact multi-link wire math (B-2 / BENCH-01): includes VRM3 framing, ALL 4 validators'
-    // wire-carried WOTS+ DagBatchHeader bytes, Phase-1 Prepare votes, Phase-2 Commit certs, and
-    // Phase-2 Commit ACKs amortized per tx across 4,096-tx waves:
+    // B-04: Separate per-link vs total 4-link hub fanout bytes/tx (including inbound WOTS+ votes + ACKs).
+    let per_link_bytes_per_tx = wan_100ms_bench.bytes_per_tx_wire;
+    let total_fanout_bytes_per_tx =
+        (wan_100ms_bench.total_wire_bytes as f64) / (wan_100ms_bench.total_txs.max(1) as f64);
+
+    // Exact multi-link wire math (B-04 / BENCH-01): explicitly qualified as UNSIGNED 16 B/tx
+    // folded SoA batch payload + VRM3 framing + ALL 4 validators' WOTS+ DagBatchHeader bytes,
+    // Phase-1 Prepare votes, Phase-2 Commit certs, and Phase-2 Commit ACKs!
     let per_shard_1m_tps_single_link_mbps =
-        (wan_100ms_bench.bytes_per_tx_wire * 1_000_000.0 * 8.0) / 1e6;
+        (per_link_bytes_per_tx * 1_000_000.0 * 8.0) / 1e6;
     let per_shard_1m_tps_3x_fanout_mbps = per_shard_1m_tps_single_link_mbps * FANOUT_PEERS;
     let per_shard_1m_tps_3x_fanout_rs_da_mbps =
         per_shard_1m_tps_3x_fanout_mbps * RS_8_12_OVERHEAD;
@@ -1773,6 +1855,8 @@ pub fn run_wan_sol_tcp_proof() -> Result<WanSolProofReport, String> {
         local_0ms_bench,
         wan_100ms_bench,
         matched_pipeline_window: MATCHED_WINDOW,
+        per_link_bytes_per_tx,
+        total_fanout_bytes_per_tx,
         per_shard_1m_tps_single_link_mbps,
         per_shard_1m_tps_3x_fanout_mbps,
         per_shard_1m_tps_3x_fanout_rs_da_mbps,
@@ -1781,7 +1865,7 @@ pub fn run_wan_sol_tcp_proof() -> Result<WanSolProofReport, String> {
         projected_1024_shard_wan_tps,
         is_emulated_loopback_delay_queue: true,
         is_analytical_linear_extrapolation: true,
-        scope_disclaimer: "Emulated 100ms loopback delay-queue (127.0.0.1 WanDelayPipe, not real WAN TCP/netem); steady-state 4x-window multi-RTT 2-phase BFT with per-link WireLinkKeys, real validator-thread WOTS+ DagBatchHeader verification via MysticetiDagEngine, WOTS+-signed Phase-1 DagVotes, 2f+1 WOTS+-signed Phase-2 DagCert QCs, deferred Phase-2 committed balance diffs over 65,536 accounts (512 KiB), and fresh per-wave CW keys inside timer; omits disk persistence and per-sender WOTS/USS tx auth; 1024-shard figure is an analytical linear extrapolation, not measured WAN TPS.",
+        scope_disclaimer: "Emulated 100ms loopback delay-queue (127.0.0.1 WanDelayPipe, not real WAN TCP/netem); star relay driver (not all-to-all mesh) with UNSIGNED 16 B/tx folded SoA batch payloads (no per-sender signatures, nonces, or replay protection); each validator thread holds its own private WOTS+ hdr_key and vote_key (zero private validator keys on driver), runs 2-phase BFT with full inbound+outbound wire byte accounting over 65,536 accounts (512 KiB), and omits disk persistence; 1024-shard figure is an analytical linear extrapolation, not measured WAN TPS.",
     })
 }
 
@@ -1797,6 +1881,10 @@ mod tests {
     fn test_adversarial_parser_fuzz_suite_zero_panics_zero_ooms() {
         let rep = run_adversarial_parser_fuzz_suite(256);
         assert_eq!(rep.panics, 0);
+        assert_eq!(
+            rep.forged_or_truncated_accepted, 0,
+            "B-06: ZERO forged MACs or truncated frames may be accepted"
+        );
         assert!(rep.wire_frames_rejected >= 256);
         assert!(rep.dag_batches_rejected >= 256);
         assert!(rep.dag_headers_rejected >= 256);
@@ -1854,6 +1942,14 @@ mod tests {
             "B-2: bytes_per_tx_wire must include all 4 validators' wire-carried WOTS+ DAG headers + 2-phase votes, got {:.4}",
             rep.wan_100ms_bench.bytes_per_tx_wire
         );
+        // B-04: total_fanout_bytes_per_tx (4 links incl. inbound votes/headers/ACKs) must be ~4x per_link_bytes_per_tx!
+        assert!(
+            rep.total_fanout_bytes_per_tx > rep.per_link_bytes_per_tx * 3.5,
+            "B-04: total_fanout_bytes_per_tx ({:.3}) must include all 4 links + inbound votes/ACKs vs per_link ({:.3})",
+            rep.total_fanout_bytes_per_tx,
+            rep.per_link_bytes_per_tx
+        );
+        assert!(rep.scope_disclaimer.contains("UNSIGNED 16 B/tx"));
         assert!(rep.per_shard_1m_tps_single_link_mbps > 134.0 && rep.per_shard_1m_tps_single_link_mbps < 220.0);
         assert!(
             (rep.per_shard_1m_tps_3x_fanout_mbps - 3.0 * rep.per_shard_1m_tps_single_link_mbps)

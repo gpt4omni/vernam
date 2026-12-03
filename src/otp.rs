@@ -347,11 +347,13 @@ pub fn carter_wegman_mac_checked(
 /// Compute a 128-bit information-theoretically secure Carter-Wegman One-Time MAC over
 /// the Mersenne prime field `F_(2^127 - 1)`.
 ///
-/// Panic-free (`MED-10`): returns `[0u8; MAC_TAG_BYTES]` if `reduce(r) == 0`; prefer
-/// [`carter_wegman_mac_checked`] for fallible callers so degenerate keys are always rejected.
+/// Fails closed (`M-25`): panics if `reduce(r) == 0` (matching `CwFastKey::new` and
+/// `simd_field::cw_mac_bytes_simd`) so a degenerate key can NEVER silently emit an all-zero tag.
+/// Prefer [`carter_wegman_mac_checked`] for fallible callers.
 #[inline]
 pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
-    carter_wegman_mac_checked(data, r, s).unwrap_or([0u8; MAC_TAG_BYTES])
+    carter_wegman_mac_checked(data, r, s)
+        .expect("M-25: carter_wegman_mac rejected degenerate key reduce(r) == 0")
 }
 
 /// Constant-time verification of a Carter-Wegman MAC tag via `vernam_primitives::cw_mac::OneTimeCwKey`
@@ -414,12 +416,8 @@ pub fn unpack_frame(frame: &[u8]) -> Result<Vec<u8>, OtpError> {
     Ok(frame[2..2 + declared].to_vec())
 }
 
-/// Encrypt-then-MAC helper for a single `FRAME_BYTES` frame using a `PadPage`.
-///
-/// The MAC authenticates `page.page_id.to_be_bytes() || ciphertext` so neither the ciphertext
-/// nor the associated page ID can be altered without detection. Rejects `mac_r == 0` (H-02).
-/// Prefer [`seal_frame_consuming`] to statically enforce single-use consumption by value (L-03).
-pub fn seal_frame(
+/// Internal encrypt-then-MAC implementation backing [`seal_frame_consuming`] (and non-mainnet test helper).
+fn seal_frame_inner(
     page: &PadPage,
     payload: &[u8],
 ) -> Result<([u8; FRAME_BYTES], [u8; MAC_TAG_BYTES]), OtpError> {
@@ -439,19 +437,26 @@ pub fn seal_frame(
     Ok((frame, tag))
 }
 
-/// Move-only single-use `seal_frame` consuming and zeroizing `page` on exit (L-03).
+/// Non-consuming encrypt-then-MAC helper restricted out of `mainnet` builds (`L-23`).
+/// Production callers MUST use move-only [`seal_frame_consuming`] so pads cannot be reused.
+#[cfg(any(test, not(feature = "mainnet")))]
+pub fn seal_frame(
+    page: &PadPage,
+    payload: &[u8],
+) -> Result<([u8; FRAME_BYTES], [u8; MAC_TAG_BYTES]), OtpError> {
+    seal_frame_inner(page, payload)
+}
+
+/// Move-only single-use `seal_frame` consuming and zeroizing `page` on exit (`L-03`, `L-23`).
 pub fn seal_frame_consuming(
     page: PadPage,
     payload: &[u8],
 ) -> Result<([u8; FRAME_BYTES], [u8; MAC_TAG_BYTES]), OtpError> {
-    seal_frame(&page, payload)
+    seal_frame_inner(&page, payload)
 }
 
-/// Verify-then-decrypt helper matching `seal_frame`.
-///
-/// Verifies the Carter-Wegman MAC in constant time BEFORE decrypting, rejects `mac_r == 0`
-/// (H-02), and zeroizes temporary plaintext frame bytes before returning.
-pub fn open_frame(
+/// Internal verify-then-decrypt implementation backing [`open_frame_consuming`].
+fn open_frame_inner(
     page: &PadPage,
     ciphertext: &[u8],
     tag: &[u8; MAC_TAG_BYTES],
@@ -481,13 +486,24 @@ pub fn open_frame(
     res
 }
 
-/// Move-only single-use `open_frame` consuming and zeroizing `page` on exit (L-03).
+/// Non-consuming verify-then-decrypt helper restricted out of `mainnet` builds (`L-23`).
+/// Production callers MUST use move-only [`open_frame_consuming`] so pads cannot be reused.
+#[cfg(any(test, not(feature = "mainnet")))]
+pub fn open_frame(
+    page: &PadPage,
+    ciphertext: &[u8],
+    tag: &[u8; MAC_TAG_BYTES],
+) -> Result<Vec<u8>, OtpError> {
+    open_frame_inner(page, ciphertext, tag)
+}
+
+/// Move-only single-use `open_frame` consuming and zeroizing `page` on exit (`L-03`, `L-23`).
 pub fn open_frame_consuming(
     page: PadPage,
     ciphertext: &[u8],
     tag: &[u8; MAC_TAG_BYTES],
 ) -> Result<Vec<u8>, OtpError> {
-    open_frame(&page, ciphertext, tag)
+    open_frame_inner(&page, ciphertext, tag)
 }
 
 /// Common interface implemented by both `MemPadBook` and `WalPadBook`.
@@ -961,6 +977,9 @@ pub struct WalPadBook {
     burned: BTreeSet<u64>,
     total_slots: u64,
     next_id: u64,
+    /// L-22: Set when `persist_pad_hwm` fails after a WAL burn so subsequent `pop_page` calls
+    /// MUST sync `.hwm` first and can never advance `wal_seq` past `hwm_burns + 1`.
+    hwm_sync_pending: bool,
 }
 
 impl Drop for WalPadBook {
@@ -1170,6 +1189,7 @@ impl WalPadBook {
             burned: BTreeSet::new(),
             total_slots: 0,
             next_id: 0,
+            hwm_sync_pending: false,
         };
 
         book.append_pages(initial_pages)?;
@@ -1628,6 +1648,7 @@ impl WalPadBook {
             burned,
             total_slots,
             next_id,
+            hwm_sync_pending: false,
         })
     }
 
@@ -1773,6 +1794,19 @@ impl WalPadBook {
             return Err(OtpError::PageNotFound(page_id));
         };
 
+        // L-22: If a previous `pop_page` failed inside `persist_pad_hwm`, force `.hwm` to catch up
+        // to `self.wal_seq` BEFORE appending another WAL burn record so `wal_seq` can NEVER exceed
+        // `hwm_burns + 1` (preventing permanent reopen lockout after two transient HWM errors).
+        if self.hwm_sync_pending {
+            persist_pad_hwm(
+                &self.hwm_path,
+                self.wal_seq,
+                &self.wal_chain_tip,
+                &self.auth_mac_key,
+            )?;
+            self.hwm_sync_pending = false;
+        }
+
         // Step 1a: Durability FIRST - fsync MAC-chained WAL burn before releasing RAM.
         let (next_seq, rec_mac) = self.append_wal_burn_record(page_id)?;
 
@@ -1788,6 +1822,7 @@ impl WalPadBook {
 
         // Step 1b: Advance companion atomic HWM anchor.
         if let Err(err) = persist_pad_hwm(&self.hwm_path, next_seq, &rec_mac, &self.auth_mac_key) {
+            self.hwm_sync_pending = true;
             drop(page); // Volatile-zeroize in RAM.
             return Err(err);
         }
@@ -2700,9 +2735,16 @@ mod tests {
         drop(recovered);
         cleanup_wal_files(&path);
 
-        // MED-10 regression: KEK-encrypted WalPadBook rejects wrong KEK, WAL truncation rollback,
-        // missing HWM anchor, and carter_wegman_mac never panics on r == 0.
-        assert_eq!(carter_wegman_mac(b"no-panic", 0, 42), [0u8; MAC_TAG_BYTES]);
+        // M-25 regression: carter_wegman_mac MUST fail closed (panic) on degenerate r == 0
+        // rather than silently returning an all-zero tag!
+        assert!(
+            std::panic::catch_unwind(|| carter_wegman_mac(b"must-panic", 0, 42)).is_err(),
+            "M-25: carter_wegman_mac must fail closed on degenerate reduce(r) == 0"
+        );
+        assert!(
+            std::panic::catch_unwind(|| carter_wegman_mac(b"must-panic-p", PRIME_P, 42)).is_err(),
+            "M-25: carter_wegman_mac must fail closed on r == PRIME_P (reduces to 0)"
+        );
         let enc_path = unique_temp_path("med10_kek");
         cleanup_wal_files(&enc_path);
         let kek = [0x77u8; 32];
@@ -2920,5 +2962,58 @@ mod tests {
         cleanup_wal_files(&base_path);
         cleanup_wal_files(&fork_path);
         cleanup_wal_files(&hwm_0_path);
+    }
+
+    #[test]
+    fn test_r14_l22_consecutive_hwm_failures_never_lock_out_reopen() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_r14_l22_{}_{:016x}",
+                std::process::id(),
+                crate::field::random_field_elem() as u64
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pads.bin");
+            let kek = [0xA5u8; 32];
+            let mut book = WalPadBook::create_encrypted(
+                &path,
+                FRAME_BYTES,
+                vec![
+                    PadPage::generate(0, FRAME_BYTES),
+                    PadPage::generate(1, FRAME_BYTES),
+                    PadPage::generate(2, FRAME_BYTES),
+                ],
+                &kek,
+            )
+            .unwrap();
+
+            // Make dir read-only so WAL append succeeds on open fd, while atomic HWM rename fails!
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(book.pop_page(0).is_err(), "first pop_page must fail on HWM persist");
+            assert!(book.hwm_sync_pending, "L-22: hwm_sync_pending must be latched");
+            // Second attempt while HWM still cannot persist MUST fail BEFORE advancing wal_seq!
+            assert!(book.pop_page(1).is_err(), "second pop_page must fail before advancing WAL");
+            assert_eq!(
+                book.wal_seq, 1,
+                "L-22: wal_seq must stay at hwm_burns + 1 (never advance to +2)"
+            );
+            assert!(
+                !book.is_burned(1),
+                "L-22: page 1 must not be burned while prior HWM sync is still pending"
+            );
+
+            // Restore dir permissions -> reopen MUST succeed cleanly (no permanent lockout)!
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            drop(book);
+            let reopened = WalPadBook::open_encrypted(&path, &kek)
+                .expect("L-22: book must reopen cleanly without permanent lockout");
+            assert!(reopened.is_burned(0));
+            assert!(!reopened.is_burned(1));
+            assert_eq!(reopened.remaining(), 2);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

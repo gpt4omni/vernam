@@ -78,7 +78,8 @@ use crate::field::{
 };
 use crate::keccak::{Sha3_256, ct_eq_32, shake256};
 use crate::otp::{
-    FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadPage, WalPadBook, open_frame, seal_frame,
+    FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadPage, WalPadBook, open_frame_consuming,
+    seal_frame_consuming,
 };
 use crate::ots_sig::{OtsPublicKey, OtsSignature, SignedTx};
 use crate::ots_wal::{
@@ -552,9 +553,10 @@ impl ValidatorSealedFrame {
     }
 
     /// Verify the Carter-Wegman MAC and decrypt either a 32-byte legacy `ExpressPayload` or a
-    /// 56-byte hardened `ExpressPayloadV2` using the paired pad page (`H-14`).
-    pub fn open_with_page(&self, page: &PadPage) -> Result<ExpressPayload, WalletError> {
-        let mut plaintext = open_frame(page, &self.frame, &self.tag)?;
+    /// 56-byte hardened `ExpressPayloadV2`, consuming and volatile-zeroizing the single-use `page`
+    /// (`H-14`, `L-23`).
+    pub fn open_with_page(&self, page: PadPage) -> Result<ExpressPayload, WalletError> {
+        let mut plaintext = open_frame_consuming(page, &self.frame, &self.tag)?;
         let res = if plaintext.len() == EXPRESS_PAYLOAD_V2_BYTES {
             ExpressPayloadV2::from_bytes(&plaintext).map(|p2| ExpressPayload {
                 sender_id: p2.sender_id,
@@ -571,9 +573,10 @@ impl ValidatorSealedFrame {
     }
 
     /// Verify the Carter-Wegman MAC and decrypt a full 56-byte context-bound [`ExpressPayloadV2`]
-    /// (`chain_id`, `fee`, `expiry_height`, `nonce`, `page_id`, `H-14`).
-    pub fn open_v2_with_page(&self, page: &PadPage) -> Result<ExpressPayloadV2, WalletError> {
-        let mut plaintext = open_frame(page, &self.frame, &self.tag)?;
+    /// (`chain_id`, `fee`, `expiry_height`, `nonce`, `page_id`, `H-14`), consuming and
+    /// volatile-zeroizing the single-use `page` (`L-23`).
+    pub fn open_v2_with_page(&self, page: PadPage) -> Result<ExpressPayloadV2, WalletError> {
+        let mut plaintext = open_frame_consuming(page, &self.frame, &self.tag)?;
         let res = ExpressPayloadV2::from_bytes(&plaintext);
         zeroize_slice(&mut plaintext);
         res
@@ -890,6 +893,16 @@ impl WalletMetadata {
             return Err(WalletError::CorruptMetadata(
                 "wallet.meta must be a regular file".into(),
             ));
+        }
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode();
+            if (mode & 0o077) != 0 {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "L-17: wallet.meta has insecure permissions {:04o} (must be 0600, no group/other access)",
+                    mode & 0o777
+                )));
+            }
         }
         let mut raw = Vec::new();
         file.take((MAX_WALLET_META_BYTES as u64) + 1)
@@ -1277,6 +1290,16 @@ fn load_auth_keys(
         return Err(WalletError::CorruptMetadata(
             "M-19: auth_keys.bin is not a regular file".into(),
         ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(WalletError::CorruptMetadata(format!(
+                "L-17: auth_keys.bin has insecure permissions {:04o} (must be 0600, no group/other access)",
+                mode & 0o777
+            )));
+        }
     }
     if meta.len() > MAX_AUTH_KEYS_BYTES {
         return Err(WalletError::CorruptMetadata(format!(
@@ -2348,10 +2371,8 @@ impl VernamWallet {
 
             let mut payload =
                 encode_express_payload(sender_id, recipient_id, amount, page_id, nonce);
-            let sealed = seal_frame(&page, &payload);
+            let sealed = seal_frame_consuming(page, &payload);
             zeroize_slice(&mut payload);
-            // Explicitly drop PadPage now so volatile RAM zeroization runs immediately.
-            drop(page);
 
             let (frame, tag) = sealed?;
             validator_frames.push(ValidatorSealedFrame {
@@ -2424,9 +2445,8 @@ impl VernamWallet {
                 expiry_height,
             }
             .to_bytes();
-            let sealed = seal_frame(&page, &payload);
+            let sealed = seal_frame_consuming(page, &payload);
             zeroize_slice(&mut payload);
-            drop(page);
             let (frame, tag) = sealed?;
             validator_frames.push(ValidatorSealedFrame {
                 validator_id: v,
@@ -4203,7 +4223,7 @@ mod tests {
         assert_eq!(v0_frame.tag.len(), MAC_TAG_BYTES);
 
         let decoded = v0_frame
-            .open_with_page(&validator0_page)
+            .open_with_page(validator0_page.duplicate_for_peer())
             .expect("open validator 0 frame");
         assert_eq!(
             decoded,
@@ -4220,7 +4240,7 @@ mod tests {
         let mut tampered = v0_frame.clone();
         tampered.frame[13] ^= 0x01;
         assert!(matches!(
-            tampered.open_with_page(&validator0_page),
+            tampered.open_with_page(validator0_page),
             Err(WalletError::Otp(OtpError::AuthenticationFailed))
         ));
     }
@@ -5075,11 +5095,13 @@ mod tests {
         assert_eq!(b2.chain_id, 1);
         assert_eq!(b2.fee, 50);
         assert_eq!(b2.expiry_height, 500);
-        let p2 = b2.validator_frames[0].open_v2_with_page(&v0_page0).unwrap();
+        let p2 = b2.validator_frames[0]
+            .open_v2_with_page(v0_page0.duplicate_for_peer())
+            .unwrap();
         assert_eq!(p2.chain_id, 1);
         assert_eq!(p2.fee, 50);
         assert_eq!(p2.expiry_height, 500);
-        let p1_compat = b2.validator_frames[0].open_with_page(&v0_page0).unwrap();
+        let p1_compat = b2.validator_frames[0].open_with_page(v0_page0).unwrap();
         assert_eq!(p1_compat.amount, 900);
         assert_eq!(reopened.metadata().local_express_balance, 50);
 
@@ -5405,6 +5427,50 @@ mod tests {
                 0o755,
                 "L-09: symlink wallet dir target permissions must remain unchanged"
             );
+        }
+    }
+
+    #[test]
+    fn test_r14_l17_rejects_loose_unix_permissions_on_auth_keys_and_wallet_meta() {
+        #[cfg(unix)]
+        {
+            let tmp = TempWalletDir::new("r14_l17_perms");
+            let pw = b"r14-l17-passphrase";
+            let wallet = VernamWallet::create_with_passphrase(
+                tmp.path(),
+                "l17",
+                2,
+                4,
+                1,
+                DEFAULT_NODE_URL,
+                WalletConfig::default(),
+                Some(pw),
+            )
+            .expect("create wallet");
+            drop(wallet);
+
+            // 1. Group/world-readable auth_keys.bin -> must fail closed!
+            let ak_path = VernamWallet::auth_keys_path(tmp.path());
+            fs::set_permissions(&ak_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                    .is_err(),
+                "L-17: group/world-readable auth_keys.bin must fail closed"
+            );
+            fs::set_permissions(&ak_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // 2. Group/world-readable wallet.meta -> must fail closed!
+            let meta_path = VernamWallet::metadata_path(tmp.path());
+            fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(
+                WalletMetadata::load_with_mac(&meta_path).is_err(),
+                "L-17: group-readable wallet.meta must fail closed"
+            );
+            fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // 3. Restored 0600 permissions open cleanly!
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .expect("0600 permissions must open cleanly");
         }
     }
 }

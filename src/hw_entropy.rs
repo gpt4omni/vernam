@@ -28,16 +28,98 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::ct_hardening::ct_eq_bytes;
+use crate::ct_hardening::{ZeroizeBytes, ct_eq_bytes};
 use crate::field::{ct_eq_16, zeroize_slice};
+use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::qkd::{EntropySource, OsEntropySource, QkdError, QkdKeyProvider, QkdLinkStatus};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
+
+/// Default bounded timeout for hardware RNG startup/chunk reads (`M-22`).
+const HWRNG_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default maximum tracked entries in [`Etsi014QkdClient`] consumed key history (`H-31`).
+pub const DEFAULT_MAX_CONSUMED_HISTORY_ENTRIES: usize = 65_536;
+
+/// Maximum on-disk byte size accepted when loading a persisted ETSI 014 consumed-key history file.
+const MAX_CONSUMED_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Binary magic header for crash-safe persisted ETSI 014 consumed key history (`H-31`).
+const QKD_HISTORY_MAGIC: &[u8; 8] = b"VQKDHS01";
 
 pub use vernam_primitives::randomness::{
     BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, CertifiedEntropyBudget, ChshSettingCounts,
@@ -620,14 +702,64 @@ impl LinuxHwrngSource {
     }
 
     /// Open a hardware RNG or USB QRNG character device at `path` with custom health config.
+    ///
+    /// `M-22`: On Unix, opens with `O_NOFOLLOW | O_NONBLOCK` (preventing symlink traversal and
+    /// blocking-FIFO startup hangs) and strictly enforces `is_char_device()` so static regular
+    /// files cannot replay entropy or falsely certify 2-source hardware entropy.
     pub fn open_with_config<P: AsRef<Path>>(
+        path: P,
+        health_config: HealthMonitorConfig,
+    ) -> Result<Self, HwEntropyError> {
+        let device_path = path.as_ref().to_path_buf();
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
+        }
+        let file = opts.open(&device_path).map_err(|e| {
+            HwEntropyError::DeviceUnavailable(format!(
+                "cannot open hardware RNG '{}': {e}",
+                device_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let meta = file.metadata().map_err(|e| {
+                HwEntropyError::DeviceUnavailable(format!(
+                    "cannot stat hardware RNG '{}': {e}",
+                    device_path.display()
+                ))
+            })?;
+            if !meta.file_type().is_char_device() {
+                return Err(HwEntropyError::DeviceUnavailable(format!(
+                    "M-22: hardware RNG path '{}' is not a Unix character device",
+                    device_path.display()
+                )));
+            }
+        }
+        Ok(Self {
+            device_path,
+            file,
+            monitor: ContinuousHealthMonitor::with_config(health_config),
+            staging: vec![0u8; MIN_HEALTH_CHUNK_BYTES],
+        })
+    }
+
+    #[cfg(test)]
+    fn open_regular_file_for_test<P: AsRef<Path>>(
         path: P,
         health_config: HealthMonitorConfig,
     ) -> Result<Self, HwEntropyError> {
         let device_path = path.as_ref().to_path_buf();
         let file = File::open(&device_path).map_err(|e| {
             HwEntropyError::DeviceUnavailable(format!(
-                "cannot open hardware RNG '{}': {e}",
+                "cannot open test file '{}': {e}",
                 device_path.display()
             ))
         })?;
@@ -637,6 +769,36 @@ impl LinuxHwrngSource {
             monitor: ContinuousHealthMonitor::with_config(health_config),
             staging: vec![0u8; MIN_HEALTH_CHUNK_BYTES],
         })
+    }
+
+    /// Read `buf.len()` bytes from `self.file` under a strict wall-clock deadline (`M-22`),
+    /// handling `O_NONBLOCK` `WouldBlock` cleanly without hanging forever on a stalled device.
+    fn read_exact_bounded(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut off = 0usize;
+        while off < buf.len() {
+            match self.file.read(&mut buf[off..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "unexpected EOF from hardware RNG device",
+                    ));
+                }
+                Ok(n) => off += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "hardware RNG read exceeded wall-clock deadline (M-22)",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Return the underlying hardware device path.
@@ -660,21 +822,25 @@ impl LinuxHwrngSource {
     }
 
     /// Run an explicit startup/periodic health test by sampling `sample_bytes` (minimum 64)
-    /// from the hardware device, gating through [`ContinuousHealthMonitor`], and wiping the
-    /// sample buffer immediately.
+    /// from the hardware device under a bounded wall-clock timeout (`M-22`), latching any I/O
+    /// fault into `self.monitor` (`L-20`), gating through [`ContinuousHealthMonitor`], and wiping
+    /// the sample buffer immediately.
     pub fn run_startup_health_test(
         &mut self,
         sample_bytes: usize,
     ) -> Result<HealthCheckReport, HwEntropyError> {
         let len = sample_bytes.max(MIN_HEALTH_CHUNK_BYTES);
         let mut sample = vec![0u8; len];
-        let read_res = self.file.read_exact(&mut sample);
+        let read_res = self.read_exact_bounded(&mut sample, HWRNG_READ_TIMEOUT);
         if let Err(e) = read_res {
             zeroize_slice(&mut sample);
-            return Err(HwEntropyError::Io(format!(
+            let err = HwEntropyError::Io(format!(
                 "failed reading {len} startup health bytes from '{}': {e}",
                 self.device_path.display()
-            )));
+            ));
+            // L-20: Latch the I/O failure into the health monitor so `is_healthy()` becomes false!
+            self.monitor.latch_fault(err.clone());
+            return Err(err);
         }
         let report_res = self.monitor.gate(&mut sample);
         zeroize_slice(&mut sample);
@@ -700,7 +866,11 @@ impl LinuxHwrngSource {
             if self.staging.len() < MIN_HEALTH_CHUNK_BYTES {
                 self.staging.resize(MIN_HEALTH_CHUNK_BYTES, 0);
             }
-            if let Err(e) = self.file.read_exact(&mut self.staging) {
+            let mut tmp_staging = vec![0u8; self.staging.len()];
+            let read_res = self.read_exact_bounded(&mut tmp_staging, HWRNG_READ_TIMEOUT);
+            self.staging.copy_from_slice(&tmp_staging);
+            zeroize_slice(&mut tmp_staging);
+            if let Err(e) = read_res {
                 zeroize_slice(&mut self.staging);
                 zeroize_slice(buf);
                 let err = HwEntropyError::Io(format!(
@@ -735,7 +905,7 @@ impl LinuxHwrngSource {
             };
 
             let chunk = &mut buf[offset..offset + chunk_len];
-            if let Err(e) = self.file.read_exact(chunk) {
+            if let Err(e) = self.read_exact_bounded(chunk, HWRNG_READ_TIMEOUT) {
                 zeroize_slice(buf);
                 let err = HwEntropyError::Io(format!(
                     "failed reading {chunk_len} bytes from '{}': {e}",
@@ -1426,12 +1596,27 @@ pub enum Etsi014LinkPolicy {
     /// IPv4 link-local (`169.254.0.0/16`), IPv6 unique-local (`fc00::/7`), and IPv6 link-local
     /// (`fe80::/10`).
     PrivateOrLoopback,
-    /// Allow any routable endpoint (intended ONLY for isolated tests or air-gapped networks).
+    /// Allow any routable endpoint (strictly excluded from `--features mainnet` builds, `H-30`).
+    #[cfg(not(feature = "mainnet"))]
     AllowAnyForTesting,
+}
+
+#[inline]
+fn is_allow_any_for_testing(policy: Etsi014LinkPolicy) -> bool {
+    #[cfg(not(feature = "mainnet"))]
+    {
+        policy == Etsi014LinkPolicy::AllowAnyForTesting
+    }
+    #[cfg(feature = "mainnet")]
+    {
+        let _ = policy;
+        false
+    }
 }
 
 fn is_ip_allowed_by_policy(ip: IpAddr, policy: Etsi014LinkPolicy) -> bool {
     match policy {
+        #[cfg(not(feature = "mainnet"))]
         Etsi014LinkPolicy::AllowAnyForTesting => true,
         Etsi014LinkPolicy::LoopbackOnly => match ip {
             IpAddr::V4(v4) => v4.is_loopback(),
@@ -1458,7 +1643,7 @@ fn validate_kme_addr_policy(
     kme_addr: &str,
     policy: Etsi014LinkPolicy,
 ) -> Result<(), HwEntropyError> {
-    if policy == Etsi014LinkPolicy::AllowAnyForTesting {
+    if is_allow_any_for_testing(policy) {
         return Ok(());
     }
 
@@ -1666,6 +1851,11 @@ pub struct Etsi014Config {
     /// Optional authenticated transport key enabling encrypted+MACed `VQKD` framing on the wire;
     /// strictly required whenever a resolved KME IP is non-loopback (`C-21`, `M-09`).
     pub authenticated_transport_key: Option<[u8; 32]>,
+    /// Crash-safe persistent path for consumed ETSI 014 `key_ID` + digest history (`H-31`).
+    /// Strictly required under `--features mainnet` so restarts can NEVER replay consumed QKD keys!
+    pub consumed_history_path: Option<PathBuf>,
+    /// Strict upper bound on tracked consumed key entries before requiring KME epoch rotation (`H-31`).
+    pub max_consumed_history_entries: usize,
 }
 
 impl fmt::Debug for Etsi014Config {
@@ -1684,6 +1874,11 @@ impl fmt::Debug for Etsi014Config {
             .field(
                 "authenticated_transport_key",
                 &self.authenticated_transport_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("consumed_history_path", &self.consumed_history_path)
+            .field(
+                "max_consumed_history_entries",
+                &self.max_consumed_history_entries,
             )
             .finish()
     }
@@ -1716,6 +1911,8 @@ impl Etsi014Config {
             health_config: HealthMonitorConfig::default(),
             link_policy: Etsi014LinkPolicy::LoopbackOnly,
             authenticated_transport_key: None,
+            consumed_history_path: None,
+            max_consumed_history_entries: DEFAULT_MAX_CONSUMED_HISTORY_ENTRIES,
         }
     }
 
@@ -1732,7 +1929,19 @@ impl Etsi014Config {
         self
     }
 
-    /// Validate identifiers, link locality policy, and timeout/size bounds.
+    /// Configure crash-safe on-disk persistence for consumed ETSI 014 key history (`H-31`).
+    pub fn with_consumed_history_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
+        self.consumed_history_path = Some(path.into());
+        self
+    }
+
+    /// Configure maximum bounded consumed-key entries retained per KME epoch (`H-31`).
+    pub fn with_max_consumed_history_entries(mut self, max_entries: usize) -> Self {
+        self.max_consumed_history_entries = max_entries;
+        self
+    }
+
+    /// Validate identifiers, link locality policy, history persistence bounds, and timeouts.
     pub fn validate(&self) -> Result<(), HwEntropyError> {
         if self.kme_addr.trim().is_empty()
             || self.kme_addr.contains('\r')
@@ -1765,6 +1974,18 @@ impl Etsi014Config {
             return Err(HwEntropyError::InvalidResponse(format!(
                 "max_response_bytes must be in 1..={MAX_ETSI_RESPONSE_BYTES}"
             )));
+        }
+        if self.max_consumed_history_entries == 0 {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: max_consumed_history_entries must be >= 1".into(),
+            ));
+        }
+        #[cfg(feature = "mainnet")]
+        if self.consumed_history_path.is_none() {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: mainnet ETSI 014 QKD client requires consumed_history_path for crash-safe cross-restart replay protection"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -1846,13 +2067,301 @@ impl Drop for Etsi014Key {
     }
 }
 
-/// Cross-request consumed ETSI 014 key history guarding against two-time-pad reuse (H-03).
-#[derive(Default)]
+/// Cross-request, cross-restart bounded consumed ETSI 014 key history guarding against
+/// two-time-pad reuse and unbounded RAM exhaustion (`H-03`, `H-31`).
+#[derive(Clone)]
 struct ConsumedKeyHistory {
+    kme_epoch: u64,
+    max_entries: usize,
     enc_ids: BTreeMap<String, [u8; 32]>,
     enc_digests: BTreeSet<[u8; 32]>,
-    dec_ids: BTreeSet<String>,
+    dec_ids: BTreeMap<String, [u8; 32]>,
     dec_digests: BTreeSet<[u8; 32]>,
+}
+
+impl Default for ConsumedKeyHistory {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CONSUMED_HISTORY_ENTRIES)
+    }
+}
+
+impl ConsumedKeyHistory {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            kme_epoch: 0,
+            max_entries: max_entries.max(1),
+            enc_ids: BTreeMap::new(),
+            enc_digests: BTreeSet::new(),
+            dec_ids: BTreeMap::new(),
+            dec_digests: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    fn total_entries(&self) -> usize {
+        self.enc_ids.len().saturating_add(self.dec_ids.len())
+    }
+
+    fn compute_checksum(payload: &[u8], auth_key: Option<&[u8; 32]>) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_QKD_CONSUMED_HIST_V1");
+        if let Some(k) = auth_key {
+            h.update(&[1u8]);
+            h.update(k);
+        } else {
+            h.update(&[0u8]);
+        }
+        h.update(payload);
+        h.finalize()
+    }
+
+    fn encode(&self, auth_key: Option<&[u8; 32]>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            8 + 8 + 4 + 4 + (self.enc_ids.len() + self.dec_ids.len()) * 72 + 32,
+        );
+        out.extend_from_slice(QKD_HISTORY_MAGIC);
+        out.extend_from_slice(&self.kme_epoch.to_le_bytes());
+        out.extend_from_slice(&(self.enc_ids.len() as u32).to_le_bytes());
+        for (id, digest) in &self.enc_ids {
+            let b = id.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+            out.extend_from_slice(digest);
+        }
+        out.extend_from_slice(&(self.dec_ids.len() as u32).to_le_bytes());
+        for (id, digest) in &self.dec_ids {
+            let b = id.as_bytes();
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            out.extend_from_slice(b);
+            out.extend_from_slice(digest);
+        }
+        let mac = Self::compute_checksum(&out, auth_key);
+        out.extend_from_slice(&mac);
+        out
+    }
+
+    fn decode(
+        bytes: &[u8],
+        max_entries: usize,
+        auth_key: Option<&[u8; 32]>,
+    ) -> Result<Self, HwEntropyError> {
+        // Minimum: magic(8) + epoch(8) + enc_count(4) + dec_count(4) + mac(32) = 56 B.
+        if bytes.len() < 56 || &bytes[0..8] != QKD_HISTORY_MAGIC {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: corrupted or truncated QKD consumed key history file".into(),
+            ));
+        }
+        let body_len = bytes.len() - 32;
+        let expected_mac = Self::compute_checksum(&bytes[..body_len], auth_key);
+        let stored_mac: [u8; 32] = bytes[body_len..].try_into().unwrap();
+        if !ct_eq_32(&expected_mac, &stored_mac) {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: QKD consumed key history integrity check failed (tampered or wrong key)"
+                    .into(),
+            ));
+        }
+        let mut off = 8usize;
+        let kme_epoch = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        off += 8;
+        let enc_count = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if enc_count > max_entries {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: persisted QKD consumed history enc_count exceeds max_consumed_history_entries"
+                    .into(),
+            ));
+        }
+        let mut hist = Self::with_capacity(max_entries);
+        hist.kme_epoch = kme_epoch;
+        for _ in 0..enc_count {
+            if off + 2 > body_len {
+                return Err(HwEntropyError::InvalidResponse(
+                    "H-31: truncated enc entry in QKD history".into(),
+                ));
+            }
+            let id_len = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as usize;
+            off += 2;
+            if off + id_len + 32 > body_len {
+                return Err(HwEntropyError::InvalidResponse(
+                    "H-31: truncated enc entry payload in QKD history".into(),
+                ));
+            }
+            let id = std::str::from_utf8(&bytes[off..off + id_len])
+                .map_err(|_| {
+                    HwEntropyError::InvalidResponse("H-31: non-UTF-8 key_ID in QKD history".into())
+                })?
+                .to_string();
+            off += id_len;
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            hist.enc_ids.insert(id, digest);
+            hist.enc_digests.insert(digest);
+        }
+        if off + 4 > body_len {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: truncated dec_count in QKD history".into(),
+            ));
+        }
+        let dec_count = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if enc_count.saturating_add(dec_count) > max_entries {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: persisted QKD consumed history exceeds max_consumed_history_entries".into(),
+            ));
+        }
+        for _ in 0..dec_count {
+            if off + 2 > body_len {
+                return Err(HwEntropyError::InvalidResponse(
+                    "H-31: truncated dec entry in QKD history".into(),
+                ));
+            }
+            let id_len = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as usize;
+            off += 2;
+            if off + id_len + 32 > body_len {
+                return Err(HwEntropyError::InvalidResponse(
+                    "H-31: truncated dec entry payload in QKD history".into(),
+                ));
+            }
+            let id = std::str::from_utf8(&bytes[off..off + id_len])
+                .map_err(|_| {
+                    HwEntropyError::InvalidResponse("H-31: non-UTF-8 dec key_ID in QKD history".into())
+                })?
+                .to_string();
+            off += id_len;
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            hist.dec_ids.insert(id, digest);
+            hist.dec_digests.insert(digest);
+        }
+        if off != body_len {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: trailing garbage in QKD consumed key history file".into(),
+            ));
+        }
+        Ok(hist)
+    }
+
+    fn load_from_disk(
+        path: &Path,
+        max_entries: usize,
+        auth_key: Option<&[u8; 32]>,
+    ) -> Result<Self, HwEntropyError> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self::with_capacity(max_entries));
+            }
+            Err(e) => {
+                return Err(HwEntropyError::Io(format!(
+                    "H-31: cannot open QKD consumed key history '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = file.metadata().map_err(HwEntropyError::from)?;
+        if !meta.file_type().is_file() {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: QKD consumed key history path is not a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if (mode & 0o077) != 0 {
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "H-31: QKD consumed key history '{}' has insecure permissions {:04o} (must be 0600)",
+                    path.display(),
+                    mode & 0o777
+                )));
+            }
+        }
+        if meta.len() > MAX_CONSUMED_HISTORY_FILE_BYTES {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: QKD consumed key history exceeds MAX_CONSUMED_HISTORY_FILE_BYTES".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_CONSUMED_HISTORY_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(HwEntropyError::from)?;
+        if (raw.len() as u64) > MAX_CONSUMED_HISTORY_FILE_BYTES {
+            return Err(HwEntropyError::InvalidResponse(
+                "H-31: QKD consumed key history exceeds MAX_CONSUMED_HISTORY_FILE_BYTES".into(),
+            ));
+        }
+        Self::decode(&raw, max_entries, auth_key)
+    }
+
+    fn persist_atomic(
+        &self,
+        path: &Path,
+        auth_key: Option<&[u8; 32]>,
+    ) -> Result<(), HwEntropyError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(HwEntropyError::from)?;
+        }
+        let encoded = self.encode(auth_key);
+        let mut rand_suffix = [0u8; 8];
+        crate::field::fill_os_random(&mut rand_suffix);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{:016x}", u64::from_le_bytes(rand_suffix)));
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        let write_res = opts
+            .open(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(&encoded)?;
+                f.sync_all()
+            })
+            .and_then(|_| fs::rename(&tmp_path, path));
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HwEntropyError::Io(format!(
+                "H-31: failed persisting QKD consumed key history '{}': {e}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let mut dir_opts = OpenOptions::new();
+            dir_opts.read(true);
+            if UNIX_O_NOFOLLOW != 0 {
+                dir_opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+            let dir = dir_opts.open(parent).map_err(HwEntropyError::from)?;
+            dir.sync_all().map_err(HwEntropyError::from)?;
+        }
+        Ok(())
+    }
 }
 
 /// Zero-dependency HTTP/1.1 TCP client for **ETSI GS QKD 014** KME servers.
@@ -1891,15 +2400,67 @@ impl Etsi014QkdClient {
     }
 
     /// Construct a new ETSI GS QKD 014 client from a validated [`Etsi014Config`].
+    ///
+    /// `H-31`: When `config.consumed_history_path` is set (mandatory under `--features mainnet`),
+    /// loads and verifies existing durable consumed-key state from disk on startup (failing closed
+    /// on corruption, truncation, symlink, or loose Unix permissions).
     pub fn with_config(config: Etsi014Config) -> Result<Self, HwEntropyError> {
         config.validate()?;
         let monitor = ContinuousHealthMonitor::with_config(config.health_config);
+        let history = if let Some(ref hist_path) = config.consumed_history_path {
+            ConsumedKeyHistory::load_from_disk(
+                hist_path,
+                config.max_consumed_history_entries,
+                config.authenticated_transport_key.as_ref(),
+            )?
+        } else {
+            ConsumedKeyHistory::with_capacity(config.max_consumed_history_entries)
+        };
         Ok(Self {
             config,
             monitor: Mutex::new(monitor),
-            consumed_keys: Mutex::new(ConsumedKeyHistory::default()),
+            consumed_keys: Mutex::new(history),
             total_delivered_bytes: Mutex::new(0),
         })
+    }
+
+    /// Current monotonic KME key-epoch watermark tracked by the consumed-key store (`H-31`).
+    pub fn kme_epoch(&self) -> u64 {
+        self.consumed_keys
+            .lock()
+            .map(|h| h.kme_epoch)
+            .unwrap_or(0)
+    }
+
+    /// Number of currently tracked consumed key entries in the active KME epoch (`H-31`).
+    pub fn consumed_history_len(&self) -> usize {
+        self.consumed_keys
+            .lock()
+            .map(|h| h.total_entries())
+            .unwrap_or(0)
+    }
+
+    /// Advance the durable monotonic KME key-epoch watermark (`new_epoch > current_epoch`),
+    /// safely clearing prior-epoch consumed key entries so long-running nodes bound RAM without
+    /// risking cross-restart replay (`H-31`).
+    pub fn rotate_kme_epoch(&self, new_epoch: u64) -> Result<(), HwEntropyError> {
+        let mut history = self
+            .consumed_keys
+            .lock()
+            .map_err(|_| HwEntropyError::Io("consumed key history mutex poisoned".into()))?;
+        if new_epoch <= history.kme_epoch {
+            return Err(HwEntropyError::InvalidResponse(format!(
+                "H-31: new KME epoch {new_epoch} must strictly exceed current watermark {}",
+                history.kme_epoch
+            )));
+        }
+        let mut next = ConsumedKeyHistory::with_capacity(history.max_entries);
+        next.kme_epoch = new_epoch;
+        if let Some(ref hist_path) = self.config.consumed_history_path {
+            next.persist_atomic(hist_path, self.config.authenticated_transport_key.as_ref())?;
+        }
+        *history = next;
+        Ok(())
     }
 
     /// Borrow the client configuration.
@@ -2118,11 +2679,11 @@ impl Etsi014QkdClient {
                 return Err(err);
             }
 
-            // H-03: Enforce persistent cross-request key_ID deduplication to defeat two-time-pad reuse.
+            // H-03 / H-31: Enforce persistent cross-request & cross-restart key_ID deduplication.
             let id_reused = if is_dec_request {
-                history.dec_ids.contains(key_id)
+                history.dec_ids.contains_key(key_id)
             } else {
-                history.enc_ids.contains_key(key_id) || history.dec_ids.contains(key_id)
+                history.enc_ids.contains_key(key_id) || history.dec_ids.contains_key(key_id)
             };
             if id_reused {
                 let err = HwEntropyError::InvalidResponse(format!(
@@ -2210,15 +2771,42 @@ impl Etsi014QkdClient {
             });
         }
 
+        // H-31: Enforce bounded RAM capacity BEFORE committing staged records (fail closed; never
+        // silently evict consumed key IDs without an explicit KME epoch rotation!).
+        if history
+            .total_entries()
+            .saturating_add(staged_records.len())
+            > history.max_entries
+        {
+            let err = HwEntropyError::InvalidResponse(format!(
+                "H-31: ConsumedKeyHistory capacity ({}) reached; rotate KME epoch via rotate_kme_epoch() before fetching additional keys",
+                history.max_entries
+            ));
+            monitor.latch_fault(err.clone());
+            return Err(err);
+        }
+
+        // H-31: Stage into a candidate history and durably persist+fsync to disk BEFORE releasing
+        // key material (`out`) to the caller, so a crash immediately after return can NEVER allow
+        // cross-restart key replay!
+        let mut next_history = history.clone();
         for (id, digest) in staged_records {
             if is_dec_request {
-                history.dec_ids.insert(id);
-                history.dec_digests.insert(digest);
+                next_history.dec_ids.insert(id, digest);
+                next_history.dec_digests.insert(digest);
             } else {
-                history.enc_ids.insert(id, digest);
-                history.enc_digests.insert(digest);
+                next_history.enc_ids.insert(id, digest);
+                next_history.enc_digests.insert(digest);
             }
         }
+        if let Some(ref hist_path) = self.config.consumed_history_path
+            && let Err(err) =
+                next_history.persist_atomic(hist_path, self.config.authenticated_transport_key.as_ref())
+        {
+            monitor.latch_fault(err.clone());
+            return Err(err);
+        }
+        *history = next_history;
 
         Ok(out)
     }
@@ -2247,10 +2835,10 @@ impl Etsi014QkdClient {
                     self.config.link_policy
                 )));
             }
-            // C-21 & M-09: Reject ANY resolved non-loopback IP (including `"localhost"` resolving
+            // C-21, M-09 & H-30: Reject ANY resolved non-loopback IP (including `"localhost"` resolving
             // to RFC 1918 under PrivateOrLoopback) unless authenticated encrypted transport is active!
             if !addr.ip().is_loopback()
-                && self.config.link_policy != Etsi014LinkPolicy::AllowAnyForTesting
+                && !is_allow_any_for_testing(self.config.link_policy)
                 && self.config.authenticated_transport_key.is_none()
             {
                 return Err(HwEntropyError::InvalidResponse(format!(
@@ -2326,6 +2914,7 @@ impl Etsi014QkdClient {
 
         // Read response under strict byte ceiling AND total wall-clock read deadline to defeat
         // both memory-exhaustion and Slowloris 1-byte trickle KME attacks (M-04).
+        // L-19: Use `ZeroizeBytes` so heap reallocations scrub prior buffers holding Base64 QKD keys.
         let limit = self.config.max_response_bytes;
         let wire_limit = if self.config.authenticated_transport_key.is_some() {
             limit.saturating_add(56)
@@ -2333,20 +2922,18 @@ impl Etsi014QkdClient {
             limit
         };
         let read_deadline = Instant::now() + self.config.read_timeout;
-        let mut raw = Vec::with_capacity(wire_limit.min(4096));
+        let mut raw = ZeroizeBytes::with_capacity(wire_limit.min(4096));
         let mut scratch = [0u8; 4096];
         loop {
             let remaining = read_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 zeroize_slice(&mut scratch);
-                zeroize_slice(&mut raw);
                 return Err(HwEntropyError::Timeout(
                     "ETSI 014 HTTP response exceeded total wall-clock read deadline (M-04)".into(),
                 ));
             }
             if let Err(e) = stream.set_read_timeout(Some(remaining)) {
                 zeroize_slice(&mut scratch);
-                zeroize_slice(&mut raw);
                 return Err(HwEntropyError::from(e));
             }
             match stream.read(&mut scratch) {
@@ -2355,7 +2942,6 @@ impl Etsi014QkdClient {
                     let next_total = raw.len().saturating_add(n);
                     if next_total > wire_limit {
                         zeroize_slice(&mut scratch);
-                        zeroize_slice(&mut raw);
                         return Err(HwEntropyError::ResponseTooLarge {
                             limit,
                             received: next_total,
@@ -2366,7 +2952,6 @@ impl Etsi014QkdClient {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     zeroize_slice(&mut scratch);
-                    zeroize_slice(&mut raw);
                     return Err(HwEntropyError::from(e));
                 }
             }
@@ -2374,7 +2959,12 @@ impl Etsi014QkdClient {
         zeroize_slice(&mut scratch);
 
         let parsed = if let Some(ref key) = self.config.authenticated_transport_key {
-            match unwrap_etsi014_transport_frame(key, Some(&req_nonce), ETSI014_DIR_RESP, &raw) {
+            match unwrap_etsi014_transport_frame(
+                key,
+                Some(&req_nonce),
+                ETSI014_DIR_RESP,
+                raw.as_slice(),
+            ) {
                 Ok((_, mut decrypted)) => {
                     let res = parse_http_response(&decrypted, limit);
                     zeroize_slice(&mut decrypted);
@@ -2383,9 +2973,9 @@ impl Etsi014QkdClient {
                 Err(e) => Err(e),
             }
         } else {
-            parse_http_response(&raw, limit)
+            parse_http_response(raw.as_slice(), limit)
         };
-        zeroize_slice(&mut raw);
+        drop(raw);
         zeroize_slice(&mut req_nonce);
         parsed
     }
@@ -2534,43 +3124,40 @@ fn parse_http_response(raw: &[u8], limit: usize) -> Result<Vec<u8>, HwEntropyErr
 }
 
 fn decode_http_chunked(input: &[u8], limit: usize) -> Result<Vec<u8>, HwEntropyError> {
-    let mut out = Vec::new();
+    // L-19: Use `ZeroizeBytes` so chunk growth scrubs intermediate heap allocations holding Base64 keys.
+    let mut out = ZeroizeBytes::with_capacity(input.len().min(limit));
     let mut pos = 0usize;
     loop {
         let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            zeroize_slice(&mut out);
             return Err(HwEntropyError::InvalidResponse(
                 "malformed chunked encoding header".into(),
             ));
         };
         let size_line = std::str::from_utf8(&input[pos..pos + rel_crlf]).map_err(|_| {
-            zeroize_slice(&mut out);
             HwEntropyError::InvalidResponse("non-UTF-8 chunk size".into())
         })?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
-            zeroize_slice(&mut out);
             HwEntropyError::InvalidResponse(format!("invalid chunk size '{hex_part}'"))
         })?;
         pos += rel_crlf + 2;
 
         if chunk_size == 0 {
-            return Ok(out);
+            let decoded = out.as_slice().to_vec();
+            drop(out);
+            return Ok(decoded);
         }
         let next_len = out.len().saturating_add(chunk_size);
         if next_len > limit {
-            zeroize_slice(&mut out);
             return Err(HwEntropyError::ResponseTooLarge {
                 limit,
                 received: next_len,
             });
         }
         let Some(chunk_end) = pos.checked_add(chunk_size) else {
-            zeroize_slice(&mut out);
             return Err(HwEntropyError::InvalidResponse("chunk size overflow".into()));
         };
         if chunk_end + 2 > input.len() || &input[chunk_end..chunk_end + 2] != b"\r\n" {
-            zeroize_slice(&mut out);
             return Err(HwEntropyError::InvalidResponse(
                 "truncated chunked body or missing CRLF".into(),
             ));
@@ -3092,6 +3679,8 @@ mod tests {
         let mut os = OsEntropySource::new();
 
         // 1. Healthy mock device file.
+        // 1. Real Unix char device (/dev/urandom) opens cleanly via LinuxHwrngSource::open;
+        //    regular files MUST be rejected on Unix (M-22)!
         let healthy_path = unique_temp_path("healthy_dev");
         {
             let mut raw = vec![0u8; 16_384];
@@ -3099,9 +3688,24 @@ mod tests {
             let mut f = File::create(&healthy_path).unwrap();
             f.write_all(&raw).unwrap();
         }
+        #[cfg(unix)]
+        assert!(
+            matches!(
+                LinuxHwrngSource::open(&healthy_path),
+                Err(HwEntropyError::DeviceUnavailable(_))
+            ),
+            "M-22: LinuxHwrngSource::open must reject regular files on Unix"
+        );
 
-        let mut dev = LinuxHwrngSource::open(&healthy_path).expect("mock device should open");
-        assert_eq!(dev.device_path(), healthy_path.as_path());
+        let mut dev = if Path::new("/dev/urandom").exists() {
+            LinuxHwrngSource::open("/dev/urandom").expect("/dev/urandom char device should open")
+        } else {
+            LinuxHwrngSource::open_regular_file_for_test(
+                &healthy_path,
+                HealthMonitorConfig::default(),
+            )
+            .expect("mock device should open")
+        };
         let startup = dev.run_startup_health_test(256).expect("startup test should pass");
         assert_eq!(startup.bytes_checked, 256);
         assert!(dev.is_healthy());
@@ -3115,16 +3719,18 @@ mod tests {
         dev.fill_random(&mut large).expect("large EntropySource read should pass");
         check_entropy_health(&large, 6.0).expect("large output should be healthy");
 
-        // Auto-discovery picks healthy mock device as HardwareMixed.
-        let mut discovered = discover_best_entropy_source_with_candidates(&[
-            PathBuf::from("/nonexistent/vernam_qrng_0"),
-            healthy_path.clone(),
-        ]);
-        assert!(discovered.is_hardware_backed());
-        assert!(discovered.diagnostic().contains("hardware QRNG"));
-        let mut disc_buf = [0u8; 128];
-        discovered.fill_random(&mut disc_buf).unwrap();
-        check_entropy_health(&disc_buf, 6.0).unwrap();
+        // Auto-discovery picks real char device (/dev/urandom) as HardwareMixed.
+        if Path::new("/dev/urandom").exists() {
+            let mut discovered = discover_best_entropy_source_with_candidates(&[
+                PathBuf::from("/nonexistent/vernam_qrng_0"),
+                PathBuf::from("/dev/urandom"),
+            ]);
+            assert!(discovered.is_hardware_backed());
+            assert!(discovered.diagnostic().contains("hardware QRNG"));
+            let mut disc_buf = [0u8; 128];
+            discovered.fill_random(&mut disc_buf).unwrap();
+            check_entropy_health(&disc_buf, 6.0).unwrap();
+        }
 
         // 2. Faulty mock device file (alternating 0xAA / 0x55) must fail closed and zeroize output.
         let faulty_path = unique_temp_path("faulty_dev");
@@ -3137,7 +3743,11 @@ mod tests {
             f.write_all(&bad).unwrap();
         }
 
-        let mut bad_dev = LinuxHwrngSource::open(&faulty_path).unwrap();
+        let mut bad_dev = LinuxHwrngSource::open_regular_file_for_test(
+            &faulty_path,
+            HealthMonitorConfig::default(),
+        )
+        .unwrap();
         let mut out = [0x99u8; 64];
         let err = bad_dev
             .fill_checked(&mut out)
@@ -3149,7 +3759,7 @@ mod tests {
             "caller buffer must be volatile-zeroized on device fault"
         );
 
-        // Auto-discovery rejects faulty device and cleanly falls back to OsFallback with reason.
+        // Auto-discovery rejects faulty/regular file and cleanly falls back to OsFallback with reason.
         let mut fallback =
             discover_best_entropy_source_with_candidates(&[faulty_path.clone()]);
         assert!(!fallback.is_hardware_backed());
@@ -3514,7 +4124,8 @@ mod tests {
                 .is_err()
         );
 
-        // AllowAnyForTesting allows any endpoint in validate().
+        // AllowAnyForTesting is strictly gated out of --features mainnet (H-30).
+        #[cfg(not(feature = "mainnet"))]
         assert!(
             Etsi014Config::new("1.1.1.1:8443", "slave-sae-01", "master-sae-01")
                 .with_link_policy(Etsi014LinkPolicy::AllowAnyForTesting)
@@ -3820,5 +4431,148 @@ mod tests {
         assert!(matches!(slow_err, HwEntropyError::Timeout(_)));
         assert!(t0.elapsed() < Duration::from_millis(500));
         let _ = slow_server.join();
+    }
+
+    #[test]
+    fn test_r14_h31_m22_l20_persistent_qkd_history_capacity_epoch_and_hwrng_hardening() {
+        // L-20: Startup health test read EOF/IO error MUST latch fault in monitor (is_healthy() == false).
+        let empty_path = unique_temp_path("r14_l20_empty");
+        fs::write(&empty_path, b"").unwrap();
+        let mut empty_dev = LinuxHwrngSource::open_regular_file_for_test(
+            &empty_path,
+            HealthMonitorConfig::default(),
+        )
+        .unwrap();
+        assert!(empty_dev.is_healthy());
+        assert!(matches!(
+            empty_dev.run_startup_health_test(64),
+            Err(HwEntropyError::Io(_))
+        ));
+        assert!(
+            !empty_dev.is_healthy(),
+            "L-20: startup I/O failure MUST latch fault in ContinuousHealthMonitor"
+        );
+        let _ = fs::remove_file(&empty_path);
+
+        // M-22: Symlink to /dev/urandom MUST be rejected via O_NOFOLLOW!
+        #[cfg(unix)]
+        if Path::new("/dev/urandom").exists() {
+            let sym_path = unique_temp_path("r14_m22_symlink");
+            let _ = fs::remove_file(&sym_path);
+            std::os::unix::fs::symlink("/dev/urandom", &sym_path).unwrap();
+            assert!(
+                matches!(
+                    LinuxHwrngSource::open(&sym_path),
+                    Err(HwEntropyError::DeviceUnavailable(_))
+                ),
+                "M-22: symlink to char device must be rejected via O_NOFOLLOW"
+            );
+            let _ = fs::remove_file(&sym_path);
+        }
+
+        // H-31: Durable consumed QKD key history survives restart, rejects cross-restart key_ID
+        // and key-digest replay, enforces bounded max_consumed_history_entries, and supports
+        // monotonic KME epoch rotation!
+        let hist_path = unique_temp_path("r14_h31_qkd_hist");
+        let _ = fs::remove_file(&hist_path);
+        let mut os = OsEntropySource::new();
+        let mut raw_k1 = [0u8; 32];
+        let mut raw_k2 = [0u8; 32];
+        let mut raw_k3 = [0u8; 32];
+        os.fill_random(&mut raw_k1).unwrap();
+        os.fill_random(&mut raw_k2).unwrap();
+        os.fill_random(&mut raw_k3).unwrap();
+        let b64_k1 = encode_base64(&raw_k1);
+        let b64_k2 = encode_base64(&raw_k2);
+        let b64_k3 = encode_base64(&raw_k3);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let payloads = vec![
+            format!("{{\"keys\":[{{\"key_ID\":\"k-01\",\"key\":\"{b64_k1}\"}}]}}",),
+            // Restarted client receives replayed key_ID "k-01" with fresh bytes -> MUST reject!
+            format!("{{\"keys\":[{{\"key_ID\":\"k-01\",\"key\":\"{b64_k2}\"}}]}}",),
+            // Restarted client receives fresh key_ID "k-02" with replayed k1 bytes -> MUST reject!
+            format!("{{\"keys\":[{{\"key_ID\":\"k-02\",\"key\":\"{b64_k1}\"}}]}}",),
+            // Fresh key_ID "k-02" with fresh k2 bytes -> fills capacity=2!
+            format!("{{\"keys\":[{{\"key_ID\":\"k-02\",\"key\":\"{b64_k2}\"}}]}}",),
+            // Fresh key_ID "k-03" exceeds capacity=2 -> MUST fail closed until rotate_kme_epoch!
+            format!("{{\"keys\":[{{\"key_ID\":\"k-03\",\"key\":\"{b64_k3}\"}}]}}",),
+            // After rotate_kme_epoch(1), "k-03" succeeds cleanly!
+            format!("{{\"keys\":[{{\"key_ID\":\"k-03\",\"key\":\"{b64_k3}\"}}]}}",),
+        ];
+        let srv = thread::spawn(move || {
+            for body in payloads {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let make_cfg = || {
+            Etsi014Config::new(&addr, "slave-sae-01", "master-sae-01")
+                .with_consumed_history_path(&hist_path)
+                .with_max_consumed_history_entries(2)
+        };
+        // Process 1 fetches k-01 and drops (simulating process restart!).
+        {
+            let c1 = Etsi014QkdClient::with_config(make_cfg()).unwrap();
+            let k1 = c1.request_enc_key_with_id(256).unwrap();
+            assert_eq!(k1.key_id(), "k-01");
+            assert_eq!(c1.consumed_history_len(), 1);
+        }
+        // Process 2 reloads persisted history and MUST reject cross-restart key_ID replay!
+        {
+            let c2 = Etsi014QkdClient::with_config(make_cfg()).unwrap();
+            assert_eq!(c2.consumed_history_len(), 1);
+            assert!(
+                c2.request_enc_key_with_id(256).is_err(),
+                "H-31: cross-restart key_ID replay MUST fail closed"
+            );
+            c2.reset_health_monitor();
+            assert!(
+                c2.request_enc_key_with_id(256).is_err(),
+                "H-31: cross-restart key-material digest replay MUST fail closed"
+            );
+            c2.reset_health_monitor();
+            let k2 = c2.request_enc_key_with_id(256).unwrap();
+            assert_eq!(k2.key_id(), "k-02");
+            assert_eq!(c2.consumed_history_len(), 2);
+            // Capacity=2 reached -> 3rd key MUST fail closed (bounded RAM)!
+            assert!(
+                c2.request_enc_key_with_id(256).is_err(),
+                "H-31: exceeding max_consumed_history_entries must fail closed"
+            );
+            c2.reset_health_monitor();
+            // Non-monotonic epoch rotation rejected; monotonic epoch=1 clears old entries cleanly!
+            assert!(c2.rotate_kme_epoch(0).is_err());
+            c2.rotate_kme_epoch(1).unwrap();
+            assert_eq!(c2.kme_epoch(), 1);
+            assert_eq!(c2.consumed_history_len(), 0);
+            let k3 = c2.request_enc_key_with_id(256).unwrap();
+            assert_eq!(k3.key_id(), "k-03");
+        }
+        // Reload verifies monotonic kme_epoch=1 persisted across restart, and tampering fails closed!
+        {
+            let c3 = Etsi014QkdClient::with_config(make_cfg()).unwrap();
+            assert_eq!(c3.kme_epoch(), 1);
+            assert_eq!(c3.consumed_history_len(), 1);
+        }
+        let mut corrupted = fs::read(&hist_path).unwrap();
+        corrupted[10] ^= 0xFF;
+        fs::write(&hist_path, &corrupted).unwrap();
+        assert!(
+            Etsi014QkdClient::with_config(make_cfg()).is_err(),
+            "H-31: tampered persisted QKD history must fail closed on open"
+        );
+        srv.join().unwrap();
+        let _ = fs::remove_file(&hist_path);
     }
 }

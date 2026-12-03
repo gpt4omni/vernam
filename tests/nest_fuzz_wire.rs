@@ -666,9 +666,16 @@ fn fuzz_wire_mpc_bytecode_vca_and_vrm3_transport_frames() {
 
     for iter in 0..iters {
         // 3a. Raw mutated .vca (tests MAC check + bounds + truncation + non-canonical tags).
+        // B-06: Assert fail-closed rejection on ANY forged/mutated .vca MAC (never ignore Ok!).
         let m_vca = rng.mutate_bytes(&vca_bytes);
         assert_no_panic("mpc_bytecode::decode_authenticated (raw)", || {
-            let _ = decode_authenticated(&m_vca, &mac_key);
+            let res = decode_authenticated(&m_vca, &mac_key);
+            if m_vca != vca_bytes {
+                assert!(
+                    res.is_err(),
+                    "B-06: mutated/forged .vca MAC MUST fail closed (never accept Ok)"
+                );
+            }
         });
 
         // 3b. Structure-aware VALID-MAC .vca mutation: mutate the inner payload AND re-sign the
@@ -698,7 +705,13 @@ fn fuzz_wire_mpc_bytecode_vca_and_vrm3_transport_frames() {
 
         let m_vrm3 = rng.mutate_bytes(&vrm3_bytes);
         assert_no_panic("WireFrameV3::decode_and_verify", || {
-            let _ = WireFrameV3::decode_and_verify(&m_vrm3, &link_key);
+            let res = WireFrameV3::decode_and_verify(&m_vrm3, &link_key);
+            if m_vrm3 != vrm3_bytes {
+                assert!(
+                    res.is_err(),
+                    "B-06: mutated/forged VRM3 MAC MUST fail closed (never accept Ok)"
+                );
+            }
         });
     }
 }

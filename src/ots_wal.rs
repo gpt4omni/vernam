@@ -929,6 +929,28 @@ impl OtsKeystoreWal {
                 got: tx.chain_id,
             });
         }
+        // L-16: Pre-check OTS tree capacity and `min_onchain_leaf` bounds BEFORE fast-forwarding
+        // `uss_book` so a doomed hybrid sign call never permanently destroys USS slots!
+        let allow_emergency = tx.domain == TxDomain::KeyRotate;
+        let max_leaves = self.tree.public_key().max_signatures();
+        let leaf_limit = self.leaf_limit_for_domain(tx.domain, allow_emergency);
+        if let Some(min_leaf) = min_onchain_leaf
+            && min_leaf > self.next_leaf_index
+        {
+            if min_leaf >= leaf_limit {
+                return Err(OtsError::TreeExhausted);
+            }
+            let sync_delta = (min_leaf as u64).saturating_sub(self.nest_wal.next_leaf_index());
+            if sync_delta > MAX_FAST_FORWARD_SYNC_DELTA {
+                return Err(OtsError::InvalidEncoding(format!(
+                    "L-17: fast_forward_to delta {sync_delta} exceeds MAX_FAST_FORWARD_SYNC_DELTA ({MAX_FAST_FORWARD_SYNC_DELTA}); advance in bounded steps or rotate keystore"
+                )));
+            }
+        }
+        let effective_next_leaf = self.next_leaf_index.max(min_onchain_leaf.unwrap_or(0));
+        if effective_next_leaf >= leaf_limit || effective_next_leaf >= max_leaves {
+            return Err(OtsError::TreeExhausted);
+        }
         // H-13: Fast-forward USS slot book BEFORE checking availability or burning OTS leaves so
         // restored hybrid backups can NEVER reuse an already-spent Pure-IT USS polynomial slot!
         if let Some(min_uss) = min_unused_uss_slot {
@@ -939,12 +961,10 @@ impl OtsKeystoreWal {
         let Some(uss_slot_id) = uss_book.peek_next_slot_id() else {
             return Err(OtsError::Uss(crate::uss_it::UssError::SlotsExhausted));
         };
-        let allow_emergency = tx.domain == TxDomain::KeyRotate;
         if let Some(min_leaf) = min_onchain_leaf {
             self.fast_forward_to_with_emergency(min_leaf, allow_emergency)?;
         }
         // H-04 / H-22: Reserve final leaf exclusively for `UnsignedTx` `TxDomain::KeyRotate`.
-        let leaf_limit = self.leaf_limit_for_domain(tx.domain, allow_emergency);
         if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
@@ -1183,11 +1203,22 @@ impl OtsKeystoreWal {
         // MED-08: Advance `self.next_wal_seq` and `self.next_leaf_index` IMMEDIATELY after
         // `wal_file.sync_all()` succeeds so a subsequent HWM I/O error can NEVER leave the
         // live handle out-of-sync and cause a duplicate WAL seq or leaf reuse on retry!
+        // L-15: Also clear `self.last_signed` right after WAL fsync for non-sign ops (such as
+        // `WAL_OP_FAST_FORWARD`) and latch `io_halted = true` on post-WAL HWM failure so a
+        // live retry can NEVER return a stale leaf `< min_onchain_leaf`!
         self.next_wal_seq = new_next_seq;
         self.next_leaf_index = new_next_leaf;
+        if op != WAL_OP_SIGN_BURN {
+            self.last_signed = None;
+        }
         // Atomically advance the companion MAC-authenticated HWM anchor
         // (tmp + sync_all + rename + dir sync_all) strictly before returning to sign!
-        persist_hwm_anchor(&self.dir, new_next_leaf, new_next_seq, &self.wal_mac_key)?;
+        if let Err(err) =
+            persist_hwm_anchor(&self.dir, new_next_leaf, new_next_seq, &self.wal_mac_key)
+        {
+            self.io_halted = true;
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -2654,6 +2685,94 @@ mod tests {
                 .expect("M-10: symlink cache must be ignored and rebuilt cleanly");
             assert_eq!(ks_ok.next_leaf_index(), 0);
             assert_eq!(fs::read(&decoy).unwrap(), b"DO_NOT_READ");
+        }
+    }
+
+    #[test]
+    fn test_r14_l15_l16_hwm_failure_clears_last_signed_and_hybrid_prechecks_ots_bounds() {
+        // L-16: Exhausted OTS tree or out-of-bounds min_onchain_leaf MUST fail BEFORE
+        // fast-forwarding `uss_book` (preserving all USS slots!).
+        let dir = TempDir::new("r14_l16_hybrid_precheck");
+        let mut ks = OtsKeystoreWal::create_offline_with_tier(
+            dir.path(),
+            Network::Testnet,
+            4,
+            AuthTier::HybridDual,
+            Some(b"r14-l16-pw"),
+        )
+        .unwrap(); // 16 leaves, limit=15 for PublicTransfer
+        let uss_path = dir.path().join("uss_book.bin");
+        let params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, _) =
+            crate::uss_it::UssWalBook::create_offline(&uss_path, params, 8).unwrap();
+        let tx = UnsignedTx::express(
+            Network::Testnet,
+            ks.address(),
+            VernamAddress::from_bytes([0x55; 32]),
+            100,
+            1,
+            0,
+            100,
+        );
+        // min_onchain_leaf = 15 hits reserved emergency leaf limit (15) for PublicTransfer -> TreeExhausted
+        let err = ks
+            .sign_hybrid_tx_crash_safe_with_uss_hwm(&tx, &mut uss_book, Some(15), Some(5))
+            .expect_err("L-16: out-of-bounds OTS min_onchain_leaf must fail");
+        assert!(matches!(err, OtsError::TreeExhausted));
+        assert_eq!(
+            uss_book.peek_next_slot_id(),
+            Some(0),
+            "L-16: failed hybrid OTS precheck MUST NOT fast-forward or burn USS slots"
+        );
+        assert_eq!(uss_book.remaining(), 8);
+
+        // L-15: If persist_hwm_anchor fails during fast_forward_to_with_emergency, last_signed MUST
+        // be cleared and io_halted MUST be latched so a live retry never returns a leaf < min_onchain_leaf!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_l15 = TempDir::new("r14_l15_hwm_fail");
+            let mut ks15 = OtsKeystoreWal::create_offline(
+                dir_l15.path(),
+                Network::Testnet,
+                4,
+                Some(b"r14-l15-pw"),
+            )
+            .unwrap();
+            let tx0 = UnsignedTx::express(
+                Network::Testnet,
+                ks15.address(),
+                VernamAddress::from_bytes([0x66; 32]),
+                10,
+                1,
+                0,
+                100,
+            );
+            let s0 = ks15.sign_tx_crash_safe(&tx0, None).unwrap();
+            assert!(matches!(
+                s0.auth,
+                crate::ots_sig::TxAuthProof::OtsHash { ref sig, .. } if sig.leaf_index == 0
+            ));
+            assert!(ks15.last_signed.is_some());
+
+            // Make keystore dir read-only so WAL append (already open fd) succeeds, while creating
+            // the atomic temp HWM file fails!
+            fs::set_permissions(dir_l15.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            let ff_err = ks15.fast_forward_to_with_emergency(3, false);
+            fs::set_permissions(dir_l15.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(ff_err.is_err(), "read-only dir must fail persist_hwm_anchor");
+            assert!(
+                ks15.last_signed.is_none(),
+                "L-15: post-WAL fast-forward must clear stale last_signed"
+            );
+            assert!(
+                ks15.io_halted,
+                "L-15: post-WAL HWM persist failure must latch io_halted"
+            );
+            assert!(
+                ks15.sign_tx_crash_safe(&tx0, None).is_err(),
+                "L-15: halted handle must refuse live retry returning stale leaf 0"
+            );
         }
     }
 }
