@@ -2903,6 +2903,9 @@ struct X402ServerState {
     certs: BTreeMap<[u8; 32], TrackedCertSpend>,
     /// Reverse lookup `agent_address -> set of registered cert_ids` (`H-01`).
     agent_certs: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// Permanent set of agent hot keys ever bound to an `AgentCapabilityCert` (`M-06`).
+    /// Prevents expired inline cert eviction from re-enabling unrestricted `DirectOtsPayment`.
+    known_delegated_agents: BTreeSet<[u8; 32]>,
     /// FIFO registration order for bounded cert cache (`H-02`).
     certs_fifo: VecDeque<[u8; 32]>,
     /// Operator-registered certs pinned against inline-cert eviction (`H-02`).
@@ -2934,23 +2937,43 @@ impl X402ServerState {
             .retain(|qid| self.active_quotes.contains_key(qid));
     }
 
+    /// Normalize client IP into a rate-limit / connection-cap bucket (`M-07`).
+    /// IPv4 retains exact `/32`; IPv6 masks to its `/64` prefix so a single `/64` attacker
+    /// cannot bypass per-IP TCP slot limits or quote rate limits.
+    #[inline]
+    fn ip_rate_bucket(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+
     fn check_quote_rate_limit(
         &mut self,
         peer_ip: Option<IpAddr>,
         now: u64,
     ) -> Result<(), X402Error> {
-        let Some(ip) = peer_ip else {
+        let Some(raw_ip) = peer_ip else {
             return Ok(());
         };
+        let ip = Self::ip_rate_bucket(raw_ip);
         if self.quote_rate_by_ip.len() >= MAX_TRACKED_RATE_IPS
             && !self.quote_rate_by_ip.contains_key(&ip)
         {
             self.quote_rate_by_ip
                 .retain(|_, (win_start, _)| now.saturating_sub(*win_start) < QUOTE_RATE_WINDOW_SECS);
+            // M-07: Evict strictly OLDEST window start instead of lexicographically smallest IP.
             if self.quote_rate_by_ip.len() >= MAX_TRACKED_RATE_IPS
-                && let Some(first_ip) = self.quote_rate_by_ip.keys().next().copied()
+                && let Some(oldest_ip) = self
+                    .quote_rate_by_ip
+                    .iter()
+                    .min_by_key(|(_, (win_start, _))| *win_start)
+                    .map(|(k, _)| *k)
             {
-                self.quote_rate_by_ip.remove(&first_ip);
+                self.quote_rate_by_ip.remove(&oldest_ip);
             }
         }
         let entry = self.quote_rate_by_ip.entry(ip).or_insert((now, 0));
@@ -3079,6 +3102,7 @@ impl X402ServerState {
             },
         );
         self.agent_certs.entry(agent_addr).or_default().insert(cid);
+        self.known_delegated_agents.insert(agent_addr);
         self.certs_fifo.push_back(cid);
         if pinned {
             self.pinned_certs.insert(cid);
@@ -3472,6 +3496,12 @@ impl X402ServerState {
                             "unknown cert_id in DirectOtsPayment".into(),
                         ));
                     }
+                } else if self.known_delegated_agents.contains(&sender_addr) {
+                    // M-06: A delegated agent hot key whose expired inline cert was evicted from
+                    // the bounded cert cache can NEVER revert to unrestricted DirectOtsPayment!
+                    return Err(X402Error::CapabilityVerificationFailed(
+                        "delegated agent hot key previously bound to an AgentCapabilityCert requires a valid active cert".into(),
+                    ));
                 }
 
                 // Step 1 (read-only): Enforce L1 expiry safety margin (M-05), cert cache capacity
@@ -3772,6 +3802,7 @@ impl X402McpServer {
                 stream_channels: BTreeMap::new(),
                 certs: BTreeMap::new(),
                 agent_certs: BTreeMap::new(),
+                known_delegated_agents: BTreeSet::new(),
                 certs_fifo: VecDeque::new(),
                 pinned_certs: BTreeSet::new(),
                 ots_settlement_backend: None,
@@ -4080,6 +4111,7 @@ impl X402McpServer {
                 match listener.accept() {
                     Ok((mut stream, peer)) => {
                         let peer_ip = peer.ip();
+                        let peer_bucket = X402ServerState::ip_rate_bucket(peer_ip);
                         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_X402_CONCURRENT_CONNS {
                             active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -4091,7 +4123,7 @@ impl X402McpServer {
                         }
                         let ip_allowed = {
                             let mut map = lock_recover(&per_ip_conns);
-                            let cnt = map.entry(peer_ip).or_insert(0);
+                            let cnt = map.entry(peer_bucket).or_insert(0);
                             if *cnt >= MAX_X402_CONNS_PER_IP {
                                 false
                             } else {
@@ -4110,15 +4142,30 @@ impl X402McpServer {
                         let st = Arc::clone(&state);
                         let conns = Arc::clone(&active_conns);
                         let per_ip = Arc::clone(&per_ip_conns);
-                        let _ = thread::spawn(move || {
-                            let _guard = ActiveConnGuard {
-                                global: conns,
-                                per_ip,
-                                peer_ip,
-                            };
-                            let _ = stream.set_nonblocking(false);
-                            handle_x402_connection(&st, &mut stream, peer_ip);
-                        });
+                        // L-06: Use fallible thread::Builder::spawn so OS thread exhaustion never
+                        // panics the accept loop or leaks connection counters.
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                let _guard = ActiveConnGuard {
+                                    global: conns,
+                                    per_ip,
+                                    peer_ip: peer_bucket,
+                                };
+                                let _ = stream.set_nonblocking(false);
+                                handle_x402_connection(&st, &mut stream, peer_ip);
+                            })
+                            .is_err()
+                        {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let mut map = lock_recover(&per_ip_conns);
+                            if let Some(cnt) = map.get_mut(&peer_bucket) {
+                                if *cnt <= 1 {
+                                    map.remove(&peer_bucket);
+                                } else {
+                                    *cnt -= 1;
+                                }
+                            }
+                        }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -4956,6 +5003,18 @@ fn verify_and_settle_payment_unlocked(
                 }
                 let live_now = g.now_unix();
                 let live_epoch = g.config.current_epoch;
+                let live_height = g.config.current_height;
+                // L-05: Re-check SignedTx expiry_height against live height under the Phase-3 lock
+                // to close any TOCTOU window after unlocked Phase-2 WOTS+ verification.
+                let live_min_valid_until = live_height.saturating_add(MIN_OTS_EXPIRY_SAFETY_MARGIN);
+                if p.signed_tx.tx.expiry_height != 0
+                    && p.signed_tx.tx.expiry_height < live_min_valid_until
+                {
+                    return Err(X402Error::OtsFailure(format!(
+                        "SignedTx expiry_height {} is below live L1 height+margin {live_min_valid_until}",
+                        p.signed_tx.tx.expiry_height
+                    )));
+                }
                 let quote_expires = match g.active_quotes.get(&quote_id) {
                     Some(q) => q.challenge.expires_unix,
                     None => return Err(X402Error::UnknownQuote(quote_id)),
@@ -5068,6 +5127,12 @@ fn verify_and_settle_payment_unlocked(
                             "unknown cert_id in DirectOtsPayment".into(),
                         ));
                     }
+                } else if g.known_delegated_agents.contains(&sender_addr) {
+                    // M-06: A delegated agent hot key whose expired inline cert was evicted from
+                    // the bounded cert cache can NEVER revert to unrestricted DirectOtsPayment!
+                    return Err(X402Error::CapabilityVerificationFailed(
+                        "delegated agent hot key previously bound to an AgentCapabilityCert requires a valid active cert".into(),
+                    ));
                 }
 
                 // Atomically reserve inline cert slot, quote, leaf, and relative spend deltas!

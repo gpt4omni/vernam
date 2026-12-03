@@ -1492,6 +1492,7 @@ struct PendingCooperativeClose {
 struct PendingUnilateralExit {
     claim: UnilateralCloseClaim,
     nullifier: TeleportNullifier,
+    initiated_secs: u64,
     ready_at_secs: u64,
 }
 
@@ -1500,6 +1501,7 @@ struct PendingFastCwUnilateralExit {
     checkpoint: FastCwCheckpoint,
     payer_initiated_slashable: bool,
     nullifier: TeleportNullifier,
+    initiated_secs: u64,
     ready_at_secs: u64,
 }
 
@@ -2061,6 +2063,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         escrow_mut.pending_unilateral = Some(PendingUnilateralExit {
             claim,
             nullifier,
+            initiated_secs,
             ready_at_secs,
         });
         Ok(nullifier)
@@ -2195,7 +2198,15 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             let pending = escrow
                 .pending_unilateral
                 .ok_or(TrillionMeshError::NoPendingExit(proof.channel_id))?;
-            // M-03: Enforce dispute strictly before the contested exit's maturity deadline.
+            // M-03 & L-04: Enforce dispute strictly within `[pending.initiated_secs, pending.ready_at_secs)`.
+            if contest_secs < pending.initiated_secs {
+                return Err(TrillionMeshError::Turnstile(
+                    MultiAssetTurnstileError::ExpiredExitWindow {
+                        initiated_secs: contest_secs,
+                        min_accepted_secs: pending.initiated_secs,
+                    },
+                ));
+            }
             if contest_secs >= pending.ready_at_secs {
                 return Err(TrillionMeshError::DisputeWindowExpired {
                     contest_secs,
@@ -2402,6 +2413,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             checkpoint: claim.checkpoint.clone(),
             payer_initiated_slashable: claim.payer_close_intent.is_some(),
             nullifier,
+            initiated_secs,
             ready_at_secs,
         });
         Ok(nullifier)
@@ -2537,6 +2549,15 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 .pending_fast_cw_unilateral
                 .clone()
                 .ok_or(TrillionMeshError::NoPendingExit(newer_claim.channel_id))?;
+            // L-04: Enforce contest_secs >= pending.initiated_secs (no backdated contest timestamps).
+            if contest_secs < pending.initiated_secs {
+                return Err(TrillionMeshError::Turnstile(
+                    MultiAssetTurnstileError::ExpiredExitWindow {
+                        initiated_secs: contest_secs,
+                        min_accepted_secs: pending.initiated_secs,
+                    },
+                ));
+            }
             if contest_secs >= pending.ready_at_secs {
                 return Err(TrillionMeshError::DisputeWindowExpired {
                     contest_secs,

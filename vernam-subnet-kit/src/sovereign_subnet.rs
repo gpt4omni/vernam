@@ -344,6 +344,38 @@ impl fmt::Display for SubnetId {
     }
 }
 
+/// Compute the canonical domain-separated SHA3-256 commitment root over a BFT validator
+/// committee (`M-02`). Sorts member addresses canonically and rejects zero or duplicate entries.
+pub fn compute_bft_committee_root(
+    committee_members: &[VernamAddress],
+) -> Result<[u8; 32], SovereignSubnetError> {
+    if committee_members.is_empty() {
+        return Err(SovereignSubnetError::InvalidManifest(
+            "BFT committee cannot be empty".into(),
+        ));
+    }
+    let mut sorted = BTreeSet::new();
+    for &addr in committee_members {
+        if addr == VernamAddress::ZERO {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "BFT committee member cannot be zero address".into(),
+            ));
+        }
+        if !sorted.insert(addr) {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "duplicate validator address in BFT committee".into(),
+            ));
+        }
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-BFT-COMMITTEE-ROOT-V1");
+    h.update(&(sorted.len() as u32).to_le_bytes());
+    for addr in &sorted {
+        h.update(addr.as_bytes());
+    }
+    Ok(h.finalize())
+}
+
 /// Axis 1: Consensus & finality topology for a sovereign subnet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsensusProfile {
@@ -351,10 +383,14 @@ pub enum ConsensusProfile {
     FederatedBft {
         committee_size: u16,
         quorum: u16,
+        /// Canonical SHA3-256 commitment to the exact validator committee (`M-02`).
+        committee_root: [u8; 32],
     },
     PermissionlessBft {
         min_bond_vern: u64,
         pop_required: bool,
+        /// Canonical SHA3-256 commitment to the exact validator committee (`M-02`).
+        committee_root: [u8; 32],
     },
     L2OptimisticRollup {
         challenge_window_secs: u64,
@@ -369,6 +405,7 @@ impl ConsensusProfile {
             Self::FederatedBft {
                 committee_size,
                 quorum,
+                ..
             } => {
                 if committee_size < 4 {
                     return Err(SovereignSubnetError::InvalidManifest(
@@ -417,18 +454,22 @@ impl ConsensusProfile {
             Self::FederatedBft {
                 committee_size,
                 quorum,
+                committee_root,
             } => {
                 out.push(2);
                 out.extend_from_slice(&committee_size.to_le_bytes());
                 out.extend_from_slice(&quorum.to_le_bytes());
+                out.extend_from_slice(&committee_root);
             }
             Self::PermissionlessBft {
                 min_bond_vern,
                 pop_required,
+                committee_root,
             } => {
                 out.push(3);
                 out.extend_from_slice(&min_bond_vern.to_le_bytes());
                 out.push(u8::from(pop_required));
+                out.extend_from_slice(&committee_root);
             }
             Self::L2OptimisticRollup {
                 challenge_window_secs,
@@ -447,10 +488,12 @@ impl ConsensusProfile {
             2 => Ok(Self::FederatedBft {
                 committee_size: r.read_u16()?,
                 quorum: r.read_u16()?,
+                committee_root: r.read_bytes32()?,
             }),
             3 => Ok(Self::PermissionlessBft {
                 min_bond_vern: r.read_u64()?,
                 pop_required: r.read_bool()?,
+                committee_root: r.read_bytes32()?,
             }),
             4 => Ok(Self::L2OptimisticRollup {
                 challenge_window_secs: r.read_u64()?,
@@ -468,14 +511,18 @@ impl ConsensusProfile {
             Self::FederatedBft {
                 committee_size,
                 quorum,
+                committee_root,
             } => format!(
-                "{{\"kind\":\"FederatedBft\",\"committee_size\":{committee_size},\"quorum\":{quorum}}}"
+                "{{\"kind\":\"FederatedBft\",\"committee_size\":{committee_size},\"quorum\":{quorum},\"committee_root\":\"{}\"}}",
+                encode_hex_32(&committee_root)
             ),
             Self::PermissionlessBft {
                 min_bond_vern,
                 pop_required,
+                committee_root,
             } => format!(
-                "{{\"kind\":\"PermissionlessBft\",\"min_bond_vern\":{min_bond_vern},\"pop_required\":{pop_required}}}"
+                "{{\"kind\":\"PermissionlessBft\",\"min_bond_vern\":{min_bond_vern},\"pop_required\":{pop_required},\"committee_root\":\"{}\"}}",
+                encode_hex_32(&committee_root)
             ),
             Self::L2OptimisticRollup {
                 challenge_window_secs,
@@ -501,8 +548,11 @@ impl ConsensusProfile {
                 Ok(Self::SoloOperator)
             }
             "FederatedBft" => {
-                tiny_json::require_exact_keys(obj, &["kind", "committee_size", "quorum"])
-                    .map_err(SovereignSubnetError::InvalidJson)?;
+                tiny_json::require_exact_keys(
+                    obj,
+                    &["kind", "committee_size", "quorum", "committee_root"],
+                )
+                .map_err(SovereignSubnetError::InvalidJson)?;
                 let committee_size = u16::try_from(
                     obj["committee_size"]
                         .as_u64()
@@ -519,14 +569,26 @@ impl ConsensusProfile {
                 .map_err(|_| {
                     SovereignSubnetError::InvalidJson("quorum out of u16 range".into())
                 })?;
+                let root_hex = obj["committee_root"]
+                    .as_str()
+                    .map_err(SovereignSubnetError::InvalidJson)?;
+                let committee_root = decode_hex_32(root_hex)?;
                 Ok(Self::FederatedBft {
                     committee_size,
                     quorum,
+                    committee_root,
                 })
             }
             "PermissionlessBft" => {
-                tiny_json::require_exact_keys(obj, &["kind", "min_bond_vern", "pop_required"])
+                tiny_json::require_exact_keys(
+                    obj,
+                    &["kind", "min_bond_vern", "pop_required", "committee_root"],
+                )
+                .map_err(SovereignSubnetError::InvalidJson)?;
+                let root_hex = obj["committee_root"]
+                    .as_str()
                     .map_err(SovereignSubnetError::InvalidJson)?;
+                let committee_root = decode_hex_32(root_hex)?;
                 Ok(Self::PermissionlessBft {
                     min_bond_vern: obj["min_bond_vern"]
                         .as_u64()
@@ -534,6 +596,7 @@ impl ConsensusProfile {
                     pop_required: obj["pop_required"]
                         .as_bool()
                         .map_err(SovereignSubnetError::InvalidJson)?,
+                    committee_root,
                 })
             }
             "L2OptimisticRollup" => {
@@ -1300,6 +1363,25 @@ impl VernamSubnetManifest {
         self
     }
 
+    /// Pin a BFT validator committee's canonical `committee_root` into a `FederatedBft` or
+    /// `PermissionlessBft` manifest (`M-02`).
+    pub fn with_bft_committee(
+        mut self,
+        committee_members: &[VernamAddress],
+    ) -> Result<Self, SovereignSubnetError> {
+        let root = compute_bft_committee_root(committee_members)?;
+        match &mut self.consensus {
+            ConsensusProfile::FederatedBft { committee_root, .. }
+            | ConsensusProfile::PermissionlessBft { committee_root, .. } => {
+                *committee_root = root;
+                Ok(self)
+            }
+            _ => Err(SovereignSubnetError::InvalidManifest(
+                "with_bft_committee is only valid for BFT consensus profiles".into(),
+            )),
+        }
+    }
+
     pub fn with_crypto_suite(mut self, crypto_suite: CryptoSuiteId) -> Self {
         self.crypto_suite = crypto_suite;
         self
@@ -1599,6 +1681,7 @@ impl SubnetPreset {
                 consensus: ConsensusProfile::FederatedBft {
                     committee_size: 7,
                     quorum: 5,
+                    committee_root: [0u8; 32],
                 },
                 crypto_suite: CryptoSuiteId::HybridWotsUss,
                 privacy: PrivacyProfile::SpdzMpc {
@@ -1628,6 +1711,7 @@ impl SubnetPreset {
                 consensus: ConsensusProfile::PermissionlessBft {
                     min_bond_vern: 100_000,
                     pop_required: true,
+                    committee_root: [0u8; 32],
                 },
                 crypto_suite: CryptoSuiteId::WotsSha3_256,
                 privacy: PrivacyProfile::ClientBlindedVault,
@@ -1654,6 +1738,7 @@ impl SubnetPreset {
                 consensus: ConsensusProfile::FederatedBft {
                     committee_size: 13,
                     quorum: 9,
+                    committee_root: [0u8; 32],
                 },
                 crypto_suite: CryptoSuiteId::HybridWotsUss,
                 privacy: PrivacyProfile::ClientBlindedVault,
@@ -2336,6 +2421,8 @@ pub struct SubnetTurnstileVault {
     burned_uss_slots: BTreeSet<(VernamAddress, u64)>,
     anchored_roots: BTreeMap<SubnetId, BTreeMap<[u8; 32], AnchoredRootRecord>>,
     last_recorded_anchor: BTreeMap<SubnetId, (u64, [u8; 32])>,
+    /// Per-subnet monotonic anchor submission timestamp (`M-03`), decoupled from global L1 clock.
+    last_anchor_submitted_at: BTreeMap<SubnetId, u64>,
     emergency_escape_roots: BTreeMap<SubnetId, [u8; 32]>,
     frozen_subnets: BTreeSet<SubnetId>,
     last_l1_time_secs: u64,
@@ -2455,7 +2542,10 @@ impl SubnetTurnstileVault {
     }
 
     /// Register a `FederatedBft` or `PermissionlessBft` subnet with its explicit multi-validator
-    /// committee (`C-02`).
+    /// committee (`C-02`, `M-02`).
+    ///
+    /// Verifies that `manifest.consensus` pins a non-zero `committee_root` matching the exact
+    /// canonical hash of `committee_members` so front-runners can NEVER substitute a rogue committee.
     pub fn register_bft_manifest(
         &mut self,
         manifest: &VernamSubnetManifest,
@@ -2466,23 +2556,13 @@ impl SubnetTurnstileVault {
         if self.subnet_configs.contains_key(&id) {
             return Err(SovereignSubnetError::SubnetAlreadyRegistered(id));
         }
-        let mut committee = BTreeSet::new();
-        for addr in committee_members {
-            if addr == VernamAddress::ZERO {
-                return Err(SovereignSubnetError::InvalidManifest(
-                    "BFT committee member cannot be zero address".into(),
-                ));
-            }
-            if !committee.insert(addr) {
-                return Err(SovereignSubnetError::InvalidManifest(
-                    "duplicate validator address in BFT committee".into(),
-                ));
-            }
-        }
-        let quorum = match manifest.consensus {
+        let computed_committee_root = compute_bft_committee_root(&committee_members)?;
+        let committee: BTreeSet<VernamAddress> = committee_members.into_iter().collect();
+        let (quorum, expected_committee_root) = match manifest.consensus {
             ConsensusProfile::FederatedBft {
                 committee_size,
                 quorum,
+                committee_root,
             } => {
                 if committee.len() != usize::from(committee_size) {
                     return Err(SovereignSubnetError::InvalidManifest(format!(
@@ -2490,9 +2570,9 @@ impl SubnetTurnstileVault {
                         committee.len()
                     )));
                 }
-                quorum
+                (quorum, committee_root)
             }
-            ConsensusProfile::PermissionlessBft { .. } => {
+            ConsensusProfile::PermissionlessBft { committee_root, .. } => {
                 if committee.len() < 4 || committee.len() > usize::from(u16::MAX) {
                     return Err(SovereignSubnetError::InvalidManifest(
                         "PermissionlessBft committee must have at least 4 distinct validators"
@@ -2500,7 +2580,7 @@ impl SubnetTurnstileVault {
                     ));
                 }
                 let n = committee.len() as u64;
-                ((2 * n) / 3 + 1) as u16
+                (((2 * n) / 3 + 1) as u16, committee_root)
             }
             ConsensusProfile::SoloOperator | ConsensusProfile::L2OptimisticRollup { .. } => {
                 return Err(SovereignSubnetError::InvalidManifest(
@@ -2508,6 +2588,16 @@ impl SubnetTurnstileVault {
                 ));
             }
         };
+        if ct_eq_32(&expected_committee_root, &[0u8; 32]) {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "BFT manifest must pin a non-zero committee_root committing to the validator committee".into(),
+            ));
+        }
+        if !ct_eq_32(&expected_committee_root, &computed_committee_root) {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "BFT committee_members do not match manifest pinned committee_root".into(),
+            ));
+        }
         self.subnet_configs.insert(
             id,
             SubnetTurnstileConfig {
@@ -2581,10 +2671,18 @@ impl SubnetTurnstileVault {
                 self.last_l1_time_secs
             )));
         }
-        if anchor.submitted_at_secs < self.last_l1_time_secs || anchor.submitted_at_secs > now_secs {
+        // M-03: Enforce anchor submission timestamp monotonicity PER SUBNET so exits or anchors
+        // on unrelated subnets advancing global `last_l1_time_secs` can NEVER brick sequential
+        // anchor recording for this subnet.
+        let prev_subnet_anchor_t = self
+            .last_anchor_submitted_at
+            .get(&anchor.subnet_id)
+            .copied()
+            .unwrap_or(0);
+        if anchor.submitted_at_secs < prev_subnet_anchor_t || anchor.submitted_at_secs > now_secs {
             return Err(SovereignSubnetError::InvalidAnchor(format!(
-                "backdated or future anchor submitted_at_secs {} outside [last_l1_time={}, now={now_secs}]",
-                anchor.submitted_at_secs, self.last_l1_time_secs
+                "backdated or future anchor submitted_at_secs {} outside [prev_subnet_anchor_t={prev_subnet_anchor_t}, now={now_secs}]",
+                anchor.submitted_at_secs
             )));
         }
         if anchor.crypto_suite != cfg.crypto_suite {
@@ -2666,6 +2764,8 @@ impl SubnetTurnstileVault {
             self.uss_verifier_shares.remove(&(signer_addr, slot_id));
         }
         self.last_l1_time_secs = now_secs;
+        self.last_anchor_submitted_at
+            .insert(anchor.subnet_id, anchor.submitted_at_secs);
         self.last_recorded_anchor.insert(
             anchor.subnet_id,
             (anchor.block_height, anchor.claimed_new_state_root),
@@ -2741,6 +2841,8 @@ impl SubnetTurnstileVault {
         if let Some((&last_h, last_anchor)) = rollup.anchors.iter().next_back() {
             self.last_recorded_anchor
                 .insert(subnet_id, (last_h, last_anchor.claimed_new_state_root));
+            self.last_anchor_submitted_at
+                .insert(subnet_id, last_anchor.submitted_at_secs);
         }
         Ok(())
     }
@@ -2849,19 +2951,49 @@ impl SubnetTurnstileVault {
                         )
                     })?;
                 min_mature_from_anchor = anchor_rec.challenge_deadline_secs;
-                let proof_digest = proof.verify(cfg.chain_id, cfg.crypto_suite, *sequencer)?;
+                // H-10: Once an anchor is finalized (`now_secs > anchor_rec.challenge_deadline_secs`),
+                // allow permissionless trustless exits using ONLY the recipient's own WOTS+ signature
+                // and `ExitMerkleProof` against the anchored unslashed withdrawals root (eliminating
+                // sequencer censorship / fund freeze without relaxing pre-finality security).
+                let signer_addr = proof.authorizer_pubkey.address();
+                let is_sequencer = ct_eq_32(signer_addr.as_bytes(), sequencer.as_bytes());
+                let is_recipient = ct_eq_32(signer_addr.as_bytes(), recipient.as_bytes());
+                let anchor_finalized = now_secs > anchor_rec.challenge_deadline_secs;
+                let authorized_signer = if is_sequencer {
+                    *sequencer
+                } else if is_recipient && anchor_finalized {
+                    recipient
+                } else if is_recipient && !anchor_finalized {
+                    return Err(SovereignSubnetError::ExitNotMature {
+                        now_secs,
+                        mature_at_secs: anchor_rec.challenge_deadline_secs,
+                    });
+                } else {
+                    return Err(SovereignSubnetError::InvalidSignature(
+                        "optimistic exit signer must be the registered sequencer (or the exit recipient once the anchor is finalized)".into(),
+                    ));
+                };
+                let proof_digest = proof.verify(cfg.chain_id, cfg.crypto_suite, authorized_signer)?;
                 self.spent_leaves
-                    .check_unspent(*sequencer, proof.authorizer_sig.leaf_index, proof_digest)
+                    .check_unspent(
+                        authorized_signer,
+                        proof.authorizer_sig.leaf_index,
+                        proof_digest,
+                    )
                     .map_err(|e| SovereignSubnetError::ReplayDetected(e.to_string()))?;
                 if let Some(slot_id) = self.check_hybrid_uss(
                     cfg.crypto_suite,
-                    *sequencer,
+                    authorized_signer,
                     &proof_digest,
                     proof.uss_signature.as_ref(),
                 )? {
-                    uss_to_burn.push((*sequencer, slot_id));
+                    uss_to_burn.push((authorized_signer, slot_id));
                 }
-                leaves_to_burn.push((*sequencer, proof.authorizer_sig.leaf_index, proof_digest));
+                leaves_to_burn.push((
+                    authorized_signer,
+                    proof.authorizer_sig.leaf_index,
+                    proof_digest,
+                ));
             }
             SubnetExitAuthMode::BftQuorum { committee, quorum } => {
                 cfg.crypto_suite.validate()?;
@@ -5085,6 +5217,7 @@ mod tests {
         let bad_bft = base.with_consensus(ConsensusProfile::FederatedBft {
             committee_size: 6,
             quorum: 4, // 4*3 = 12 == 6*2 -> not strictly > 2/3!
+            committee_root: [0x11; 32],
         });
         assert!(bad_bft.validate().is_err());
     }
@@ -5767,13 +5900,18 @@ mod tests {
         ));
 
         // Two BFT subnets sharing one L1 turnstile vault are 100% isolated per (SubnetId, AssetId)
+        let committee_root = compute_bft_committee_root(&committee).unwrap();
         let m_a = SubnetPreset::MinimalCash
             .build_manifest("SubnetA", 201, v0, 1)
             .with_consensus(ConsensusProfile::FederatedBft {
                 committee_size: 4,
                 quorum: 3,
+                committee_root,
             });
-        let m_b = SubnetPreset::ComputeMarket.build_manifest("SubnetB", 202, v0, 2);
+        let m_b = SubnetPreset::ComputeMarket
+            .build_manifest("SubnetB", 202, v0, 2)
+            .with_bft_committee(&committee)
+            .unwrap();
         let mut vault = SubnetTurnstileVault::new();
         // C-02: BFT manifests cannot collapse to single-key register_manifest!
         assert!(vault.register_manifest(&m_a).is_err());
@@ -6134,16 +6272,18 @@ mod tests {
         let (_v3_seed, _v3_tree, v3) = make_keypair(60);
         let (atk_seed, atk_tree, attacker) = make_keypair(43);
 
+        let committee = vec![v0, v1, v2, v3];
         let manifest = SubnetPreset::MinimalCash
             .build_manifest("AuthExit", 909, v0, 1)
             .with_consensus(ConsensusProfile::FederatedBft {
                 committee_size: 4,
                 quorum: 3,
+                committee_root: compute_bft_committee_root(&committee).unwrap(),
             })
             .with_exit_maturity_secs(300);
         let mut vault = SubnetTurnstileVault::new();
         let sid = vault
-            .register_bft_manifest(&manifest, vec![v0, v1, v2, v3])
+            .register_bft_manifest(&manifest, committee)
             .unwrap();
         vault.deposit(sid, AssetId::VRNM, 5_000).unwrap();
 
@@ -6936,6 +7076,182 @@ mod tests {
             ),
             Err(SovereignSubnetError::NullifierAlreadySpent { .. })
         ));
+        vault.verify_containment_invariant().unwrap();
+    }
+
+    #[test]
+    fn test_r16_h10_m02_m03_trustless_finalized_exit_bft_committee_pin_and_per_subnet_anchor_clock()
+    {
+        // H-10: A censoring/offline sequencer CANNOT freeze user funds once an anchor is finalized!
+        let (seq_seed, seq_tree, seq) = make_keypair(0xD1);
+        let (alice_seed, alice_tree, alice) = make_keypair(0xD2);
+        let (atk_seed, atk_tree, _attacker) = make_keypair(0xD3);
+        let (seq2_seed, seq2_tree, seq2) = make_keypair(0xD4);
+
+        let manifest = SubnetPreset::AiAgentSwarm
+            .build_manifest("H10Rollup", 1, seq, 1)
+            .with_consensus(ConsensusProfile::L2OptimisticRollup {
+                challenge_window_secs: 600,
+                sequencer: seq,
+            })
+            .with_execution(ExecutionEngine::CustomStfAdapter {
+                adapter_id: "h10-stf".to_owned(),
+                deterministic_hash: [0x10; 32],
+                max_payload_bytes: 65_536,
+                max_step_ms: 100,
+            })
+            .with_exit_maturity_secs(1_200);
+        let mut rollup = OptimisticSubnetRollup::from_manifest(&manifest, b"genesis", 50_000).unwrap();
+        let sid = rollup.subnet_id();
+        let mut vault = SubnetTurnstileVault::new();
+        vault.register_manifest(&manifest).unwrap();
+        vault.deposit(sid, AssetId::VRNM, 50_000).unwrap();
+
+        let nullifier = [0x99u8; 32];
+        let alice_leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, alice, 10_000, &nullifier);
+        let (wroot, merkle_proof) = build_exit_merkle_proof(&[alice_leaf], 0).unwrap();
+        let anchor1 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            0,
+            1,
+            sid,
+            manifest.crypto_suite,
+            1,
+            rollup.latest_state_root(),
+            [0x11; 32],
+            [0x22; 32],
+            wroot,
+            [0x33; 32],
+            1_000,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(anchor1.clone(), 1_000).unwrap();
+
+        // M-03: Register a second rollup subnet B and record its anchor at t=1_005 BEFORE recording
+        // Subnet A's anchor submitted at t=1_000 -> Subnet A's anchor MUST NOT be bricked!
+        let manifest_b = SubnetPreset::AiAgentSwarm
+            .build_manifest("M03RollupB", 1, seq2, 2)
+            .with_consensus(ConsensusProfile::L2OptimisticRollup {
+                challenge_window_secs: 600,
+                sequencer: seq2,
+            })
+            .with_execution(ExecutionEngine::CustomStfAdapter {
+                adapter_id: "m03-stf".to_owned(),
+                deterministic_hash: [0x20; 32],
+                max_payload_bytes: 65_536,
+                max_step_ms: 100,
+            })
+            .with_exit_maturity_secs(1_200);
+        let mut rollup_b =
+            OptimisticSubnetRollup::from_manifest(&manifest_b, b"genesisB", 50_000).unwrap();
+        let sid_b = rollup_b.subnet_id();
+        vault.register_manifest(&manifest_b).unwrap();
+        let anchor_b = SubnetStateAnchor::sign(
+            &seq2_tree,
+            &seq2_seed,
+            0,
+            1,
+            sid_b,
+            manifest_b.crypto_suite,
+            1,
+            rollup_b.latest_state_root(),
+            [0x44; 32],
+            [0x55; 32],
+            [0x66; 32],
+            [0x77; 32],
+            1_005,
+            600,
+        )
+        .unwrap();
+        rollup_b.submit_anchor(anchor_b.clone(), 1_005).unwrap();
+        vault.record_rollup_anchor(&rollup_b, &anchor_b, 1_005).unwrap();
+        // Now record Subnet A's anchor (submitted_at=1_000 < global last_l1_time=1_005) at now=1_006:
+        vault
+            .record_rollup_anchor(&rollup, &anchor1, 1_006)
+            .expect("M-03: other-subnet anchor advancing global clock must NOT brick Subnet A");
+
+        // H-10: Alice signs her own exit proof (NO sequencer co-signature!).
+        let alice_self_exit = SignedTurnstileExitProof::sign(
+            &alice_tree,
+            &alice_seed,
+            0,
+            1,
+            sid,
+            manifest.crypto_suite,
+            AssetId::VRNM,
+            alice,
+            10_000,
+            nullifier,
+            wroot,
+            merkle_proof.clone(),
+        )
+        .unwrap();
+
+        // Before anchor finalization (now=1_600 <= challenge_deadline=1_600): rejected as ExitNotMature.
+        assert!(matches!(
+            vault.request_exit(&alice_self_exit, 1_600),
+            Err(SovereignSubnetError::ExitNotMature { .. })
+        ));
+
+        // Unrelated 3rd-party attacker signing for Alice even AFTER finalization MUST be rejected!
+        let attacker_forged = SignedTurnstileExitProof::sign(
+            &atk_tree,
+            &atk_seed,
+            0,
+            1,
+            sid,
+            manifest.crypto_suite,
+            AssetId::VRNM,
+            alice,
+            10_000,
+            nullifier,
+            wroot,
+            merkle_proof,
+        )
+        .unwrap();
+        assert!(matches!(
+            vault.request_exit(&attacker_forged, 1_601),
+            Err(SovereignSubnetError::InvalidSignature(_))
+        ));
+
+        // After anchor finalization (now=1_601 > 1_600): Alice exits trustlessly with ZERO sequencer sig!
+        let pending = vault
+            .request_exit(&alice_self_exit, 1_601)
+            .expect("H-10: recipient must exit trustlessly on finalized optimistic anchor");
+        let claimed = vault
+            .claim_mature_exit(pending.exit_id, 1_601 + 1_200 + 1)
+            .unwrap();
+        assert_eq!(claimed.amount, 10_000);
+        assert_eq!(claimed.recipient, alice);
+
+        // M-02: BFT committee takeover front-running is blocked by pinned `committee_root`!
+        let (_, _, v0) = make_keypair(0xE1);
+        let (_, _, v1) = make_keypair(0xE2);
+        let (_, _, v2) = make_keypair(0xE3);
+        let (_, _, v3) = make_keypair(0xE4);
+        let (_, _, rogue) = make_keypair(0xE5);
+        let honest_committee = vec![v0, v1, v2, v3];
+        let rogue_committee = vec![v0, v1, v2, rogue];
+
+        let bft_unpinned = SubnetPreset::ComputeMarket.build_manifest("UnpinnedBft", 1, v0, 10);
+        assert!(
+            vault
+                .register_bft_manifest(&bft_unpinned, honest_committee.clone())
+                .is_err()
+        );
+        let bft_pinned = bft_unpinned
+            .with_bft_committee(&honest_committee)
+            .unwrap();
+        assert!(
+            vault
+                .register_bft_manifest(&bft_pinned, rogue_committee)
+                .is_err()
+        );
+        vault
+            .register_bft_manifest(&bft_pinned, honest_committee)
+            .unwrap();
         vault.verify_containment_invariant().unwrap();
     }
 }

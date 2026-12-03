@@ -780,7 +780,7 @@ pub struct CheckpointQuorumAttestation {
 }
 
 /// Compute the canonical domain-separated SHA3-256 digest of a [`GlobalCheckpointRoot`] signed
-/// by L1 validators (`CRIT-5`).
+/// by L1 validators (`CRIT-5`, `H-13`). Commits every field including `global_supply`.
 pub fn compute_checkpoint_quorum_digest(
     chain_id: u64,
     ckpt: &GlobalCheckpointRoot,
@@ -792,6 +792,9 @@ pub fn compute_checkpoint_quorum_digest(
     h.update(&ckpt.timestamp_secs.to_le_bytes());
     h.update(&ckpt.emission_epoch.0.to_le_bytes());
     h.update(&ckpt.global_root);
+    // H-13: Commit canonical 128-byte encoding of `global_supply` (all 8 supply vector fields)
+    // so quorum signatures prevent forged-supply injection and front-run DoS of packet finalization.
+    h.update(&ckpt.global_supply.to_canonical_bytes());
     for word in &ckpt.frozen_shard_bitmap {
         h.update(&word.to_le_bytes());
     }
@@ -1100,10 +1103,11 @@ impl SubnetPacketRouter {
         Ok(ts.deposit(amount)?)
     }
 
-    /// Freeze ONLY `subnet_id` across its turnstiles, the explicit freeze set, and the anchored
-    /// [`GlobalCheckpointRoot`] (`CRIT-14`).
+    /// Freeze ONLY `subnet_id` across its turnstiles, the explicit freeze set, and the router's
+    /// active `latest_checkpoint` (`CRIT-14`, `L-02`).
     ///
-    /// Isolated by construction: healthy subnets remain 100% operational.
+    /// Isolated by construction: healthy subnets remain 100% operational and can still finalize
+    /// packets presenting the genuine unmodified L1 quorum checkpoint in `finalized_checkpoints`.
     pub fn freeze_subnet(&mut self, subnet_id: u32) -> Result<(), SubnetRouterError> {
         Self::validate_subnet_id(subnet_id)?;
         self.frozen_subnets.insert(subnet_id);
@@ -1114,8 +1118,6 @@ impl SubnetPacketRouter {
         }
         self.latest_checkpoint
             .mark_shard_frozen(subnet_id as u16)?;
-        self.finalized_checkpoints
-            .insert(self.latest_checkpoint.checkpoint_seq.0, self.latest_checkpoint);
         Ok(())
     }
 
@@ -1778,6 +1780,171 @@ impl RotateSuiteTx {
     }
 }
 
+/// WOTS+-authenticated initial account registration for [`CryptoSuiteRegistry`] (`H-14`).
+///
+/// Prevents unauthenticated outsiders from front-running `register_account(pk_victim, HybridWotsUss)`
+/// to permanently lock out a victim's suite rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedAccountRegistration {
+    pub chain_id: u64,
+    pub pubkey: OtsPublicKey,
+    pub initial_suite: CryptoSuiteId,
+    pub signature: OtsSignature,
+}
+
+impl SignedAccountRegistration {
+    pub fn canonical_signing_digest(
+        chain_id: u64,
+        pubkey: &OtsPublicKey,
+        initial_suite: CryptoSuiteId,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-CRYPTO-REG-ACCOUNT-V1");
+        h.update(&chain_id.to_le_bytes());
+        h.update(&pubkey.to_bytes());
+        h.update(&initial_suite.as_u16().to_le_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor signing initial account registration with a WAL-burned
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`H-14`).
+    pub fn sign_with_verified_leaf(
+        tree: &OtsMerkleTree,
+        seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        initial_suite: CryptoSuiteId,
+    ) -> Result<Self, SubnetRouterError> {
+        let pubkey = tree.public_key();
+        let digest = Self::canonical_signing_digest(chain_id, &pubkey, initial_suite);
+        let signature =
+            tree.sign_with_verified_leaf(seed, leaf, TxDomain::KeyRotate, chain_id, &digest)?;
+        Ok(Self {
+            chain_id,
+            pubkey,
+            initial_suite,
+            signature,
+        })
+    }
+
+    /// Test/bench-sim helper signing initial account registration with a raw leaf index (`H-14`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    pub fn sign(
+        tree: &OtsMerkleTree,
+        seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        initial_suite: CryptoSuiteId,
+    ) -> Result<Self, SubnetRouterError> {
+        let pubkey = tree.public_key();
+        let digest = Self::canonical_signing_digest(chain_id, &pubkey, initial_suite);
+        let signature =
+            tree.sign_leaf_raw(seed, leaf_index, TxDomain::KeyRotate, chain_id, &digest)?;
+        Ok(Self {
+            chain_id,
+            pubkey,
+            initial_suite,
+            signature,
+        })
+    }
+}
+
+/// WOTS+ (and dual IT-USS when already `HybridWotsUss`) authenticated registration of a single-use
+/// [`UssVerifierShare`] inside [`CryptoSuiteRegistry`] (`H-14`).
+///
+/// Prevents unauthenticated outsiders or WOTS+-only attackers from injecting attacker-controlled
+/// USS verifier shares to bypass `HybridWotsUss` dual-factor rotation security.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedUssShareRegistration {
+    pub chain_id: u64,
+    pub account: VernamAddress,
+    pub signer_pubkey: OtsPublicKey,
+    pub share: UssVerifierShare,
+    pub signature: OtsSignature,
+    /// Mandatory single-use IT-USS signature from an ALREADY-registered share whenever `account`
+    /// is already operating under `CryptoSuiteId::HybridWotsUss` (`H-14`).
+    pub active_uss_signature: Option<UssSignature>,
+}
+
+impl SignedUssShareRegistration {
+    pub fn canonical_signing_digest(
+        chain_id: u64,
+        account: VernamAddress,
+        signer_pubkey: &OtsPublicKey,
+        share: &UssVerifierShare,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-CRYPTO-REG-USS-SHARE-V1");
+        h.update(&chain_id.to_le_bytes());
+        h.update(account.as_bytes());
+        h.update(&signer_pubkey.to_bytes());
+        h.update(&share.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor authenticating a USS verifier share registration with a WAL-burned
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`H-14`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        signer_tree: &OtsMerkleTree,
+        signer_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        account: VernamAddress,
+        share: UssVerifierShare,
+        active_uss_signature: Option<UssSignature>,
+    ) -> Result<Self, SubnetRouterError> {
+        let signer_pubkey = signer_tree.public_key();
+        let digest = Self::canonical_signing_digest(chain_id, account, &signer_pubkey, &share);
+        let signature = signer_tree.sign_with_verified_leaf(
+            signer_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            account,
+            signer_pubkey,
+            share,
+            signature,
+            active_uss_signature,
+        })
+    }
+
+    /// Test/bench-sim helper authenticating a USS verifier share registration (`H-14`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        signer_tree: &OtsMerkleTree,
+        signer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        account: VernamAddress,
+        share: UssVerifierShare,
+        active_uss_signature: Option<UssSignature>,
+    ) -> Result<Self, SubnetRouterError> {
+        let signer_pubkey = signer_tree.public_key();
+        let digest = Self::canonical_signing_digest(chain_id, account, &signer_pubkey, &share);
+        let signature = signer_tree.sign_leaf_raw(
+            signer_seed,
+            leaf_index,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            account,
+            signer_pubkey,
+            share,
+            signature,
+            active_uss_signature,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AccountSuiteState {
     active_suite: CryptoSuiteId,
@@ -1863,33 +2030,124 @@ impl CryptoSuiteRegistry {
         Ok(())
     }
 
-    /// Register a single-use IT-USS verifier share for `account` (`HIGH-08`).
+    /// Register a single-use IT-USS verifier share for `reg.account`, authenticated by the account's
+    /// active WOTS+ key (tracked in `spent_leaves`) and, when already operating under
+    /// `CryptoSuiteId::HybridWotsUss`, additionally authenticated by an already-registered single-use
+    /// IT-USS factor (`HIGH-08`, `H-14`).
     pub fn register_uss_verifier_share(
         &mut self,
-        account: VernamAddress,
-        share: UssVerifierShare,
+        reg: &SignedUssShareRegistration,
     ) -> Result<(), SubnetRouterError> {
-        let key = (account, share.slot_id);
+        if reg.chain_id != self.chain_id {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "SignedUssShareRegistration chain_id mismatch: expected {}, got {}",
+                self.chain_id, reg.chain_id
+            )));
+        }
+        let validated_signer = OtsPublicKey::from_bytes(&reg.signer_pubkey.to_bytes())?;
+        if let Some(existing) = self.accounts.get(&reg.account) {
+            if existing.active_pubkey.to_bytes() != validated_signer.to_bytes() {
+                return Err(SubnetRouterError::InvalidSignature(
+                    "SignedUssShareRegistration signer_pubkey does not match account active key"
+                        .into(),
+                ));
+            }
+        } else {
+            let derived = validated_signer.address();
+            if !ct_eq_32(derived.as_bytes(), reg.account.as_bytes()) {
+                return Err(SubnetRouterError::InvalidSignature(
+                    "SignedUssShareRegistration signer_pubkey does not derive to account".into(),
+                ));
+            }
+        }
+        let key = (reg.account, reg.share.slot_id);
         if self.burned_uss_slots.contains(&key) || self.uss_verifier_shares.contains_key(&key) {
             return Err(SubnetRouterError::ReplayDetected(format!(
                 "USS slot {} already registered or burned for account",
-                share.slot_id
+                reg.share.slot_id
             )));
         }
-        self.uss_verifier_shares.insert(key, share);
+        let digest = SignedUssShareRegistration::canonical_signing_digest(
+            reg.chain_id,
+            reg.account,
+            &validated_signer,
+            &reg.share,
+        );
+        verify_ots_signature(
+            &validated_signer,
+            TxDomain::KeyRotate,
+            self.chain_id,
+            &digest,
+            &reg.signature,
+        )?;
+        let signer_addr = validated_signer.address();
+        self.spent_leaves
+            .check_unspent(signer_addr, reg.signature.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+
+        // H-14: When the account is ALREADY on `HybridWotsUss`, enrolling any additional USS
+        // verifier share MUST also verify against an already-registered unburned USS share so a
+        // WOTS+-only key compromise can NEVER inject rogue USS shares and bypass dual-factor auth!
+        let mut uss_slot_to_burn: Option<u64> = None;
+        if self.active_suite(reg.account) == CryptoSuiteId::HybridWotsUss {
+            let active_uss = reg.active_uss_signature.as_ref().ok_or_else(|| {
+                SubnetRouterError::InvalidSignature(
+                    "registering new USS verifier share on HybridWotsUss account requires active UssSignature".into(),
+                )
+            })?;
+            let active_key = (reg.account, active_uss.slot_id);
+            if self.burned_uss_slots.contains(&active_key) {
+                return Err(SubnetRouterError::ReplayDetected(format!(
+                    "active USS slot {} already burned",
+                    active_uss.slot_id
+                )));
+            }
+            let existing_share = self.uss_verifier_shares.get(&active_key).ok_or_else(|| {
+                SubnetRouterError::InvalidSignature(format!(
+                    "no registered active UssVerifierShare for slot {}",
+                    active_uss.slot_id
+                ))
+            })?;
+            let msg_limbs = UssMessageLimbs::pack_bytes_injective(&digest).map_err(|e| {
+                SubnetRouterError::InvalidSignature(format!("USS message pack failed: {e}"))
+            })?;
+            existing_share
+                .verify(&msg_limbs, active_uss)
+                .map_err(|e| {
+                    SubnetRouterError::InvalidSignature(format!(
+                        "active USS verification failed: {e}"
+                    ))
+                })?;
+            uss_slot_to_burn = Some(active_uss.slot_id);
+        }
+
+        self.spent_leaves
+            .mark_spent(signer_addr, reg.signature.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+        if let Some(burned_slot) = uss_slot_to_burn {
+            let active_key = (reg.account, burned_slot);
+            let _ = self.uss_verifier_shares.remove(&active_key);
+            self.burned_uss_slots.insert(active_key);
+        }
+        self.uss_verifier_shares.insert(key, reg.share.clone());
         Ok(())
     }
 
-    /// Explicitly register a NEW account's initial active suite and validated public key.
-    /// Rejects overwriting any already-registered account (`CRIT-15`) and validates `pubkey`
-    /// parameters via canonical decoding (`HIGH-08`).
+    /// Explicitly register a NEW account's initial active suite and validated public key,
+    /// authenticated by the account owner's WOTS+ signature tracked in `spent_leaves`
+    /// (`CRIT-15`, `HIGH-08`, `H-14`).
     pub fn register_account(
         &mut self,
-        pubkey: OtsPublicKey,
-        initial_suite: CryptoSuiteId,
+        reg: &SignedAccountRegistration,
     ) -> Result<(), SubnetRouterError> {
-        let validated_pk = OtsPublicKey::from_bytes(&pubkey.to_bytes())?;
-        self.validate_suite_active(initial_suite)?;
+        if reg.chain_id != self.chain_id {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "SignedAccountRegistration chain_id mismatch: expected {}, got {}",
+                self.chain_id, reg.chain_id
+            )));
+        }
+        let validated_pk = OtsPublicKey::from_bytes(&reg.pubkey.to_bytes())?;
+        self.validate_suite_active(reg.initial_suite)?;
         let addr = validated_pk.address();
         if self.accounts.contains_key(&addr) {
             return Err(SubnetRouterError::InvalidArgument(
@@ -1897,10 +2155,28 @@ impl CryptoSuiteRegistry {
                     .into(),
             ));
         }
+        let digest = SignedAccountRegistration::canonical_signing_digest(
+            reg.chain_id,
+            &validated_pk,
+            reg.initial_suite,
+        );
+        verify_ots_signature(
+            &validated_pk,
+            TxDomain::KeyRotate,
+            self.chain_id,
+            &digest,
+            &reg.signature,
+        )?;
+        self.spent_leaves
+            .check_unspent(addr, reg.signature.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .mark_spent(addr, reg.signature.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
         self.accounts.insert(
             addr,
             AccountSuiteState {
-                active_suite: initial_suite,
+                active_suite: reg.initial_suite,
                 active_pubkey: validated_pk,
                 rotation_nonce: 0,
             },
@@ -1963,11 +2239,10 @@ impl CryptoSuiteRegistry {
             });
         }
 
-        // Verify signer matches registered active key (or derives directly to `tx.account` on first rotation).
+        // Verify signer matches registered active key (all fields including version and tree_height,
+        // L-03) or derives directly to `tx.account` on first rotation.
         if let Some(existing) = self.accounts.get(&tx.account) {
-            if !ct_eq_32(&existing.active_pubkey.root, &tx.signer_pubkey.root)
-                || !ct_eq_32(&existing.active_pubkey.pub_seed, &tx.signer_pubkey.pub_seed)
-            {
+            if existing.active_pubkey.to_bytes() != tx.signer_pubkey.to_bytes() {
                 return Err(SubnetRouterError::InvalidSignature(
                     "RotateSuiteTx signer_pubkey does not match account active key".into(),
                 ));
@@ -3039,10 +3314,33 @@ mod tests {
         let (seed_v1, tree_v1, addr_v1) = make_keypair(0x61);
         let (seed_v2, tree_v2, _) = make_keypair(0x62);
 
-        // Register account initially on baseline WotsSha3_256 (rank 1).
-        reg.register_account(tree_v1.public_key(), CryptoSuiteId::WotsSha3_256)
-            .unwrap();
+        // Register account initially on baseline WotsSha3_256 (rank 1) with owner WOTS+ auth (H-14).
+        let reg_v1 = SignedAccountRegistration::sign(
+            &tree_v1,
+            &seed_v1,
+            10,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        reg.register_account(&reg_v1).unwrap();
         assert_eq!(reg.active_suite(addr_v1), CryptoSuiteId::WotsSha3_256);
+
+        // Pre-enroll initial IT-USS verifier share with owner WOTS+ auth BEFORE upgrading to HybridWotsUss!
+        let uss_params = UssParams::new(4, 1).unwrap();
+        let uss_slot = UssSigningSlot::generate(1, uss_params).unwrap();
+        let verifier_share = uss_slot.derive_verifier_share(0).unwrap();
+        let reg_uss = SignedUssShareRegistration::sign(
+            &tree_v1,
+            &seed_v1,
+            11,
+            chain_id,
+            addr_v1,
+            verifier_share,
+            None,
+        )
+        .unwrap();
+        reg.register_uss_verifier_share(&reg_uss).unwrap();
 
         // Upgrade WotsSha3_256 (rank 1) -> HybridWotsUss (rank 2) with WOTS+ auth.
         let upgrade_tx = RotateSuiteTx::sign(
@@ -3094,11 +3392,6 @@ mod tests {
         // Same-rank key rotation under HybridWotsUss (rank 2 -> rank 2) MUST require valid USS
         // signature AND succeed when both WOTS+ and USS verify (HIGH-08)!
         let (_, tree_v3, _) = make_keypair(0x63);
-        let uss_params = UssParams::new(4, 1).unwrap();
-        let uss_slot = UssSigningSlot::generate(1, uss_params).unwrap();
-        let verifier_share = uss_slot.derive_verifier_share(0).unwrap();
-        reg.register_uss_verifier_share(addr_v1, verifier_share)
-            .unwrap();
 
         let digest_same = RotateSuiteTx::canonical_signing_digest(
             chain_id,
@@ -3329,8 +3622,15 @@ mod tests {
         let (seed_attacker, tree_attacker, _) = make_keypair(0x92);
         let (_, tree_new, _) = make_keypair(0x93);
 
-        reg.register_account(tree_a.public_key(), CryptoSuiteId::WotsSha3_256)
-            .unwrap();
+        let reg_a = SignedAccountRegistration::sign(
+            &tree_a,
+            &seed_a,
+            10,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        reg.register_account(&reg_a).unwrap();
 
         // Wrong nonce (nonce=2 instead of 1) MUST be rejected.
         let bad_nonce = RotateSuiteTx::sign(
@@ -3783,8 +4083,15 @@ mod tests {
         let (seed_v1, tree_v1, addr_v1) = make_keypair(0xB1);
         let (_seed_v2, tree_v2, _) = make_keypair(0xB2);
 
-        reg.register_account(tree_v1.public_key(), CryptoSuiteId::WotsSha3_256)
-            .unwrap();
+        let reg_v1 = SignedAccountRegistration::sign(
+            &tree_v1,
+            &seed_v1,
+            10,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        reg.register_account(&reg_v1).unwrap();
         let upg = RotateSuiteTx::sign(
             &tree_v1,
             &seed_v1,
@@ -3801,16 +4108,29 @@ mod tests {
         reg.apply_rotate_suite(&upg).unwrap();
 
         // CRIT-15: Re-calling register_account with old key MUST NOT overwrite suite, key, or nonce!
-        assert!(reg
-            .register_account(tree_v1.public_key(), CryptoSuiteId::WotsSha3_256)
-            .is_err());
+        let reg_v1_again = SignedAccountRegistration::sign(
+            &tree_v1,
+            &seed_v1,
+            11,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        assert!(reg.register_account(&reg_v1_again).is_err());
         assert_eq!(reg.active_suite(addr_v1), CryptoSuiteId::HybridWotsUss);
         assert_eq!(reg.rotation_nonce(addr_v1), 1);
 
         // HIGH-08: Corrupted new_pubkey (bad tree_height=99) MUST be rejected before bricking account!
         let (seed_c, tree_c, addr_c) = make_keypair(0xB3);
-        reg.register_account(tree_c.public_key(), CryptoSuiteId::WotsSha3_256)
-            .unwrap();
+        let reg_c = SignedAccountRegistration::sign(
+            &tree_c,
+            &seed_c,
+            10,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        reg.register_account(&reg_c).unwrap();
         let mut corrupt_pk = tree_v2.public_key();
         corrupt_pk.tree_height = 99;
         let bad_pk_tx = RotateSuiteTx::sign(
@@ -4111,5 +4431,215 @@ mod tests {
             .expect("quorum-verified post-maturity route must succeed");
         assert_eq!(rcpt.amount, 2_000);
         assert!(router.verify_all_turnstile_invariants());
+    }
+
+    #[test]
+    fn test_r16_h13_h14_l02_l03_supply_quorum_auth_registration_and_isolated_freeze() {
+        let chain_id = 1u64;
+        let (v0_seed, v0_tree, v0) = make_keypair(0xE1);
+        let (v1_seed, v1_tree, v1) = make_keypair(0xE2);
+        let (v2_seed, v2_tree, v2) = make_keypair(0xE3);
+        let (_v3_seed, _v3_tree, v3) = make_keypair(0xE4);
+
+        // H-13: Mutating GlobalCheckpointRoot::global_supply MUST invalidate L1 quorum attestations!
+        let mut router = SubnetPacketRouter::new(chain_id, make_checkpoint(1, 1_000))
+            .with_l1_quorum(vec![v0, v1, v2, v3], 3)
+            .unwrap();
+        let genuine_ckpt = make_checkpoint(2, 1_100);
+        let mut forged_supply_ckpt = genuine_ckpt;
+        forged_supply_ckpt.global_supply.minted = 999_999_999;
+        assert_ne!(
+            compute_checkpoint_quorum_digest(chain_id, &genuine_ckpt),
+            compute_checkpoint_quorum_digest(chain_id, &forged_supply_ckpt)
+        );
+        let genuine_digest = compute_checkpoint_quorum_digest(chain_id, &genuine_ckpt);
+        let atts: Vec<CheckpointQuorumAttestation> = [
+            (&v0_tree, &v0_seed),
+            (&v1_tree, &v1_seed),
+            (&v2_tree, &v2_seed),
+        ]
+        .into_iter()
+        .map(|(t, s)| CheckpointQuorumAttestation {
+            validator_pubkey: t.public_key(),
+            validator_sig: t
+                .sign_leaf_raw(s, 0, TxDomain::ValidatorConsensus, chain_id, &genuine_digest)
+                .unwrap(),
+        })
+        .collect();
+        // Front-running with mutated global_supply MUST be rejected (and MUST NOT burn leaves)!
+        assert!(router
+            .update_checkpoint_with_quorum(forged_supply_ckpt, &atts)
+            .is_err());
+        // Genuine unmodified checkpoint succeeds with the exact same attestations!
+        router
+            .update_checkpoint_with_quorum(genuine_ckpt, &atts)
+            .expect("H-13: genuine checkpoint must succeed after forged-supply front-run rejection");
+
+        // L-02: Freezing subnet 1 MUST NOT corrupt finalized_checkpoints[2] for healthy subnets 2 -> 3!
+        let (auth2_seed, auth2_tree, auth2) = make_keypair(0xE5);
+        let (_, _, auth3) = make_keypair(0xE6);
+        let (_, _, recipient) = make_keypair(0xE7);
+        let asset = [0xAA; 32];
+        router
+            .register_subnet_turnstile(2, asset, auth2, 64, 128)
+            .unwrap();
+        router
+            .register_subnet_turnstile(3, asset, auth3, 64, 128)
+            .unwrap();
+        router.deposit_to_subnet(2, asset, 5_000).unwrap();
+        let pkt_auth = sign_packet_init_helper(
+            &auth2_tree,
+            &auth2_seed,
+            0,
+            chain_id,
+            2,
+            3,
+            asset,
+            1_000,
+            recipient,
+            0,
+            b"hi",
+        );
+        let pkt = router
+            .initiate_packet(2, 3, asset, 1_000, recipient, 0, b"hi".to_vec(), 1_100, &pkt_auth)
+            .unwrap();
+        let ckpt3 = make_checkpoint(3, 1_200);
+        let d3 = compute_checkpoint_quorum_digest(chain_id, &ckpt3);
+        let atts3: Vec<CheckpointQuorumAttestation> = [
+            (&v0_tree, &v0_seed),
+            (&v1_tree, &v1_seed),
+            (&v2_tree, &v2_seed),
+        ]
+        .into_iter()
+        .map(|(t, s)| CheckpointQuorumAttestation {
+            validator_pubkey: t.public_key(),
+            validator_sig: t
+                .sign_leaf_raw(s, 1, TxDomain::ValidatorConsensus, chain_id, &d3)
+                .unwrap(),
+        })
+        .collect();
+        router.update_checkpoint_with_quorum(ckpt3, &atts3).unwrap();
+        // Freeze unrelated subnet 1 AFTER ckpt3 was finalized.
+        router.freeze_subnet(1).unwrap();
+        // Healthy subnet 2 -> 3 MUST still finalize using the genuine unmodified `ckpt3`!
+        let rcpt = router
+            .finalize_and_route_packet(pkt.packet_id, 1_200, &ckpt3)
+            .expect("L-02: freezing subnet 1 must NOT break healthy subnet packet finalization");
+        assert_eq!(rcpt.amount, 1_000);
+
+        // H-14 & L-03: CryptoSuiteRegistry authentication + dual-factor USS share enrollment!
+        let mut reg = CryptoSuiteRegistry::new(chain_id);
+        let (victim_seed, victim_tree, victim_addr) = make_keypair(0xF1);
+        let (victim2_seed, victim2_tree, _) = make_keypair(0xF2);
+        let (atk_seed, atk_tree, _) = make_keypair(0xF3);
+
+        // H-14 vector 1: Attacker CANNOT front-run register_account(victim_pk, HybridWotsUss)
+        // using attacker's signature!
+        let mut forged_reg = SignedAccountRegistration::sign(
+            &atk_tree,
+            &atk_seed,
+            0,
+            chain_id,
+            CryptoSuiteId::HybridWotsUss,
+        )
+        .unwrap();
+        forged_reg.pubkey = victim_tree.public_key();
+        assert!(reg.register_account(&forged_reg).is_err());
+
+        // Honest victim registers on WotsSha3_256 with victim's WOTS+ sig (leaf 0).
+        let honest_reg = SignedAccountRegistration::sign(
+            &victim_tree,
+            &victim_seed,
+            0,
+            chain_id,
+            CryptoSuiteId::WotsSha3_256,
+        )
+        .unwrap();
+        reg.register_account(&honest_reg).unwrap();
+        // Replaying leaf 0 on any other op is blocked.
+        let uss_params = UssParams::new(4, 1).unwrap();
+        let victim_uss_slot1 = UssSigningSlot::generate(1, uss_params).unwrap();
+        let victim_share1 = victim_uss_slot1.derive_verifier_share(0).unwrap();
+        let replay_leaf_share = SignedUssShareRegistration::sign(
+            &victim_tree,
+            &victim_seed,
+            0, // already spent in register_account!
+            chain_id,
+            victim_addr,
+            victim_share1.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.register_uss_verifier_share(&replay_leaf_share),
+            Err(SubnetRouterError::ReplayDetected(_))
+        ));
+
+        // Victim enrolls slot 1 honestly (leaf 1), then upgrades to HybridWotsUss (leaf 2).
+        let reg_share1 = SignedUssShareRegistration::sign(
+            &victim_tree,
+            &victim_seed,
+            1,
+            chain_id,
+            victim_addr,
+            victim_share1,
+            None,
+        )
+        .unwrap();
+        reg.register_uss_verifier_share(&reg_share1).unwrap();
+        let upgrade_tx = RotateSuiteTx::sign(
+            &victim_tree,
+            &victim_seed,
+            2,
+            chain_id,
+            victim_addr,
+            CryptoSuiteId::WotsSha3_256,
+            CryptoSuiteId::HybridWotsUss,
+            victim2_tree.public_key(),
+            1,
+            None,
+        )
+        .unwrap();
+        reg.apply_rotate_suite(&upgrade_tx).unwrap();
+
+        // H-14 vector 2: Even an attacker who COMPROMISED victim2's WOTS+ secret key CANNOT
+        // register a rogue UssVerifierShare (slot 99) without an existing active IT-USS signature!
+        let rogue_uss = UssSigningSlot::generate(99, uss_params).unwrap();
+        let rogue_share = rogue_uss.derive_verifier_share(0).unwrap();
+        let wots_only_inject = SignedUssShareRegistration::sign(
+            &victim2_tree,
+            &victim2_seed,
+            0,
+            chain_id,
+            victim_addr,
+            rogue_share.clone(),
+            None, // missing active USS factor!
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.register_uss_verifier_share(&wots_only_inject),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // Honest dual-factor enrollment using victim's active USS slot 1 SUCCEEDS and burns slot 1!
+        let enroll_digest = SignedUssShareRegistration::canonical_signing_digest(
+            chain_id,
+            victim_addr,
+            &victim2_tree.public_key(),
+            &rogue_share,
+        );
+        let enroll_limbs = UssMessageLimbs::pack_bytes_injective(&enroll_digest).unwrap();
+        let active_uss_sig = victim_uss_slot1.sign_and_consume(&enroll_limbs);
+        let dual_factor_reg = SignedUssShareRegistration::sign(
+            &victim2_tree,
+            &victim2_seed,
+            0,
+            chain_id,
+            victim_addr,
+            rogue_share,
+            Some(active_uss_sig),
+        )
+        .unwrap();
+        reg.register_uss_verifier_share(&dual_factor_reg).unwrap();
     }
 }
