@@ -75,6 +75,15 @@ const ASSET_STREAM_OPEN_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-OPEN-V1";
 /// Domain tag for dual WOTS+ payer+payee signature authorizing multi-asset stream settlement.
 const ASSET_STREAM_CLOSE_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-CLOSE-V1";
 
+/// Domain tag for scoped multi-asset stream escrow key derivation (`M-02`).
+const ASSET_STREAM_KEY_DOMAIN_V1: &[u8] = b"VRNM-STREAM-KEY-V1";
+
+/// Domain tag for payer-signed multi-asset stream checkpoint (`H-01`).
+const ASSET_STREAM_CKPT_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-CKPT-V1";
+
+/// Domain tag for unilateral multi-asset stream close claim (`H-01`).
+const ASSET_STREAM_UNILAT_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-UNILAT-V1";
+
 /// Magic prefix for canonical binary [`AssetManifest`] encoding.
 const ASSET_MANIFEST_MAGIC: &[u8; 4] = b"VAST";
 
@@ -1019,6 +1028,10 @@ pub struct AssetControls {
     pub allowlist_only: bool,
     pub burn_bps: u16,
     pub controller: Option<VernamAddress>,
+    /// Immutable opt-in allowing `BackedTurnstile` synthetic wrappers over this asset (`L-03`).
+    /// Defaults to `burn_bps == 0` so deflationary assets cannot be permissionlessly wrapped in
+    /// 0-burn synthetics to evade secondary-transfer burn fees.
+    pub allow_turnstile_wrapping: bool,
 }
 
 impl AssetControls {
@@ -1029,6 +1042,7 @@ impl AssetControls {
             allowlist_only: false,
             burn_bps,
             controller: None,
+            allow_turnstile_wrapping: burn_bps == 0,
         }
     }
 
@@ -1072,6 +1086,7 @@ impl AssetControls {
                 out.extend_from_slice(addr.as_bytes());
             }
         }
+        out.push(u8::from(self.allow_turnstile_wrapping));
     }
 
     fn read_canonical(r: &mut ByteReader<'_>) -> Result<Self, SovereignAssetError> {
@@ -1087,11 +1102,13 @@ impl AssetControls {
                 )));
             }
         };
+        let allow_turnstile_wrapping = r.read_bool()?;
         Ok(Self {
             can_pause,
             allowlist_only,
             burn_bps,
             controller,
+            allow_turnstile_wrapping,
         })
     }
 
@@ -1101,8 +1118,12 @@ impl AssetControls {
             Some(addr) => format!("\"{}\"", addr.to_hex()),
         };
         format!(
-            "{{\"can_pause\":{},\"allowlist_only\":{},\"burn_bps\":{},\"controller\":{}}}",
-            self.can_pause, self.allowlist_only, self.burn_bps, ctrl
+            "{{\"can_pause\":{},\"allowlist_only\":{},\"burn_bps\":{},\"controller\":{},\"allow_turnstile_wrapping\":{}}}",
+            self.can_pause,
+            self.allowlist_only,
+            self.burn_bps,
+            ctrl,
+            self.allow_turnstile_wrapping
         )
     }
 
@@ -1110,7 +1131,13 @@ impl AssetControls {
         let obj = val.as_object().map_err(SovereignAssetError::InvalidJson)?;
         tiny_json::require_exact_keys(
             obj,
-            &["can_pause", "allowlist_only", "burn_bps", "controller"],
+            &[
+                "can_pause",
+                "allowlist_only",
+                "burn_bps",
+                "controller",
+                "allow_turnstile_wrapping",
+            ],
         )
         .map_err(SovereignAssetError::InvalidJson)?;
         let can_pause = obj["can_pause"]
@@ -1133,11 +1160,15 @@ impl AssetControls {
                 ));
             }
         };
+        let allow_turnstile_wrapping = obj["allow_turnstile_wrapping"]
+            .as_bool()
+            .map_err(SovereignAssetError::InvalidJson)?;
         Ok(Self {
             can_pause,
             allowlist_only,
             burn_bps,
             controller,
+            allow_turnstile_wrapping,
         })
     }
 }
@@ -1181,6 +1212,11 @@ impl AssetManifest {
                 "decimals {} exceeds max {}",
                 self.decimals, MAX_ASSET_DECIMALS
             )));
+        }
+        if self.creator == VernamAddress::ZERO {
+            return Err(SovereignAssetError::InvalidManifest(
+                "creator cannot be zero address".into(),
+            ));
         }
         self.supply_policy.validate()?;
         self.controls.validate()?;
@@ -2068,6 +2104,34 @@ pub enum AssetOpReceipt {
 // Multi-Asset ItStreamChannel Settlement Escrow Hook
 // ============================================================================
 
+/// Compute the scoped escrow map key `SHA3-256("VRNM-STREAM-KEY-V1" || payer || payee || asset_id || channel_id)`
+/// so unprivileged users can never squat another participant's `channel_id` (`M-02`).
+pub fn stream_escrow_key(
+    payer: VernamAddress,
+    payee: VernamAddress,
+    asset_id: AssetId,
+    channel_id: u64,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(ASSET_STREAM_KEY_DOMAIN_V1);
+    h.update(payer.as_bytes());
+    h.update(payee.as_bytes());
+    h.update(asset_id.as_bytes());
+    h.update(&channel_id.to_le_bytes());
+    h.finalize()
+}
+
+/// Pending unilateral close state awaiting challenge window maturity (`H-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMultiAssetStreamClose {
+    pub initiator_is_payer: bool,
+    pub claimed_seq: u64,
+    pub claimed_payee_payout: u64,
+    pub claimed_payer_refund: u64,
+    pub initiated_at_epoch: u64,
+    pub mature_at_epoch: u64,
+}
+
 /// Active or settled multi-asset [`vernam_rs::it_stream_channel::ItStreamChannel`] L1 escrow record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiAssetStreamEscrow {
@@ -2078,6 +2142,356 @@ pub struct MultiAssetStreamEscrow {
     pub deposit: u64,
     pub cheater_bond: u64,
     pub settled: bool,
+    pub pending_unilateral: Option<PendingMultiAssetStreamClose>,
+}
+
+/// Payer WOTS+-signed streaming checkpoint bound to `(chain_id, channel_id, asset_id, payer, payee, seq, cumulative_paid)`
+/// used both for payee unilateral exits and for contesting/slashing a cheating payer (`H-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedStreamCheckpoint {
+    pub chain_id: u64,
+    pub channel_id: u64,
+    pub asset_id: AssetId,
+    pub payer_pubkey: OtsPublicKey,
+    pub payee: VernamAddress,
+    pub seq: u64,
+    pub cumulative_paid: u64,
+    pub payer_sig: OtsSignature,
+}
+
+impl SignedStreamCheckpoint {
+    /// Canonical domain-separated SHA3-256 digest binding checkpoint payout terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer_pubkey: &OtsPublicKey,
+        payee: VernamAddress,
+        seq: u64,
+        cumulative_paid: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ASSET_STREAM_CKPT_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(asset_id.as_bytes());
+        h.update(&payer_pubkey.to_bytes());
+        h.update(payee.as_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&cumulative_paid.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a durably WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payee: VernamAddress,
+        seq: u64,
+        cumulative_paid: u64,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            payee,
+            seq,
+            cumulative_paid,
+        );
+        let payer_sig = payer_tree.sign_with_verified_leaf(
+            payer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer_pubkey,
+            payee,
+            seq,
+            cumulative_paid,
+            payer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf_index: u32,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payee: VernamAddress,
+        seq: u64,
+        cumulative_paid: u64,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            payee,
+            seq,
+            cumulative_paid,
+        );
+        let payer_sig = payer_tree.sign_leaf_raw(
+            payer_seed,
+            payer_leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer_pubkey,
+            payee,
+            seq,
+            cumulative_paid,
+            payer_sig,
+        })
+    }
+
+    /// Verify chain binding and payer WOTS+ signature, returning `(payer_addr, digest)`.
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+    ) -> Result<(VernamAddress, [u8; 32]), SovereignAssetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignAssetError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: self.chain_id,
+            });
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            self.channel_id,
+            self.asset_id,
+            &self.payer_pubkey,
+            self.payee,
+            self.seq,
+            self.cumulative_paid,
+        );
+        verify_ots_signature(
+            &self.payer_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.payer_sig,
+        )?;
+        Ok((self.payer_pubkey.address(), digest))
+    }
+}
+
+/// Authenticated unilateral close claim for a multi-asset stream escrow (`H-01`).
+///
+/// Either participant (`payer` or `payee`) may sign a unilateral close claim so an offline or
+/// uncooperative counterparty can never permanently lock funds. If the `payee` initiates a
+/// unilateral close with `payee_payout > 0`, they must attach a payer-signed
+/// [`SignedStreamCheckpoint`] proving `cumulative_paid == payee_payout`. If the `payer` initiates
+/// with a stale `payee_payout`, the `payee` can submit a strictly higher payer-signed checkpoint
+/// during `challenge_window_epochs` to slash 100% of `deposit + cheater_bond`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedStreamUnilateralCloseAuth {
+    pub chain_id: u64,
+    pub channel_id: u64,
+    pub asset_id: AssetId,
+    pub payer: VernamAddress,
+    pub payee: VernamAddress,
+    pub claimed_seq: u64,
+    pub payee_payout: u64,
+    pub payer_refund: u64,
+    pub challenge_window_epochs: u64,
+    pub initiator_pubkey: OtsPublicKey,
+    pub initiator_sig: OtsSignature,
+    pub backing_checkpoint: Option<SignedStreamCheckpoint>,
+}
+
+impl SignedStreamUnilateralCloseAuth {
+    /// Canonical domain-separated SHA3-256 digest binding unilateral close terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        claimed_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+        challenge_window_epochs: u64,
+        initiator_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ASSET_STREAM_UNILAT_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(asset_id.as_bytes());
+        h.update(payer.as_bytes());
+        h.update(payee.as_bytes());
+        h.update(&claimed_seq.to_le_bytes());
+        h.update(&payee_payout.to_le_bytes());
+        h.update(&payer_refund.to_le_bytes());
+        h.update(&challenge_window_epochs.to_le_bytes());
+        h.update(&initiator_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a durably WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        initiator_tree: &OtsMerkleTree,
+        initiator_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        claimed_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+        challenge_window_epochs: u64,
+        backing_checkpoint: Option<SignedStreamCheckpoint>,
+    ) -> Result<Self, SovereignAssetError> {
+        let initiator_pubkey = initiator_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            payer,
+            payee,
+            claimed_seq,
+            payee_payout,
+            payer_refund,
+            challenge_window_epochs,
+            &initiator_pubkey,
+        );
+        let initiator_sig = initiator_tree.sign_with_verified_leaf(
+            initiator_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer,
+            payee,
+            claimed_seq,
+            payee_payout,
+            payer_refund,
+            challenge_window_epochs,
+            initiator_pubkey,
+            initiator_sig,
+            backing_checkpoint,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        initiator_tree: &OtsMerkleTree,
+        initiator_seed: &OtsSecretSeed,
+        initiator_leaf_index: u32,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        claimed_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+        challenge_window_epochs: u64,
+        backing_checkpoint: Option<SignedStreamCheckpoint>,
+    ) -> Result<Self, SovereignAssetError> {
+        let initiator_pubkey = initiator_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            payer,
+            payee,
+            claimed_seq,
+            payee_payout,
+            payer_refund,
+            challenge_window_epochs,
+            &initiator_pubkey,
+        );
+        let initiator_sig = initiator_tree.sign_leaf_raw(
+            initiator_seed,
+            initiator_leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer,
+            payee,
+            claimed_seq,
+            payee_payout,
+            payer_refund,
+            challenge_window_epochs,
+            initiator_pubkey,
+            initiator_sig,
+            backing_checkpoint,
+        })
+    }
+
+    /// Verify chain binding and initiator WOTS+ signature, returning `(initiator_addr, digest)`.
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+    ) -> Result<(VernamAddress, [u8; 32]), SovereignAssetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignAssetError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: self.chain_id,
+            });
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            self.channel_id,
+            self.asset_id,
+            self.payer,
+            self.payee,
+            self.claimed_seq,
+            self.payee_payout,
+            self.payer_refund,
+            self.challenge_window_epochs,
+            &self.initiator_pubkey,
+        );
+        verify_ots_signature(
+            &self.initiator_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.initiator_sig,
+        )?;
+        Ok((self.initiator_pubkey.address(), digest))
+    }
 }
 
 /// Payer WOTS+-signed authorization to open a multi-asset streaming channel escrow (`CRIT-08`).
@@ -2452,7 +2866,7 @@ pub struct MultiAssetLedger {
     spent_leaves: SpentLeafRegistry,
     agent_caps: BTreeMap<[u8; 32], AssetAgentCap>,
     registered_cert_ids: BTreeSet<[u8; 32]>,
-    stream_escrows: BTreeMap<u64, MultiAssetStreamEscrow>,
+    stream_escrows: BTreeMap<[u8; 32], MultiAssetStreamEscrow>,
     last_observed_epoch: u64,
 }
 
@@ -2555,9 +2969,16 @@ impl MultiAssetLedger {
         self.agent_caps.get(cap_id)
     }
 
-    /// Query active/settled [`MultiAssetStreamEscrow`].
-    pub fn stream_escrow(&self, channel_id: u64) -> Option<&MultiAssetStreamEscrow> {
-        self.stream_escrows.get(&channel_id)
+    /// Query active/settled [`MultiAssetStreamEscrow`] by scoped `(payer, payee, asset_id, channel_id)` (`M-02`).
+    pub fn stream_escrow(
+        &self,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        asset_id: AssetId,
+        channel_id: u64,
+    ) -> Option<&MultiAssetStreamEscrow> {
+        let key = stream_escrow_key(payer, payee, asset_id, channel_id);
+        self.stream_escrows.get(&key)
     }
 
     /// Register an existing root-signed [`AgentCapabilityCert`] paired with an owner-signed
@@ -2751,6 +3172,29 @@ impl MultiAssetLedger {
         if let AssetSupplyPolicy::BackedTurnstile { backing_asset, .. } = manifest.supply_policy {
             if backing_asset.ct_eq(&asset_id) || !self.assets.contains_key(&backing_asset) {
                 return Err(SovereignAssetError::AssetNotFound(backing_asset));
+            }
+            // L-03: Walk the backing chain and forbid wrapping any asset whose immutable controls
+            // disallow turnstile wrapping (default false when burn_bps > 0 to prevent fee evasion).
+            let mut cur_backing = backing_asset;
+            for _ in 0..64 {
+                let backing = self
+                    .assets
+                    .get(&cur_backing)
+                    .ok_or(SovereignAssetError::AssetNotFound(cur_backing))?;
+                if !backing.manifest.controls.allow_turnstile_wrapping {
+                    return Err(SovereignAssetError::PolicyViolation(
+                        "backing asset disallows BackedTurnstile wrapping (allow_turnstile_wrapping=false)".into(),
+                    ));
+                }
+                match backing.manifest.supply_policy {
+                    AssetSupplyPolicy::BackedTurnstile {
+                        backing_asset: next_backing,
+                        ..
+                    } => {
+                        cur_backing = next_backing;
+                    }
+                    _ => break,
+                }
             }
         }
         let initial_minted = match manifest.supply_policy {
@@ -3475,14 +3919,15 @@ impl MultiAssetLedger {
         let deposit = open_auth.deposit;
         let cheater_bond = open_auth.cheater_bond;
 
+        let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
         if deposit == 0 {
             return Err(SovereignAssetError::StreamEscrowError(
                 "channel deposit must be > 0".into(),
             ));
         }
-        if self.stream_escrows.contains_key(&channel_id) {
+        if self.stream_escrows.contains_key(&escrow_key) {
             return Err(SovereignAssetError::StreamEscrowError(format!(
-                "stream channel {channel_id} already exists"
+                "stream channel {channel_id} already exists for this (payer, payee, asset_id)"
             )));
         }
         self.spent_leaves
@@ -3512,7 +3957,7 @@ impl MultiAssetLedger {
             self.balances.insert((asset_id, payer), next_payer_bal);
         }
         self.stream_escrows.insert(
-            channel_id,
+            escrow_key,
             MultiAssetStreamEscrow {
                 channel_id,
                 asset_id,
@@ -3521,6 +3966,7 @@ impl MultiAssetLedger {
                 deposit,
                 cheater_bond,
                 settled: false,
+                pending_unilateral: None,
             },
         );
         Ok(())
@@ -3551,12 +3997,20 @@ impl MultiAssetLedger {
                 "cooperative stream settlement cannot set slashed_cheater = true".into(),
             ));
         }
+        if coop_auth.channel_id != channel_id {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "MultiAssetStreamCloseAuth channel_id mismatch".into(),
+            ));
+        }
+        let auth_payer = coop_auth.payer_pubkey.address();
+        let auth_payee = coop_auth.payee_pubkey.address();
+        let escrow_key = stream_escrow_key(auth_payer, auth_payee, coop_auth.asset_id, channel_id);
         let escrow = self
             .stream_escrows
-            .get(&channel_id)
+            .get(&escrow_key)
             .ok_or_else(|| {
                 SovereignAssetError::StreamEscrowError(format!(
-                    "stream channel {channel_id} not found"
+                    "stream channel {channel_id} not found for (payer, payee, asset_id)"
                 ))
             })?
             .clone();
@@ -3567,18 +4021,11 @@ impl MultiAssetLedger {
         }
 
         // Verify mandatory dual WOTS+ close auth bound to `(chain_id, channel_id, asset_id)`.
-        if coop_auth.channel_id != channel_id {
-            return Err(SovereignAssetError::StreamEscrowError(
-                "MultiAssetStreamCloseAuth channel_id mismatch".into(),
-            ));
-        }
         if !coop_auth.asset_id.ct_eq(&escrow.asset_id) {
             return Err(SovereignAssetError::StreamEscrowError(
                 "MultiAssetStreamCloseAuth asset_id does not match escrowed asset".into(),
             ));
         }
-        let auth_payer = coop_auth.payer_pubkey.address();
-        let auth_payee = coop_auth.payee_pubkey.address();
         if !ct_eq_32(auth_payer.as_bytes(), escrow.payer.as_bytes())
             || !ct_eq_32(auth_payee.as_bytes(), escrow.payee.as_bytes())
         {
@@ -3632,7 +4079,36 @@ impl MultiAssetLedger {
             .checked_add(escrow.cheater_bond)
             .ok_or(SovereignAssetError::ArithmeticOverflow("payer_bond_return"))?;
 
-        // Enforce asset burn_bps on transferred payee_payout.
+        self.distribute_stream_settlement_checked(
+            &escrow,
+            settlement.payee_payout,
+            payer_credit,
+            total_locked,
+        )?;
+        self.spent_leaves
+            .mark_spent(escrow.payer, coop_auth.payer_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .mark_spent(escrow.payee, coop_auth.payee_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
+            e.settled = true;
+            e.pending_unilateral = None;
+        }
+        Ok(())
+    }
+
+    /// Internal conservation-checked distribution of escrowed multi-asset funds (`H-01`).
+    ///
+    /// Enforces `burn_bps` on `gross_payee_payout`, verifies `net_payee + payer_credit + burned == total_locked`,
+    /// and updates balances and `total_burned` atomically after all overflow checks succeed.
+    fn distribute_stream_settlement_checked(
+        &mut self,
+        escrow: &MultiAssetStreamEscrow,
+        gross_payee_payout: u64,
+        payer_credit: u64,
+        total_locked: u64,
+    ) -> Result<(), SovereignAssetError> {
         let burn_bps = self
             .assets
             .get(&escrow.asset_id)
@@ -3641,7 +4117,7 @@ impl MultiAssetLedger {
             .controls
             .burn_bps;
         let (net_payee_payout, burned_fee) =
-            Self::compute_transfer_split(burn_bps, settlement.payee_payout)?;
+            Self::compute_transfer_split(burn_bps, gross_payee_payout)?;
         let next_burned = self
             .assets
             .get(&escrow.asset_id)
@@ -3650,8 +4126,6 @@ impl MultiAssetLedger {
             .checked_add(burned_fee)
             .ok_or(SovereignAssetError::ArithmeticOverflow("stream_total_burned"))?;
 
-        // Sanity check exact conservation before mutating balances:
-        // net_payee_payout + payer_credit + burned_fee == total_locked.
         let total_out = net_payee_payout
             .checked_add(payer_credit)
             .and_then(|v| v.checked_add(burned_fee))
@@ -3662,6 +4136,7 @@ impl MultiAssetLedger {
             ));
         }
 
+        let same_party = ct_eq_32(escrow.payer.as_bytes(), escrow.payee.as_bytes());
         if same_party {
             let cur = self.balance_of(escrow.asset_id, escrow.payee);
             let credited = net_payee_payout
@@ -3695,14 +4170,233 @@ impl MultiAssetLedger {
         if let Some(a) = self.assets.get_mut(&escrow.asset_id) {
             a.total_burned = next_burned;
         }
+        Ok(())
+    }
+
+    /// Initiate an authenticated unilateral close on a multi-asset stream escrow (`H-01`).
+    ///
+    /// Prevents permanent escrow fund lock when a counterparty disappears or refuses to co-sign.
+    /// - Payer may initiate any `(payee_payout, payer_refund)` summing to `deposit` and stakes
+    ///   `cheater_bond` during `challenge_window_epochs`.
+    /// - Payee may initiate with `payee_payout == 0`, or with `payee_payout > 0` accompanied by
+    ///   a valid payer-signed [`SignedStreamCheckpoint`] proving `cumulative_paid == payee_payout`.
+    pub fn initiate_unilateral_stream_close(
+        &mut self,
+        claim: &SignedStreamUnilateralCloseAuth,
+        current_epoch: u64,
+    ) -> Result<(), SovereignAssetError> {
+        if claim.challenge_window_epochs == 0 {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "challenge_window_epochs must be >= 1".into(),
+            ));
+        }
+        let (initiator, claim_digest) = claim.verify(self.chain_id)?;
+        let escrow_key = stream_escrow_key(claim.payer, claim.payee, claim.asset_id, claim.channel_id);
+        let escrow = self
+            .stream_escrows
+            .get(&escrow_key)
+            .ok_or_else(|| {
+                SovereignAssetError::StreamEscrowError(format!(
+                    "stream channel {} not found for (payer, payee, asset_id)",
+                    claim.channel_id
+                ))
+            })?
+            .clone();
+        if escrow.settled {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "stream channel already settled".into(),
+            ));
+        }
+        if escrow.pending_unilateral.is_some() {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "unilateral close already pending on this stream channel".into(),
+            ));
+        }
+        let is_payer = ct_eq_32(initiator.as_bytes(), escrow.payer.as_bytes());
+        let is_payee = ct_eq_32(initiator.as_bytes(), escrow.payee.as_bytes());
+        if !is_payer && !is_payee {
+            return Err(SovereignAssetError::Unauthorized(
+                "unilateral close initiator must be channel payer or payee".into(),
+            ));
+        }
+        let dep_sum = claim
+            .payee_payout
+            .checked_add(claim.payer_refund)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("unilateral_dep_sum"))?;
+        if dep_sum != escrow.deposit {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "unilateral claim payee_payout + payer_refund != deposit".into(),
+            ));
+        }
+        if !is_payer && claim.payee_payout > 0 {
+            let ckpt = claim.backing_checkpoint.as_ref().ok_or_else(|| {
+                SovereignAssetError::StreamEscrowError(
+                    "payee unilateral close with payee_payout > 0 requires payer-signed SignedStreamCheckpoint".into(),
+                )
+            })?;
+            let (ckpt_payer, _) = ckpt.verify(self.chain_id)?;
+            if !ct_eq_32(ckpt_payer.as_bytes(), escrow.payer.as_bytes())
+                || !ct_eq_32(ckpt.payee.as_bytes(), escrow.payee.as_bytes())
+                || !ckpt.asset_id.ct_eq(&escrow.asset_id)
+                || ckpt.channel_id != escrow.channel_id
+            {
+                return Err(SovereignAssetError::Unauthorized(
+                    "backing checkpoint does not match channel participants or asset_id".into(),
+                ));
+            }
+            if ckpt.cumulative_paid != claim.payee_payout || ckpt.seq != claim.claimed_seq {
+                return Err(SovereignAssetError::StreamEscrowError(
+                    "backing checkpoint terms do not match unilateral claim".into(),
+                ));
+            }
+        }
         self.spent_leaves
-            .mark_spent(escrow.payer, coop_auth.payer_sig.leaf_index, close_digest)
+            .check_unspent(initiator, claim.initiator_sig.leaf_index, claim_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        let mature_at_epoch = current_epoch
+            .checked_add(claim.challenge_window_epochs)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("mature_at_epoch"))?;
         self.spent_leaves
-            .mark_spent(escrow.payee, coop_auth.payee_sig.leaf_index, close_digest)
+            .mark_spent(initiator, claim.initiator_sig.leaf_index, claim_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
-        if let Some(e) = self.stream_escrows.get_mut(&channel_id) {
+        if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
+            e.pending_unilateral = Some(PendingMultiAssetStreamClose {
+                initiator_is_payer: is_payer,
+                claimed_seq: claim.claimed_seq,
+                claimed_payee_payout: claim.payee_payout,
+                claimed_payer_refund: claim.payer_refund,
+                initiated_at_epoch: current_epoch,
+                mature_at_epoch,
+            });
+        }
+        Ok(())
+    }
+
+    /// Contest a cheating payer's stale unilateral close with a strictly higher payer-signed
+    /// [`SignedStreamCheckpoint`] during the inclusive challenge window (`current_epoch <= mature_at_epoch`),
+    /// slashing 100% of `deposit + cheater_bond` to the honest payee (`H-01`).
+    pub fn contest_unilateral_stream_close_and_slash(
+        &mut self,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        newer_checkpoint: &SignedStreamCheckpoint,
+        current_epoch: u64,
+    ) -> Result<(), SovereignAssetError> {
+        let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
+        let escrow = self
+            .stream_escrows
+            .get(&escrow_key)
+            .ok_or_else(|| {
+                SovereignAssetError::StreamEscrowError(format!(
+                    "stream channel {channel_id} not found for (payer, payee, asset_id)"
+                ))
+            })?
+            .clone();
+        if escrow.settled {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "stream channel already settled".into(),
+            ));
+        }
+        let pending = escrow.pending_unilateral.as_ref().ok_or_else(|| {
+            SovereignAssetError::StreamEscrowError(
+                "no pending unilateral close to contest".into(),
+            )
+        })?;
+        if !pending.initiator_is_payer {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "only a payer-initiated unilateral close can be slashed via cheater_bond".into(),
+            ));
+        }
+        if current_epoch > pending.mature_at_epoch {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "challenge window has already expired".into(),
+            ));
+        }
+        let (ckpt_payer, _) = newer_checkpoint.verify(self.chain_id)?;
+        if !ct_eq_32(ckpt_payer.as_bytes(), escrow.payer.as_bytes())
+            || !ct_eq_32(newer_checkpoint.payee.as_bytes(), escrow.payee.as_bytes())
+            || !newer_checkpoint.asset_id.ct_eq(&escrow.asset_id)
+            || newer_checkpoint.channel_id != escrow.channel_id
+        {
+            return Err(SovereignAssetError::Unauthorized(
+                "contest checkpoint does not match channel participants or asset_id".into(),
+            ));
+        }
+        if newer_checkpoint.cumulative_paid <= pending.claimed_payee_payout
+            || newer_checkpoint.cumulative_paid > escrow.deposit
+        {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "contest checkpoint must prove strictly higher cumulative_paid <= deposit".into(),
+            ));
+        }
+        self.check_backing_chain_controls(escrow.asset_id, &[escrow.payer, escrow.payee])?;
+        let total_locked = escrow
+            .deposit
+            .checked_add(escrow.cheater_bond)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("escrow_total_locked"))?;
+        self.distribute_stream_settlement_checked(&escrow, total_locked, 0, total_locked)?;
+        if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
             e.settled = true;
+            e.pending_unilateral = None;
+        }
+        Ok(())
+    }
+
+    /// Finalize an uncontested unilateral stream close strictly after the challenge window matures
+    /// (`current_epoch > mature_at_epoch`) (`H-01`).
+    pub fn finalize_unilateral_stream_close(
+        &mut self,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+        current_epoch: u64,
+    ) -> Result<(), SovereignAssetError> {
+        let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
+        let escrow = self
+            .stream_escrows
+            .get(&escrow_key)
+            .ok_or_else(|| {
+                SovereignAssetError::StreamEscrowError(format!(
+                    "stream channel {channel_id} not found for (payer, payee, asset_id)"
+                ))
+            })?
+            .clone();
+        if escrow.settled {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "stream channel already settled".into(),
+            ));
+        }
+        let pending = escrow.pending_unilateral.as_ref().ok_or_else(|| {
+            SovereignAssetError::StreamEscrowError(
+                "no pending unilateral close to finalize".into(),
+            )
+        })?;
+        if current_epoch <= pending.mature_at_epoch {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "unilateral close challenge window has not yet matured".into(),
+            ));
+        }
+        self.check_backing_chain_controls(escrow.asset_id, &[escrow.payer, escrow.payee])?;
+        let total_locked = escrow
+            .deposit
+            .checked_add(escrow.cheater_bond)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("escrow_total_locked"))?;
+        let payer_credit = pending
+            .claimed_payer_refund
+            .checked_add(escrow.cheater_bond)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("payer_bond_return"))?;
+        self.distribute_stream_settlement_checked(
+            &escrow,
+            pending.claimed_payee_payout,
+            payer_credit,
+            total_locked,
+        )?;
+        if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
+            e.settled = true;
+            e.pending_unilateral = None;
         }
         Ok(())
     }
@@ -4141,6 +4835,7 @@ mod tests {
                 allowlist_only: true,
                 burn_bps: 0,
                 controller: Some(creator),
+                allow_turnstile_wrapping: true,
             },
             metadata_hash: [0x33; 32],
         };
@@ -4559,6 +5254,7 @@ mod tests {
                 allowlist_only: true,
                 burn_bps: 0,
                 controller: Some(creator),
+                allow_turnstile_wrapping: true,
             },
             metadata_hash: [0x77; 32],
         };
@@ -4937,6 +5633,7 @@ mod tests {
                 allowlist_only: true,
                 burn_bps: 500, // 5%
                 controller: Some(payer),
+                allow_turnstile_wrapping: false,
             },
             metadata_hash: [0x44; 32],
         };
@@ -5126,6 +5823,7 @@ mod tests {
                 allowlist_only: true,
                 burn_bps: 500,
                 controller: Some(alice),
+                allow_turnstile_wrapping: true,
             },
             metadata_hash: [0x55; 32],
         };
@@ -5481,5 +6179,192 @@ mod tests {
             Err(SovereignAssetError::PolicyViolation(_))
         ));
         ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_r14_h01_m02_unilateral_close_slash_and_channel_id_squat_immunity() {
+        let (payer_seed, payer_tree, payer) = make_keypair(0xD1);
+        let (_payee_seed, _payee_tree, payee) = make_keypair(0xD2);
+        let (squatter_seed, squatter_tree, squatter) = make_keypair(0xD3);
+
+        let mut ledger = MultiAssetLedger::new(1);
+        ledger.genesis_mint_vrnm(payer, 50_000).unwrap();
+        ledger.genesis_mint_vrnm(squatter, 10_000).unwrap();
+
+        // M-02: Squatter opens channel_id = 777 first; honest payer+payee MUST still be able to
+        // open their own channel_id = 777 without squatting DoS.
+        let squat_open = SignedStreamOpenAuth::sign(
+            &squatter_tree,
+            &squatter_seed,
+            0,
+            1,
+            777,
+            AssetId::VRNM,
+            payee,
+            1_000,
+            100,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&squat_open).unwrap();
+
+        let honest_open = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            777,
+            AssetId::VRNM,
+            payee,
+            10_000,
+            2_000,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&honest_open).unwrap();
+        assert!(ledger.stream_escrow(payer, payee, AssetId::VRNM, 777).is_some());
+
+        // H-01 (Path A): Uncooperative counterparty -> squatter initiates unilateral close and
+        // finalizes strictly after challenge window without needing payee co-signature.
+        let squat_unilat = SignedStreamUnilateralCloseAuth::sign(
+            &squatter_tree,
+            &squatter_seed,
+            1,
+            1,
+            777,
+            AssetId::VRNM,
+            squatter,
+            payee,
+            0,
+            0,
+            1_000,
+            5,
+            None,
+        )
+        .unwrap();
+        ledger.initiate_unilateral_stream_close(&squat_unilat, 10).unwrap();
+        // Exact boundary epoch 15 (10 + 5) is still inside inclusive challenge window -> reject!
+        assert!(ledger
+            .finalize_unilateral_stream_close(777, AssetId::VRNM, squatter, payee, 15)
+            .is_err());
+        // Epoch 16 (> 15) succeeds and returns full deposit + cheater_bond.
+        ledger
+            .finalize_unilateral_stream_close(777, AssetId::VRNM, squatter, payee, 16)
+            .unwrap();
+        assert_eq!(ledger.balance_of(AssetId::VRNM, squatter), 10_000);
+
+        // H-01 (Path B): Cheating payer submits stale unilateral close (payee_payout=1_000) when
+        // payee holds a valid payer-signed checkpoint for cumulative_paid=6_000 -> payee slashes
+        // 100% of deposit (10_000) + cheater_bond (2_000) = 12_000!
+        let newer_ckpt = SignedStreamCheckpoint::sign(
+            &payer_tree,
+            &payer_seed,
+            1,
+            1,
+            777,
+            AssetId::VRNM,
+            payee,
+            10,
+            6_000,
+        )
+        .unwrap();
+        let stale_unilat = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            2,
+            1,
+            777,
+            AssetId::VRNM,
+            payer,
+            payee,
+            1,
+            1_000,
+            9_000,
+            5,
+            None,
+        )
+        .unwrap();
+        ledger
+            .initiate_unilateral_stream_close(&stale_unilat, 20)
+            .unwrap();
+        // Payee contests at exact inclusive deadline epoch 25 -> slashes 100%!
+        ledger
+            .contest_unilateral_stream_close_and_slash(
+                777,
+                AssetId::VRNM,
+                payer,
+                payee,
+                &newer_ckpt,
+                25,
+            )
+            .unwrap();
+        assert_eq!(ledger.balance_of(AssetId::VRNM, payee), 12_000);
+        assert_eq!(ledger.balance_of(AssetId::VRNM, payer), 38_000);
+        ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_r14_l02_l03_zero_creator_and_deflationary_wrapper_rejected() {
+        let (alice_seed, alice_tree, alice) = make_keypair(0xE1);
+        let (bob_seed, bob_tree, bob) = make_keypair(0xE2);
+
+        // L-02: Zero-address creator MUST fail manifest validation.
+        let mut zero_manifest = sample_fixed_manifest(alice, 1);
+        zero_manifest.creator = VernamAddress::ZERO;
+        assert!(matches!(
+            zero_manifest.validate(),
+            Err(SovereignAssetError::InvalidManifest(_))
+        ));
+
+        // L-03: Deflationary asset (burn_bps = 250) defaults to allow_turnstile_wrapping = false;
+        // permissionless wrapping in a 0-burn BackedTurnstile MUST be rejected.
+        let mut ledger = MultiAssetLedger::new(1);
+        let defl_manifest = sample_fixed_manifest(alice, 2);
+        assert!(!defl_manifest.controls.allow_turnstile_wrapping);
+        let defl_id = defl_manifest.derive_asset_id().unwrap();
+        let create_defl = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest: defl_manifest,
+                initial_recipient: alice,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create_defl, 1).unwrap();
+
+        let wrapper_manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "WDEFL".to_owned(),
+            name: "Fee Evading Wrapper".to_owned(),
+            decimals: 6,
+            creator: bob,
+            creator_nonce: 0,
+            supply_policy: AssetSupplyPolicy::BackedTurnstile {
+                backing_asset: defl_id,
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls::trustless_immutable(0),
+            metadata_hash: [0x99; 32],
+        };
+        let create_wrap = SignedAssetOp::sign(
+            &bob_tree,
+            &bob_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest: wrapper_manifest,
+                initial_recipient: bob,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&create_wrap, 1),
+            Err(SovereignAssetError::PolicyViolation(_))
+        ));
     }
 }

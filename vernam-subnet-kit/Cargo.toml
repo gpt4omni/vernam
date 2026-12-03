@@ -9,7 +9,7 @@ name = "vernam-kit"
 path = "src/main.rs"
 
 [features]
-default = ["bench-sim"]
+default = []
 bench-sim = []
 mainnet = ["vernam-rs/mainnet"]
 

@@ -68,11 +68,19 @@ use vernam_rs::ots_sig::{
 /// Fleet throughput target: 1 Trillion off-chain micro-payment TPS.
 pub const TARGET_TRILLION_TPS: u64 = 1_000_000_000_000;
 
-/// Vernam L1 baseline settlement capacity used for honest L1 utilization ratios (`1.024B` L1 TPS).
+/// Vernam L1 reference target settlement capacity used for reference utilization ratios (`1.024B` L1 TPS).
+/// Actual single-host dual-WOTS+ L1 settlement throughput is measured directly in `measured_l1_settlement_tps`.
 pub const VERNAM_L1_CAPACITY_TPS: u64 = 1_024_000_000;
 
-/// Target L2 -> L1 netting compression ratio (`1,000,000` off-chain ticks per 1 L1 close tx).
+/// L1 transactions required per channel lifecycle (1 channel open/escrow deposit + 1 channel close).
+pub const L1_TXS_PER_CHANNEL_LIFECYCLE: u64 = 2;
+
+/// Target L2 -> L1 netting compression ratio (`1,000,000` off-chain ticks per channel lifecycle).
 pub const DEFAULT_TARGET_NETTING_RATIO: u64 = 1_000_000;
+
+/// Maximum permitted `FastCwCheckpoint` / `FastCwTick` sequence number (`2^40`, > 1 trillion ticks per channel).
+/// Bounds per-channel sequence numbers to prevent `u64::MAX` overflow in hub counters (`C-07`, `M-07`).
+pub const MAX_FAST_CW_SEQ: u64 = 1u64 << 40;
 
 /// Default periodic WOTS+ Merkle checkpoint cadence for [`FastCwStreamLane`].
 pub const DEFAULT_FAST_CW_CHECKPOINT_INTERVAL: u64 = STREAM_CHECKPOINT_INTERVAL;
@@ -97,6 +105,10 @@ const FAST_CW_TICK_DOMAIN: u128 = 0x5652_4E4D_4643_5731;
 
 /// Canonical domain separator for [`FastCwCheckpoint`] WOTS+ signatures.
 const FAST_CW_CHECKPOINT_DOMAIN: &[u8] = b"VRNM_FAST_CW_CP_V1";
+
+/// Canonical domain separator for explicit payer-initiated [`FastCwPayerUnilateralCloseIntent`]
+/// WOTS+ signatures on the dedicated reserved unilateral-close leaf (`C-06`).
+const FAST_CW_PAYER_UNILATERAL_CLOSE_DOMAIN: &[u8] = b"VRNM_FAST_CW_UNILAT_CLOSE_V1";
 
 /// Canonical domain separator for [`NettedChannelClose`] dual WOTS+ settlement signatures.
 const NETTED_CLOSE_DOMAIN: &[u8] = b"VRNM_NETTED_L1_CLOSE_V1";
@@ -291,6 +303,45 @@ pub struct FastCwTick {
     pub checkpoint: Option<FastCwCheckpoint>,
 }
 
+/// Explicit domain-separated payer unilateral-close authorization signed on the dedicated
+/// `unilateral_close_reserved_leaf` (`max_leaves - 2`) under `VRNM_FAST_CW_UNILAT_CLOSE_V1` (`C-06`).
+///
+/// Ordinary streaming checkpoints (`VRNM_FAST_CW_CP_V1` on leaves `< max_leaves - 2`) can NEVER
+/// forge this intent, preventing a malicious payee from replaying an old streaming checkpoint as
+/// a payer unilateral close to falsely slash the honest payer's `cheater_bond`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastCwPayerUnilateralCloseIntent {
+    pub channel_id: u64,
+    pub seq: u64,
+    pub cumulative_paid: u64,
+    pub leaf_index: u32,
+    pub payer_sig: OtsSignature,
+}
+
+impl FastCwPayerUnilateralCloseIntent {
+    /// Canonical domain-separated `SHA3-256` digest for payer unilateral close intent (`C-06`).
+    pub fn canonical_digest(
+        chain_id: u64,
+        subnet_id: u32,
+        channel_id: u64,
+        payer_addr: &[u8; 32],
+        payee_addr: &[u8; 32],
+        seq: u64,
+        cumulative_paid: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(FAST_CW_PAYER_UNILATERAL_CLOSE_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&subnet_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(payer_addr);
+        h.update(payee_addr);
+        h.update(&seq.to_le_bytes());
+        h.update(&cumulative_paid.to_le_bytes());
+        h.finalize()
+    }
+}
+
 /// Disjoint payer-side state for [`FastCwStreamLane`].
 pub struct FastCwPayerState {
     pub chain_id: u64,
@@ -307,6 +358,7 @@ pub struct FastCwPayerState {
     payer_tree: OtsMerkleTree,
     payer_seed: OtsSecretSeed,
     next_cp_leaf: u32,
+    unilateral_close_reserved_leaf: u32,
     close_reserved_leaf: u32,
     last_emitted_seq: u64,
     last_emitted_cumulative: u64,
@@ -341,6 +393,45 @@ impl FastCwPayerState {
         self.payer_tree.public_key()
     }
 
+    /// Sign an explicit, domain-separated payer unilateral close claim on the dedicated
+    /// `unilateral_close_reserved_leaf` (`C-06`). If the payer attempts to close with a stale
+    /// `checkpoint` while a strictly higher `cumulative_paid` checkpoint exists, the payee can
+    /// prove fraud and slash 100% of `deposit + cheater_bond`.
+    pub fn build_payer_unilateral_close_claim(
+        &self,
+        checkpoint: FastCwCheckpoint,
+    ) -> Result<FastCwUnilateralCloseClaim, TrillionMeshError> {
+        let digest = FastCwPayerUnilateralCloseIntent::canonical_digest(
+            self.chain_id,
+            self.subnet_id,
+            self.channel_id,
+            &self.payer_addr,
+            &self.payee_addr,
+            checkpoint.seq,
+            checkpoint.cumulative_paid,
+        );
+        let payer_sig = self.payer_tree.sign_leaf_raw(
+            &self.payer_seed,
+            self.unilateral_close_reserved_leaf,
+            TxDomain::Express,
+            self.chain_id,
+            &digest,
+        )?;
+        let intent = FastCwPayerUnilateralCloseIntent {
+            channel_id: self.channel_id,
+            seq: checkpoint.seq,
+            cumulative_paid: checkpoint.cumulative_paid,
+            leaf_index: self.unilateral_close_reserved_leaf,
+            payer_sig,
+        };
+        Ok(FastCwUnilateralCloseClaim {
+            channel_id: self.channel_id,
+            checkpoint,
+            payer_pubkey: self.payer_tree.public_key(),
+            payer_close_intent: Some(intent),
+        })
+    }
+
     /// Emit one pure-IT CW-MAC tick, immediately volatile-zeroizing the single-use pad slot and
     /// attaching a real WOTS+ Merkle checkpoint whenever `next_seq % checkpoint_interval == 0`.
     pub fn emit_tick(
@@ -350,6 +441,11 @@ impl FastCwPayerState {
     ) -> Result<FastCwTick, TrillionMeshError> {
         if self.closed {
             return Err(TrillionMeshError::ChannelClosed);
+        }
+        if next_seq > MAX_FAST_CW_SEQ {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "tick seq exceeds MAX_FAST_CW_SEQ",
+            ));
         }
         if next_seq <= self.last_emitted_seq {
             return Err(TrillionMeshError::NonMonotonicSequence {
@@ -393,7 +489,7 @@ impl FastCwPayerState {
         }
 
         let checkpoint = if next_seq % self.checkpoint_interval == 0 {
-            if self.next_cp_leaf >= self.close_reserved_leaf {
+            if self.next_cp_leaf >= self.unilateral_close_reserved_leaf {
                 return Err(TrillionMeshError::CheckpointBudgetExhausted);
             }
             let leaf_index = self.next_cp_leaf;
@@ -472,7 +568,7 @@ pub struct FastCwPayeeState {
     payer_pubkey: OtsPublicKey,
     payee_tree: OtsMerkleTree,
     payee_seed: OtsSecretSeed,
-    payer_close_reserved_leaf: u32,
+    payer_unilateral_close_reserved_leaf: u32,
     payee_close_reserved_leaf: u32,
     last_seq: u64,
     cumulative_paid: u64,
@@ -485,15 +581,25 @@ pub struct FastCwPayeeState {
 }
 
 /// Unilateral L1 close or dispute-challenge claim backed by a payer-signed [`FastCwCheckpoint`].
+///
+/// - When `payer_close_intent` is `None`: ordinary streaming checkpoint exit (payee exit when
+///   payer disappears). Higher `cumulative_paid` checkpoints supersede payout cleanly without
+///   falsely slashing the honest payer (`C-06`), unless cryptographic payer equivocation
+///   (non-monotonic `cumulative_paid` relative to `seq` or `leaf_index`) is proven (`C-07`).
+/// - When `payer_close_intent` is `Some(intent)`: explicit payer-initiated unilateral close
+///   signed under `VRNM_FAST_CW_UNILAT_CLOSE_V1` on the dedicated reserved leaf (`max_leaves - 2`),
+///   which IS slashable (100% `deposit + cheater_bond`) if contested with any valid payer-signed
+///   checkpoint bearing strictly higher `cumulative_paid` (`C-06`, `C-07`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastCwUnilateralCloseClaim {
     pub channel_id: u64,
     pub checkpoint: FastCwCheckpoint,
     pub payer_pubkey: OtsPublicKey,
+    pub payer_close_intent: Option<FastCwPayerUnilateralCloseIntent>,
 }
 
 impl FastCwUnilateralCloseClaim {
-    /// Verify the payer's WOTS+ Merkle signature and metadata binding against on-chain escrow state.
+    /// Verify the payer's WOTS+ Merkle signature(s) and metadata binding against on-chain escrow state.
     pub fn verify(
         &self,
         chain_id: u64,
@@ -510,6 +616,11 @@ impl FastCwUnilateralCloseClaim {
         if self.checkpoint.seq == 0 {
             return Err(TrillionMeshError::InvalidCheckpoint(
                 "unilateral checkpoint seq must be >= 1",
+            ));
+        }
+        if self.checkpoint.seq > MAX_FAST_CW_SEQ {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "unilateral checkpoint seq exceeds MAX_FAST_CW_SEQ",
             ));
         }
         if self.checkpoint.cumulative_paid > max_deposit {
@@ -531,10 +642,10 @@ impl FastCwUnilateralCloseClaim {
         let max_leaves = 1u32
             .checked_shl(self.payer_pubkey.tree_height as u32)
             .ok_or(TrillionMeshError::ArithmeticOverflow("payer tree leaves overflow"))?;
-        let close_reserved = max_leaves
-            .checked_sub(1)
-            .ok_or(TrillionMeshError::InvalidCheckpoint("empty payer OTS tree"))?;
-        if self.checkpoint.leaf_index >= close_reserved {
+        let unilateral_close_reserved = max_leaves
+            .checked_sub(2)
+            .ok_or(TrillionMeshError::InvalidCheckpoint("payer OTS tree too small"))?;
+        if self.checkpoint.leaf_index >= unilateral_close_reserved {
             return Err(TrillionMeshError::InvalidCheckpoint(
                 "checkpoint uses reserved close leaf or out-of-range leaf",
             ));
@@ -556,6 +667,45 @@ impl FastCwUnilateralCloseClaim {
             &self.checkpoint.payer_sig,
         )
         .map_err(|_| TrillionMeshError::InvalidCheckpoint("WOTS+ checkpoint signature invalid"))?;
+
+        if let Some(ref intent) = self.payer_close_intent {
+            if intent.channel_id != self.channel_id
+                || intent.seq != self.checkpoint.seq
+                || intent.cumulative_paid != self.checkpoint.cumulative_paid
+            {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "payer unilateral close intent metadata does not match checkpoint",
+                ));
+            }
+            if intent.leaf_index != intent.payer_sig.leaf_index
+                || intent.leaf_index != unilateral_close_reserved
+            {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "payer unilateral close intent must sign with dedicated reserved unilateral leaf",
+                ));
+            }
+            let intent_digest = FastCwPayerUnilateralCloseIntent::canonical_digest(
+                chain_id,
+                subnet_id,
+                self.channel_id,
+                expected_payer_addr,
+                expected_payee_addr,
+                intent.seq,
+                intent.cumulative_paid,
+            );
+            verify_ots_signature(
+                &self.payer_pubkey,
+                TxDomain::Express,
+                chain_id,
+                &intent_digest,
+                &intent.payer_sig,
+            )
+            .map_err(|_| {
+                TrillionMeshError::InvalidCheckpoint(
+                    "WOTS+ payer unilateral close intent signature invalid",
+                )
+            })?;
+        }
         Ok(())
     }
 }
@@ -608,6 +758,7 @@ impl FastCwPayeeState {
             channel_id: self.channel_id,
             checkpoint: cp,
             payer_pubkey: self.payer_pubkey,
+            payer_close_intent: None,
         })
     }
 
@@ -622,6 +773,11 @@ impl FastCwPayeeState {
     pub fn accept_tick(&mut self, tick: &FastCwTick) -> Result<(), TrillionMeshError> {
         if self.closed {
             return Err(TrillionMeshError::ChannelClosed);
+        }
+        if tick.seq > MAX_FAST_CW_SEQ {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "tick seq exceeds MAX_FAST_CW_SEQ",
+            ));
         }
         if tick.channel_id != self.channel_id {
             return Err(TrillionMeshError::CwMac(CwMacError::InvalidTag));
@@ -703,7 +859,7 @@ impl FastCwPayeeState {
                     "checkpoint leaf_index != payer_sig.leaf_index",
                 ));
             }
-            if cp.leaf_index >= self.payer_close_reserved_leaf {
+            if cp.leaf_index >= self.payer_unilateral_close_reserved_leaf {
                 return Err(TrillionMeshError::InvalidCheckpoint(
                     "checkpoint uses reserved close leaf or out-of-range leaf",
                 ));
@@ -791,7 +947,7 @@ impl FastCwStreamLane {
         let expected_cps = (tape_capacity as u64) / checkpoint_interval;
         let needed_payer_leaves = u32::try_from(
             expected_cps
-                .checked_add(2)
+                .checked_add(3)
                 .ok_or(TrillionMeshError::ArithmeticOverflow("leaf count overflow"))?,
         )
         .map_err(|_| TrillionMeshError::ArithmeticOverflow("leaf count u32 overflow"))?;
@@ -872,6 +1028,9 @@ impl FastCwStreamLane {
         let payer_close_reserved_leaf = payer_max_leaves
             .checked_sub(1)
             .ok_or(TrillionMeshError::InvalidConfig("empty payer OTS tree"))?;
+        let payer_unilateral_close_reserved_leaf = payer_max_leaves
+            .checked_sub(2)
+            .ok_or(TrillionMeshError::InvalidConfig("payer OTS tree too small for reserved close leaves"))?;
         let payee_close_reserved_leaf = payee_max_leaves
             .checked_sub(1)
             .ok_or(TrillionMeshError::InvalidConfig("empty payee OTS tree"))?;
@@ -894,6 +1053,7 @@ impl FastCwStreamLane {
             payer_tree,
             payer_seed,
             next_cp_leaf: 0,
+            unilateral_close_reserved_leaf: payer_unilateral_close_reserved_leaf,
             close_reserved_leaf: payer_close_reserved_leaf,
             last_emitted_seq: 0,
             last_emitted_cumulative: 0,
@@ -915,7 +1075,7 @@ impl FastCwStreamLane {
             payer_pubkey,
             payee_tree,
             payee_seed,
-            payer_close_reserved_leaf,
+            payer_unilateral_close_reserved_leaf,
             payee_close_reserved_leaf,
             last_seq: 0,
             cumulative_paid: 0,
@@ -1175,6 +1335,7 @@ struct PendingUnilateralExit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingFastCwUnilateralExit {
     checkpoint: FastCwCheckpoint,
+    payer_initiated_slashable: bool,
     nullifier: TeleportNullifier,
     ready_at_secs: u64,
 }
@@ -1269,6 +1430,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         &self.turnstile
     }
 
+    #[cfg(test)]
+    pub(crate) fn turnstile_mut(&mut self) -> &mut SubnetAssetTurnstile<MAX_PENDING, MAX_NULLIFIERS> {
+        &mut self.turnstile
+    }
+
     #[inline]
     pub const fn total_initial_deposits(&self) -> u64 {
         self.total_initial_deposits
@@ -1292,6 +1458,126 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
     #[inline]
     pub fn balance_of(&self, addr: &[u8; 32]) -> u64 {
         self.settled_balances.get(addr).copied().unwrap_or(0)
+    }
+
+    fn precheck_credit_one(&self, addr: [u8; 32], amount: u64) -> Result<(), TrillionMeshError> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let current = self.settled_balances.get(&addr).copied().unwrap_or(0);
+        current
+            .checked_add(amount)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("settled balance overflow"))?;
+        Ok(())
+    }
+
+    fn precheck_credit_two(
+        &self,
+        addr_a: [u8; 32],
+        amount_a: u64,
+        addr_b: [u8; 32],
+        amount_b: u64,
+    ) -> Result<(), TrillionMeshError> {
+        if ct_eq_32(&addr_a, &addr_b) {
+            let combined = amount_a
+                .checked_add(amount_b)
+                .ok_or(TrillionMeshError::ArithmeticOverflow("combined settled credit overflow"))?;
+            self.precheck_credit_one(addr_a, combined)
+        } else {
+            self.precheck_credit_one(addr_a, amount_a)?;
+            self.precheck_credit_one(addr_b, amount_b)
+        }
+    }
+
+    /// Pre-validate EVERY [`SubnetAssetTurnstile::initiate_exit`] precondition strictly BEFORE
+    /// calling `cancel_pending_exit` (`H-10`), guaranteeing a failed dispute can NEVER burn
+    /// `pending_nullifier` while leaving the channel escrow stuck with a dangling pending exit.
+    fn prevalidate_cancel_and_initiate_slash(
+        &mut self,
+        pending_nullifier: TeleportNullifier,
+        pending_amount: u64,
+        slash_nullifier: TeleportNullifier,
+        slash_payout: u64,
+        contest_secs: u64,
+    ) -> Result<(), TrillionMeshError> {
+        if self.turnstile.is_frozen() {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::SubnetFrozen(self.turnstile.subnet_id()),
+            ));
+        }
+        if slash_payout == 0 {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::ZeroAmount,
+            ));
+        }
+        if contest_secs < self.turnstile.min_accepted_secs() {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::ExpiredExitWindow {
+                    initiated_secs: contest_secs,
+                    min_accepted_secs: self.turnstile.min_accepted_secs(),
+                },
+            ));
+        }
+        if contest_secs
+            .checked_add(self.turnstile.maturity_secs())
+            .is_none()
+        {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::ArithmeticOverflow,
+            ));
+        }
+        if !self.turnstile.is_nullifier_pending(&pending_nullifier) {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::PendingExitNotFound,
+            ));
+        }
+        if slash_nullifier.ct_eq(&pending_nullifier)
+            || self.turnstile.is_nullifier_spent(&slash_nullifier)
+            || self.turnstile.is_nullifier_pending(&slash_nullifier)
+        {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::DuplicateNullifier,
+            ));
+        }
+        let post_cancel_reserved = self
+            .turnstile
+            .pending_reserved()
+            .checked_sub(pending_amount)
+            .ok_or(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::InvariantViolation,
+            ))?;
+        let post_slash_reserved = post_cancel_reserved
+            .checked_add(slash_payout)
+            .ok_or(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::ArithmeticOverflow,
+            ))?;
+        if post_slash_reserved > self.turnstile.escrowed_balance() {
+            return Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::TurnstileOverdraw,
+            ));
+        }
+        // `cancel_pending_exit(..., true)` moves 1 slot from `pending_count` to `spent_count`,
+        // leaving `spent_count + pending_count` unchanged; the subsequent `initiate_exit` needs
+        // `spent_count + pending_count < MAX_NULLIFIERS`.
+        if self
+            .turnstile
+            .spent_nullifier_count()
+            .saturating_add(self.turnstile.pending_count())
+            >= MAX_NULLIFIERS
+        {
+            let _ = self.turnstile.prune_expired_nullifiers(contest_secs);
+            if self
+                .turnstile
+                .spent_nullifier_count()
+                .saturating_add(self.turnstile.pending_count())
+                >= MAX_NULLIFIERS
+            {
+                return Err(TrillionMeshError::Turnstile(
+                    MultiAssetTurnstileError::NullifierTableFull,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn credit_balance(&mut self, addr: [u8; 32], amount: u64) -> Result<(), TrillionMeshError> {
@@ -1449,6 +1735,22 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             )
         };
 
+        // M-07: Pre-validate ALL post-release arithmetic & balance additions strictly BEFORE
+        // calling `turnstile.finalize_exit` so turnstile state can never diverge on overflow.
+        let payer_total = pending
+            .payer_refund
+            .checked_add(cheater_bond)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_total overflow"))?;
+        self.precheck_credit_two(payee_addr, pending.payee_payout, payer_addr, payer_total)?;
+        let new_total_ticks = self
+            .total_ticks_netted
+            .checked_add(pending.total_ticks_netted)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
+        let new_total_settled = self
+            .total_channels_settled
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+
         let released = self.turnstile.finalize_exit(pending.nullifier, now_secs)?;
         if released != expected_release {
             return Err(TrillionMeshError::ConservationViolation {
@@ -1457,10 +1759,6 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             });
         }
 
-        let payer_total = pending
-            .payer_refund
-            .checked_add(cheater_bond)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_total overflow"))?;
         self.credit_balance(payee_addr, pending.payee_payout)?;
         self.credit_balance(payer_addr, payer_total)?;
 
@@ -1471,14 +1769,8 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         escrow_mut.pending_cooperative = None;
         escrow_mut.settled = true;
 
-        self.total_ticks_netted = self
-            .total_ticks_netted
-            .checked_add(pending.total_ticks_netted)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
-        self.total_channels_settled = self
-            .total_channels_settled
-            .checked_add(1)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+        self.total_ticks_netted = new_total_ticks;
+        self.total_channels_settled = new_total_settled;
 
         self.verify_conservation()?;
 
@@ -1629,7 +1921,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             )
         };
 
-        let _released = self.turnstile.finalize_exit(pending.nullifier, now_secs)?;
+        // M-07: Pre-validate ALL post-release arithmetic & balance additions strictly BEFORE
+        // calling `turnstile.finalize_exit`.
+        let expected_release = deposit
+            .checked_add(cheater_bond)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("unilateral release overflow"))?;
         let payee_payout = pending.claim.stale_cumulative;
         let payer_refund = deposit
             .checked_sub(payee_payout)
@@ -1637,6 +1933,23 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         let payer_total = payer_refund
             .checked_add(cheater_bond)
             .ok_or(TrillionMeshError::ArithmeticOverflow("payer_total overflow"))?;
+        self.precheck_credit_two(payee_addr, payee_payout, payer_addr, payer_total)?;
+        let new_total_ticks = self
+            .total_ticks_netted
+            .checked_add(pending.claim.stale_seq)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
+        let new_total_settled = self
+            .total_channels_settled
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+
+        let released = self.turnstile.finalize_exit(pending.nullifier, now_secs)?;
+        if released != expected_release {
+            return Err(TrillionMeshError::ConservationViolation {
+                expected_deposits: expected_release,
+                actual_total: released,
+            });
+        }
         self.credit_balance(payee_addr, payee_payout)?;
         self.credit_balance(payer_addr, payer_total)?;
 
@@ -1647,14 +1960,8 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         escrow_mut.pending_unilateral = None;
         escrow_mut.settled = true;
 
-        self.total_ticks_netted = self
-            .total_ticks_netted
-            .checked_add(pending.claim.stale_seq)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
-        self.total_channels_settled = self
-            .total_channels_settled
-            .checked_add(1)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+        self.total_ticks_netted = new_total_ticks;
+        self.total_channels_settled = new_total_settled;
         self.verify_conservation()?;
 
         Ok(NettedSettlementReceipt {
@@ -1752,6 +2059,16 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             slash_payout,
         );
 
+        // H-10: Pre-validate EVERY `initiate_exit` precondition strictly BEFORE cancelling
+        // `pending.nullifier` so a failed dispute can never leave `pending_unilateral` stuck.
+        self.prevalidate_cancel_and_initiate_slash(
+            pending.nullifier,
+            slash_payout,
+            slash_nullifier,
+            slash_payout,
+            contest_secs,
+        )?;
+
         // Cancel the cheater's pending exit and permanently burn the stale nullifier!
         self.turnstile.cancel_pending_exit(pending.nullifier, true)?;
         // M-03: Queue slash exit at real `contest_secs` without bypassing `T_maturity`.
@@ -1794,6 +2111,22 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             (escrow.payee_addr, pending)
         };
 
+        // M-07: Pre-validate ALL post-release arithmetic & balance additions strictly BEFORE
+        // calling `turnstile.finalize_exit`.
+        self.precheck_credit_one(payee_addr, pending.slash_payout)?;
+        let new_total_ticks = self
+            .total_ticks_netted
+            .checked_add(pending.final_seq)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
+        let new_total_settled = self
+            .total_channels_settled
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+        let new_total_slashed = self
+            .total_cheaters_slashed
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_cheaters_slashed overflow"))?;
+
         let released = self.turnstile.finalize_exit(pending.nullifier, now_secs)?;
         if released != pending.slash_payout {
             return Err(TrillionMeshError::ConservationViolation {
@@ -1812,18 +2145,9 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         escrow_mut.pending_slash = None;
         escrow_mut.settled = true;
 
-        self.total_ticks_netted = self
-            .total_ticks_netted
-            .checked_add(pending.final_seq)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
-        self.total_channels_settled = self
-            .total_channels_settled
-            .checked_add(1)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
-        self.total_cheaters_slashed = self
-            .total_cheaters_slashed
-            .checked_add(1)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_cheaters_slashed overflow"))?;
+        self.total_ticks_netted = new_total_ticks;
+        self.total_channels_settled = new_total_settled;
+        self.total_cheaters_slashed = new_total_slashed;
 
         self.verify_conservation()?;
 
@@ -1889,6 +2213,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             .ok_or(TrillionMeshError::ChannelNotRegistered(claim.channel_id))?;
         escrow_mut.pending_fast_cw_unilateral = Some(PendingFastCwUnilateralExit {
             checkpoint: claim.checkpoint.clone(),
+            payer_initiated_slashable: claim.payer_close_intent.is_some(),
             nullifier,
             ready_at_secs,
         });
@@ -1922,9 +2247,28 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             )
         };
 
+        // M-07: Pre-validate ALL post-release arithmetic & balance additions strictly BEFORE
+        // calling `turnstile.finalize_exit`.
         let expected_release = deposit
             .checked_add(cheater_bond)
             .ok_or(TrillionMeshError::ArithmeticOverflow("fast_cw release overflow"))?;
+        let payee_payout = pending.checkpoint.cumulative_paid;
+        let payer_refund = deposit
+            .checked_sub(payee_payout)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_refund underflow"))?;
+        let payer_total = payer_refund
+            .checked_add(cheater_bond)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_total overflow"))?;
+        self.precheck_credit_two(payee_addr, payee_payout, payer_addr, payer_total)?;
+        let new_total_ticks = self
+            .total_ticks_netted
+            .checked_add(pending.checkpoint.seq)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
+        let new_total_settled = self
+            .total_channels_settled
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+
         let released = self.turnstile.finalize_exit(pending.nullifier, now_secs)?;
         if released != expected_release {
             return Err(TrillionMeshError::ConservationViolation {
@@ -1933,13 +2277,6 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             });
         }
 
-        let payee_payout = pending.checkpoint.cumulative_paid;
-        let payer_refund = deposit
-            .checked_sub(payee_payout)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_refund underflow"))?;
-        let payer_total = payer_refund
-            .checked_add(cheater_bond)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("payer_total overflow"))?;
         self.credit_balance(payee_addr, payee_payout)?;
         self.credit_balance(payer_addr, payer_total)?;
 
@@ -1950,14 +2287,8 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         escrow_mut.pending_fast_cw_unilateral = None;
         escrow_mut.settled = true;
 
-        self.total_ticks_netted = self
-            .total_ticks_netted
-            .checked_add(pending.checkpoint.seq)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_ticks_netted overflow"))?;
-        self.total_channels_settled = self
-            .total_channels_settled
-            .checked_add(1)
-            .ok_or(TrillionMeshError::ArithmeticOverflow("total_channels_settled overflow"))?;
+        self.total_ticks_netted = new_total_ticks;
+        self.total_channels_settled = new_total_settled;
         self.verify_conservation()?;
 
         let _ = pending.ready_at_secs;
@@ -1974,9 +2305,22 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         })
     }
 
-    /// Contest a stale [`FastCwStreamLane`] unilateral close during `T_maturity` with a strictly
-    /// newer payer-signed [`FastCwCheckpoint`], burning the stale nullifier and queueing a 100%
-    /// slash exit finalized via [`Self::finalize_slash_exit`] after `T_maturity` (M-03).
+    /// Contest a stale [`FastCwStreamLane`] unilateral close during `T_maturity` with any valid
+    /// payer-signed [`FastCwCheckpoint`] bearing strictly higher `cumulative_paid` (`C-06`, `C-07`, `H-10`).
+    ///
+    /// - **Cumulative-paid dominance (`C-07`)**: ANY valid payer-signed checkpoint with
+    ///   `newer.cumulative_paid > pending.cumulative_paid` is accepted regardless of `seq` or
+    ///   `leaf_index`, defeating high-`seq`/high-`leaf_index` zero-payout griefing.
+    /// - **Anti-framing (`C-06`)**: If the pending exit was initiated from an ordinary streaming
+    ///   checkpoint (`payer_close_intent: None`) and both checkpoints are monotonically consistent
+    ///   (`newer.seq > pending.seq && newer.leaf_index > pending.leaf_index`), payout is superseded
+    ///   to `newer.checkpoint` WITHOUT falsely slashing the honest payer's `cheater_bond`!
+    /// - **100% Cheater Slashing**: If the payer explicitly signed a `VRNM_FAST_CW_UNILAT_CLOSE_V1`
+    ///   close intent (`payer_initiated_slashable == true`) OR cryptographically equivocated by
+    ///   signing non-monotonic checkpoints (`newer.cumulative_paid > pending.cumulative_paid` while
+    ///   `newer.seq <= pending.seq || newer.leaf_index <= pending.leaf_index`), pre-validates all
+    ///   turnstile preconditions (`H-10`), cancels and burns the stale nullifier, and queues a
+    ///   100% slash exit finalized via [`Self::finalize_slash_exit`] after `T_maturity`.
     pub fn contest_fast_cw_unilateral_close(
         &mut self,
         newer_claim: &FastCwUnilateralCloseClaim,
@@ -2009,12 +2353,12 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 &escrow.payee_addr,
                 escrow.deposit,
             )?;
-            if newer_claim.checkpoint.seq <= pending.checkpoint.seq
-                || newer_claim.checkpoint.cumulative_paid < pending.checkpoint.cumulative_paid
-                || newer_claim.checkpoint.leaf_index <= pending.checkpoint.leaf_index
-            {
+            // C-07: Mirror ItStreamChannel's monotonicity invariant. Any valid payer-signed
+            // checkpoint with strictly higher `cumulative_paid` proves underpayment regardless of
+            // `seq` or `leaf_index`.
+            if newer_claim.checkpoint.cumulative_paid <= pending.checkpoint.cumulative_paid {
                 return Err(TrillionMeshError::InvalidDisputeProof(
-                    "FastCw dispute checkpoint is not strictly newer than pending unilateral claim",
+                    "FastCw dispute checkpoint must have strictly higher cumulative_paid than pending unilateral claim",
                 ));
             }
             (
@@ -2024,6 +2368,27 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 pending,
             )
         };
+
+        // C-06 + C-07: Slash ONLY when the payer explicitly signed a domain-separated unilateral
+        // close intent for the stale state OR cryptographically equivocated with non-monotonic
+        // (seq/leaf_index vs cumulative_paid) checkpoints! Ordinary streaming checkpoint exits
+        // without payer equivocation cleanly supersede payout without framing the honest payer.
+        let payer_equivocated_non_monotonic = newer_claim.checkpoint.seq <= pending.checkpoint.seq
+            || newer_claim.checkpoint.leaf_index <= pending.checkpoint.leaf_index;
+        let is_slashable_cheater =
+            pending.payer_initiated_slashable || payer_equivocated_non_monotonic;
+
+        if !is_slashable_cheater {
+            let escrow_mut = self
+                .escrows
+                .get_mut(&newer_claim.channel_id)
+                .ok_or(TrillionMeshError::ChannelNotRegistered(newer_claim.channel_id))?;
+            if let Some(ref mut pending_mut) = escrow_mut.pending_fast_cw_unilateral {
+                pending_mut.checkpoint = newer_claim.checkpoint.clone();
+            }
+            self.verify_conservation()?;
+            return Ok(pending.nullifier);
+        }
 
         let slash_payout = deposit
             .checked_add(cheater_bond)
@@ -2040,6 +2405,16 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             &payee_addr,
             slash_payout,
         );
+
+        // H-10: Pre-validate EVERY `initiate_exit` precondition strictly BEFORE cancelling
+        // `pending.nullifier` so a failed dispute can never burn the nullifier and strand funds.
+        self.prevalidate_cancel_and_initiate_slash(
+            pending.nullifier,
+            slash_payout,
+            slash_nullifier,
+            slash_payout,
+            contest_secs,
+        )?;
 
         self.turnstile.cancel_pending_exit(pending.nullifier, true)?;
         self.turnstile
@@ -2167,27 +2542,38 @@ pub struct TrillionMeshReport {
     pub execution_secs: f64,
     pub settlement_secs: f64,
     pub total_wall_secs: f64,
-    /// Directly measured local multi-core throughput (ticks / `execution_secs`).
+    /// Directly measured steady-state tick-only throughput on pre-provisioned pads (`ticks / execution_secs`).
     pub measured_local_tps: u64,
-    /// Directly measured local end-to-end throughput including L1 settlement (`ticks / (execution + settlement)`).
+    /// Directly measured FULL-LIFECYCLE end-to-end throughput (`ticks / total_wall_secs`),
+    /// explicitly including mandatory single-use OTP pad generation, WOTS+ keygen (`setup_secs`),
+    /// tick execution (`execution_secs`), and L1 turnstile settlement (`settlement_secs`) (`B-01`).
     pub measured_end_to_end_tps: u64,
-    /// Measured off-chain ticks compressed per single L1 close transaction (`total_ticks / total_channels`).
+    /// Directly measured single-host dual-WOTS+ L1 settlement throughput (`(2 * total_channels) / settlement_secs`) (`B-01`).
+    pub measured_l1_settlement_tps: u64,
+    /// Measured off-chain ticks compressed per channel lifecycle (`total_ticks / total_channels`).
     pub measured_netting_compression_ratio: u64,
     /// Target L2 -> L1 netting ratio (`1,000,000:1`).
     pub target_netting_ratio: u64,
     /// Fleet target (`1_000_000_000_000` TPS).
     pub target_fleet_tps: u64,
-    /// Independent-machine horizontal projection: `ceil(1_000_000_000_000 / measured_local_tps)`.
+    /// Honest independent-machine horizontal projection derived from FULL-LIFECYCLE
+    /// `measured_end_to_end_tps` (including mandatory OTP pad generation + keygen + settlement):
+    /// `ceil(1_000_000_000_000 / measured_end_to_end_tps)` (`B-01`).
     pub machines_for_1t_tps: u64,
-    /// Required L1 settlement TPS at `target_netting_ratio`: `ceil(1T / target_netting_ratio)`.
+    /// Steady-state tick-only horizontal projection (excluding pad generation & settlement):
+    /// `ceil(1_000_000_000_000 / measured_local_tps)`.
+    pub machines_for_1t_tps_steady_state: u64,
+    /// Required L1 settlement TPS at `target_netting_ratio`, counting BOTH channel open + close
+    /// (`2` L1 txs per channel lifecycle): `ceil((2 * 1T) / target_netting_ratio)` (`B-01`).
     pub required_l1_settlement_tps: u64,
-    /// Required L1 settlement TPS at `measured_netting_compression_ratio`: `ceil(1T / measured_netting)`.
+    /// Required L1 settlement TPS at `measured_netting_compression_ratio`, counting BOTH channel
+    /// open + close (`2` L1 txs per channel lifecycle): `ceil((2 * 1T) / measured_netting)` (`B-01`).
     pub required_l1_settlement_tps_at_measured_netting: u64,
-    /// Reference Vernam L1 TPS capacity (`1_024_000_000`).
+    /// Reference Vernam L1 target capacity (`1_024_000_000` TPS; compare against `measured_l1_settlement_tps`).
     pub l1_capacity_tps: u64,
-    /// Percentage of Vernam L1 capacity consumed by 1 Trillion off-chain TPS at `target_netting_ratio`.
+    /// Percentage of reference Vernam L1 capacity consumed by 1 Trillion off-chain TPS at `target_netting_ratio`.
     pub l1_capacity_utilization_pct: f64,
-    /// Percentage of Vernam L1 capacity consumed by 1 Trillion off-chain TPS at `measured_netting_compression_ratio`.
+    /// Percentage of reference Vernam L1 capacity consumed by 1 Trillion off-chain TPS at `measured_netting_compression_ratio`.
     pub l1_capacity_utilization_pct_at_measured_netting: f64,
     /// Anti-DCE cryptographic tag checksum folded across every verified tick on every worker.
     pub anti_dce_checksum: u128,
@@ -2201,23 +2587,25 @@ pub struct TrillionMeshReport {
 impl TrillionMeshReport {
     /// Compute exact number of independent machines needed to reach 1 Trillion TPS.
     #[inline]
-    pub const fn compute_machines_for_1t_tps(measured_local_tps: u64) -> u64 {
-        let denom = if measured_local_tps == 0 {
+    pub const fn compute_machines_for_1t_tps(measured_tps: u64) -> u64 {
+        let denom = if measured_tps == 0 {
             1
         } else {
-            measured_local_tps
+            measured_tps
         };
         TARGET_TRILLION_TPS.div_ceil(denom)
     }
 
-    /// Compute exact L1 settlement TPS required at `netting_ratio:1` compression.
+    /// Compute exact L1 settlement TPS required at `netting_ratio:1` compression, counting BOTH
+    /// L1 channel open/escrow deposit AND L1 channel close (`L1_TXS_PER_CHANNEL_LIFECYCLE = 2`, `B-01`).
     #[inline]
     pub const fn compute_required_l1_settlement_tps(
         target_fleet_tps: u64,
         netting_ratio: u64,
     ) -> u64 {
-        let denom = if netting_ratio == 0 { 1 } else { netting_ratio };
-        target_fleet_tps.div_ceil(denom)
+        let denom = if netting_ratio == 0 { 1 } else { netting_ratio } as u128;
+        let total_l1_txs_per_sec = (target_fleet_tps as u128) * (L1_TXS_PER_CHANNEL_LIFECYCLE as u128);
+        total_l1_txs_per_sec.div_ceil(denom) as u64
     }
 
     /// Compute percentage of Vernam L1 capacity consumed by `required_l1_tps`.
@@ -2247,11 +2635,24 @@ impl TrillionMeshReport {
         conservation_verified: bool,
     ) -> Self {
         let safe_exec = execution_secs.max(1e-9);
-        let safe_e2e = (execution_secs + settlement_secs).max(1e-9);
+        let safe_settle = settlement_secs.max(1e-9);
+        // B-01: Full lifecycle E2E wall time MUST include mandatory single-use OTP pad generation
+        // + WOTS+ keygen (`setup_secs`), tick execution (`execution_secs`), and L1 settlement
+        // (`settlement_secs`).
+        let safe_e2e_wall = total_wall_secs
+            .max(setup_secs + execution_secs + settlement_secs)
+            .max(1e-9);
         let measured_local_tps = ((total_ticks as f64) / safe_exec).floor().max(1.0) as u64;
-        let measured_end_to_end_tps = ((total_ticks as f64) / safe_e2e).floor().max(1.0) as u64;
+        let measured_end_to_end_tps = ((total_ticks as f64) / safe_e2e_wall).floor().max(1.0) as u64;
+        let measured_l1_settlement_tps = (((total_channels as u64).saturating_mul(L1_TXS_PER_CHANNEL_LIFECYCLE)) as f64
+            / safe_settle)
+            .floor()
+            .max(1.0) as u64;
         let measured_netting_compression_ratio = total_ticks / (total_channels.max(1) as u64);
-        let machines_for_1t_tps = Self::compute_machines_for_1t_tps(measured_local_tps);
+        // B-01: Primary `machines_for_1t_tps` uses honest full-lifecycle `measured_end_to_end_tps`
+        // (including OTP pad generation + keygen + settlement); steady-state reported separately.
+        let machines_for_1t_tps = Self::compute_machines_for_1t_tps(measured_end_to_end_tps);
+        let machines_for_1t_tps_steady_state = Self::compute_machines_for_1t_tps(measured_local_tps);
         let required_l1_settlement_tps =
             Self::compute_required_l1_settlement_tps(TARGET_TRILLION_TPS, target_netting_ratio);
         let l1_capacity_utilization_pct =
@@ -2268,7 +2669,7 @@ impl TrillionMeshReport {
 
         let lane_str = lane.as_str();
         let honest_disclosure = format!(
-            "HONEST DISCLOSURE [{lane_str}]: in-process single-machine measurement only (zero network transport, wire serialization, or cross-machine latency; payer and payee execute on the same worker thread). measured_local_tps={measured_local_tps} ticks/sec and measured_end_to_end_tps={measured_end_to_end_tps} ticks/sec are measured on this {num_workers}-worker host with 100% real per-tick cryptography (total_ticks={total_ticks}, total_wots_checkpoints={total_wots_checkpoints}, setup_secs={setup_secs:.4}s, execution_secs={execution_secs:.4}s, settlement_secs={settlement_secs:.4}s including cooperative-close WOTS+ signing and L1 turnstile verification, anti_dce_checksum=0x{anti_dce_checksum:032x}). machines_for_1t_tps={machines_for_1t_tps} is a linear independent-machine horizontal projection assuming disjoint channels with zero cross-machine consensus per off-chain tick. At measured {measured_netting_compression_ratio}:1 netting, 1T off-chain TPS requires {required_l1_settlement_tps_at_measured_netting} L1 TPS ({l1_capacity_utilization_pct_at_measured_netting:.3}% of reference {VERNAM_L1_CAPACITY_TPS} L1 capacity); at target {target_netting_ratio}:1 netting, it requires {required_l1_settlement_tps} L1 TPS ({l1_capacity_utilization_pct:.3}%)."
+            "HONEST DISCLOSURE [{lane_str}]: in-process single-machine measurement only (zero network transport, wire serialization, or cross-machine latency; payer and payee execute on the same worker thread). measured_end_to_end_tps={measured_end_to_end_tps} ticks/sec is full-lifecycle throughput INCLUDING mandatory single-use OTP pad generation + WOTS+ keygen (setup_secs={setup_secs:.4}s), tick execution (execution_secs={execution_secs:.4}s), and cooperative-close WOTS+ signing + L1 turnstile settlement (settlement_secs={settlement_secs:.4}s, total_wall_secs={safe_e2e_wall:.4}s, measured_l1_settlement_tps={measured_l1_settlement_tps} L1 tx/sec). Steady-state tick-only throughput on pre-provisioned pads is measured_local_tps={measured_local_tps} ticks/sec across {num_workers} workers (total_ticks={total_ticks}, total_wots_checkpoints={total_wots_checkpoints}, anti_dce_checksum=0x{anti_dce_checksum:032x}). machines_for_1t_tps={machines_for_1t_tps} is derived from honest full-lifecycle measured_end_to_end_tps (steady-state tick-only projection={machines_for_1t_tps_steady_state}), assuming disjoint channels with zero cross-machine consensus per off-chain tick. Counting BOTH L1 channel open + close (2 L1 txs/channel): at measured {measured_netting_compression_ratio}:1 netting, 1T off-chain TPS requires {required_l1_settlement_tps_at_measured_netting} L1 TPS ({l1_capacity_utilization_pct_at_measured_netting:.3}% of reference {VERNAM_L1_CAPACITY_TPS} L1 target); at target {target_netting_ratio}:1 netting, it requires {required_l1_settlement_tps} L1 TPS ({l1_capacity_utilization_pct:.3}%)."
         );
 
         Self {
@@ -2284,10 +2685,12 @@ impl TrillionMeshReport {
             total_wall_secs,
             measured_local_tps,
             measured_end_to_end_tps,
+            measured_l1_settlement_tps,
             measured_netting_compression_ratio,
             target_netting_ratio,
             target_fleet_tps: TARGET_TRILLION_TPS,
             machines_for_1t_tps,
+            machines_for_1t_tps_steady_state,
             required_l1_settlement_tps,
             required_l1_settlement_tps_at_measured_netting,
             l1_capacity_tps: VERNAM_L1_CAPACITY_TPS,
@@ -2441,7 +2844,7 @@ impl MultiCoreStreamMesh {
         let expected_fast_cw_cps = config.ticks_per_channel / config.fast_cw_checkpoint_interval;
         let needed_fast_cw_leaves = u32::try_from(
             expected_fast_cw_cps
-                .checked_add(2)
+                .checked_add(3)
                 .ok_or(TrillionMeshError::ArithmeticOverflow("checkpoint leaf count overflow"))?,
         )
         .map_err(|_| TrillionMeshError::ArithmeticOverflow("checkpoint leaf u32 overflow"))?;
@@ -2727,6 +3130,13 @@ impl MultiCoreStreamMesh {
     /// `GF(2^127-1)` + monic sentinel + pad burn + periodic WOTS+ Merkle checkpoints) and settle
     /// every channel through [`NettedL1SettlementHub`] (`SubnetAssetTurnstile`).
     pub fn run_fast_cw_mesh(&self) -> Result<TrillionMeshReport, TrillionMeshError> {
+        // B-01: Require at least 1 WOTS+ Merkle checkpoint per channel in checkpointed FastCw
+        // benchmark runs so zero-checkpoint runs cannot under-report checkpoint signing overhead.
+        if self.config.ticks_per_channel < self.config.fast_cw_checkpoint_interval {
+            return Err(TrillionMeshError::InvalidConfig(
+                "FastCwStreamLane benchmark requires ticks_per_channel >= fast_cw_checkpoint_interval",
+            ));
+        }
         let ticks_usize = usize::try_from(self.config.ticks_per_channel)
             .map_err(|_| TrillionMeshError::ArithmeticOverflow("ticks_per_channel usize overflow"))?;
 
@@ -3482,13 +3892,14 @@ mod tests {
             TrillionMeshReport::compute_machines_for_1t_tps(0),
             TARGET_TRILLION_TPS
         );
+        // B-01: Counts BOTH L1 channel open + close (2 L1 txs per channel lifecycle).
         let req_l1 = TrillionMeshReport::compute_required_l1_settlement_tps(
             TARGET_TRILLION_TPS,
             DEFAULT_TARGET_NETTING_RATIO,
         );
-        assert_eq!(req_l1, 1_000_000);
+        assert_eq!(req_l1, 2_000_000);
         let util = TrillionMeshReport::compute_l1_utilization_pct(req_l1, VERNAM_L1_CAPACITY_TPS);
-        assert!((util - 0.097_656_25).abs() < 1e-9);
+        assert!((util - 0.195_312_5).abs() < 1e-9);
 
         let report = TrillionMeshReport::build(
             StreamLaneKind::FastCwPureIt,
@@ -3497,22 +3908,30 @@ mod tests {
             8,
             8_000_000,
             240,
-            0.05,
+            0.38,
             1.6,
             0.02,
-            1.67,
+            2.0,
             DEFAULT_TARGET_NETTING_RATIO,
             0xDEAD_BEEF,
             80_000_000,
             80_000_000,
             true,
         );
+        // Steady-state tick-only TPS = 8_000_000 / 1.6 = 5_000_000.
         assert_eq!(report.measured_local_tps, 5_000_000);
-        assert_eq!(report.machines_for_1t_tps, 200_000);
-        assert_eq!(report.required_l1_settlement_tps, 1_000_000);
-        assert!((report.l1_capacity_utilization_pct - 0.097_656_25).abs() < 1e-9);
+        // B-01: Full-lifecycle E2E TPS includes setup_secs (OTP pad gen + keygen) + exec + settle = 8_000_000 / 2.0 = 4_000_000.
+        assert_eq!(report.measured_end_to_end_tps, 4_000_000);
+        // B-01: Primary machines_for_1t_tps uses honest full-lifecycle E2E TPS (1T / 4M = 250_000).
+        assert_eq!(report.machines_for_1t_tps, 250_000);
+        assert_eq!(report.machines_for_1t_tps_steady_state, 200_000);
+        // B-01: Measured dual-WOTS+ L1 settlement TPS = (8 * 2) / 0.02 = 800 L1 tx/sec.
+        assert_eq!(report.measured_l1_settlement_tps, 800);
+        assert_eq!(report.required_l1_settlement_tps, 2_000_000);
+        assert!((report.l1_capacity_utilization_pct - 0.195_312_5).abs() < 1e-9);
         assert!(report.honest_disclosure.contains("HONEST DISCLOSURE"));
-        assert!(report.honest_disclosure.contains("independent-machine horizontal projection"));
+        assert!(report.honest_disclosure.contains("full-lifecycle"));
+        assert!(report.honest_disclosure.contains("OTP pad generation"));
         assert!(!report.honest_disclosure.contains('\u{2014}'));
         assert!(!report.honest_disclosure.contains('\u{2013}'));
     }
@@ -3578,9 +3997,12 @@ mod tests {
             assert!(rep.conservation_verified);
             assert_eq!(rep.initial_deposits_sum, rep.final_balances_sum);
             assert!(rep.measured_local_tps > 0);
-            assert!(rep.machines_for_1t_tps > 0);
-            assert_eq!(rep.required_l1_settlement_tps, 1_000_000);
-            assert!((rep.l1_capacity_utilization_pct - 0.097_656_25).abs() < 1e-9);
+            assert!(rep.measured_end_to_end_tps > 0);
+            assert!(rep.measured_end_to_end_tps <= rep.measured_local_tps);
+            assert!(rep.measured_l1_settlement_tps > 0);
+            assert!(rep.machines_for_1t_tps >= rep.machines_for_1t_tps_steady_state);
+            assert_eq!(rep.required_l1_settlement_tps, 2_000_000);
+            assert!((rep.l1_capacity_utilization_pct - 0.195_312_5).abs() < 1e-9);
             assert!(rep.required_l1_settlement_tps_at_measured_netting > 0);
             assert!(rep.l1_capacity_utilization_pct_at_measured_netting > 0.0);
             assert!(rep.honest_disclosure.contains("in-process single-machine measurement only"));
@@ -3776,7 +4198,7 @@ mod tests {
         assert_eq!(hub.balance_of(&lane1.payer.payee_addr), 2_000);
         assert_eq!(hub.balance_of(&lane1.payer.payer_addr), 10_000);
 
-        // 2. Stale FastCw checkpoint contested by newer checkpoint -> 100% slash respecting T_maturity.
+        // 2. Stale FastCw payer-signed unilateral close contested by newer checkpoint -> 100% slash respecting T_maturity.
         let mut lane2 = FastCwStreamLane::open(
             DEFAULT_MESH_CHAIN_ID,
             DEFAULT_MESH_SUBNET_ID,
@@ -3791,7 +4213,12 @@ mod tests {
         for seq in 1..=4u64 {
             lane2.emit_and_accept_tick(seq, seq * 500).unwrap();
         }
-        let stale_claim = lane2.payee.build_unilateral_close_claim().unwrap();
+        let stale_cp = lane2.payee.latest_checkpoint().unwrap().clone();
+        // C-06: Only an explicit domain-separated payer unilateral-close intent is slashable!
+        let stale_claim = lane2
+            .payer
+            .build_payer_unilateral_close_claim(stale_cp)
+            .unwrap();
         for seq in 5..=8u64 {
             lane2.emit_and_accept_tick(seq, seq * 500).unwrap();
         }
@@ -3870,5 +4297,353 @@ mod tests {
             assert!(!h1.join().unwrap());
             h2.join().unwrap();
         });
+    }
+
+    #[test]
+    fn test_r14_c06_malicious_payee_cannot_frame_honest_payer_with_old_checkpoint() {
+        let mut lane = FastCwStreamLane::open(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            910,
+            10_000,
+            4_000,
+            16,
+            4,
+        )
+        .unwrap();
+
+        for seq in 1..=4u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let cp1_claim = lane.payee.build_unilateral_close_claim().unwrap();
+        assert!(cp1_claim.payer_close_intent.is_none());
+
+        for seq in 5..=8u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let cp2_claim = lane.payee.build_unilateral_close_claim().unwrap();
+
+        // Malicious payee tries to forge payer_close_intent by replaying ordinary streaming checkpoint sig!
+        let mut forged_intent_claim = cp1_claim.clone();
+        forged_intent_claim.payer_close_intent = Some(FastCwPayerUnilateralCloseIntent {
+            channel_id: 910,
+            seq: cp1_claim.checkpoint.seq,
+            cumulative_paid: cp1_claim.checkpoint.cumulative_paid,
+            leaf_index: cp1_claim.checkpoint.leaf_index,
+            payer_sig: cp1_claim.checkpoint.payer_sig.clone(),
+        });
+
+        let mut hub: NettedL1SettlementHub<16, 64> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        hub.register_channel_escrow(ChannelEscrowRegistration {
+            channel_id: 910,
+            payer_addr: lane.payer.payer_addr,
+            payee_addr: lane.payer.payee_addr,
+            payer_hash_anchor: [0u8; 32],
+            deposit: 10_000,
+            cheater_bond: 4_000,
+        })
+        .unwrap();
+
+        // Forged intent using non-reserved leaf / wrong domain MUST fail verification!
+        assert!(matches!(
+            hub.initiate_fast_cw_unilateral_close(&forged_intent_claim, 100),
+            Err(TrillionMeshError::InvalidCheckpoint(_))
+        ));
+
+        // Malicious payee submits ordinary streaming cp1 (payer_close_intent: None), then contests with cp2.
+        let n1 = hub.initiate_fast_cw_unilateral_close(&cp1_claim, 100).unwrap();
+        let n2 = hub.contest_fast_cw_unilateral_close(&cp2_claim, 110).unwrap();
+        // Payout is superseded in-place (same nullifier, ZERO false slashing of honest payer!).
+        assert_eq!(n1, n2);
+        assert_eq!(
+            hub.finalize_slash_exit(910, 200),
+            Err(TrillionMeshError::NoPendingExit(910))
+        );
+        let receipt = hub.finalize_fast_cw_unilateral_close(910, 160).unwrap();
+        assert!(!receipt.slashed_cheater);
+        assert_eq!(receipt.payee_payout, 4_000);
+        assert_eq!(receipt.payer_refund, 6_000);
+        assert_eq!(receipt.cheater_bond_returned_to_payer, 4_000);
+        assert_eq!(hub.balance_of(&lane.payer.payee_addr), 4_000);
+        assert_eq!(hub.balance_of(&lane.payer.payer_addr), 10_000);
+        assert!(hub.verify_conservation().is_ok());
+    }
+
+    #[test]
+    fn test_r14_c07_high_seq_zero_payout_griefing_still_contested_and_slashed() {
+        let mut lane = FastCwStreamLane::open(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            911,
+            10_000,
+            5_000,
+            16,
+            4,
+        )
+        .unwrap();
+
+        // Honest streaming reaches seq=4, leaf=0, cumulative_paid=2,000.
+        for seq in 1..=4u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let honest_cp_claim = lane.payee.build_unilateral_close_claim().unwrap();
+
+        // Dishonest payer fabricates seq=u64::MAX -> rejected by MAX_FAST_CW_SEQ bound!
+        let max_digest = FastCwCheckpoint::canonical_digest(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            911,
+            &lane.payer.payer_addr,
+            &lane.payer.payee_addr,
+            u64::MAX,
+            0,
+        );
+        let max_sig = lane
+            .payer
+            .payer_tree
+            .sign_leaf_raw(
+                &lane.payer.payer_seed,
+                lane.payer.unilateral_close_reserved_leaf - 2,
+                TxDomain::Express,
+                DEFAULT_MESH_CHAIN_ID,
+                &max_digest,
+            )
+            .unwrap();
+        let u64_max_claim = FastCwUnilateralCloseClaim {
+            channel_id: 911,
+            checkpoint: FastCwCheckpoint {
+                channel_id: 911,
+                seq: u64::MAX,
+                cumulative_paid: 0,
+                leaf_index: lane.payer.unilateral_close_reserved_leaf - 2,
+                payer_sig: max_sig,
+            },
+            payer_pubkey: lane.payer.pubkey(),
+            payer_close_intent: None,
+        };
+
+        let mut hub: NettedL1SettlementHub<16, 64> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        hub.register_channel_escrow(ChannelEscrowRegistration {
+            channel_id: 911,
+            payer_addr: lane.payer.payer_addr,
+            payee_addr: lane.payer.payee_addr,
+            payer_hash_anchor: [0u8; 32],
+            deposit: 10_000,
+            cheater_bond: 5_000,
+        })
+        .unwrap();
+
+        assert_eq!(
+            hub.initiate_fast_cw_unilateral_close(&u64_max_claim, 100),
+            Err(TrillionMeshError::InvalidCheckpoint(
+                "unilateral checkpoint seq exceeds MAX_FAST_CW_SEQ"
+            ))
+        );
+
+        // Dishonest payer fabricates high seq = MAX_FAST_CW_SEQ, high leaf = unilateral - 1,
+        // cumulative_paid = 0 (even WITHOUT payer_close_intent!).
+        let fake_leaf = lane.payer.unilateral_close_reserved_leaf - 1;
+        let fake_digest = FastCwCheckpoint::canonical_digest(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            911,
+            &lane.payer.payer_addr,
+            &lane.payer.payee_addr,
+            MAX_FAST_CW_SEQ,
+            0,
+        );
+        let fake_sig = lane
+            .payer
+            .payer_tree
+            .sign_leaf_raw(
+                &lane.payer.payer_seed,
+                fake_leaf,
+                TxDomain::Express,
+                DEFAULT_MESH_CHAIN_ID,
+                &fake_digest,
+            )
+            .unwrap();
+        let fake_high_seq_zero_claim = FastCwUnilateralCloseClaim {
+            channel_id: 911,
+            checkpoint: FastCwCheckpoint {
+                channel_id: 911,
+                seq: MAX_FAST_CW_SEQ,
+                cumulative_paid: 0,
+                leaf_index: fake_leaf,
+                payer_sig: fake_sig,
+            },
+            payer_pubkey: lane.payer.pubkey(),
+            payer_close_intent: None,
+        };
+
+        let fake_nullifier = hub
+            .initiate_fast_cw_unilateral_close(&fake_high_seq_zero_claim, 100)
+            .unwrap();
+
+        // Honest payee contests with lower seq=4, lower leaf=0, strictly HIGHER cumulative_paid=2,000!
+        let _slash_nullifier = hub
+            .contest_fast_cw_unilateral_close(&honest_cp_claim, 110)
+            .expect("C-07: strictly higher cumulative_paid MUST always contest & slash high-seq 0-payout");
+        assert!(hub.turnstile().is_nullifier_spent(&fake_nullifier));
+        let receipt = hub.finalize_slash_exit(911, 170).unwrap();
+        assert!(receipt.slashed_cheater);
+        assert_eq!(receipt.payee_payout, 15_000);
+        assert_eq!(hub.balance_of(&lane.payer.payee_addr), 15_000);
+        assert_eq!(hub.balance_of(&lane.payer.payer_addr), 0);
+        assert!(hub.verify_conservation().is_ok());
+    }
+
+    #[test]
+    fn test_r14_h10_m07_b01_atomic_dispute_prevalidation_overflow_and_zero_checkpoint_rejected() {
+        // 1. H-10: If turnstile is frozen (or nullifier table full) when contesting,
+        // `contest_fast_cw_unilateral_close` MUST fail BEFORE cancelling pending nullifier!
+        let mut lane = FastCwStreamLane::open(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            912,
+            10_000,
+            2_000,
+            16,
+            4,
+        )
+        .unwrap();
+        for seq in 1..=4u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let stale_cp = lane.payee.latest_checkpoint().unwrap().clone();
+        let stale_payer_claim = lane
+            .payer
+            .build_payer_unilateral_close_claim(stale_cp)
+            .unwrap();
+        for seq in 5..=8u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let newer_claim = lane.payee.build_unilateral_close_claim().unwrap();
+
+        let mut hub: NettedL1SettlementHub<16, 64> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        hub.register_channel_escrow(ChannelEscrowRegistration {
+            channel_id: 912,
+            payer_addr: lane.payer.payer_addr,
+            payee_addr: lane.payer.payee_addr,
+            payer_hash_anchor: [0u8; 32],
+            deposit: 10_000,
+            cheater_bond: 2_000,
+        })
+        .unwrap();
+
+        let pending_nullifier = hub
+            .initiate_fast_cw_unilateral_close(&stale_payer_claim, 100)
+            .unwrap();
+        // Freeze turnstile -> initiate_exit would fail with SubnetFrozen.
+        hub.turnstile_mut().freeze_subnet();
+        assert_eq!(
+            hub.contest_fast_cw_unilateral_close(&newer_claim, 110),
+            Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::SubnetFrozen(DEFAULT_MESH_SUBNET_ID)
+            ))
+        );
+        // Critical H-10 invariant: pending_nullifier MUST still be pending (NOT burned!) so funds
+        // are never permanently orphaned!
+        assert!(hub.turnstile().is_nullifier_pending(&pending_nullifier));
+        assert!(!hub.turnstile().is_nullifier_spent(&pending_nullifier));
+        assert!(hub.verify_conservation().is_ok());
+
+        // 2. H-10 (nullifier table full at MAX_NULLIFIERS = 1): contest fails cleanly before cancel!
+        let mut tiny_hub: NettedL1SettlementHub<4, 1> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        tiny_hub
+            .register_channel_escrow(ChannelEscrowRegistration {
+                channel_id: 912,
+                payer_addr: lane.payer.payer_addr,
+                payee_addr: lane.payer.payee_addr,
+                payer_hash_anchor: [0u8; 32],
+                deposit: 10_000,
+                cheater_bond: 2_000,
+            })
+            .unwrap();
+        let tiny_pending = tiny_hub
+            .initiate_fast_cw_unilateral_close(&stale_payer_claim, 100)
+            .unwrap();
+        // spent_count(0) + pending_count(1) == MAX_NULLIFIERS(1) -> slash initiate_exit cannot fit!
+        assert_eq!(
+            tiny_hub.contest_fast_cw_unilateral_close(&newer_claim, 110),
+            Err(TrillionMeshError::Turnstile(
+                MultiAssetTurnstileError::NullifierTableFull
+            ))
+        );
+        assert!(tiny_hub.turnstile().is_nullifier_pending(&tiny_pending));
+        assert!(!tiny_hub.turnstile().is_nullifier_spent(&tiny_pending));
+        // Pending exit can still be finalized cleanly after T_maturity!
+        let r = tiny_hub.finalize_fast_cw_unilateral_close(912, 160).unwrap();
+        assert_eq!(r.payee_payout, 2_000);
+        assert!(tiny_hub.verify_conservation().is_ok());
+
+        // 3. M-07: Pre-check total_ticks_netted overflow BEFORE calling turnstile.finalize_exit!
+        let mut ovf_hub: NettedL1SettlementHub<4, 8> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        ovf_hub
+            .register_channel_escrow(ChannelEscrowRegistration {
+                channel_id: 912,
+                payer_addr: lane.payer.payer_addr,
+                payee_addr: lane.payer.payee_addr,
+                payer_hash_anchor: [0u8; 32],
+                deposit: 10_000,
+                cheater_bond: 2_000,
+            })
+            .unwrap();
+        let ovf_pending = ovf_hub
+            .initiate_fast_cw_unilateral_close(&stale_payer_claim, 100)
+            .unwrap();
+        ovf_hub.total_ticks_netted = u64::MAX - 1;
+        assert_eq!(
+            ovf_hub.finalize_fast_cw_unilateral_close(912, 160),
+            Err(TrillionMeshError::ArithmeticOverflow(
+                "total_ticks_netted overflow"
+            ))
+        );
+        // Critical M-07 invariant: turnstile.finalize_exit was NEVER called! Escrow & pending remain intact!
+        assert!(ovf_hub.turnstile().is_nullifier_pending(&ovf_pending));
+        assert_eq!(ovf_hub.turnstile().escrowed_balance(), 12_000);
+        assert!(ovf_hub.verify_conservation().is_ok());
+
+        // 4. B-01: Zero-checkpoint FastCw benchmark config MUST be rejected!
+        let zero_cp_mesh = MultiCoreStreamMesh::new(MultiCoreMeshConfig {
+            num_workers: 1,
+            channels_per_worker: 1,
+            ticks_per_channel: 100,
+            fast_cw_checkpoint_interval: 256,
+            ..MultiCoreMeshConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            zero_cp_mesh.run_fast_cw_mesh(),
+            Err(TrillionMeshError::InvalidConfig(_))
+        ));
     }
 }

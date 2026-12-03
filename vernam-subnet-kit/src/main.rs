@@ -74,6 +74,56 @@ fn parse_network_flag(args: &[String]) -> Result<Network, String> {
     }
 }
 
+/// Per-OS and per-architecture `O_NOFOLLOW` flag matching `src/main.rs` (`M-01`).
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
 fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddress, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with("vrnm1") || trimmed.starts_with("tvrnm1") {
@@ -84,6 +134,9 @@ fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddre
                 "H-16: address '{trimmed}' belongs to {:?}, expected {:?}",
                 net, expected_network
             ));
+        }
+        if addr == VernamAddress::ZERO {
+            return Err("L-02: all-zero address (VernamAddress::ZERO) is forbidden".to_string());
         }
         return Ok(addr);
     }
@@ -98,7 +151,27 @@ fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddre
         out[i] = u8::from_str_radix(&hex_str[2 * i..2 * i + 2], 16)
             .map_err(|_| format!("invalid hex byte in address '{trimmed}'"))?;
     }
-    Ok(VernamAddress::from_bytes(out))
+    let addr = VernamAddress::from_bytes(out);
+    if addr == VernamAddress::ZERO {
+        return Err("L-02: all-zero address (VernamAddress::ZERO) is forbidden".to_string());
+    }
+    Ok(addr)
+}
+
+fn resolve_creator_arg(
+    rest: &[String],
+    network: Network,
+    testnet_domain: &[u8],
+    testnet_label: &str,
+) -> Result<VernamAddress, String> {
+    match get_flag(rest, "--creator") {
+        Some(raw) => parse_address_arg(&raw, network),
+        None if network == Network::Mainnet => Err(
+            "L-02: --creator <vrnm1...|hex> is required on mainnet (refusing to derive an unspendable deterministic address; pass --creator or --network testnet)"
+                .to_string(),
+        ),
+        None => Ok(derive_deterministic_cli_addr(testnet_domain, testnet_label)),
+    }
 }
 
 fn cli_hex_32(bytes: &[u8; 32]) -> String {
@@ -150,12 +223,39 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
     }
     let mut f = opts
         .open(path)
         .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    // M-01: Verify post-open fstat metadata matches pre-open regular file (dev, ino, is_file).
+    let fmeta = f
+        .metadata()
+        .map_err(|e| format!("failed to fstat '{}': {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file after open", path.display()));
+    }
+    if fmeta.len() > max_bytes {
+        return Err(format!(
+            "'{}' exceeds max allowed size ({} > {} bytes)",
+            path.display(),
+            fmeta.len(),
+            max_bytes
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err(format!(
+                "M-01: file '{}' changed concurrently between stat and open (TOCTOU rejected)",
+                path.display()
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
     let mut limited = std::io::Read::by_ref(&mut f).take(max_bytes + 1);
     limited
         .read_to_end(&mut buf)
@@ -256,10 +356,7 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
                 None => 0,
             };
-            let creator = match get_flag(rest, "--creator") {
-                Some(raw) => parse_address_arg(&raw, network)?,
-                None => derive_deterministic_cli_addr(b"VRNM-CLI-ASSET-CREATOR-V1", &symbol),
-            };
+            let creator = resolve_creator_arg(rest, network, b"VRNM-CLI-ASSET-CREATOR-V1", &symbol)?;
             let policy_str = get_flag(rest, "--policy")
                 .unwrap_or_else(|| "fixed".to_string())
                 .to_ascii_lowercase();
@@ -430,10 +527,7 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
                 None => 0,
             };
-            let creator = match get_flag(rest, "--creator") {
-                Some(raw) => parse_address_arg(&raw, network)?,
-                None => derive_deterministic_cli_addr(b"VRNM-CLI-SUBNET-CREATOR-V1", &name),
-            };
+            let creator = resolve_creator_arg(rest, network, b"VRNM-CLI-SUBNET-CREATOR-V1", &name)?;
 
             let mut manifest =
                 preset.build_manifest(&name, network.chain_id(), creator, creator_nonce);
@@ -937,16 +1031,25 @@ fn cmd_trillion_bench() -> Result<(), String> {
         }
         println!("[Lane] {label}");
         println!(
-            "  Local Measured TPS   : {} ticks/sec ({} E2E TPS incl. L1 Turnstile settlement | {} workers, {} ticks, {:.3}s exec)",
-            rep.measured_local_tps,
+            "  Full-Lifecycle E2E   : {} ticks/sec (incl. OTP pad gen + WOTS+ keygen {:.3}s + exec {:.3}s + L1 settle {:.3}s = {:.3}s total | {} workers, {} ticks, {} WOTS+ ckpts)",
             rep.measured_end_to_end_tps,
+            rep.setup_secs,
+            rep.execution_secs,
+            rep.settlement_secs,
+            rep.total_wall_secs,
             rep.num_workers,
             rep.total_ticks,
-            rep.execution_secs
+            rep.total_wots_checkpoints
         );
         println!(
-            "  1 Trillion TPS Fleet : {} ordinary machines | L1 @ measured {}:1 = {} L1 TPS ({:.3}%) | @ 1,000,000:1 = {} L1 TPS ({:.3}% of 1.024B L1 cap)",
+            "  Steady-State Ticks   : {} ticks/sec (pre-provisioned pads tick-only | measured L1 settle={} dual-WOTS+ L1 tx/sec)",
+            rep.measured_local_tps,
+            rep.measured_l1_settlement_tps
+        );
+        println!(
+            "  1 Trillion TPS Fleet : {} machines (honest full-lifecycle E2E; steady-state tick-only={}) | L1 open+close (2 tx/ch) @ {}:1 = {} L1 TPS ({:.3}%) | @ 1,000,000:1 = {} L1 TPS ({:.3}% of ref 1.024B L1 target)",
             rep.machines_for_1t_tps,
+            rep.machines_for_1t_tps_steady_state,
             rep.measured_netting_compression_ratio,
             rep.required_l1_settlement_tps_at_measured_netting,
             rep.l1_capacity_utilization_pct_at_measured_netting,
@@ -997,5 +1100,63 @@ fn main() {
     if let Err(err) = res {
         eprintln!("error: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r14_l02_zero_address_and_mainnet_missing_creator_rejected() {
+        // Reject all-zero hex address (with or without 0x prefix).
+        let zero_hex = "00".repeat(32);
+        assert!(parse_address_arg(&zero_hex, Network::Mainnet).is_err());
+        assert!(parse_address_arg(&format!("0x{zero_hex}"), Network::Testnet).is_err());
+
+        // Reject all-zero Bech32m address.
+        let zero_bech = VernamAddress::ZERO.to_bech32m(Network::Mainnet);
+        assert!(parse_address_arg(&zero_bech, Network::Mainnet).is_err());
+
+        // Valid non-zero hex address passes.
+        let non_zero_hex = "11".repeat(32);
+        let parsed = parse_address_arg(&non_zero_hex, Network::Mainnet).unwrap();
+        assert_eq!(parsed, VernamAddress::from_bytes([0x11u8; 32]));
+
+        // Mainnet without --creator fails closed (refuses unspendable deterministic fallback).
+        let empty: Vec<String> = Vec::new();
+        assert!(resolve_creator_arg(&empty, Network::Mainnet, b"DOM", "TEST").is_err());
+
+        // Testnet without --creator succeeds deterministically with non-zero address.
+        let dev_creator = resolve_creator_arg(&empty, Network::Testnet, b"DOM", "TEST").unwrap();
+        assert_ne!(dev_creator, VernamAddress::ZERO);
+
+        // Mainnet with explicit valid --creator succeeds.
+        let args = vec!["--creator".to_string(), non_zero_hex];
+        let main_creator = resolve_creator_arg(&args, Network::Mainnet, b"DOM", "TEST").unwrap();
+        assert_eq!(main_creator, VernamAddress::from_bytes([0x11u8; 32]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r14_m01_bounded_regular_file_uses_arch_o_nofollow_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!("vernam_kit_m01_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("manifest.json");
+        let link = dir.join("manifest_link.json");
+        fs::write(&target, b"{\"ok\":true}").unwrap();
+        symlink(&target, &link).unwrap();
+
+        // Regular file succeeds.
+        let data = read_bounded_regular_file(&target, 1024).unwrap().unwrap();
+        assert_eq!(data, b"{\"ok\":true}");
+
+        // Symlink MUST be rejected.
+        assert!(read_bounded_regular_file(&link, 1024).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -22,14 +22,51 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vernam_rs::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
 use vernam_rs::keccak::{Sha3_256, ct_eq_32};
 use vernam_rs::privacy_mpc::{
-    BeaverPool, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD, LagrangeCache, MpcError, mpc_add,
-    mpc_add_const, mpc_mul, mpc_scale, mpc_sub, mpc_sub_const, proactive_refresh_epoch_batch,
-    split_secret,
+    BeaverPool, LagrangeCache, MpcError, mpc_add, mpc_add_const, mpc_mul, mpc_scale, mpc_sub,
+    mpc_sub_const, proactive_refresh_epoch_batch, split_secret,
 };
+
+/// Active-security BGW/BFT default Shamir threshold (`t = 2`, `N = 4`, satisfying
+/// `N >= 3 * (t - 1) + 1`, so any active malicious coalition `f <= t - 1 < N / 3` can neither
+/// break privacy nor forge Shamir openings; `H-11`).
+pub const DEFAULT_ACTIVE_MPC_THRESHOLD: usize = 2;
+
+/// Active-security BGW/BFT default Shamir committee size (`N = 4`; `H-11`).
+pub const DEFAULT_ACTIVE_MPC_VALIDATORS: usize = 4;
+
+/// Global monotonic shard identifier counter for hierarchical [`ConfidentialBallotBox`] trees (`H-12`).
+static NEXT_BALLOT_SHARD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Enforce active-security Shamir degree bounds (`t >= 2` and `N >= 3 * (t - 1) + 1`) so no
+/// actively malicious validator coalition below the privacy/BFT bound (`f <= t - 1`) can construct
+/// a nonzero degree-`(t - 1)` offset polynomial vanishing on all honest evaluation points (`H-11`).
+fn validate_active_mpc_committee(
+    threshold: usize,
+    num_validators: usize,
+) -> Result<(), MpcDefiError> {
+    if threshold < 2 {
+        return Err(MpcDefiError::InvalidParameters(
+            "H-11: require threshold >= 2 for information-theoretic secret sharing",
+        ));
+    }
+    let min_active_validators = (threshold - 1)
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(MpcDefiError::InvalidParameters(
+            "H-11: committee size overflow",
+        ))?;
+    if num_validators < min_active_validators {
+        return Err(MpcDefiError::InvalidParameters(
+            "H-11: active-security Shamir bound requires num_validators >= 3 * (threshold - 1) + 1",
+        ));
+    }
+    Ok(())
+}
 
 /// Basis-point denominator (`10_000 bps = 100.00%`).
 pub const BPS_DENOMINATOR: u128 = 10_000;
@@ -832,12 +869,8 @@ impl ConfidentialDarkPoolAmm {
             ));
         }
 
-        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
-        if threshold < 2 || threshold >= num_validators {
-            return Err(MpcDefiError::InvalidParameters(
-                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
-            ));
-        }
+        // H-11: Enforce active-security Shamir bound: t >= 2 and N >= 3 * (t - 1) + 1.
+        validate_active_mpc_committee(threshold, num_validators)?;
 
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let reserve_a = split_secret(initial_a, threshold, num_validators)?;
@@ -877,16 +910,16 @@ impl ConfidentialDarkPoolAmm {
         }
     }
 
-    /// Convenience constructor using default Vernam parameters: `(3, 4)` committee, `30 bps` fee,
-    /// `32`-bit reserves.
+    /// Convenience constructor using default active-secure BGW/BFT Vernam parameters: `(2, 4)`
+    /// committee (`N >= 3(t - 1) + 1`), `30 bps` fee, `32`-bit reserves (`H-11`).
     pub fn new_default(initial_a: u128, initial_b: u128) -> Result<Self, MpcDefiError> {
         Self::new(
             initial_a,
             initial_b,
             DEFAULT_AMM_FEE_BPS,
             DEFAULT_AMM_BIT_WIDTH,
-            DEFAULT_THRESHOLD,
-            DEFAULT_NUM_VALIDATORS,
+            DEFAULT_ACTIVE_MPC_THRESHOLD,
+            DEFAULT_ACTIVE_MPC_VALIDATORS,
         )
     }
 
@@ -1567,12 +1600,8 @@ impl ConfidentialSealedBidAuction {
                 "auction bit_width must be in 1..=MAX_AUCTION_BIT_WIDTH",
             ));
         }
-        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
-        if threshold < 2 || threshold >= num_validators {
-            return Err(MpcDefiError::InvalidParameters(
-                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
-            ));
-        }
+        // H-11: Enforce active-security Shamir bound: t >= 2 and N >= 3 * (t - 1) + 1.
+        validate_active_mpc_committee(threshold, num_validators)?;
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let mut auction_id = [0u8; 32];
         vernam_rs::field::fill_os_random(&mut auction_id);
@@ -1598,7 +1627,9 @@ impl ConfidentialSealedBidAuction {
         self.auction_id
     }
 
-    /// Register an authenticated bidder (`bidder_id -> auth_key`) prior to commit close (C-12).
+    /// Register an authenticated bidder (`bidder_id -> auth_key`) prior to commit close (C-12, L-07).
+    ///
+    /// Rejects overwriting an already-registered `bidder_id`'s key (`L-07`).
     pub fn register_bidder_key(
         &mut self,
         bidder_id: u64,
@@ -1609,16 +1640,15 @@ impl ConfidentialSealedBidAuction {
                 "cannot register bidders after commit phase closes or settlement",
             ));
         }
-        if !self.registered_bidders.contains_key(&bidder_id)
-            && self.registered_bidders.len() >= MAX_AUCTION_BIDDERS
-        {
+        if self.registered_bidders.contains_key(&bidder_id) {
+            return Err(MpcDefiError::DuplicateBidder { bidder_id });
+        }
+        if self.registered_bidders.len() >= MAX_AUCTION_BIDDERS {
             return Err(MpcDefiError::InvalidParameters(
                 "C-12: registered bidder count exceeds MAX_AUCTION_BIDDERS",
             ));
         }
-        if let Some(mut old) = self.registered_bidders.insert(bidder_id, auth_key) {
-            zeroize_slice(&mut old);
-        }
+        self.registered_bidders.insert(bidder_id, auth_key);
         Ok(())
     }
 
@@ -1687,13 +1717,13 @@ impl ConfidentialSealedBidAuction {
         self.commit_phase_closed
     }
 
-    /// Convenience constructor using default `(3, 4)` committee and `32`-bit bids.
+    /// Convenience constructor using default active-secure BGW/BFT `(2, 4)` committee and `32`-bit bids (`H-11`).
     pub fn new_default(mode: AuctionMode) -> Result<Self, MpcDefiError> {
         Self::new(
             mode,
             DEFAULT_AUCTION_BIT_WIDTH,
-            DEFAULT_THRESHOLD,
-            DEFAULT_NUM_VALIDATORS,
+            DEFAULT_ACTIVE_MPC_THRESHOLD,
+            DEFAULT_ACTIVE_MPC_VALIDATORS,
         )
     }
 
@@ -2164,7 +2194,7 @@ impl ConfidentialBallot {
         h.finalize()
     }
 
-    /// Compute the keyed voter MAC over `(proposal_id, voter_id, witness_commitment)` (C-13).
+    /// Compute the keyed voter MAC over `(proposal_id, voter_id, weight, witness_commitment)` (`C-13`, `L-07`).
     pub fn compute_voter_auth_tag(
         &self,
         proposal_id: &[u8; 32],
@@ -2172,10 +2202,11 @@ impl ConfidentialBallot {
     ) -> [u8; 32] {
         let w = self.witness_commitment();
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_BALLOT_AUTH_V1");
+        h.update(b"VRNM_BALLOT_AUTH_V2");
         h.update(voter_auth_key);
         h.update(proposal_id);
         h.update(&self.voter_id.to_le_bytes());
+        h.update(&self.weight.to_le_bytes());
         h.update(&w);
         h.finalize()
     }
@@ -2223,6 +2254,12 @@ pub struct ConfidentialBallotBox {
     registered_total_weight: u64,
     /// Snapshot voter registry (`voter_id -> (authorized_weight, auth_key)`; C-13).
     registered_voters: BTreeMap<u64, (u64, [u8; 32])>,
+    /// Unique shard identifier (`0` for root box; nonzero monotonic ID for each child shard; `H-12`).
+    shard_id: u64,
+    /// Immediate parent shard identifier (`None` for root; `Some(parent.shard_id)` for child; `H-12`).
+    parent_shard_id: Option<u64>,
+    /// Direct child shards carved from this box (`child_shard_id -> disjoint voter set`; `H-12`).
+    delegated_shards: BTreeMap<u64, BTreeSet<u64>>,
     /// Immutable total voter domain owned by this shard (`None` = root box; `Some(...)` = child
     /// shard). Separated from `active_voter_domain` so hierarchical sub-sharding (`root -> s1 -> s2`)
     /// preserves `s1`'s owned domain during `merge_linear` and blocks child-shard tallying (`MED-10`).
@@ -2285,12 +2322,8 @@ impl ConfidentialBallotBox {
                 "num_options must be in 2..=MAX_BALLOT_OPTIONS",
             ));
         }
-        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
-        if threshold < 2 || threshold >= num_validators {
-            return Err(MpcDefiError::InvalidParameters(
-                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
-            ));
-        }
+        // H-11: Enforce active-security Shamir bound: t >= 2 and N >= 3 * (t - 1) + 1.
+        validate_active_mpc_committee(threshold, num_validators)?;
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let mut tally_shares = Vec::with_capacity(num_options);
         for _ in 0..num_options {
@@ -2308,6 +2341,9 @@ impl ConfidentialBallotBox {
             total_weight: 0,
             registered_total_weight: 0,
             registered_voters: BTreeMap::new(),
+            shard_id: 0,
+            parent_shard_id: None,
+            delegated_shards: BTreeMap::new(),
             owned_voter_domain: None,
             active_voter_domain: None,
             delegated_voters: BTreeSet::new(),
@@ -2382,13 +2418,13 @@ impl ConfidentialBallotBox {
         Ok(())
     }
 
-    /// Convenience constructor using the default `(3, 4)` Vernam validator committee.
+    /// Convenience constructor using the default active-secure BGW/BFT `(2, 4)` Vernam validator committee (`H-11`).
     pub fn new_default(num_options: usize, quorum_threshold: u64) -> Result<Self, MpcDefiError> {
         Self::new(
             num_options,
             quorum_threshold,
-            DEFAULT_THRESHOLD,
-            DEFAULT_NUM_VALIDATORS,
+            DEFAULT_ACTIVE_MPC_THRESHOLD,
+            DEFAULT_ACTIVE_MPC_VALIDATORS,
         )
     }
 
@@ -2451,6 +2487,7 @@ impl ConfidentialBallotBox {
         }
 
         // Freeze parent snapshot and remove delegated voters from parent's active domain atomically.
+        let child_shard_id = NEXT_BALLOT_SHARD_ID.fetch_add(1, Ordering::Relaxed);
         self.snapshot_frozen = true;
         let active_dom = self
             .active_voter_domain
@@ -2459,6 +2496,8 @@ impl ConfidentialBallotBox {
             active_dom.remove(&vid);
             self.delegated_voters.insert(vid);
         }
+        self.delegated_shards
+            .insert(child_shard_id, shard_set.clone());
 
         Ok(Self {
             proposal_id: self.proposal_id,
@@ -2470,6 +2509,9 @@ impl ConfidentialBallotBox {
             total_weight: 0,
             registered_total_weight: shard_total_weight,
             registered_voters: shard_registered,
+            shard_id: child_shard_id,
+            parent_shard_id: Some(self.shard_id),
+            delegated_shards: BTreeMap::new(),
             owned_voter_domain: Some(shard_set.clone()),
             active_voter_domain: Some(shard_set),
             delegated_voters: BTreeSet::new(),
@@ -2686,6 +2728,10 @@ impl ConfidentialBallotBox {
             .into());
         }
 
+        // M-08: Once voting starts (even on an unsharded proposal), permanently latch the
+        // snapshot voter registry frozen so no mid-election voter registration can occur.
+        self.snapshot_frozen = true;
+
         // C-13 / H-12: Consume voter anti-Beaver-drain attempt slot BEFORE popping Beaver triples,
         // keeping `cast_voters` strictly post-RLC so a rejected malformed ballot never poisons merges.
         self.attempted_voters.insert(ballot.voter_id);
@@ -2768,15 +2814,29 @@ impl ConfidentialBallotBox {
                 "cannot merge ballot boxes with mismatched options or committee parameters",
             ));
         }
-        // H-12 / MED-10: Verify `other` owns a strictly disjoint delegated voter domain carved
-        // from `self` using `other.owned_voter_domain` (immutable across sub-sharding!) and that
-        // all sub-shards of `other` have already merged back (`other.delegated_voters.is_empty()`).
+        // H-12 / MED-10: Verify `other` is a DIRECT child shard carved from `self`
+        // (`other.parent_shard_id == Some(self.shard_id)`), owns a strictly disjoint delegated
+        // voter domain matching `self.delegated_shards[other.shard_id]`, and has already merged
+        // all of its own sub-shards (`other.delegated_shards.is_empty()`). Prevents direct
+        // grandchild merges (`root.merge_linear(&mut s2)`) from deadlocking `tally_and_reveal`!
+        if other.parent_shard_id != Some(self.shard_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: can only merge a direct child shard into its immediate parent box",
+            ));
+        }
         let Some(ref other_domain) = other.owned_voter_domain else {
             return Err(MpcDefiError::InvalidParameters(
                 "H-12: cannot merge unpartitioned ballot box; create shards via new_shard or partition_shards",
             ));
         };
-        if !other.delegated_voters.is_empty()
+        let Some(expected_domain) = self.delegated_shards.get(&other.shard_id) else {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: shard_id is not an active delegated child of this parent box",
+            ));
+        };
+        if expected_domain != other_domain
+            || !other.delegated_shards.is_empty()
+            || !other.delegated_voters.is_empty()
             || other_domain.is_empty()
             || other.registered_voters.len() != other_domain.len()
         {
@@ -2867,6 +2927,7 @@ impl ConfidentialBallotBox {
         self.cast_voters.extend(other.cast_voters.iter().copied());
         self.attempted_voters
             .extend(other.attempted_voters.iter().copied());
+        self.delegated_shards.remove(&other.shard_id);
         for &vid in other_domain {
             self.delegated_voters.remove(&vid);
         }
@@ -2905,7 +2966,7 @@ impl ConfidentialBallotBox {
                 "MED-10: child ballot shard cannot be tallied directly; merge into root box via merge_linear",
             ));
         }
-        if !self.delegated_voters.is_empty() {
+        if !self.delegated_voters.is_empty() || !self.delegated_shards.is_empty() {
             return Err(MpcDefiError::InvalidParameters(
                 "MED-10: cannot tally ballot box while delegated shards remain unmerged",
             ));
@@ -2983,6 +3044,15 @@ mod tests {
     use vernam_rs::field::{PRIME_P, sub_mod};
     use vernam_rs::field::try_inv_mod;
 
+    fn active_pool(count: usize) -> BeaverPool {
+        BeaverPool::new(
+            DEFAULT_ACTIVE_MPC_THRESHOLD,
+            DEFAULT_ACTIVE_MPC_VALIDATORS,
+            count,
+        )
+        .expect("active-secure (2, 4) BeaverPool")
+    }
+
     /// Construct a valid degree-`(t - 1)` polynomial passing through `(0, fake_secret)` and the
     /// first `t - 1` real validator shares `(1, shares[0]), ..., (t - 1, shares[t - 2])`, proving
     /// that any coalition of `< t` validators learns zero information about the true secret.
@@ -3031,7 +3101,7 @@ mod tests {
         let trader_id = [0x11u8; 32];
         let trader_key = [0x22u8; 32];
         amm.register_sender_key(trader_id, trader_key);
-        let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 4);
+        let mut pool = active_pool(amm.triples_per_swap() * 4);
 
         // Verify redacted Debug never leaks reserve values.
         let dbg_amm = format!("{amm:?}");
@@ -3122,12 +3192,12 @@ mod tests {
         let init_a = 100_000u128;
         let init_b = 100_000u128;
         let mut amm =
-            ConfidentialDarkPoolAmm::new(init_a, init_b, 30, 24, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS)
+            ConfidentialDarkPoolAmm::new(init_a, init_b, 30, 24, DEFAULT_ACTIVE_MPC_THRESHOLD, DEFAULT_ACTIVE_MPC_VALIDATORS)
                 .unwrap();
         let trader_id = [0x33u8; 32];
         let trader_key = [0x44u8; 32];
         amm.register_sender_key(trader_id, trader_key);
-        let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 6);
+        let mut pool = active_pool(amm.triples_per_swap() * 6);
         let t = amm.cache().threshold();
         let n = amm.cache().num_validators();
 
@@ -3255,8 +3325,8 @@ mod tests {
             (404, 6_800), // second-highest
             (505, 6_800), // tied second-highest
         ];
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let key_for = |id: u64| -> [u8; 32] {
             let mut k = [0u8; 32];
             k[..8].copy_from_slice(&id.to_le_bytes());
@@ -3267,7 +3337,7 @@ mod tests {
         // --- Mode 1: First-Price Auction ---
         let mut fp_auction =
             ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 20, t, n).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(8_000);
+        let mut pool = active_pool(8_000);
 
         let mut fp_bids = Vec::new();
         for &(bidder_id, amount) in &bids_spec {
@@ -3366,11 +3436,11 @@ mod tests {
 
     #[test]
     fn test_sealed_bid_auction_rejects_out_of_range_forged_bid() {
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let mut auction =
             ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(4_000);
+        let mut pool = active_pool(4_000);
         let aid = auction.auction_id();
         let k901 = [0x11u8; 32];
         let k902 = [0x22u8; 32];
@@ -3466,10 +3536,10 @@ mod tests {
 
     #[test]
     fn test_confidential_ballot_box_tallies_honest_votes_and_rejects_double_or_negative_vote() {
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let mut box_main = ConfidentialBallotBox::new_default(4, 5).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(500);
+        let mut pool = active_pool(500);
         let pid = box_main.proposal_id();
         let vkey = |id: u64| -> [u8; 32] {
             let mut k = [0u8; 32];
@@ -3478,12 +3548,24 @@ mod tests {
             k
         };
 
+        // Register all snapshot voters upfront before voting starts (M-08 freezes snapshot on first ballot).
+        let votes = [(1u64, 1usize), (2, 0), (3, 1), (4, 2), (5, 1)];
+        for &(voter_id, _) in &votes {
+            box_main.register_voter(voter_id, 1, vkey(voter_id)).unwrap();
+        }
+        let k90 = vkey(90);
+        let k91 = vkey(91);
+        let k92 = vkey(92);
+        let k6 = vkey(6);
+        box_main.register_voter(90, 1, k90).unwrap();
+        box_main.register_voter(91, 1, k91).unwrap();
+        box_main.register_voter(92, 1, k92).unwrap();
+        box_main.register_voter(6, 2, k6).unwrap();
+
         // Cast 5 honest ballots: option 0 gets 1 vote, option 1 gets 3 votes, option 2 gets 1 vote,
         // option 3 gets 0 votes.
-        let votes = [(1u64, 1usize), (2, 0), (3, 1), (4, 2), (5, 1)];
         for &(voter_id, opt) in &votes {
             let k = vkey(voter_id);
-            box_main.register_voter(voter_id, 1, k).unwrap();
             let ballot = ConfidentialBallot::build_honest(voter_id, opt, 4, t, n)
                 .unwrap()
                 .authenticate(pid, &k);
@@ -3495,8 +3577,6 @@ mod tests {
         }
 
         // Attack 1: Double-vote `[1, 1, 0, 0]` (each bit binary, but sum == 2 != 1).
-        let k90 = vkey(90);
-        box_main.register_voter(90, 1, k90).unwrap();
         let double_vote = ConfidentialBallot {
             voter_id: 90,
             weight: 1,
@@ -3517,8 +3597,6 @@ mod tests {
 
         // Attack 2: Negative + boosted vote `[2, PRIME_P - 1, 0, 0]` (sum == 1 mod P, but
         // non-binary entries attempt to subtract a vote from option 1 and give +2 to option 0!).
-        let k91 = vkey(91);
-        box_main.register_voter(91, 1, k91).unwrap();
         let negative_vote = ConfidentialBallot {
             voter_id: 91,
             weight: 1,
@@ -3538,8 +3616,6 @@ mod tests {
         ));
 
         // Attack 3: All-zero abstention ballot `[0, 0, 0, 0]` (sum == 0 != 1).
-        let k92 = vkey(92);
-        box_main.register_voter(92, 1, k92).unwrap();
         let zero_vote = ConfidentialBallot {
             voter_id: 92,
             weight: 1,
@@ -3572,8 +3648,6 @@ mod tests {
         assert_eq!(box_main.pss_epoch(), 2);
 
         // Demonstrate 0-Beaver-triple linear merging of a snapshot-compatible disjoint shard box!
-        let k6 = vkey(6);
-        box_main.register_voter(6, 2, k6).unwrap();
         let mut box_shard = box_main.new_shard([6]).unwrap();
         let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n)
             .unwrap()
@@ -3631,8 +3705,8 @@ mod tests {
     fn test_r5_h19_beaver_pool_threshold_mismatch_rejected_across_all_defi_contracts() {
         // Mismatched (3, 5) BeaverPool MUST be rejected by default (2, 4) AMM, Auction, and
         // BallotBox BEFORE consuming any triples!
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let mut wrong_pool = BeaverPool::new(3, 5, 64).unwrap();
         let initial_len = wrong_pool.len();
 
@@ -3677,7 +3751,7 @@ mod tests {
             Err(MpcDefiError::InvalidParameters(_))
         ));
         // Submit with valid (2, 4) pool, then try settling with (3, 5) pool -> rejected!
-        let mut ok_pool = BeaverPool::new_3_of_4(128);
+        let mut ok_pool = active_pool(128);
         auction.submit_bid(bid2, &mut ok_pool).unwrap();
         assert!(matches!(
             auction.settle(&mut wrong_pool),
@@ -3698,32 +3772,32 @@ mod tests {
 
     #[test]
     fn test_r7_c17_and_h17_threshold_bounds_and_swap_replay_expiry_protection() {
-        // C-17: Reject threshold == 1 (plaintext exposure), threshold == n (zero-parity bypass),
-        // and non-active-secure (3, 4) across all three confidential DeFi contracts!
-        for (bad_t, bad_n) in [(0, 4), (1, 4), (3, 4), (4, 4), (5, 4)] {
+        // C-17 / H-11: Reject threshold < 2 and any committee violating active-security
+        // BGW/BFT Shamir degree bound `N >= 3 * (t - 1) + 1` (including (3, 4), (3, 5), (3, 6), (6, 7))!
+        for (bad_t, bad_n) in [(0, 4), (1, 4), (2, 3), (3, 4), (3, 5), (3, 6), (4, 4), (5, 4), (6, 7)] {
             assert!(
                 ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, bad_t, bad_n).is_err(),
-                "C-17: AMM must reject ({bad_t}, {bad_n})"
+                "H-11: AMM must reject ({bad_t}, {bad_n})"
             );
             assert!(
                 ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 16, bad_t, bad_n)
                     .is_err(),
-                "C-17: Auction must reject ({bad_t}, {bad_n})"
+                "H-11: Auction must reject ({bad_t}, {bad_n})"
             );
             assert!(
                 ConfidentialBallotBox::new(4, 1, bad_t, bad_n).is_err(),
-                "C-17: BallotBox must reject ({bad_t}, {bad_n})"
+                "H-11: BallotBox must reject ({bad_t}, {bad_n})"
             );
         }
         assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 2, 4).is_ok());
-        assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 3, 5).is_ok());
+        assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 3, 7).is_ok());
 
         // H-17 & HIGH-08: Swap replay across PSS epochs, mutated-nonce/expiry/zero-share bypasses!
         let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
         let trader_id = [0x55u8; 32];
         let trader_key = [0x66u8; 32];
         amm.register_sender_key(trader_id, trader_key);
-        let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 3);
+        let mut pool = active_pool(amm.triples_per_swap() * 3);
         let t = amm.cache().threshold();
         let n = amm.cache().num_validators();
 
@@ -3810,9 +3884,9 @@ mod tests {
 
     #[test]
     fn test_r9_c12_c13_h23_h24_m27_defi_security_regressions() {
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
-        let mut pool = BeaverPool::new_3_of_4(4_000);
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
+        let mut pool = active_pool(4_000);
 
         // C-12: Vickrey bid-copying, bidder censorship, and unauthenticated Beaver DoS blocked!
         let mut auction =
@@ -3901,7 +3975,7 @@ mod tests {
         let k2 = [0xE2u8; 32];
         amm.register_sender_key(s1, k1);
         amm.register_sender_key(s2, k2);
-        let mut amm_pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 4);
+        let mut amm_pool = active_pool(amm.triples_per_swap() * 4);
 
         // Failing swap (impossible slippage min_out > quoted_out) consumes (s1, nonce=77)
         // so replaying it does NOT drain BeaverPool (H-24)!
@@ -3971,10 +4045,10 @@ mod tests {
 
     #[test]
     fn test_r12_h12_and_m06_disjoint_governance_shards_and_immutable_voter_snapshot() {
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let mut main_box = ConfidentialBallotBox::new_default(3, 1).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(400);
+        let mut pool = active_pool(400);
         let pid = main_box.proposal_id();
         let vkey = |id: u64| -> [u8; 32] {
             let mut k = [0u8; 32];
@@ -4106,8 +4180,8 @@ mod tests {
     ///    commit-then-reveal and returns the exact aggregate tally.
     #[test]
     fn test_med10_med11_hierarchical_sharding_and_tally_guards() {
-        let t = DEFAULT_THRESHOLD;
-        let n = DEFAULT_NUM_VALIDATORS;
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
         let vkey = |vid: u64| {
             let mut k = [0u8; 32];
             k[..8].copy_from_slice(&vid.to_le_bytes());
@@ -4124,7 +4198,7 @@ mod tests {
         // Hierarchical sharding: root -> s1 ({1,2,3}) -> s2 ({1,2})
         let mut s1 = root.new_shard([1, 2, 3]).unwrap();
         let mut s2 = s1.new_shard([1, 2]).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(512);
+        let mut pool = active_pool(512);
 
         let b1 = ConfidentialBallot::build_weighted(1, 10, 0, 3, t, n)
             .unwrap()
@@ -4177,5 +4251,95 @@ mod tests {
         assert_eq!(tally.total_votes, 40);
         assert_eq!(tally.ballots_cast, 4);
         assert_eq!(tally.winning_option, Some(1));
+    }
+
+    #[test]
+    fn test_r14_h11_h12_m08_l07_active_mpc_grandchild_merge_snapshot_latch_and_auth_fixes() {
+        let t = DEFAULT_ACTIVE_MPC_THRESHOLD;
+        let n = DEFAULT_ACTIVE_MPC_VALIDATORS;
+        let mut pool = active_pool(256);
+
+        // 1. H-11: Active malicious validator (f = 1 < N/3 on active-secure (2, 4) or f = 2 < N/3
+        // on (3, 7)) CANNOT forge Shamir openings (verify_shares detects any f <= t-1 tampered shares!).
+        let mut forged = split_secret(100, 3, 7).unwrap();
+        let cache_3_7 = LagrangeCache::new(3, 7).unwrap();
+        // Corrupt f = 2 shares (< N/3 = 7/3) with arbitrary deltas -> MUST fail verify_shares!
+        forged[5] = add_mod(forged[5], 12345);
+        forged[6] = add_mod(forged[6], 67890);
+        assert_eq!(cache_3_7.verify_shares(&forged), Err(MpcError::InconsistentShares));
+
+        // 2. H-12: Direct merge of grandchild shard `s2` into ancestor `root` MUST be rejected
+        // BEFORE mutating `s2` or `root`, preventing permanent `tally_and_reveal` deadlock!
+        let vkey = |vid: u64| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&vid.to_le_bytes());
+            k[15] = 0x91;
+            k
+        };
+        let mut root = ConfidentialBallotBox::new_default(3, 1).unwrap();
+        let pid = root.proposal_id();
+        for vid in 1..=4u64 {
+            root.register_voter(vid, 10, vkey(vid)).unwrap();
+        }
+        let mut s1 = root.new_shard([1, 2, 3]).unwrap();
+        let mut s2 = s1.new_shard([1, 2]).unwrap();
+
+        let b1 = ConfidentialBallot::build_weighted(1, 10, 0, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(1));
+        s2.cast_ballot(&b1, &mut pool).unwrap();
+
+        // Direct grandchild bypass `root.merge_linear(&mut s2)` MUST FAIL and leave `s2` intact!
+        assert!(
+            matches!(
+                root.merge_linear(&mut s2),
+                Err(MpcDefiError::InvalidParameters(_))
+            ),
+            "H-12: grandchild shard s2 must NOT merge directly into root"
+        );
+        assert!(!s2.is_tallied());
+        // Legitimate bottom-up merge `s2 -> s1 -> root` MUST SUCCEED with zero deadlock!
+        s1.merge_linear(&mut s2).unwrap();
+        root.merge_linear(&mut s1).unwrap();
+        let tally = root.tally_and_reveal().unwrap();
+        assert_eq!(tally.option_totals, vec![10, 0, 0]);
+
+        // 3. M-08: Casting a ballot on an unsharded proposal latches `snapshot_frozen = true`,
+        // blocking mid-election `register_voter`!
+        let mut unsharded = ConfidentialBallotBox::new_default(2, 1).unwrap();
+        let upid = unsharded.proposal_id();
+        unsharded.register_voter(1, 5, vkey(1)).unwrap();
+        let ub1 = ConfidentialBallot::build_weighted(1, 5, 0, 2, t, n)
+            .unwrap()
+            .authenticate(upid, &vkey(1));
+        unsharded.cast_ballot(&ub1, &mut pool).unwrap();
+        assert!(
+            matches!(
+                unsharded.register_voter(2, 100, vkey(2)),
+                Err(MpcDefiError::InvalidBallot(_))
+            ),
+            "M-08: register_voter after first cast_ballot must be rejected"
+        );
+
+        // 4. L-07: Auction `register_bidder_key` rejects overwriting existing bidder_id's key, AND
+        // `ConfidentialBallot::compute_voter_auth_tag` binds `self.weight`!
+        let mut auction =
+            ConfidentialSealedBidAuction::new_default(AuctionMode::FirstPrice).unwrap();
+        auction.register_bidder_key(42, [0xAAu8; 32]).unwrap();
+        assert_eq!(
+            auction.register_bidder_key(42, [0xBBu8; 32]),
+            Err(MpcDefiError::DuplicateBidder { bidder_id: 42 })
+        );
+
+        let mut b_weight = ConfidentialBallot::build_weighted(1, 5, 0, 2, t, n)
+            .unwrap()
+            .authenticate(upid, &vkey(1));
+        let orig_tag = b_weight.voter_auth_tag;
+        b_weight.weight = 999;
+        let mutated_tag = b_weight.compute_voter_auth_tag(&upid, &vkey(1));
+        assert_ne!(
+            orig_tag, mutated_tag,
+            "L-07: compute_voter_auth_tag must cryptographically bind ballot.weight"
+        );
     }
 }
