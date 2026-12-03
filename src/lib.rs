@@ -99,3 +99,4 @@ pub mod validator_registry;
 pub mod vault_recovery;
 pub mod wallet;
 pub mod wire_transport;
+pub mod x402_agent_gateway;
