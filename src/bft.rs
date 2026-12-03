@@ -1336,6 +1336,7 @@ struct RoundState {
 }
 
 impl RoundState {
+    /// Full reset on height advancement (clears all transient round state and ViewChange buffers).
     fn clear(&mut self) {
         self.proposed_block = None;
         self.prepare_votes.clear();
@@ -1347,6 +1348,22 @@ impl RoundState {
         self.prepared_tag = None;
         self.view_change_votes.clear();
         self.certified_view_change_locks.clear();
+    }
+
+    /// View-transition reset retaining buffered future-view (`v > active_view`) `ViewChange`
+    /// votes and certified Prepare QCs whose single-use OTP slots were already consumed (M-01).
+    fn clear_for_view(&mut self, active_view: u64) {
+        self.proposed_block = None;
+        self.prepare_votes.clear();
+        self.prepare_voter_tag.clear();
+        self.prepare_qc_sigs.clear();
+        self.prepare_qc_voter_hdr.clear();
+        self.commit_votes.clear();
+        self.commit_voter_tag.clear();
+        self.prepared_tag = None;
+        self.view_change_votes.retain(|&v, _| v > active_view);
+        self.certified_view_change_locks
+            .retain(|&v, _| v > active_view);
     }
 }
 
@@ -1531,7 +1548,7 @@ impl BftValidator {
             self.config.max_batch_txs,
         )?;
 
-        self.round.clear();
+        self.round.clear_for_view(view);
         self.round.proposed_block = Some(block.clone());
         self.round
             .prepare_votes
@@ -2279,8 +2296,15 @@ impl BftValidator {
         }
         if target_view <= self.current_view
             || target_view > self.current_view.saturating_add(MAX_VIEW_CHANGE_LOOKAHEAD)
+            || prepared_header.shard_id != 0
+            || prepared_header.epoch != 0
             || prepared_header.height != self.next_height()
             || prepared_header.view >= target_view
+            || prepared_header.proposer_id
+                != self
+                    .config
+                    .leader_for(prepared_header.height, prepared_header.view) as u64
+            || prepared_header.prev_header_hash[16..] != [0u8; 16]
             || prepare_qc.phase != VotePhase::Prepare
         {
             return Err(BftError::InvalidEncoding(
@@ -2438,13 +2462,14 @@ impl BftValidator {
         {
             self.round.highest_vc_sent_view = None;
         }
-        self.round.clear();
+        self.round.clear_for_view(target_view);
         Ok(())
     }
 
-    /// Discard uncommitted transient round state (e.g., after an aborted equivocation round).
+    /// Discard uncommitted transient round state (e.g., after an aborted equivocation round),
+    /// retaining buffered future-view `ViewChange` votes and locks (M-01).
     pub fn abort_round(&mut self) {
-        self.round.clear();
+        self.round.clear_for_view(self.current_view);
     }
 
     /// Send an authenticated `SyncCert` wire frame attesting this validator's committed
@@ -2921,13 +2946,13 @@ impl BftCluster {
             }
         }
 
-        // M-05: Seamlessly rotate transferable Prepare QC WOTS+ consensus keys at finalized height
-        // checkpoints (when no online validator holds an active `locked_prepare_qc`) whenever any
-        // validator approaches leaf exhaustion so Prepare QC recovery NEVER silently dies!
+        // M-05 & M-02: Seamlessly rotate transferable Prepare QC WOTS+ consensus keys ONLY when NO
+        // validator (online OR offline!) holds an active `locked_prepare_qc`, so a briefly offline
+        // locked validator never has its Prepare QC invalidated by a mid-height key rotation!
         let safe_to_rotate_consensus_keys = self
             .validators
             .iter()
-            .all(|v| !v.online || v.locked_prepare_qc.is_none());
+            .all(|v| v.locked_prepare_qc.is_none());
         if safe_to_rotate_consensus_keys {
             for (i, key) in self.consensus_keys.iter_mut().enumerate() {
                 if key.remaining_signatures() < MIN_CONSENSUS_OTS_REMAINING {
@@ -5711,5 +5736,129 @@ mod tests {
         let comm: BTreeSet<u64> = (0..4u64).collect();
         qc.verify(&hdr, 3, Some(&comm), &BTreeSet::new(), c_m05.consensus_auth())
             .expect("M-05: Prepare QC from rotated keys must verify against consensus_auth");
+    }
+
+    #[test]
+    fn test_r11_m01_m02_l01_future_vc_preserved_offline_lock_key_rotation_and_qc_binding() {
+        let mut init = BTreeMap::new();
+        for i in 0..4u32 {
+            init.insert(i, 10_000u64);
+        }
+        let mut cluster = BftCluster::new(BftConfig::new(4, 64).unwrap(), init, 128, 16, 16);
+        let all = [0u32, 1, 2, 3];
+
+        // M-01: Validator 0 times out to view 2 and buffers view-2 ViewChange frames from peers 1 & 2,
+        // then completes view 1. Buffered view-2 ViewChange votes MUST survive clear_for_view(1)
+        // so try_complete_view_change(2) succeeds without needing to replay consumed OTP slots!
+        let vc1_frames_1 = cluster.validators[1].start_view_change(1, &all).unwrap();
+        let vc1_frames_2 = cluster.validators[2].start_view_change(1, &all).unwrap();
+        let vc1_frames_0 = cluster.validators[0].start_view_change(1, &all).unwrap();
+        let _ = vc1_frames_0;
+        let _ = cluster.validators[0].start_view_change(2, &all).unwrap();
+        let vc2_frames_1 = cluster.validators[1].start_view_change(2, &all).unwrap();
+        let vc2_frames_2 = cluster.validators[2].start_view_change(2, &all).unwrap();
+        for f in vc1_frames_1
+            .iter()
+            .chain(vc1_frames_2.iter())
+            .chain(vc2_frames_1.iter())
+            .chain(vc2_frames_2.iter())
+        {
+            if f.to == 0 {
+                cluster.validators[0].on_view_change_frame(f).unwrap();
+            }
+        }
+        cluster.validators[0]
+            .try_complete_view_change(1)
+            .expect("view 1 completes");
+        cluster.validators[0]
+            .try_complete_view_change(2)
+            .expect("M-01: buffered future-view (v=2) ViewChange votes MUST survive view-1 transition");
+        assert_eq!(cluster.validators[0].current_view, 2);
+
+        // M-02: Offline validator holding an active locked_prepare_qc MUST block consensus key
+        // rotation in ensure_epoch_keys_provisioned so its Prepare QC stays verifiable on rejoin!
+        let mut c2 = BftCluster::new(BftConfig::new(4, 64).unwrap(), BTreeMap::new(), 128, 16, 16);
+        let blk = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id: c2.config.leader_for(1, 0),
+            prev_tag: GENESIS_TAG,
+            txs: Vec::new(),
+            block_tag: [0x33; 16],
+        };
+        let (locked_hdr, locked_qc) = c2.build_transferable_prepare_qc(&blk, &[0, 1, 2]).unwrap();
+        c2.validators[3].attach_locked_prepare_qc(locked_hdr.clone(), locked_qc.clone());
+        c2.validators[3].online = false;
+
+        let old_root_0 = c2.consensus_keys[0].public_key().merkle_root;
+        let near_end = (1u32 << BFT_CONSENSUS_WOTS_HEIGHT) - 5;
+        for k in &mut c2.consensus_keys {
+            k.advance_next_leaf_to(near_end);
+        }
+        c2.ensure_epoch_keys_provisioned(1, 1);
+        assert_eq!(
+            c2.consensus_keys[0].public_key().merkle_root, old_root_0,
+            "M-02: MUST NOT rotate consensus_keys while offline validator holds locked_prepare_qc"
+        );
+        // When validator 3 comes back online, its Prepare QC still verifies!
+        c2.validators[3].online = true;
+        let mut derived_tag = [0u8; 16];
+        derived_tag.copy_from_slice(&locked_hdr.header_hash()[..16]);
+        c2.validators[0]
+            .on_certified_view_change_lock(
+                1,
+                derived_tag,
+                Some(locked_hdr.tx_root),
+                &locked_hdr,
+                &locked_qc,
+                &c2.consensus_auth,
+            )
+            .expect("M-02: returning offline validator's locked_prepare_qc MUST still verify");
+
+        // L-01: on_certified_view_change_lock MUST reject non-zero shard_id, non-zero epoch,
+        // wrong proposer_id, and non-zero prev_header_hash[16..]!
+        let sign_bad = |hdr: &crate::safety_finality::BlockHeader, cl: &BftCluster| {
+            let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
+            let sigs = (0..3usize)
+                .map(|i| cl.consensus_keys[i].sign_message(&msg))
+                .collect();
+            let qc = QuorumCertificate {
+                height: hdr.height,
+                view: hdr.view,
+                phase: VotePhase::Prepare,
+                header_hash: hdr.header_hash(),
+                signatures: sigs,
+            };
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&hdr.header_hash()[..16]);
+            (tag, qc)
+        };
+        let mut bad_shard = locked_hdr.clone();
+        bad_shard.shard_id = 1;
+        let (t1, q1) = sign_bad(&bad_shard, &c2);
+        assert!(c2.validators[1]
+            .on_certified_view_change_lock(1, t1, Some(bad_shard.tx_root), &bad_shard, &q1, &c2.consensus_auth)
+            .is_err());
+
+        let mut bad_epoch = locked_hdr.clone();
+        bad_epoch.epoch = 1;
+        let (t2, q2) = sign_bad(&bad_epoch, &c2);
+        assert!(c2.validators[1]
+            .on_certified_view_change_lock(1, t2, Some(bad_epoch.tx_root), &bad_epoch, &q2, &c2.consensus_auth)
+            .is_err());
+
+        let mut bad_proposer = locked_hdr.clone();
+        bad_proposer.proposer_id = (bad_proposer.proposer_id + 1) % 4;
+        let (t3, q3) = sign_bad(&bad_proposer, &c2);
+        assert!(c2.validators[1]
+            .on_certified_view_change_lock(1, t3, Some(bad_proposer.tx_root), &bad_proposer, &q3, &c2.consensus_auth)
+            .is_err());
+
+        let mut bad_prev_tail = locked_hdr;
+        bad_prev_tail.prev_header_hash[16] = 0xAA;
+        let (t4, q4) = sign_bad(&bad_prev_tail, &c2);
+        assert!(c2.validators[1]
+            .on_certified_view_change_lock(1, t4, Some(bad_prev_tail.tx_root), &bad_prev_tail, &q4, &c2.consensus_auth)
+            .is_err());
     }
 }
