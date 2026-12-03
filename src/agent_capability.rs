@@ -766,6 +766,7 @@ impl CapabilityBreachProof {
                         || !ct_eq_32(&p.cert_id, &cert.cert_id)
                         || p.epoch < cert.header.epoch_start
                         || p.epoch > cert.header.epoch_end
+                        || p.epoch > req.epoch
                         || !seen_leaves.insert(p.agent_sig.leaf_index)
                     {
                         return false;
@@ -1445,6 +1446,15 @@ impl CapabilityLedgerTracker {
         if entry
             .spent_agent_leaves
             .contains(&rejected_req.agent_sig.leaf_index)
+        {
+            return None;
+        }
+        // HIGH-17: Enforce exact epoch match, monotonic ledger epoch (`epoch >= self.last_epoch`),
+        // and certificate validity window so a dropped earlier-epoch request can NEVER be
+        // retroactively slashed using spends committed in a later epoch!
+        if epoch != rejected_req.epoch
+            || epoch < self.last_epoch
+            || !(entry.cert.header.epoch_start..=entry.cert.header.epoch_end).contains(&epoch)
         {
             return None;
         }
@@ -2519,6 +2529,110 @@ mod tests {
             tracker.commit_runtime_outflow(&cert.cert_id, 15, 100),
             Err(CapabilityBreachKind::RevokedCert),
             "M-26: commit_runtime_outflow must reject revoked certs"
+        );
+    }
+
+    /// HIGH-17 adversarial regression test:
+    /// An honest agent signs an epoch-10 spend (600) that gets dropped in the mempool, then
+    /// legitimately settles an epoch-11 spend (600) under a 1,000 total cap. Neither:
+    /// 1. `PriorSignedSpends` pairing the future epoch-11 spend against the dropped epoch-10 tx, nor
+    /// 2. `sign_state_commitment` at ledger epoch 11 for the stale epoch-10 tx
+    /// may succeed in producing a valid `TotalBudgetExceeded` slashing proof!
+    #[test]
+    fn test_high17_no_retroactive_false_slashing_from_future_epoch_spend() {
+        let chain_id = 777u64;
+        let owner_seed = OtsSecretSeed::from_parts([0x41u8; 32], [0x51u8; 32]);
+        let agent_seed = OtsSecretSeed::from_parts([0x42u8; 32], [0x52u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let recip = [0x77u8; 32];
+        let auth_key = [0x99u8; 32];
+
+        let cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            600,
+            1_000,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            1,
+        )
+        .unwrap();
+
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+        tracker.register_cert(cert.clone()).unwrap();
+        let mut wallet = DelegatedAgentWallet::new(cert.clone(), agent_seed, agent_tree).unwrap();
+
+        // Honest agent signs epoch-10 request (600 <= 1_000) which is dropped from mempool.
+        let dropped_ep10 = wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 600, [0x10; 32])
+            .unwrap();
+
+        // In epoch 11, honest agent legitimately settles a 600 spend (total_spent becomes 600).
+        let settled_ep11 = wallet
+            .sign_spend(11, CAP_DOMAIN_EXPRESS, recip, 600, [0x11; 32])
+            .unwrap();
+        tracker.authorize_and_record_spend(&settled_ep11, 11).unwrap();
+
+        // Vector 1: Attacker constructs a TotalBudgetExceeded proof against `dropped_ep10`
+        // citing the future-epoch `settled_ep11` as a "prior" spend -> MUST BE REJECTED!
+        let prior_auth = tracker
+            .sign_prior_spend_inclusion(&settled_ep11, &auth_key)
+            .expect("settled epoch-11 spend is authenticated");
+        let forged_breach = CapabilityLedgerTracker::build_breach(
+            cert.header,
+            &dropped_ep10,
+            CapabilityBreachKind::TotalBudgetExceeded,
+            600,
+            0,
+        );
+        assert!(
+            !forged_breach.verify_with_witness(
+                &cert,
+                &dropped_ep10,
+                chain_id,
+                CapabilityBreachWitness::PriorSignedSpends {
+                    priors: &[prior_auth],
+                    state_auth_key: &auth_key,
+                },
+            ),
+            "HIGH-17: future-epoch prior spend (p.epoch=11 > req.epoch=10) MUST NOT slash honest agent"
+        );
+
+        // Vector 2: Attacker calls `sign_state_commitment(&dropped_ep10, 10, ...)` (stale epoch
+        // < tracker.last_epoch = 11) or `sign_state_commitment(&dropped_ep10, 11, ...)` (epoch
+        // != rejected_req.epoch) -> BOTH MUST RETURN None!
+        assert!(
+            tracker
+                .sign_state_commitment(&dropped_ep10, 10, &auth_key)
+                .is_none(),
+            "HIGH-17: sign_state_commitment must reject stale epoch < last_epoch"
+        );
+        assert!(
+            tracker
+                .sign_state_commitment(&dropped_ep10, 11, &auth_key)
+                .is_none(),
+            "HIGH-17: sign_state_commitment must reject mismatched epoch != rejected_req.epoch"
+        );
+        // Out-of-window epoch must also be rejected (sign manually with epoch 25 > epoch_end 20).
+        let mut out_of_win = wallet
+            .sign_spend(12, CAP_DOMAIN_EXPRESS, recip, 600, [0x25; 32])
+            .unwrap();
+        out_of_win.epoch = 25;
+        assert!(
+            tracker
+                .sign_state_commitment(&out_of_win, 25, &auth_key)
+                .is_none(),
+            "HIGH-17: sign_state_commitment must reject epoch outside cert window"
         );
     }
 }

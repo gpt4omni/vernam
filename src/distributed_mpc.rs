@@ -2539,7 +2539,18 @@ struct PendingBrachaEntry {
     decision_digest: [u8; 32],
     echo_round: u8,
     ready_msg_type: u8,
+    /// True ONLY when our READY broadcast reached >= 2 peers (so >= 1 honest peer is guaranteed
+    /// to have received it and we may count self-READY toward local `DIST_THRESHOLD` commit).
     sent_ready: bool,
+    /// CRIT-18: True whenever at least 1 peer (`delivered >= 1`) received a valid READY frame on
+    /// the wire. Even when `sent_ready == false` (`delivered == 1`), that single peer may be
+    /// honest and combine our READY with 2 other READYs to commit, so we MUST NEVER reply
+    /// `UNREADY_PENDING` or discard this delta on only `N - 2 = 2` absent attestations.
+    ever_emitted_ready: bool,
+    /// CRIT-18: True while `try_resolve_bracha_in_state` is executing an out-of-lock READY
+    /// broadcast, preventing concurrent `handle_peer_bracha_sync_req` from latching
+    /// `promised_unready` or `record_bracha_sync_absent` from discarding mid-broadcast.
+    ready_broadcast_in_flight: bool,
     /// C-06 / C-07: Passive adoption entry (entered from 3-of-4 candidate recovery or peer
     /// adoption); never amplifies `READY` unilaterally from `ECHO`s, only from `>= 2` peer `READY`s.
     passive_only: bool,
@@ -4167,7 +4178,7 @@ fn handle_peer_bracha_sync_req(inner: &DaemonInner, peer_id: usize, req: BrachaS
         } else if st.active.contains(&lookup_key) {
             (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
         } else if let Some(entry) = st.sync_log.get_mut(&lookup_key) {
-            if entry.sent_ready {
+            if entry.sent_ready || entry.ever_emitted_ready || entry.ready_broadcast_in_flight {
                 (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
             } else {
                 entry.promised_unready = true;
@@ -4298,7 +4309,10 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
         if let Some(entry) = st.sync_log.get_mut(&(key, ready_round)) {
             entry.absent_peers[peer_id] = true;
             let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
-            let needed = if entry.sent_ready {
+            let needed = if entry.sent_ready
+                || entry.ever_emitted_ready
+                || entry.ready_broadcast_in_flight
+            {
                 DIST_NUM_VALIDATORS - 1
             } else {
                 DIST_NUM_VALIDATORS - 2
@@ -4316,7 +4330,10 @@ fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, pee
         } else if let Some(entry) = st.pending.get_mut(&(key, ready_round)) {
             entry.absent_peers[peer_id] = true;
             let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
-            let needed = if entry.sent_ready {
+            let needed = if entry.sent_ready
+                || entry.ever_emitted_ready
+                || entry.ready_broadcast_in_flight
+            {
                 DIST_NUM_VALIDATORS - 1
             } else {
                 DIST_NUM_VALIDATORS - 2
@@ -4524,13 +4541,13 @@ fn try_resolve_bracha_in_state(
         c
     };
 
-    // Phase 1: Inspect whether we need to broadcast READY BEFORE mutating `sent_ready` or committing (`H-11`).
+    // Phase 1: Inspect whether we need to broadcast READY BEFORE mutating `sent_ready` or committing (`H-11` / `CRIT-18`).
     let (my_digest, echo_round, ready_msg_type, need_broadcast_ready, immediate_commit_bundle) = {
         let mut st = lock_recover(&inner.bracha_state);
         let entry = if is_sync_log {
-            st.sync_log.get(&(key, ready_round))?
+            st.sync_log.get_mut(&(key, ready_round))?
         } else {
-            st.pending.get(&(key, ready_round))?
+            st.pending.get_mut(&(key, ready_round))?
         };
         let my_digest = entry.decision_digest;
         let echo_round = entry.echo_round;
@@ -4538,6 +4555,7 @@ fn try_resolve_bracha_in_state(
         let sent_ready = entry.sent_ready;
         let passive_only = entry.passive_only;
         let promised_unready = entry.promised_unready;
+        let ready_in_flight = entry.ready_broadcast_in_flight;
         let committed_peer_count = entry.committed_peers.iter().filter(|&&b| b).count();
 
         let (peer_echo_matches, peer_ready_matches) = {
@@ -4553,7 +4571,11 @@ fn try_resolve_bracha_in_state(
         } else {
             echo_total >= DIST_THRESHOLD || peer_ready_matches >= 2
         };
-        let need_broadcast_ready = !sent_ready && !promised_unready && can_amplify;
+        let need_broadcast_ready =
+            !sent_ready && !promised_unready && !ready_in_flight && can_amplify;
+        if need_broadcast_ready {
+            entry.ready_broadcast_in_flight = true;
+        }
         // H-11: Commit immediately ONLY if already-delivered self-READY + peers >= 3, OR
         // all 3 peers sent READY, OR >= 2 peers attested COMMITTED!
         let can_commit_now = (sent_ready && 1 + peer_ready_matches >= DIST_THRESHOLD)
@@ -4595,18 +4617,23 @@ fn try_resolve_bracha_in_state(
         return None;
     }
 
-    // Phase 2 (H-11): Attempt best-effort READY broadcast OUTSIDE locks; count self-READY ONLY if
-    // delivery succeeded to >= 2 peers (guaranteeing >= 1 honest peer received it for totality!).
+    // Phase 2 (H-11 / CRIT-18): Attempt best-effort READY broadcast OUTSIDE locks; count
+    // self-READY ONLY if delivery succeeded to >= 2 peers, but latch `ever_emitted_ready`
+    // whenever `delivered >= 1` so we never falsely advertise `UNREADY_PENDING`.
     let pkt = BrachaDigestPayload {
         id: key,
         decision_digest: my_digest,
     };
     let mut ready_enc = pkt.encode();
-    let bcast_ok = broadcast_to_peers_best_effort(inner, ready_msg_type, &ready_enc).is_ok();
+    let (delivered, _bcast_err) =
+        broadcast_to_peers_best_effort_count(inner, ready_msg_type, &ready_enc);
     zeroize_slice(&mut ready_enc);
+    let bcast_ok = delivered >= 2;
+    let emitted_any = delivered >= 1;
 
-    // Phase 3: Re-acquire `bracha_state`, update `sent_ready` ONLY on `bcast_ok`, and commit iff
-    // the verified post-broadcast quorum holds.
+    // Phase 3: Re-acquire `bracha_state`, clear `ready_broadcast_in_flight`, latch
+    // `ever_emitted_ready` on `delivered >= 1`, update `sent_ready` ONLY on `delivered >= 2`,
+    // and commit iff the verified post-broadcast quorum holds.
     let committed_bundle = {
         let mut st = lock_recover(&inner.bracha_state);
         let entry = if is_sync_log {
@@ -4614,6 +4641,10 @@ fn try_resolve_bracha_in_state(
         } else {
             st.pending.get_mut(&(key, ready_round))?
         };
+        entry.ready_broadcast_in_flight = false;
+        if emitted_any {
+            entry.ever_emitted_ready = true;
+        }
         if bcast_ok && !entry.promised_unready {
             entry.sent_ready = true;
         }
@@ -4700,14 +4731,15 @@ fn send_to_peer(
     Ok(())
 }
 
-/// Best-effort per-peer broadcast for Bracha Reliable Broadcast (closing C-05):
-/// delivers independently to all 3 peers without fail-fast aborting on 1 slow/dropped Byzantine
-/// link, succeeding whenever at least `>= 2` peers receive the frame (the 2 honest peers in N=4, f=1).
-fn broadcast_to_peers_best_effort(
+/// Best-effort per-peer broadcast returning the exact delivered peer count alongside any last
+/// transport error (`CRIT-18`): allows Bracha READY paths to distinguish `delivered == 0`
+/// (never emitted on the wire) from `delivered == 1` (at least one peer received a valid READY)
+/// and `delivered >= 2` (quorum delivery guaranteeing >= 1 honest peer received it).
+fn broadcast_to_peers_best_effort_count(
     inner: &DaemonInner,
     msg_type: u8,
     payload: &[u8],
-) -> Result<usize, DistributedMpcError> {
+) -> (usize, Option<DistributedMpcError>) {
     let my_id = inner.validator_id;
     let mut delivered = 0usize;
     let mut last_err: Option<DistributedMpcError> = None;
@@ -4720,6 +4752,18 @@ fn broadcast_to_peers_best_effort(
             Err(e) => last_err = Some(e),
         }
     }
+    (delivered, last_err)
+}
+
+/// Best-effort per-peer broadcast for Bracha Reliable Broadcast (closing C-05):
+/// delivers independently to all 3 peers without fail-fast aborting on 1 slow/dropped Byzantine
+/// link, succeeding whenever at least `>= 2` peers receive the frame (the 2 honest peers in N=4, f=1).
+fn broadcast_to_peers_best_effort(
+    inner: &DaemonInner,
+    msg_type: u8,
+    payload: &[u8],
+) -> Result<usize, DistributedMpcError> {
+    let (delivered, last_err) = broadcast_to_peers_best_effort_count(inner, msg_type, payload);
     if delivered >= 2 {
         Ok(delivered)
     } else {
@@ -5025,6 +5069,7 @@ fn park_or_quarantine_bracha_delta(
     ready_msg_type: u8,
     my_digest: [u8; 32],
     sent_ready: bool,
+    ever_emitted_ready: bool,
     passive_only: bool,
     promised_unready: bool,
     staged_delta: PendingBrachaDelta,
@@ -5039,6 +5084,8 @@ fn park_or_quarantine_bracha_delta(
         echo_round,
         ready_msg_type,
         sent_ready,
+        ever_emitted_ready: sent_ready || ever_emitted_ready,
+        ready_broadcast_in_flight: false,
         passive_only,
         promised_unready,
         created_at: now,
@@ -5148,6 +5195,7 @@ fn bracha_commit_agreement_ex(
                 false,
                 false,
                 false,
+                false,
                 staged_delta,
                 Instant::now(),
                 true,
@@ -5161,6 +5209,7 @@ fn bracha_commit_agreement_ex(
 
     let deadline = Instant::now() + inner.io_timeout;
     let mut sent_ready = false;
+    let mut ever_emitted_ready = false;
     let mut map = lock_recover(&inner.mailboxes);
     loop {
         if inner.shutdown.load(Ordering::Acquire) {
@@ -5216,8 +5265,12 @@ fn bracha_commit_agreement_ex(
         if should_send_ready {
             drop(map);
             let mut ready_enc = pkt.encode();
-            let bcast_res = broadcast_to_peers_best_effort(inner, ready_msg_type, &ready_enc);
+            let (delivered, bcast_err) =
+                broadcast_to_peers_best_effort_count(inner, ready_msg_type, &ready_enc);
             zeroize_slice(&mut ready_enc);
+            if delivered >= 1 {
+                ever_emitted_ready = true;
+            }
             map = lock_recover(&inner.mailboxes);
             // Re-count peer_ready_matches after re-acquiring lock.
             peer_ready_matches = 0;
@@ -5234,11 +5287,17 @@ fn bracha_commit_agreement_ex(
                     }
                 }
             }
-            if let Err(err) = bcast_res {
-                // H-11: READY failed to reach >= 2 peers (so >= 1 honest peer is NOT guaranteed
-                // to have received our READY). NEVER count our undelivered self-READY toward
+            if delivered < 2 {
+                // H-11 / CRIT-18: READY failed to reach >= 2 peers (so >= 1 honest peer is NOT
+                // guaranteed to have received our READY). NEVER count our self-READY toward
                 // `DIST_THRESHOLD`! Commit ONLY if all 3 peers independently sent READY; otherwise
-                // keep `sent_ready = false` and park/quarantine so we retry on recovery.
+                // keep `sent_ready = false`, preserve `ever_emitted_ready = (delivered >= 1)` so
+                // we never falsely advertise `UNREADY_PENDING` or discard at 2 absents, and
+                // park/quarantine so we retry on recovery.
+                let err = bcast_err.unwrap_or(DistributedMpcError::InsufficientQuorum {
+                    available: delivered + 1,
+                    needed: DIST_THRESHOLD,
+                });
                 if peer_ready_matches >= DIST_THRESHOLD {
                     let _ = map.remove(&(key, echo_round));
                     let _ = map.remove(&(key, ready_round));
@@ -5270,7 +5329,8 @@ fn bracha_commit_agreement_ex(
                     ready_round,
                     ready_msg_type,
                     my_digest,
-                    false, // H-11: sent_ready MUST remain false on failed READY broadcast!
+                    false, // H-11: sent_ready MUST remain false when delivered < 2
+                    ever_emitted_ready, // CRIT-18: true whenever delivered >= 1
                     passive_only,
                     false,
                     staged_delta,
@@ -5323,6 +5383,7 @@ fn bracha_commit_agreement_ex(
                 ready_msg_type,
                 my_digest,
                 sent_ready,
+                ever_emitted_ready,
                 passive_only,
                 promised_absent,
                 staged_delta,
@@ -9766,6 +9827,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: expired_at,
@@ -9786,6 +9849,8 @@ mod tests {
                     echo_round: ROUND_TX_ECHO,
                     ready_msg_type: MSG_PEER_TX_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
@@ -9902,6 +9967,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: true,
+                    ever_emitted_ready: true,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
@@ -10054,6 +10121,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
@@ -10104,6 +10173,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
@@ -10145,6 +10216,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
@@ -10469,6 +10542,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now() - dv.io_timeout.saturating_mul(20),
@@ -10653,6 +10728,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
@@ -10689,6 +10766,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: true, // Latched by Byzantine V3 BRACHA_SYNC_REQ!
                     created_at: Instant::now(),
@@ -10921,6 +11000,8 @@ mod tests {
                     echo_round: ROUND_MINT_ECHO,
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
@@ -11059,6 +11140,8 @@ mod tests {
                     echo_round: ROUND_TX_ECHO,
                     ready_msg_type: MSG_PEER_TX_READY,
                     sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
                     passive_only: false,
                     promised_unready: false,
                     created_at: Instant::now(),
@@ -11238,6 +11321,184 @@ mod tests {
         assert_eq!(
             cluster.daemon(3).local_balance_share(1, 0).unwrap(),
             add_mod(share_before, 999)
+        );
+
+        cluster.stop_all();
+    }
+
+    /// CRIT-18 adversarial regression test:
+    /// When `V0`'s READY broadcast reaches ONLY 1 peer (`V1`, `delivered == 1`) while failing to
+    /// `V2` and `V3`, `V0` MUST NOT commit locally (`sent_ready == false`), MUST latch
+    /// `ever_emitted_ready == true`, MUST NEVER reply `UNREADY_PENDING` to sync queries, and MUST
+    /// require `DIST_NUM_VALIDATORS - 1 = 3` absent attestations before discarding (preventing
+    /// `V0` and `V2` from discarding a delta that `V1` committed with `V0` + `V1` + `V3` READYs!).
+    #[test]
+    fn test_crit18_partial_ready_delivery_prevents_shamir_state_split() {
+        let config = DistributedClusterConfig {
+            num_buckets: 2,
+            beaver_tx_capacity: 32,
+            num_clients: 1,
+            io_timeout: Duration::from_millis(600),
+        };
+        let (cluster, _clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        let d0 = &cluster.daemon(0).inner;
+        let d2 = &cluster.daemon(2).inner;
+        let share0_before = cluster.daemon(0).local_balance_share(1, 0).unwrap();
+
+        // Sever V0's outbound links to V2 and V3, leaving ONLY V0 -> V1 live (`delivered == 1`).
+        for p in [2usize, 3usize] {
+            if let Some(link_mu) = &d0.peer_out_links[p] {
+                link_mu.lock().unwrap().stream = None;
+            }
+        }
+
+        let key = 999_018u64;
+        let digest = [0xC8u8; 32];
+        // Deposit 2 peer READY votes (V1 + V3) into V0's mailbox so V0 triggers READY emission.
+        deposit_peer_round_msg(
+            d0,
+            key,
+            ROUND_MINT_READY,
+            1,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+        deposit_peer_round_msg(
+            d0,
+            key,
+            ROUND_MINT_READY,
+            3,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+
+        let res = bracha_commit_agreement_ex(
+            d0,
+            key,
+            MSG_PEER_MINT_ECHO,
+            MSG_PEER_MINT_READY,
+            ROUND_MINT_ECHO,
+            ROUND_MINT_READY,
+            digest,
+            PendingBrachaDelta::Mint {
+                bucket_id: 1,
+                slot: 0,
+                public_amount: 500,
+            },
+            None,
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "CRIT-18: delivered == 1 must not count self-READY toward local commit"
+        );
+        assert_eq!(
+            cluster.daemon(0).local_balance_share(1, 0).unwrap(),
+            share0_before
+        );
+
+        {
+            let st0 = lock_recover(&d0.bracha_state);
+            let parked = st0
+                .sync_log
+                .get(&(key, ROUND_MINT_READY))
+                .expect("CRIT-18: entry must be parked in sync_log");
+            assert!(
+                !parked.sent_ready,
+                "CRIT-18: sent_ready must stay false when delivered == 1"
+            );
+            assert!(
+                parked.ever_emitted_ready,
+                "CRIT-18: ever_emitted_ready must latch true when delivered == 1"
+            );
+            assert!(
+                !parked.promised_unready,
+                "CRIT-18: promised_unready must stay false when READY was emitted to a peer"
+            );
+        }
+
+        // Sync request from V2 MUST NOT latch `promised_unready` on V0 (V0 replies PENDING, not UNREADY_PENDING).
+        handle_peer_bracha_sync_req(
+            d0,
+            2,
+            BrachaSyncReqPayload {
+                key,
+                ready_round: ROUND_MINT_READY,
+            },
+        );
+        {
+            let st0 = lock_recover(&d0.bracha_state);
+            let parked = st0.sync_log.get(&(key, ROUND_MINT_READY)).unwrap();
+            assert!(
+                !parked.promised_unready,
+                "CRIT-18: V0 must never promise UNREADY_PENDING after partial READY delivery"
+            );
+        }
+
+        // Even if V2 (UNREADY_PENDING) and Byzantine V3 (ABSENT) both send absent attestations
+        // (`absent_count == 2`), V0 MUST retain the parked entry because `ever_emitted_ready == true`
+        // requires `DIST_NUM_VALIDATORS - 1 = 3` absent attestations!
+        record_bracha_sync_absent(d0, key, ROUND_MINT_READY, 2);
+        record_bracha_sync_absent(d0, key, ROUND_MINT_READY, 3);
+        assert!(
+            lock_recover(&d0.bracha_state)
+                .sync_log
+                .contains_key(&(key, ROUND_MINT_READY)),
+            "CRIT-18: 2 absent attestations must NOT discard entry with ever_emitted_ready == true"
+        );
+
+        // Likewise, V2 (which received PENDING from V0, NOT UNREADY_PENDING) only has V3's ABSENT
+        // (`absent_count == 1 < 2`), so V2 also cannot discard when parked.
+        {
+            let mut st2 = lock_recover(&d2.bracha_state);
+            st2.sync_log.insert(
+                (key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: digest,
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    ever_emitted_ready: false,
+                    ready_broadcast_in_flight: false,
+                    passive_only: false,
+                    promised_unready: false,
+                    created_at: Instant::now(),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    committed_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 1,
+                        slot: 0,
+                        public_amount: 500,
+                    },
+                },
+            );
+        }
+        handle_peer_bracha_sync_resp(
+            d2,
+            0,
+            BrachaSyncRespPayload {
+                key,
+                ready_round: ROUND_MINT_READY,
+                status: BRACHA_SYNC_STATUS_PENDING,
+                decision_digest: [0u8; 32],
+            },
+        );
+        handle_peer_bracha_sync_resp(
+            d2,
+            3,
+            BrachaSyncRespPayload {
+                key,
+                ready_round: ROUND_MINT_READY,
+                status: BRACHA_SYNC_STATUS_ABSENT,
+                decision_digest: [0u8; 32],
+            },
+        );
+        assert!(
+            lock_recover(&d2.bracha_state)
+                .sync_log
+                .contains_key(&(key, ROUND_MINT_READY)),
+            "CRIT-18: V2 must retain delta when V0 replies PENDING instead of UNREADY_PENDING"
         );
 
         cluster.stop_all();

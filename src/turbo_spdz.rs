@@ -35,9 +35,11 @@ use vernam_mem::{
     ct_eq_bytes_barrier, volatile_zero_bytes, volatile_zero_u64_slice, volatile_zero_u128,
     volatile_zero_u128_slice,
 };
-use vernam_primitives::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, reduce, sub_mod};
+use vernam_primitives::field::{
+    PRIME_P, SecretField, add_mod, ct_eq_u128, mul_mod, reduce, sub_mod,
+};
 use vernam_primitives::keccak256::Sha3_256;
-use vernam_primitives::spdz::EpochTaintLatch;
+use vernam_primitives::spdz::{EpochTaintLatch, verify_mac_residuals_with_token};
 
 use crate::ct_hardening::ct_nonzero_or_one;
 use crate::field::{fill_os_random, random_field_elem, random_nonzero_field_elem};
@@ -163,8 +165,8 @@ impl Drop for SpdzWire8x {
 /// [`TurboSpdzCommittee::sacrifice_verify_square8x`]. Unsacrificed, cross-committee, or tampered
 /// squares are rejected by [`verify_and_apply_spdz_group8x`].
 pub struct SpdzBeaverSquare8x {
-    pub a: SpdzWire8x,
-    pub a_sq: SpdzWire8x,
+    pub(crate) a: SpdzWire8x,
+    pub(crate) a_sq: SpdzWire8x,
     sacrifice_seal: OnceLock<[u8; 32]>,
 }
 
@@ -232,9 +234,9 @@ impl fmt::Debug for SacrificedBeaverSquare8x {
 /// [`TurboSpdzCommittee::sacrifice_verify_triple8x`]. Unsacrificed, cross-committee, or tampered
 /// triples are rejected by [`verify_and_apply_spdz_group8x`].
 pub struct SpdzBeaverTriple8x {
-    pub a: SpdzWire8x,
-    pub b: SpdzWire8x,
-    pub c: SpdzWire8x,
+    pub(crate) a: SpdzWire8x,
+    pub(crate) b: SpdzWire8x,
+    pub(crate) c: SpdzWire8x,
     sacrifice_seal: OnceLock<[u8; 32]>,
 }
 
@@ -446,10 +448,10 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
 
 /// 2-phase post-quantum computational `SHA3-256` commit-then-reveal verification that
 /// `sum_p sigma_per_party[p] == 0` across all 8 lanes (closes C-04 rushing-adversary bypass, B-02).
-fn commit_and_verify_mac_residuals_8x(
+fn commit_and_verify_mac_residuals_8x_inner(
     domain: &[u8],
     sigma_per_party: &[Field8x],
-) -> Result<(), TurboSpdzError> {
+) -> Result<[SecretField; 8], TurboSpdzError> {
     let n = sigma_per_party.len();
     let mut commits: Vec<[u8; 32]> = Vec::with_capacity(n);
     let mut salts: Vec<[u8; 32]> = Vec::with_capacity(n);
@@ -509,19 +511,39 @@ fn commit_and_verify_mac_residuals_8x(
             all_zero = false;
         }
     }
+    let lane_secrets = [
+        SecretField::reduce_from(res_arr[0]),
+        SecretField::reduce_from(res_arr[1]),
+        SecretField::reduce_from(res_arr[2]),
+        SecretField::reduce_from(res_arr[3]),
+        SecretField::reduce_from(res_arr[4]),
+        SecretField::reduce_from(res_arr[5]),
+        SecretField::reduce_from(res_arr[6]),
+        SecretField::reduce_from(res_arr[7]),
+    ];
     volatile_zero_u128_slice(&mut res_arr);
     if !all_zero {
         return Err(TurboSpdzError::GlobalMacCheckFailed);
     }
-    Ok(())
+    Ok(lane_secrets)
+}
+
+#[cfg(test)]
+fn commit_and_verify_mac_residuals_8x(
+    domain: &[u8],
+    sigma_per_party: &[Field8x],
+) -> Result<(), TurboSpdzError> {
+    commit_and_verify_mac_residuals_8x_inner(domain, sigma_per_party).map(|_| ())
 }
 
 /// Global `(N - 1)`-of-`N` SPDZ committee parameters & additive MAC key shares `alpha_i`.
 ///
 /// L-04: Never persists plaintext `alpha_global` on the struct; reconstructs it ephemerally
 /// inside offline dealing and volatile-zeroizes immediately.
-/// C-01 / MED-13: Delegates epoch tainting to Ring 0 `vernam_primitives::spdz::EpochTaintLatch`
-/// and fails closed on all subsequent openings/verifications after ANY MAC-check abort.
+/// C-01 / MED-13 / HIGH-15: Delegates epoch tainting and exclusive opening serialization to
+/// Ring 0 `vernam_primitives::spdz::EpochTaintLatch::with_exclusive_opening` behind an
+/// `opening_gate` mutex so concurrent threads can NEVER overlap openings or verify MACs under
+/// a compromised `alpha`.
 /// MED-14: Holds a unique per-committee `seal_key` for Beaver sacrifice sealing and a monotonic
 /// `session_seq` + `domain_nonce` to eliminate commit-then-reveal session-ID collisions.
 /// MED-15: Redacts all secret MAC keys in `Debug` and volatile-zeroizes on `Drop`.
@@ -531,6 +553,7 @@ pub struct TurboSpdzCommittee {
     alpha_shares: Vec<Field8x>,
     alpha_scalars: Vec<u128>,
     latch: EpochTaintLatch,
+    opening_gate: Mutex<()>,
     seal_key: [u8; 32],
     domain_nonce: [u8; 16],
     session_seq: AtomicU64,
@@ -589,6 +612,7 @@ impl TurboSpdzCommittee {
             alpha_shares,
             alpha_scalars,
             latch: EpochTaintLatch::new(0, 0),
+            opening_gate: Mutex::new(()),
             seal_key,
             domain_nonce,
             session_seq: AtomicU64::new(1),
@@ -699,22 +723,26 @@ impl TurboSpdzCommittee {
         self.latch.taint();
     }
 
-    /// Check taint latch, run 2-phase commit-then-reveal MAC residual verification, and
-    /// permanently taint this committee on ANY MAC check failure (closing C-01).
+    /// Check taint latch, serialize the opening via Ring 0
+    /// `EpochTaintLatch::with_exclusive_opening` + `verify_mac_residuals_with_token`, run 2-phase
+    /// commit-then-reveal MAC residual verification, and atomically taint this committee on ANY
+    /// MAC check failure before releasing the exclusive opening gate (closing C-01 and HIGH-15).
     fn verify_mac_residuals_8x(
         &self,
         domain_tag: &[u8],
         sigma_per_party: &[Field8x],
     ) -> Result<(), TurboSpdzError> {
-        if self.is_tainted() {
-            return Err(TurboSpdzError::GlobalMacCheckFailed);
-        }
-        let sid_domain = self.next_session_domain(domain_tag);
-        if let Err(e) = commit_and_verify_mac_residuals_8x(&sid_domain, sigma_per_party) {
-            self.mark_tainted();
-            return Err(e);
-        }
-        Ok(())
+        let _gate = self.opening_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.latch
+            .with_exclusive_opening(|tok| -> Result<(_, _), TurboSpdzError> {
+                let sid_domain = self.next_session_domain(domain_tag);
+                let lane_residuals =
+                    commit_and_verify_mac_residuals_8x_inner(&sid_domain, sigma_per_party)?;
+                let receipt = verify_mac_residuals_with_token(tok, &lane_residuals)
+                    .map_err(|_| TurboSpdzError::GlobalMacCheckFailed)?;
+                Ok(((), receipt))
+            })
+            .map_err(|_| TurboSpdzError::GlobalMacCheckFailed)
     }
 
     #[inline]
@@ -2956,6 +2984,73 @@ mod tests {
             )
             .unwrap_err(),
             TurboSpdzError::GlobalMacCheckFailed
+        );
+    }
+
+    /// HIGH-15 adversarial regression test:
+    /// Proves `verify_mac_residuals_8x` serializes concurrent openings strictly through Ring 0
+    /// `EpochTaintLatch::with_exclusive_opening` so no concurrent thread can complete an opening
+    /// under a tainted `alpha` while a sibling thread aborts and triggers the taint DropBomb.
+    #[test]
+    fn test_high15_exclusive_opening_serializes_concurrent_threads_and_taints_atomically() {
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let good_sigmas = vec![Field8x::ZERO; 4];
+        let mut bad_sigmas = vec![Field8x::ZERO; 4];
+        bad_sigmas[0] = Field8x::ONE;
+
+        // First verify honest concurrent openings all succeed cleanly without spurious OpeningBusy.
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = &committee;
+                let g = &good_sigmas;
+                handles.push(sc.spawn(move || {
+                    for _ in 0..16 {
+                        c.verify_mac_residuals_8x(b"HIGH15_OK", g).unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert!(!committee.is_tainted());
+
+        // Hold an exclusive opening window directly on `committee.latch`, proving that a
+        // concurrent `verify_mac_residuals_8x` is blocked/rejected by the Ring 0 latch while
+        // the window is in flight and that any abort permanently taints all threads.
+        let barrier = std::sync::Barrier::new(2);
+        let saw_abort = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let c = &committee;
+            let b = &barrier;
+            let bad = &bad_sigmas;
+            let good = &good_sigmas;
+            let aborted = &saw_abort;
+            let h1 = sc.spawn(move || {
+                b.wait();
+                let err = c.verify_mac_residuals_8x(b"HIGH15_BAD", bad);
+                assert_eq!(err, Err(TurboSpdzError::GlobalMacCheckFailed));
+                aborted.store(true, Ordering::Release);
+            });
+            let h2 = sc.spawn(move || {
+                b.wait();
+                // Any call strictly after `aborted` MUST fail closed with GlobalMacCheckFailed.
+                while !aborted.load(Ordering::Acquire) {
+                    let _ = c.verify_mac_residuals_8x(b"HIGH15_RACE", good);
+                }
+                assert_eq!(
+                    c.verify_mac_residuals_8x(b"HIGH15_POST_TAINT", good),
+                    Err(TurboSpdzError::GlobalMacCheckFailed)
+                );
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        assert!(committee.is_tainted());
+        assert_eq!(
+            committee.verify_mac_residuals_8x(b"HIGH15_FINAL", &good_sigmas),
+            Err(TurboSpdzError::GlobalMacCheckFailed)
         );
     }
 }

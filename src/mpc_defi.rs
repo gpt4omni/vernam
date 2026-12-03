@@ -212,31 +212,64 @@ fn compose_bits(bits: &[Vec<u128>], cache: &LagrangeCache) -> Result<Vec<u128>, 
     Ok(std::mem::take(&mut acc.0))
 }
 
-/// Compute the binary check constraint `[b * (b - 1)]` (consumes 1 Beaver triple) without
-/// opening it, so it can be folded into a single blinded Schwartz-Zippel RLC.
+/// Two-phase commit-then-reveal joint coin flip yielding a non-zero RLC challenge in `F_p^*`
+/// (`MED-11`: defeats rushing-adversary challenge bias).
+fn commit_then_reveal_nonzero_challenge(
+    num_validators: usize,
+    domain: &[u8],
+) -> Result<u128, MpcDefiError> {
+    let mut rands = vec![0u128; num_validators];
+    let mut nonces = vec![0u128; num_validators];
+    for i in 0..num_validators {
+        rands[i] = random_nonzero_field_elem();
+        nonces[i] = random_nonzero_field_elem();
+    }
+    let mut commits = Vec::with_capacity(num_validators);
+    for i in 0..num_validators {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_DEFI_COIN_V1");
+        h.update(domain);
+        h.update(&(i as u32).to_le_bytes());
+        h.update(&rands[i].to_le_bytes());
+        h.update(&nonces[i].to_le_bytes());
+        commits.push(h.finalize());
+    }
+    let mut sum = 0u128;
+    for i in 0..num_validators {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_DEFI_COIN_V1");
+        h.update(domain);
+        h.update(&(i as u32).to_le_bytes());
+        h.update(&rands[i].to_le_bytes());
+        h.update(&nonces[i].to_le_bytes());
+        if !ct_eq_32(&commits[i], &h.finalize()) {
+            zeroize_u128_slice(&mut rands);
+            zeroize_u128_slice(&mut nonces);
+            return Err(MpcError::InconsistentShares.into());
+        }
+        sum = add_mod(sum, rands[i]);
+    }
+    zeroize_u128_slice(&mut rands);
+    zeroize_u128_slice(&mut nonces);
+    Ok(crate::ct_hardening::ct_nonzero_or_one(sum))
+}
+
+/// Compute the binary check constraint `[b * (b - 1)]` (consumes 1 sacrificed Beaver triple = 2 raw
+/// triples via `pop_sacrificed`, `MED-11`) without opening it.
 fn compute_bit_check(
     bit_shares: &[u128],
     pool: &mut BeaverPool,
     cache: &LagrangeCache,
 ) -> Result<Vec<u128>, MpcDefiError> {
     let bit_minus_one = ZeroizeVec(mpc_sub_const(bit_shares, 1)?);
-    let triple = pool.pop()?;
+    let triple = pool.pop_sacrificed(cache)?;
     let prod = mpc_mul(bit_shares, &bit_minus_one.0, triple, cache)?;
     Ok(prod)
 }
 
 /// Verify that ALL secret-shared constraints `zero_checks[i]` equal `0 (mod P)` using a single
-/// blinded Schwartz-Zippel random linear combination:
-///
-/// 1. Sample independent uniform non-zero field challenges `alpha_i in [1, PRIME_P)`.
-/// 2. Compute `[Z] = sum_i alpha_i * [zero_checks[i]] (mod P)` locally (0 Beaver triples).
-/// 3. Sample a uniform non-zero blinding scalar `rho in [1, PRIME_P)`, share it as `[rho]`,
-///    and compute `[blinded] = [rho] * [Z]` (1 Beaver triple).
-/// 4. Reconstruct and verify `blinded`. Return `Ok(())` iff `blinded == 0`.
-///
-/// Soundness error against any non-zero constraint is strictly `1 / (PRIME_P - 1) < 2^-126`,
-/// and a failing check reveals a uniformly random non-zero field element, leaking zero bits about
-/// which constraint failed or any secret witness value.
+/// blinded Schwartz-Zippel random linear combination with commit-then-reveal challenges,
+/// sacrificed Beaver triple (`pop_sacrificed`), and commit-then-reveal opening (`MED-11`).
 fn verify_zero_checks_blinded_rlc(
     zero_checks: &[Vec<u128>],
     pool: &mut BeaverPool,
@@ -246,23 +279,26 @@ fn verify_zero_checks_blinded_rlc(
     let n = cache.num_validators();
     let mut z_agg = ZeroizeVec(vec![0u128; n]);
 
+    let mut gamma = commit_then_reveal_nonzero_challenge(n, b"VRNM_DEFI_RLC_CHAL_V1")?;
+    let mut power = gamma;
     for check in zero_checks {
         cache.verify_shares(check)?;
-        let mut alpha = random_nonzero_field_elem();
         for (dst, &s) in z_agg.0.iter_mut().zip(check.iter()) {
-            *dst = add_mod(*dst, mul_mod(alpha, s));
+            *dst = add_mod(*dst, mul_mod(power, s));
         }
-        zeroize_u128(&mut alpha);
+        power = mul_mod(power, gamma);
     }
+    zeroize_u128(&mut gamma);
+    zeroize_u128(&mut power);
 
     let mut rho = random_nonzero_field_elem();
     let rho_res = split_secret(rho, cache.threshold(), n);
     zeroize_u128(&mut rho);
     let rho_shares = ZeroizeVec(rho_res?);
 
-    let blind_triple = pool.pop()?;
+    let blind_triple = pool.pop_sacrificed(cache)?;
     let blinded = ZeroizeVec(mpc_mul(&rho_shares.0, &z_agg.0, blind_triple, cache)?);
-    let opened = cache.reconstruct_and_verify(&blinded.0)?;
+    let opened = cache.commit_then_reveal_reconstruct(b"VRNM_DEFI_RLC_OPEN_V1", &blinded.0)?;
     if opened != 0 {
         return Err(fail_err);
     }
@@ -272,7 +308,7 @@ fn verify_zero_checks_blinded_rlc(
 /// Branchless oblivious multiplexer over Shamir shares:
 /// `mux(cond, if_one, if_zero) = if_zero + cond * (if_one - if_zero)`.
 ///
-/// Requires `cond in {0, 1}` and consumes exactly 1 Beaver triple.
+/// Requires `cond in {0, 1}` and consumes 1 sacrificed Beaver triple (`pop_sacrificed`, `MED-11`).
 fn mpc_mux(
     cond: &[u128],
     if_one: &[u128],
@@ -281,23 +317,13 @@ fn mpc_mux(
     cache: &LagrangeCache,
 ) -> Result<Vec<u128>, MpcDefiError> {
     let diff = ZeroizeVec(mpc_sub(if_one, if_zero)?);
-    let triple = pool.pop()?;
+    let triple = pool.pop_sacrificed(cache)?;
     let selected_delta = ZeroizeVec(mpc_mul(cond, &diff.0, triple, cache)?);
     Ok(mpc_add(if_zero, &selected_delta.0)?)
 }
 
 /// Branchless bit-level IT-MPC strict greater-than circuit: computes `[1]` if `a > b` else `[0]`,
 /// where `a_bits` and `b_bits` are little-endian bit decompositions of equal width `W`.
-///
-/// Recurrence over `F_(2^127 - 1)` for `a_k, b_k, gt_{k-1} in {0, 1}`:
-/// - `gt_0 = a_0 - a_0 * b_0` (1 Beaver triple)
-/// - For `k = 1..W`:
-///   - `p_k = a_k * b_k` (1 Beaver triple)
-///   - `gt_bit_k = a_k - p_k` (linear)
-///   - `eq_bit_k = 1 - a_k - b_k + 2 * p_k` (linear)
-///   - `gt_k = gt_bit_k + eq_bit_k * gt_{k-1}` (1 Beaver triple)
-///
-/// Consumes exactly `2 * W - 1` Beaver triples and reveals zero intermediate comparison bits.
 fn mpc_gt_bits(
     a_bits: &[Vec<u128>],
     b_bits: &[Vec<u128>],
@@ -311,12 +337,22 @@ fn mpc_gt_bits(
     }
 
     // k = 0 (LSB): gt_0 = a_0 - a_0 * b_0
-    let p0 = ZeroizeVec(mpc_mul(&a_bits[0], &b_bits[0], pool.pop()?, cache)?);
+    let p0 = ZeroizeVec(mpc_mul(
+        &a_bits[0],
+        &b_bits[0],
+        pool.pop_sacrificed(cache)?,
+        cache,
+    )?);
     let mut gt = ZeroizeVec(mpc_sub(&a_bits[0], &p0.0)?);
 
     // k = 1..W
     for k in 1..a_bits.len() {
-        let pk = ZeroizeVec(mpc_mul(&a_bits[k], &b_bits[k], pool.pop()?, cache)?);
+        let pk = ZeroizeVec(mpc_mul(
+            &a_bits[k],
+            &b_bits[k],
+            pool.pop_sacrificed(cache)?,
+            cache,
+        )?);
         let gt_bit = ZeroizeVec(mpc_sub(&a_bits[k], &pk.0)?);
 
         // eq_bit = 1 - a_k - b_k + 2 * p_k
@@ -325,7 +361,12 @@ fn mpc_gt_bits(
         let two_pk_minus_ab = ZeroizeVec(mpc_sub(&two_pk.0, &sum_ab.0)?);
         let eq_bit = ZeroizeVec(mpc_add_const(&two_pk_minus_ab.0, 1)?);
 
-        let eq_times_prev = ZeroizeVec(mpc_mul(&eq_bit.0, &gt.0, pool.pop()?, cache)?);
+        let eq_times_prev = ZeroizeVec(mpc_mul(
+            &eq_bit.0,
+            &gt.0,
+            pool.pop_sacrificed(cache)?,
+            cache,
+        )?);
         gt = ZeroizeVec(mpc_add(&gt_bit.0, &eq_times_prev.0)?);
     }
 
@@ -907,10 +948,11 @@ impl ConfidentialDarkPoolAmm {
     /// - `2` for oblivious directional routing (`dx_b = d * amount_in`, `dy_a = d * amount_out`)
     /// - `2` for `new_a_eff * new_b_eff` and `old_a * old_b`
     /// - `1` for the single blinded Schwartz-Zippel RLC `[rho] * [Z]`
-    /// Total: `8 * W + 34`.
+    /// Total raw Beaver triples required per confidential swap under 1:1 sacrifice verification
+    /// (`pop_sacrificed`, `MED-11`): `2 * (8 * W + 34)`.
     #[inline]
     pub fn triples_per_swap(&self) -> usize {
-        8 * self.bit_width + 34
+        (8 * self.bit_width + 34) * 2
     }
 
     /// Swap fee in basis points.
@@ -957,8 +999,12 @@ impl ConfidentialDarkPoolAmm {
 
     /// Reconstruct and verify `(reserve_a, reserve_b)` (for auditing and testing only).
     pub fn reconstruct_reserves(&self) -> Result<(u128, u128), MpcDefiError> {
-        let a = self.cache.reconstruct_and_verify(&self.reserve_a)?;
-        let b = self.cache.reconstruct_and_verify(&self.reserve_b)?;
+        let a = self
+            .cache
+            .commit_then_reveal_reconstruct(b"VRNM_AMM_RES_A_V1", &self.reserve_a)?;
+        let b = self
+            .cache
+            .commit_then_reveal_reconstruct(b"VRNM_AMM_RES_B_V1", &self.reserve_b)?;
         Ok((a, b))
     }
 
@@ -1166,14 +1212,14 @@ impl ConfidentialDarkPoolAmm {
         let dx_b = ZeroizeVec(mpc_mul(
             &req.direction_bit,
             &req.amount_in,
-            pool.pop()?,
+            pool.pop_sacrificed(&self.cache)?,
             &self.cache,
         )?);
         let dx_a = ZeroizeVec(mpc_sub(&req.amount_in, &dx_b.0)?);
         let dy_a = ZeroizeVec(mpc_mul(
             &req.direction_bit,
             &req.amount_out,
-            pool.pop()?,
+            pool.pop_sacrificed(&self.cache)?,
             &self.cache,
         )?);
         let dy_b = ZeroizeVec(mpc_sub(&req.amount_out, &dy_a.0)?);
@@ -1203,13 +1249,13 @@ impl ConfidentialDarkPoolAmm {
         let new_k_scaled = ZeroizeVec(mpc_mul(
             &new_a_eff.0,
             &new_b_eff.0,
-            pool.pop()?,
+            pool.pop_sacrificed(&self.cache)?,
             &self.cache,
         )?);
         let old_k = ZeroizeVec(mpc_mul(
             &self.reserve_a,
             &self.reserve_b,
-            pool.pop()?,
+            pool.pop_sacrificed(&self.cache)?,
             &self.cache,
         )?);
         let old_k_scaled = ZeroizeVec(mpc_scale(&old_k.0, BPS_DENOMINATOR * BPS_DENOMINATOR)?);
@@ -1687,13 +1733,15 @@ impl ConfidentialSealedBidAuction {
         &self.cache
     }
 
-    /// Beaver triples required to validate one incoming sealed bid (`bit_width + 1`).
+    /// Raw Beaver triples required to validate one incoming sealed bid under 1:1 sacrifice
+    /// verification (`pop_sacrificed`, `MED-11`): `2 * (bit_width + 1)`.
     #[inline]
     pub fn triples_per_bid(&self) -> usize {
-        self.bit_width + 1
+        (self.bit_width + 1) * 2
     }
 
-    /// Beaver triples required to settle the currently submitted bids.
+    /// Raw Beaver triples required to settle the currently submitted bids under 1:1 sacrifice
+    /// verification (`pop_sacrificed`, `MED-11`).
     pub fn triples_to_settle(&self) -> usize {
         let m = self.bids.len();
         if m <= 1 {
@@ -1705,7 +1753,7 @@ impl ConfidentialSealedBidAuction {
             // gt1 (2W - 1) + gt2 (2W - 1) + mux cand_max2 (W) + mux max2 (W) + mux max1 (W) + mux winner (1) = 7W - 1
             AuctionMode::VickreySecondPrice => 7 * self.bit_width - 1,
         };
-        (m - 1) * per_step
+        (m - 1) * per_step * 2
     }
 
     /// Read-only view of stored bid amount shares for testing `< t` secrecy before settlement.
@@ -1974,8 +2022,10 @@ impl ConfidentialSealedBidAuction {
             )?);
         }
 
-        // Reconstruct ONLY winner_id and the clearing price (never max1 in Vickrey mode!).
-        let winner_id_u128 = self.cache.reconstruct_and_verify(&winner_id_shares.0)?;
+        // Reconstruct ONLY winner_id and the clearing price via commit-then-reveal (MED-11).
+        let winner_id_u128 = self
+            .cache
+            .commit_then_reveal_reconstruct(b"VRNM_AUC_WINNER_V1", &winner_id_shares.0)?;
         let winner_id = u64::try_from(winner_id_u128)
             .map_err(|_| MpcDefiError::InvariantViolation("corrupted winner_id share"))?;
 
@@ -1985,7 +2035,9 @@ impl ConfidentialSealedBidAuction {
                 ZeroizeVec(compose_bits(&max2_bits.0, &self.cache)?)
             }
         };
-        let clearing_price = self.cache.reconstruct_and_verify(&clearing_price_shares.0)?;
+        let clearing_price = self
+            .cache
+            .commit_then_reveal_reconstruct(b"VRNM_AUC_PRICE_V1", &clearing_price_shares.0)?;
 
         // Permanently wipe all sealed bids on settlement.
         self.bids.clear();
@@ -2171,7 +2223,11 @@ pub struct ConfidentialBallotBox {
     registered_total_weight: u64,
     /// Snapshot voter registry (`voter_id -> (authorized_weight, auth_key)`; C-13).
     registered_voters: BTreeMap<u64, (u64, [u8; 32])>,
-    /// Disjoint voter domain permitted to cast directly into this box/shard (`None` = unsharded root; H-12).
+    /// Immutable total voter domain owned by this shard (`None` = root box; `Some(...)` = child
+    /// shard). Separated from `active_voter_domain` so hierarchical sub-sharding (`root -> s1 -> s2`)
+    /// preserves `s1`'s owned domain during `merge_linear` and blocks child-shard tallying (`MED-10`).
+    owned_voter_domain: Option<BTreeSet<u64>>,
+    /// Disjoint voter domain currently permitted to cast directly into this box/shard (`None` = unsharded root; H-12).
     active_voter_domain: Option<BTreeSet<u64>>,
     /// Voters delegated to active disjoint shards and awaiting `merge_linear` (H-12).
     delegated_voters: BTreeSet<u64>,
@@ -2252,6 +2308,7 @@ impl ConfidentialBallotBox {
             total_weight: 0,
             registered_total_weight: 0,
             registered_voters: BTreeMap::new(),
+            owned_voter_domain: None,
             active_voter_domain: None,
             delegated_voters: BTreeSet::new(),
             attempted_voters: HashSet::new(),
@@ -2413,6 +2470,7 @@ impl ConfidentialBallotBox {
             total_weight: 0,
             registered_total_weight: shard_total_weight,
             registered_voters: shard_registered,
+            owned_voter_domain: Some(shard_set.clone()),
             active_voter_domain: Some(shard_set),
             delegated_voters: BTreeSet::new(),
             attempted_voters: HashSet::new(),
@@ -2511,11 +2569,12 @@ impl ConfidentialBallotBox {
         self.tally_shares.get(option).map(|s| s.as_slice())
     }
 
-    /// Beaver triples required to verify one incoming ballot's one-hot proof (`num_options + 1`).
+    /// Raw Beaver triples required to verify one incoming ballot's one-hot proof under 1:1
+    /// sacrifice verification (`pop_sacrificed`, `MED-11`): `2 * (num_options + 1)`.
     /// Tally accumulation itself uses 0 Beaver triples.
     #[inline]
     pub fn triples_per_ballot(&self) -> usize {
-        self.num_options + 1
+        (self.num_options + 1) * 2
     }
 
     /// Rotate all accumulated tally shares via Proactive Secret Sharing.
@@ -2709,8 +2768,10 @@ impl ConfidentialBallotBox {
                 "cannot merge ballot boxes with mismatched options or committee parameters",
             ));
         }
-        // H-12: Verify `other` owns a strictly disjoint delegated voter domain carved from `self`.
-        let Some(ref other_domain) = other.active_voter_domain else {
+        // H-12 / MED-10: Verify `other` owns a strictly disjoint delegated voter domain carved
+        // from `self` using `other.owned_voter_domain` (immutable across sub-sharding!) and that
+        // all sub-shards of `other` have already merged back (`other.delegated_voters.is_empty()`).
+        let Some(ref other_domain) = other.owned_voter_domain else {
             return Err(MpcDefiError::InvalidParameters(
                 "H-12: cannot merge unpartitioned ballot box; create shards via new_shard or partition_shards",
             ));
@@ -2837,11 +2898,26 @@ impl ConfidentialBallotBox {
         if self.tallied {
             return Err(MpcDefiError::BallotBoxAlreadyTallied);
         }
+        // MED-10: Reject direct tallying on child shards (prevents single-voter / subset shard
+        // deanonymization) and reject tallying a root box while delegated shards remain unmerged.
+        if self.owned_voter_domain.is_some() {
+            return Err(MpcDefiError::InvalidParameters(
+                "MED-10: child ballot shard cannot be tallied directly; merge into root box via merge_linear",
+            ));
+        }
+        if !self.delegated_voters.is_empty() {
+            return Err(MpcDefiError::InvalidParameters(
+                "MED-10: cannot tally ballot box while delegated shards remain unmerged",
+            ));
+        }
         let mut option_totals = Vec::with_capacity(self.num_options);
         let mut sum: u64 = 0;
 
-        for shares in &self.tally_shares {
-            let val = self.cache.reconstruct_and_verify(shares)?;
+        for (opt_idx, shares) in self.tally_shares.iter().enumerate() {
+            let mut dom = [0u8; 28];
+            dom[..20].copy_from_slice(b"VRNM_BALLOT_TALLY_V1");
+            dom[20..28].copy_from_slice(&(opt_idx as u64).to_le_bytes());
+            let val = self.cache.commit_then_reveal_reconstruct(&dom, shares)?;
             let count = u64::try_from(val)
                 .map_err(|_| MpcDefiError::InvariantViolation("tally total exceeded u64"))?;
             sum = sum
@@ -3191,7 +3267,7 @@ mod tests {
         // --- Mode 1: First-Price Auction ---
         let mut fp_auction =
             ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 20, t, n).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(4_000);
+        let mut pool = BeaverPool::new_3_of_4(8_000);
 
         let mut fp_bids = Vec::new();
         for &(bidder_id, amount) in &bids_spec {
@@ -3294,7 +3370,7 @@ mod tests {
         let n = DEFAULT_NUM_VALIDATORS;
         let mut auction =
             ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(1_000);
+        let mut pool = BeaverPool::new_3_of_4(4_000);
         let aid = auction.auction_id();
         let k901 = [0x11u8; 32];
         let k902 = [0x22u8; 32];
@@ -3601,7 +3677,7 @@ mod tests {
             Err(MpcDefiError::InvalidParameters(_))
         ));
         // Submit with valid (2, 4) pool, then try settling with (3, 5) pool -> rejected!
-        let mut ok_pool = BeaverPool::new_3_of_4(64);
+        let mut ok_pool = BeaverPool::new_3_of_4(128);
         auction.submit_bid(bid2, &mut ok_pool).unwrap();
         assert!(matches!(
             auction.settle(&mut wrong_pool),
@@ -3736,7 +3812,7 @@ mod tests {
     fn test_r9_c12_c13_h23_h24_m27_defi_security_regressions() {
         let t = DEFAULT_THRESHOLD;
         let n = DEFAULT_NUM_VALIDATORS;
-        let mut pool = BeaverPool::new_3_of_4(2_000);
+        let mut pool = BeaverPool::new_3_of_4(4_000);
 
         // C-12: Vickrey bid-copying, bidder censorship, and unauthenticated Beaver DoS blocked!
         let mut auction =
@@ -4019,5 +4095,87 @@ mod tests {
         cap_box.cast_ballot(&b1, &mut pool).unwrap();
         assert!(cap_box.register_voter(1, 1, vkey(1)).is_err());
         assert!(cap_box.register_voter(2, 20, vkey(2)).is_err());
+    }
+
+    /// MED-10 + MED-11 regression test:
+    /// 1. Hierarchical sharding (`root -> s1 -> s2`) merges cleanly (`s1.merge_linear(&mut s2)`
+    ///    then `root.merge_linear(&mut s1)`).
+    /// 2. Direct `tally_and_reveal` on a child shard (`s1` or `s2`) is rejected, and
+    ///    `tally_and_reveal` on `root` while delegated shards remain unmerged is rejected!
+    /// 3. Once all shards merge back into `root`, `root.tally_and_reveal()` succeeds via
+    ///    commit-then-reveal and returns the exact aggregate tally.
+    #[test]
+    fn test_med10_med11_hierarchical_sharding_and_tally_guards() {
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
+        let vkey = |vid: u64| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&vid.to_le_bytes());
+            k[15] = 0x7E;
+            k
+        };
+
+        let mut root = ConfidentialBallotBox::new_default(3, 1).unwrap();
+        let pid = root.proposal_id();
+        for vid in 1..=4u64 {
+            root.register_voter(vid, 10, vkey(vid)).unwrap();
+        }
+
+        // Hierarchical sharding: root -> s1 ({1,2,3}) -> s2 ({1,2})
+        let mut s1 = root.new_shard([1, 2, 3]).unwrap();
+        let mut s2 = s1.new_shard([1, 2]).unwrap();
+        let mut pool = BeaverPool::new_3_of_4(512);
+
+        let b1 = ConfidentialBallot::build_weighted(1, 10, 0, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(1));
+        let b2 = ConfidentialBallot::build_weighted(2, 10, 1, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(2));
+        let b3 = ConfidentialBallot::build_weighted(3, 10, 1, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(3));
+        let b4 = ConfidentialBallot::build_weighted(4, 10, 2, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(4));
+
+        s2.cast_ballot(&b1, &mut pool).unwrap();
+        s2.cast_ballot(&b2, &mut pool).unwrap();
+        s1.cast_ballot(&b3, &mut pool).unwrap();
+        root.cast_ballot(&b4, &mut pool).unwrap();
+
+        // MED-10: Child shards CANNOT be tallied directly (blocks single/subset deanonymization).
+        assert!(
+            matches!(s2.tally_and_reveal(), Err(MpcDefiError::InvalidParameters(_))),
+            "MED-10: child shard s2 must reject direct tally_and_reveal"
+        );
+        assert!(
+            matches!(s1.tally_and_reveal(), Err(MpcDefiError::InvalidParameters(_))),
+            "MED-10: child shard s1 must reject direct tally_and_reveal"
+        );
+        // MED-10: Root CANNOT be tallied while delegated shards remain unmerged!
+        assert!(
+            matches!(root.tally_and_reveal(), Err(MpcDefiError::InvalidParameters(_))),
+            "MED-10: root box must reject tally_and_reveal while delegated_voters is non-empty"
+        );
+
+        // Merging s1 into root BEFORE s2 is merged into s1 MUST still fail (`!s1.delegated_voters.is_empty()`).
+        assert!(root.merge_linear(&mut s1).is_err());
+
+        // Bottom-up hierarchical merge: s2 -> s1 -> root MUST SUCCEED!
+        s1.merge_linear(&mut s2).unwrap();
+        // s1 is still a child shard, so direct tallying on s1 MUST STILL BE REJECTED!
+        assert!(matches!(
+            s1.tally_and_reveal(),
+            Err(MpcDefiError::InvalidParameters(_))
+        ));
+        root.merge_linear(&mut s1).unwrap();
+
+        // Now all delegated shards are merged into root: tally_and_reveal succeeds!
+        let tally = root.tally_and_reveal().unwrap();
+        assert_eq!(tally.option_totals, vec![10, 20, 10]);
+        assert_eq!(tally.total_votes, 40);
+        assert_eq!(tally.ballots_cast, 4);
+        assert_eq!(tally.winning_option, Some(1));
     }
 }

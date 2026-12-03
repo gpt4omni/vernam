@@ -35,7 +35,7 @@
 //! (`vernam_primitives` and `vernam_mem`).
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use vernam_mem::{volatile_zero_u128, volatile_zero_u128_slice};
@@ -49,7 +49,7 @@ use crate::spdz_mpc::{
     SpdzCommitteeConfig, SpdzError, SpdzPartyKey, SpdzProtocolEngine, SpdzShare,
     derive_sub_session_id, split_additive_raw,
 };
-use crate::uss_it::UssVerifierShare;
+use crate::uss_it::{UssMessageLimbs, UssSignature, UssVerifierShare};
 
 /// Errors raised by mobile-adversary epoch ratcheting and USS epoch expiry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,9 @@ pub enum RatchetError {
     HandoverConservationFailed,
     InvalidSlotCount,
     DuplicateSlotEnrollment,
+    SlotAlreadyBurned,
+    SlotNotFound,
+    UssVerificationFailed,
     EpochRollback { requested_epoch: u64, active_epoch: u64 },
 }
 
@@ -120,11 +123,17 @@ impl EpochBoundSlot {
     }
 
     /// Deal a logical balance `logical_balance` into an epoch-bound slot for `epoch`.
+    ///
+    /// `LOW-02`: Rejects `logical_balance >= PRIME_P` with `SpdzError::FieldElementOutOfRange`
+    /// instead of silently reducing modulo `PRIME_P`.
     pub fn deal(
         engine: &SpdzProtocolEngine,
         epoch: u64,
         logical_balance: u128,
     ) -> Result<Self, SpdzError> {
+        if logical_balance >= PRIME_P {
+            return Err(SpdzError::FieldElementOutOfRange);
+        }
         let offset = EpochRatchetEngine::epoch_binding_offset(epoch);
         let shifted = add_mod(logical_balance, offset);
         let value = engine.deal_secret(shifted)?;
@@ -976,11 +985,14 @@ impl EpochRatchetEngine {
 }
 
 /// Epoch-bound Pure-IT USS verifier share tracker that enforces hard epoch expiration,
-/// redacts secret verifier shares in `Debug`, and volatile-zeroizes all shares on rollover/`Drop`.
+/// single-use burn-on-verify consumption (`MED-09`), redacts secret verifier shares in `Debug`,
+/// and volatile-zeroizes all shares on verification, rollover, and `Drop`.
 pub struct UssEpochTracker {
     active_epoch: u64,
     /// `(epoch, account_id, slot_id) -> UssVerifierShare`
     shares: BTreeMap<(u64, [u8; 32], u64), UssVerifierShare>,
+    /// MED-09: Permanently burned `(epoch, account_id, slot_id)` slots within active/future epochs.
+    burned_slots: BTreeSet<(u64, [u8; 32], u64)>,
 }
 
 impl fmt::Debug for UssEpochTracker {
@@ -988,6 +1000,7 @@ impl fmt::Debug for UssEpochTracker {
         f.debug_struct("UssEpochTracker")
             .field("active_epoch", &self.active_epoch)
             .field("live_share_count", &self.shares.len())
+            .field("burned_slot_count", &self.burned_slots.len())
             .field("shares", &"<redacted>")
             .finish()
     }
@@ -1005,6 +1018,7 @@ impl UssEpochTracker {
         Self {
             active_epoch: initial_epoch,
             shares: BTreeMap::new(),
+            burned_slots: BTreeSet::new(),
         }
     }
 
@@ -1014,7 +1028,7 @@ impl UssEpochTracker {
     }
 
     /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs and
-    /// duplicate `(epoch, account_id, slot_id)` enrollments (L-04).
+    /// duplicate or already-burned `(epoch, account_id, slot_id)` enrollments (`L-04` / `MED-09`).
     pub fn enroll_share(
         &mut self,
         epoch: u64,
@@ -1028,7 +1042,7 @@ impl UssEpochTracker {
             });
         }
         let key = (epoch, account_id, share.slot_id);
-        if self.shares.contains_key(&key) {
+        if self.shares.contains_key(&key) || self.burned_slots.contains(&key) {
             return Err(RatchetError::DuplicateSlotEnrollment);
         }
         self.shares.insert(key, share);
@@ -1049,7 +1063,74 @@ impl UssEpochTracker {
                 active_epoch: self.active_epoch,
             });
         }
-        Ok(self.shares.get(&(epoch, account_id, slot_id)))
+        let key = (epoch, account_id, slot_id);
+        if self.burned_slots.contains(&key) {
+            return Err(RatchetError::SlotAlreadyBurned);
+        }
+        Ok(self.shares.get(&key))
+    }
+
+    /// Atomically remove and permanently burn an active verifier share for single-use consumption
+    /// (`MED-09`). Rejects non-active epochs and already-burned slots.
+    pub fn take_active_share(
+        &mut self,
+        epoch: u64,
+        account_id: [u8; 32],
+        slot_id: u64,
+    ) -> Result<Option<UssVerifierShare>, RatchetError> {
+        if epoch != self.active_epoch {
+            return Err(RatchetError::EpochExpired {
+                share_epoch: epoch,
+                active_epoch: self.active_epoch,
+            });
+        }
+        let key = (epoch, account_id, slot_id);
+        if self.burned_slots.contains(&key) {
+            return Err(RatchetError::SlotAlreadyBurned);
+        }
+        let removed = self.shares.remove(&key);
+        if removed.is_some() {
+            self.burned_slots.insert(key);
+        }
+        Ok(removed)
+    }
+
+    /// Verify a one-time USS signature in constant time and IMMEDIATELY remove, volatile-zeroize,
+    /// and permanently mark `(epoch, account_id, sig.slot_id)` burned (`MED-09`).
+    pub fn verify_and_burn(
+        &mut self,
+        epoch: u64,
+        account_id: [u8; 32],
+        msg: &UssMessageLimbs,
+        sig: &UssSignature,
+    ) -> Result<(), RatchetError> {
+        if epoch != self.active_epoch {
+            return Err(RatchetError::EpochExpired {
+                share_epoch: epoch,
+                active_epoch: self.active_epoch,
+            });
+        }
+        let key = (epoch, account_id, sig.slot_id);
+        if self.burned_slots.contains(&key) {
+            return Err(RatchetError::SlotAlreadyBurned);
+        }
+        let Some(share) = self.shares.get(&key) else {
+            return Err(RatchetError::SlotNotFound);
+        };
+        share
+            .verify(msg, sig)
+            .map_err(|_| RatchetError::UssVerificationFailed)?;
+        // Verified: remove, volatile-zeroize on drop, and permanently mark burned.
+        let consumed = self.shares.remove(&key);
+        drop(consumed);
+        self.burned_slots.insert(key);
+        Ok(())
+    }
+
+    /// Returns `true` iff `(epoch, account_id, slot_id)` has already been permanently burned.
+    #[inline]
+    pub fn is_slot_burned(&self, epoch: u64, account_id: [u8; 32], slot_id: u64) -> bool {
+        self.burned_slots.contains(&(epoch, account_id, slot_id))
     }
 
     /// Advance the active epoch to `new_epoch`, rejecting non-monotonic rollbacks (`<= active_epoch`,
@@ -1075,6 +1156,7 @@ impl UssEpochTracker {
                 drop(share);
             }
         }
+        self.burned_slots.retain(|(ep, _, _)| *ep >= new_epoch);
         Ok(count)
     }
 
@@ -1641,5 +1723,59 @@ mod tests {
         tracker.enroll_share(1, [0x55; 32], v0).unwrap();
         let dbg_tracker = format!("{:?}", tracker);
         assert!(dbg_tracker.contains("<redacted>"));
+    }
+
+    /// MED-09 + LOW-02 regression test:
+    /// 1. `EpochBoundSlot::deal` rejects `logical_balance >= PRIME_P` with `FieldElementOutOfRange`.
+    /// 2. `UssEpochTracker::verify_and_burn` consumes and volatile-zeroizes the slot on first
+    ///    valid verification, rejecting intra-epoch replay and re-enrollment with `SlotAlreadyBurned`
+    ///    / `DuplicateSlotEnrollment`.
+    #[test]
+    fn test_med09_low02_uss_burn_on_verify_and_epoch_bound_slot_range() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        assert_eq!(
+            EpochBoundSlot::deal(&engine, 1, PRIME_P).unwrap_err(),
+            SpdzError::FieldElementOutOfRange
+        );
+        assert_eq!(
+            EpochBoundSlot::deal(&engine, 1, PRIME_P + 42).unwrap_err(),
+            SpdzError::FieldElementOutOfRange
+        );
+
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let uss_slot = UssSigningSlot::generate(7, params).unwrap();
+        let v0 = uss_slot.derive_verifier_share(0).unwrap();
+        let v0_dup = uss_slot.derive_verifier_share(0).unwrap();
+        let msg = UssMessageLimbs::pack_bytes_injective(&[0xABu8; 32]).unwrap();
+        let sig = uss_slot.sign_and_consume(&msg);
+
+        let acct = [0x44u8; 32];
+        let mut tracker = UssEpochTracker::new(1);
+        tracker.enroll_share(1, acct, v0).unwrap();
+
+        // First valid verify_and_burn succeeds and immediately removes/burns the slot.
+        tracker.verify_and_burn(1, acct, &msg, &sig).unwrap();
+        assert!(tracker.is_slot_burned(1, acct, 7));
+        assert_eq!(tracker.live_share_count(), 0);
+
+        // Intra-epoch replay MUST fail closed with SlotAlreadyBurned.
+        assert_eq!(
+            tracker.verify_and_burn(1, acct, &msg, &sig),
+            Err(RatchetError::SlotAlreadyBurned)
+        );
+        assert_eq!(
+            tracker.get_active_share(1, acct, 7),
+            Err(RatchetError::SlotAlreadyBurned)
+        );
+        assert_eq!(
+            tracker.take_active_share(1, acct, 7),
+            Err(RatchetError::SlotAlreadyBurned)
+        );
+        // Re-enrolling a burned slot in the same epoch MUST fail with DuplicateSlotEnrollment.
+        assert_eq!(
+            tracker.enroll_share(1, acct, v0_dup),
+            Err(RatchetError::DuplicateSlotEnrollment)
+        );
     }
 }
