@@ -48,7 +48,7 @@ use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::spdz_mpc::{
     AuthValue, BlameCertificate, CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig,
     SpdzCommitmentScheme, SpdzError, SpdzPartyKey, SpdzProtocolEngine, SpdzShare,
-    split_additive_raw,
+    derive_sub_session_id, split_additive_raw,
 };
 
 /// Errors returned by [`ClientBlindedVault`] operations.
@@ -139,17 +139,20 @@ impl Drop for ClientVaultShare {
     }
 }
 
-/// Compute a non-secret 256-bit fingerprint of a validator committee's `alpha_i` key epoch so
-/// every [`ClientBlindedVault`] bound to the same `alpha_net` shares ONE global taint latch (`C-04`).
+/// Compute a non-secret 256-bit fingerprint of a validator committee's aggregate `alpha_net` key
+/// epoch so every [`ClientBlindedVault`] bound to the same `alpha_net` shares ONE global taint
+/// latch regardless of validator slice ordering or additive share re-splitting (`C-04` / `M-10`).
 fn committee_epoch_fingerprint(committee_keys: &[SpdzPartyKey]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_CLIENT_SHIELD_NET_EPOCH_V1");
-    h.update(&(committee_keys.len() as u32).to_le_bytes());
-    for (idx, k) in committee_keys.iter().enumerate() {
-        h.update(&(idx as u16).to_le_bytes());
-        h.update(&k.alpha_share().to_le_bytes());
+    let mut net_alpha_sum = 0u128;
+    for k in committee_keys {
+        net_alpha_sum = add_mod(net_alpha_sum, k.alpha_share());
     }
-    h.finalize()
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_CLIENT_SHIELD_NET_EPOCH_V2");
+    h.update(&net_alpha_sum.to_le_bytes());
+    let fp = h.finalize();
+    zeroize_u128(&mut net_alpha_sum);
+    fp
 }
 
 /// Process-wide registry mapping each `alpha_net` committee epoch fingerprint to its shared
@@ -611,7 +614,11 @@ impl ClientBlindedVault {
         }
         zeroize_u128(&mut alpha_0);
 
-        let engine = SpdzProtocolEngine::from_party_keys(cfg, all_keys)?;
+        let engine = SpdzProtocolEngine::from_party_keys_with_taint(
+            cfg,
+            all_keys,
+            Arc::clone(&network_tainted),
+        )?;
         let auth_bal = engine.deal_secret(initial_balance)?;
         let keys = engine.party_keys();
 
@@ -656,15 +663,10 @@ impl ClientBlindedVault {
     }
 
     /// Returns `true` if either this vault's local MAC epoch OR the shared committee-wide
-    /// `alpha_net` epoch has been permanently invalidated after a MAC check abort (`C-04`).
+    /// `alpha_net` epoch has been permanently invalidated after a MAC check abort (`C-01` / `C-04`).
     #[inline]
     pub fn is_tainted(&self) -> bool {
         self.tainted.load(Ordering::Acquire) || self.network_tainted.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn mark_tainted(&self) {
-        self.tainted.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -691,7 +693,14 @@ impl ClientBlindedVault {
         for (idx, k) in self.validators.validator_alpha_keys.iter().enumerate() {
             keys.push(SpdzPartyKey::new((idx + 1) as u16, k.alpha_share())?);
         }
-        Ok(SpdzProtocolEngine::from_party_keys(cfg, keys)?)
+        // C-01: Bind the (N + 1)-party vault engine directly to the committee-wide `network_tainted`
+        // latch because every MAC residual reveals information about `alpha_vault = alpha_0 + alpha_net`
+        // and Party 0 knows `alpha_0`. Any abort MUST invalidate `alpha_net` across ALL vaults!
+        Ok(SpdzProtocolEngine::from_party_keys_with_taint(
+            cfg,
+            keys,
+            Arc::clone(&self.network_tainted),
+        )?)
     }
 
     /// Build the `N`-party validator-only SPDZ engine holding `alpha_net = sum_{i=1}^N alpha_i`
@@ -742,11 +751,10 @@ impl ClientBlindedVault {
             ));
         }
         let mut residuals = Vec::with_capacity(w + 1);
-        let mut sid = session_id;
-        for bit in bit_auths {
+        for (bit_idx, bit) in bit_auths.iter().enumerate() {
             let sq = engine.generate_beaver_square()?;
-            residuals.push(engine.bool_check_auth(sid, bit, sq, commit_scheme)?);
-            sid = sid.wrapping_add(2);
+            let bit_sid = derive_sub_session_id(session_id, b"CSRPBOOL", 0, bit_idx as u32);
+            residuals.push(engine.bool_check_auth(bit_sid, bit, sq, commit_scheme)?);
         }
         let recomposed = engine.compose_bits(bit_auths)?;
         residuals.push(value_auth.sub(&recomposed)?);
@@ -754,10 +762,10 @@ impl ClientBlindedVault {
         let rands: Vec<u128> = (0..engine.num_parties())
             .map(|_| random_field_elem())
             .collect();
+        let coin_sid = derive_sub_session_id(session_id, b"CSRPCOIN", 1, 0);
         let gamma = engine
-            .joint_coin_flip(sid, &rands, commit_scheme)
+            .joint_coin_flip(coin_sid, &rands, commit_scheme)
             .map_err(VaultError::ValidatorTamperingDetected)?;
-        sid = sid.wrapping_add(2);
 
         let mut z = residuals[0].clone();
         let mut g_pow = gamma;
@@ -770,9 +778,11 @@ impl ClientBlindedVault {
         let rho_auth = engine.deal_secret(rho_plain)?;
         zeroize_u128(&mut rho_plain);
         let blind_tr = engine.generate_beaver_triple()?;
-        let blinded = engine.mul_auth(sid, &rho_auth, &z, blind_tr, commit_scheme)?;
+        let mul_sid = derive_sub_session_id(session_id, b"CSRPMUL0", 2, 0);
+        let open_sid = derive_sub_session_id(session_id, b"CSRPOPEN", 3, 0);
+        let blinded = engine.mul_auth(mul_sid, &rho_auth, &z, blind_tr, commit_scheme)?;
         let opened = engine
-            .open_and_mac_check(sid.wrapping_add(2), &blinded, commit_scheme)
+            .open_and_mac_check(open_sid, &blinded, commit_scheme)
             .map_err(VaultError::ValidatorTamperingDetected)?;
         if !ct_eq_u128(opened, 0) {
             return Err(VaultError::ValidatorTamperingDetected(
@@ -905,6 +915,7 @@ impl ClientBlindedVault {
 
         // Phase 1 (Commit): each validator `i in 1..=N` independently commits to its own residual
         // `sigma_i = m'_i - alpha_i * opened_blind` using ONLY the blinded opening `opened_blind`!
+        let rec_mac_sid = derive_sub_session_id(session_id, b"CSRECMAC", 0, 0);
         let mut commits = Vec::with_capacity(self.num_validators);
         let mut openings = Vec::with_capacity(self.num_validators);
         for v_idx in 0..self.num_validators {
@@ -912,7 +923,7 @@ impl ClientBlindedVault {
             let share = &masked_bal.shares()[v_idx + 1];
             let alpha_i = self.validators.validator_alpha_keys[v_idx].alpha_share();
             let sigma_i = sub_mod(share.mac, mul_mod(alpha_i, opened_blind));
-            let (c, o) = commit_scheme.commit(session_id, party_id, sigma_i);
+            let (c, o) = commit_scheme.commit(rec_mac_sid, party_id, sigma_i);
             commits.push(c);
             openings.push(o);
         }
@@ -926,14 +937,16 @@ impl ClientBlindedVault {
         for v_idx in 0..self.num_validators {
             let party_id = (v_idx + 1) as u16;
             let sigma_i = match commit_scheme.verify_opening(
-                session_id,
+                rec_mac_sid,
                 party_id,
                 &commits[v_idx],
                 &openings[v_idx],
             ) {
                 Ok(v) => v,
                 Err(cert) => {
-                    self.mark_tainted();
+                    // C-01: Any revealed validator residual leaks `alpha_net` to Party 0 on abort;
+                    // immediately taint the shared committee epoch across ALL vaults!
+                    self.mark_network_tainted();
                     zeroize_u128(&mut r_mask);
                     zeroize_u128(&mut opened_blind);
                     zeroize_u128(&mut residual_local);
@@ -944,7 +957,9 @@ impl ClientBlindedVault {
         }
 
         if !ct_eq_u128(residual_local, 0) {
-            self.mark_tainted();
+            // C-01: Immediately propagate MAC abort to `self.network_tainted` so a throwaway vault
+            // abort cannot be used to extract `alpha_net` and forge notes into other vaults!
+            self.mark_network_tainted();
             let mut h = Sha3_256::new();
             h.update(b"VRNM_VAULT_LOCAL_ABORT_V1");
             h.update(&session_id.to_le_bytes());
@@ -1148,12 +1163,13 @@ impl ClientBlindedVault {
         {
             let net_engine = self.build_network_engine()?;
 
-            // C-07 / C-04: Verify committee-authenticated `meta_tag_auth == expected_meta` under
-            // `alpha_net`, propagating any `net_engine` abort across the entire shared committee!
+            // C-07 / C-04 / M-11: Verify committee-authenticated `meta_tag_auth == expected_meta`
+            // under `alpha_net`, propagating any `net_engine` abort across the entire shared committee!
             let meta_diff = note
                 .meta_tag_auth
                 .sub_const(expected_meta, net_engine.party_keys())?;
-            let meta_open = match net_engine.open_and_mac_check(session_id, &meta_diff, commit_scheme) {
+            let meta_sid = derive_sub_session_id(session_id, b"CSNTMETA", 0, 0);
+            let meta_open = match net_engine.open_and_mac_check(meta_sid, &meta_diff, commit_scheme) {
                 Ok(v) => v,
                 Err(cert) => {
                     if net_engine.is_tainted() {
@@ -1166,10 +1182,11 @@ impl ClientBlindedVault {
                 return Err(VaultError::InvalidNoteCommitment);
             }
 
-            // C-08 / C-04: Verify `range_bits` SPDZ range proof on `note.amount_shares` under
-            // `alpha_net`, propagating taint globally on failure!
+            // C-08 / C-04 / M-11: Verify `range_bits` SPDZ range proof on `note.amount_shares`
+            // under `alpha_net`, propagating taint globally on failure!
+            let note_rp_sid = derive_sub_session_id(session_id, b"CSNTRPG0", 1, 0);
             if let Err(err) = Self::verify_spdz_range_proof(
-                session_id.wrapping_add(10),
+                note_rp_sid,
                 &net_engine,
                 &note.amount_shares,
                 &note.amount_bits,
@@ -1181,12 +1198,13 @@ impl ClientBlindedVault {
                 return Err(err);
             }
 
-            // H-15 / H-12 / C-04: Zero-leak verified key conversion `alpha_net -> alpha_vault`
+            // H-15 / H-12 / C-04 / M-11: Zero-leak verified key conversion `alpha_net -> alpha_vault`
             // using a preprocessed non-zero Party-0 input mask `(r_mask, [r_mask])`.
             let (mut r_mask, r_net) = Self::preprocess_input_mask(&net_engine)?;
             let masked_net = note.amount_shares.add(&r_net)?;
+            let lift_sid = derive_sub_session_id(session_id, b"CSNTLIFT", 2, 0);
             let u_open = match net_engine.open_and_mac_check(
-                session_id.wrapping_add(200),
+                lift_sid,
                 &masked_net,
                 commit_scheme,
             ) {
@@ -1211,15 +1229,16 @@ impl ClientBlindedVault {
             }
             AuthValue::from_shares(lifted_shares)?
         } else if note.amount_shares.len() == self.num_validators + 1 {
-            // C-07: Verify `meta_tag_auth == expected_meta` under `vault_engine`.
+            // C-07 / C-01 / M-11: Verify `meta_tag_auth == expected_meta` under `vault_engine`.
             let meta_diff = note
                 .meta_tag_auth
                 .sub_const(expected_meta, vault_engine.party_keys())?;
-            let meta_open = match vault_engine.open_and_mac_check(session_id, &meta_diff, commit_scheme) {
+            let meta_sid = derive_sub_session_id(session_id, b"CSVTMETA", 0, 0);
+            let meta_open = match vault_engine.open_and_mac_check(meta_sid, &meta_diff, commit_scheme) {
                 Ok(v) => v,
                 Err(cert) => {
                     if vault_engine.is_tainted() {
-                        self.mark_tainted();
+                        self.mark_network_tainted();
                     }
                     return Err(VaultError::ValidatorTamperingDetected(cert));
                 }
@@ -1228,16 +1247,18 @@ impl ClientBlindedVault {
                 return Err(VaultError::InvalidNoteCommitment);
             }
 
-            // C-08: Verify `range_bits` SPDZ range proof on `note.amount_shares` under `vault_engine`.
+            // C-08 / C-01 / M-11: Verify `range_bits` SPDZ range proof on `note.amount_shares`
+            // under `vault_engine`.
+            let note_rp_sid = derive_sub_session_id(session_id, b"CSVTRPG0", 1, 0);
             if let Err(err) = Self::verify_spdz_range_proof(
-                session_id.wrapping_add(10),
+                note_rp_sid,
                 &vault_engine,
                 &note.amount_shares,
                 &note.amount_bits,
                 commit_scheme,
             ) {
                 if vault_engine.is_tainted() {
-                    self.mark_tainted();
+                    self.mark_network_tainted();
                 }
                 return Err(err);
             }
@@ -1248,15 +1269,14 @@ impl ClientBlindedVault {
 
         let candidate = cur.add(&lifted_note)?;
 
-        // C-08: Verify `0 <= candidate = cur + note < 2^range_bits` via full zero-leak SPDZ range
-        // proof (prevents vault overflow lockup!). Party 0 opens `candidate + r` locally to obtain
-        // `cand_plain` without revealing 1 bit to validators, deals `cand_bits`, and proves
-        // `candidate == compose_bits(cand_bits)` inside SPDZ!
+        // C-08 / C-01 / M-11: Verify `0 <= candidate = cur + note < 2^range_bits` via full
+        // zero-leak SPDZ range proof (prevents vault overflow lockup!).
         let mut r_cand = random_field_elem();
         let r_cand_auth = vault_engine.deal_secret(r_cand)?;
         let masked_cand = candidate.add(&r_cand_auth)?;
+        let cand_open_sid = derive_sub_session_id(session_id, b"CSCNDOPN", 3, 0);
         let cand_u = match vault_engine.open_and_mac_check(
-            session_id.wrapping_add(300),
+            cand_open_sid,
             &masked_cand,
             commit_scheme,
         ) {
@@ -1264,7 +1284,7 @@ impl ClientBlindedVault {
             Err(cert) => {
                 zeroize_u128(&mut r_cand);
                 if vault_engine.is_tainted() {
-                    self.mark_tainted();
+                    self.mark_network_tainted();
                 }
                 return Err(VaultError::ValidatorTamperingDetected(cert));
             }
@@ -1285,15 +1305,16 @@ impl ClientBlindedVault {
         }
         let cand_bits = vault_engine.deal_bits(cand_plain)?;
         zeroize_u128(&mut cand_plain);
+        let cand_rp_sid = derive_sub_session_id(session_id, b"CSCNDRP0", 4, 0);
         if let Err(err) = Self::verify_spdz_range_proof(
-            session_id.wrapping_add(400),
+            cand_rp_sid,
             &vault_engine,
             &candidate,
             &cand_bits,
             commit_scheme,
         ) {
             if vault_engine.is_tainted() {
-                self.mark_tainted();
+                self.mark_network_tainted();
             }
             return Err(err);
         }
@@ -1302,8 +1323,9 @@ impl ClientBlindedVault {
         let mut slots = [candidate];
         let (vd, md) = vault_engine.generate_honest_pss_deltas(1)?;
         let gamma = random_nonzero_field_elem();
+        let pss_sid = derive_sub_session_id(session_id, b"CSCNDPSS", 5, 0);
         if let Err(err) = vault_engine.authenticated_pss_refresh(
-            session_id.wrapping_add(700),
+            pss_sid,
             &mut slots,
             &vd,
             &md,
@@ -1311,7 +1333,7 @@ impl ClientBlindedVault {
             commit_scheme,
         ) {
             if vault_engine.is_tainted() {
-                self.mark_tainted();
+                self.mark_network_tainted();
             }
             return Err(err.into());
         }
@@ -1385,8 +1407,9 @@ impl ClientBlindedVault {
             .collect::<Result<Vec<_>, _>>()?;
         let blind_triple = engine.generate_beaver_triple()?;
 
+        let spend_sid = derive_sub_session_id(session_id, b"CSSPNDTX", 0, 0);
         if let Err(err) = engine.execute_verified_transfer(
-            session_id,
+            spend_sid,
             &mut sender_bal,
             &mut note_out,
             &v_bits,
@@ -1398,7 +1421,7 @@ impl ClientBlindedVault {
             &commit,
         ) {
             if engine.is_tainted() {
-                self.mark_tainted();
+                self.mark_network_tainted();
             }
             return Err(err.into());
         }
@@ -1922,5 +1945,106 @@ mod tests {
         );
         assert!(bob.verify_and_reconstruct_balance(504, &commit).is_err());
         assert!(ClientBlindedVault::open_vault_with_committee([0x44u8; 32], keys, 16, 100).is_err());
+    }
+
+    #[test]
+    fn test_c01_m10_m11_throwaway_vault_mac_abort_taints_shared_alpha_net_and_permuted_keys() {
+        let victim_addr = [0xA1u8; 32];
+        let attacker_addr = [0xB2u8; 32];
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let committee = SpdzProtocolEngine::new(cfg).unwrap();
+        let keys: Vec<SpdzPartyKey> = committee.party_keys().to_vec();
+        let epoch = NetworkAlphaEpoch::new(keys.clone()).unwrap();
+
+        let victim =
+            ClientBlindedVault::open_vault_with_network_epoch(victim_addr, &epoch, 16, 5_000)
+                .unwrap();
+        let mut throwaway =
+            ClientBlindedVault::open_vault_with_network_epoch(attacker_addr, &epoch, 16, 100)
+                .unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        // M-10: Permuting validator committee keys OR re-splitting the same alpha_net MUST hash
+        // to the exact same committee epoch fingerprint so taint latch cannot be bypassed!
+        let mut permuted_keys = keys.clone();
+        permuted_keys.reverse();
+        assert_eq!(
+            committee_epoch_fingerprint(&keys),
+            committee_epoch_fingerprint(&permuted_keys),
+            "M-10: permuted committee_keys must share identical epoch fingerprint"
+        );
+        let mut resplit_keys = keys.clone();
+        let a0 = add_mod(resplit_keys[0].alpha_share(), 999);
+        let a1 = sub_mod(resplit_keys[1].alpha_share(), 999);
+        resplit_keys[0] = SpdzPartyKey::new(0, a0).unwrap();
+        resplit_keys[1] = SpdzPartyKey::new(1, a1).unwrap();
+        assert_eq!(
+            committee_epoch_fingerprint(&keys),
+            committee_epoch_fingerprint(&resplit_keys),
+            "M-10: additive re-split of identical alpha_net must share identical epoch fingerprint"
+        );
+
+        // C-01 adversarial attack: zero-collusion attacker perturbs its own throwaway vault's
+        // local Party-0 value share by e = 1 and calls verify_and_reconstruct_balance to learn
+        // validator residuals. The abort MUST immediately taint the shared NetworkAlphaEpoch and
+        // ALL other vaults sharing alpha_net!
+        throwaway.client.tamper_client_value(1);
+        assert!(throwaway.verify_and_reconstruct_balance(700, &commit).is_err());
+        assert!(throwaway.is_tainted(), "C-01: throwaway vault must be tainted");
+        assert!(
+            epoch.is_tainted(),
+            "C-01: throwaway vault MAC abort MUST immediately taint shared NetworkAlphaEpoch"
+        );
+        assert!(
+            victim.is_tainted(),
+            "C-01: victim vault sharing alpha_net MUST be immediately tainted"
+        );
+        assert!(victim.verify_and_reconstruct_balance(701, &commit).is_err());
+
+        // M-10: Opening a new vault with permuted or re-split committee keys MUST fail closed!
+        assert!(
+            ClientBlindedVault::open_vault_with_committee([0xC3u8; 32], permuted_keys, 16, 10)
+                .is_err(),
+            "M-10: permuted committee keys must NOT bypass tainted alpha_net registry"
+        );
+        assert!(
+            ClientBlindedVault::open_vault_with_committee([0xD4u8; 32], resplit_keys, 16, 10)
+                .is_err(),
+            "M-10: re-split committee keys must NOT bypass tainted alpha_net registry"
+        );
+
+        // C-01 (second vector): vault_engine abort inside execute_cosigned_spend MUST also
+        // immediately taint the shared NetworkAlphaEpoch!
+        let committee2 = SpdzProtocolEngine::new(SpdzCommitteeConfig::new(4, 16).unwrap()).unwrap();
+        let epoch2 = NetworkAlphaEpoch::new(committee2.party_keys().to_vec()).unwrap();
+        let victim2 =
+            ClientBlindedVault::open_vault_with_network_epoch(victim_addr, &epoch2, 16, 5_000)
+                .unwrap();
+        let mut throwaway2 =
+            ClientBlindedVault::open_vault_with_network_epoch(attacker_addr, &epoch2, 16, 500)
+                .unwrap();
+        throwaway2.client.tamper_client_value(7);
+        assert!(throwaway2.execute_cosigned_spend(800, attacker_addr, 100, 500).is_err());
+        assert!(
+            epoch2.is_tainted() && victim2.is_tainted(),
+            "C-01: vault_engine abort inside execute_cosigned_spend must taint shared alpha_net"
+        );
+
+        // M-11: consecutive session_ids derive disjoint sub-session IDs across all phases.
+        let mut seen = BTreeSet::new();
+        for sid in 1u64..16 {
+            for (tag, phase) in [
+                (b"CSRECMAC", 0u32),
+                (b"CSNTMETA", 0),
+                (b"CSNTRPG0", 1),
+                (b"CSNTLIFT", 2),
+                (b"CSCNDOPN", 3),
+                (b"CSCNDRP0", 4),
+                (b"CSCNDPSS", 5),
+                (b"CSSPNDTX", 0),
+            ] {
+                assert!(seen.insert(derive_sub_session_id(sid, tag, phase, 0)));
+            }
+        }
     }
 }

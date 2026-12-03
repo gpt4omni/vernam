@@ -649,10 +649,159 @@ fn zeroize_u128_slice(slice: &mut [u128]) {
 #[inline(never)]
 fn zeroize_usize_slice(slice: &mut [usize]) {
     for elem in slice.iter_mut() {
-        *elem = std::hint::black_box(0usize);
+        // SAFETY: `elem` is a valid, aligned, uniquely borrowed `&mut usize` inside `slice`.
+        unsafe { std::ptr::write_volatile(elem, 0usize) };
     }
-    let _ = std::hint::black_box(slice.as_ptr());
     vernam_mem::scrub_fence();
+}
+
+#[inline(never)]
+fn zeroize_bool_slice(slice: &mut [bool]) {
+    for elem in slice.iter_mut() {
+        // SAFETY: `elem` is a valid, aligned, uniquely borrowed `&mut bool` inside `slice`.
+        unsafe { std::ptr::write_volatile(elem, false) };
+    }
+    vernam_mem::scrub_fence();
+}
+
+/// RAII volatile-zeroizing guards for secret shares, permutations, and scalar temporaries (M-12).
+struct Share4Guard(Share4);
+
+impl Share4Guard {
+    #[inline]
+    fn into_inner(mut self) -> Share4 {
+        let out = self.0;
+        zeroize_share4(&mut self.0);
+        out
+    }
+}
+
+impl std::ops::Deref for Share4Guard {
+    type Target = Share4;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Share4Guard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Share4Guard {
+    fn drop(&mut self) {
+        zeroize_share4(&mut self.0);
+    }
+}
+
+struct Share4VecGuard(Vec<Share4>);
+
+impl Share4VecGuard {
+    #[inline]
+    fn into_inner(mut self) -> Vec<Share4> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for Share4VecGuard {
+    type Target = Vec<Share4>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Share4VecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Share4VecGuard {
+    fn drop(&mut self) {
+        zeroize_share4_slice(&mut self.0);
+    }
+}
+
+struct UsizeVecGuard(Vec<usize>);
+
+impl std::ops::Deref for UsizeVecGuard {
+    type Target = Vec<usize>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for UsizeVecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for UsizeVecGuard {
+    fn drop(&mut self) {
+        zeroize_usize_slice(&mut self.0);
+    }
+}
+
+struct U8VecGuard(Vec<u8>);
+
+impl std::ops::Deref for U8VecGuard {
+    type Target = Vec<u8>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for U8VecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for U8VecGuard {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+struct U128VecGuard(Vec<u128>);
+
+impl std::ops::Deref for U128VecGuard {
+    type Target = Vec<u128>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for U128VecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for U128VecGuard {
+    fn drop(&mut self) {
+        zeroize_u128_slice(&mut self.0);
+    }
+}
+
+struct U128Guard(u128);
+
+impl Drop for U128Guard {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.0);
+    }
 }
 
 fn fill_random_field_elems(out: &mut [u128]) {
@@ -798,12 +947,20 @@ fn validate_and_invert_permutation(perm: &[usize]) -> Result<Vec<usize>, Oblivio
 /// Convention: applying the network to `input[0..N]` produces `output[0..N]` satisfying
 /// `output[pi[i]] == input[i]` for every `i in 0..N` (push-permutation semantics).
 /// Reversing the layer order yields the exact inverse permutation `pi^(-1)` (`out[i] = in[pi[i]]`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct BenesNetwork {
     size: usize,
     log_n: usize,
     /// `2 * log_n - 1` layers, each containing `size / 2` binary swap switches.
     layers: Vec<Vec<bool>>,
+}
+
+impl Drop for BenesNetwork {
+    fn drop(&mut self) {
+        for layer in &mut self.layers {
+            zeroize_bool_slice(layer);
+        }
+    }
 }
 
 impl fmt::Debug for BenesNetwork {
@@ -822,7 +979,7 @@ impl BenesNetwork {
     /// `(2 * log2(N) - 1)`-layer Waksman–Beneš network of `N / 2` switches per layer,
     /// and verify exact permutation equivalence before returning.
     pub fn from_permutation(perm: &[usize]) -> Result<Self, ObliviousShuffleError> {
-        let _inv = validate_and_invert_permutation(perm)?;
+        let _inv = UsizeVecGuard(validate_and_invert_permutation(perm)?);
         let n = perm.len();
         let log_n = n.trailing_zeros() as usize;
         let num_layers = 2 * log_n - 1;
@@ -838,7 +995,7 @@ impl BenesNetwork {
 
         // Verify exact permutation equivalence: routing `[0, 1, ..., N-1]` MUST place `i` at `perm[i]`.
         let identity: Vec<usize> = (0..n).collect();
-        let routed = net.apply_plaintext(&identity)?;
+        let routed = UsizeVecGuard(net.apply_plaintext(&identity)?);
         for (i, &dst) in perm.iter().enumerate() {
             if routed[dst] != i {
                 return Err(ObliviousShuffleError::InvalidPermutation(
@@ -873,15 +1030,15 @@ impl BenesNetwork {
         let in_layer = depth;
         let out_layer = (2 * log_n - 2) - depth;
 
-        // Build inverse of sub_perm for O(1) cycle traversal.
-        let mut inv = vec![0usize; n];
+        // Build inverse of sub_perm for O(1) cycle traversal (RAII-scrubbed on exit, M-12).
+        let mut inv = UsizeVecGuard(vec![0usize; n]);
         for (u, &v) in sub_perm.iter().enumerate() {
             inv[v] = u;
         }
 
         // 2-color the 2-regular bipartite multigraph connecting input switches (u/2) and
         // output switches (sub_perm[u]/2). Color 0 = upper sub-network, Color 1 = lower.
-        let mut color = vec![u8::MAX; n];
+        let mut color = U8VecGuard(vec![u8::MAX; n]);
         for start_u in 0..n {
             if color[start_u] != u8::MAX {
                 continue;
@@ -917,8 +1074,8 @@ impl BenesNetwork {
         }
 
         // Build upper (color 0) and lower (color 1) sub-permutations of size `k = n / 2`.
-        let mut upper_perm = vec![0usize; k];
-        let mut lower_perm = vec![0usize; k];
+        let mut upper_perm = UsizeVecGuard(vec![0usize; k]);
+        let mut lower_perm = UsizeVecGuard(vec![0usize; k]);
         for u in 0..n {
             let sub_in = u >> 1;
             let sub_out = sub_perm[u] >> 1;
@@ -1465,7 +1622,7 @@ fn verify_switch_bits_boolean(
     }
     let dom_gamma = build_ctr_domain(epoch_id, dealer_id, 0, total_switches, b"SW_GAMMA");
     let gamma = commit_reveal_joint_coin_4(&dom_gamma)?;
-    let mut z: Share4 = [0u128; 4];
+    let mut z = Share4Guard([0u128; 4]);
     let mut sq_iter = squares.into_iter();
 
     for (layer_idx, layer) in switch_shares.iter().enumerate() {
@@ -1477,30 +1634,30 @@ fn verify_switch_bits_boolean(
                     "missing Beaver square",
                 ))?;
             let dom_d = build_ctr_domain(epoch_id, dealer_id, layer_idx, sw_idx, b"SW_BIT_D");
-            let mut diff = share4_sub(c, sq.a());
+            let diff = Share4Guard(share4_sub(c, sq.a()));
             let d = commit_then_reveal_share4(&dom_d, &diff)?;
-            zeroize_share4_nofence(&mut diff);
+            drop(diff);
 
             // c * (c - 1) = a^2 + (2*d - 1)*a + d*(d - 1).
             let two_d_m1 = sub_mod(add_mod(d, d), 1);
             let d_dm1 = mul_mod(d, sub_mod(d, 1));
-            let check = share4_add_const(
+            let check = Share4Guard(share4_add_const(
                 &share4_add(sq.a_sq(), &share4_scale(sq.a(), two_d_m1)),
                 d_dm1,
-            );
+            ));
             drop(sq);
-            z = share4_add(&share4_scale(&z, gamma), &check);
+            *z = share4_add(&share4_scale(&z, gamma), &check);
         }
     }
 
     let dom_blind = build_ctr_domain(epoch_id, dealer_id, 0, total_switches, b"SW_BLIND");
     let dom_open = build_ctr_domain(epoch_id, dealer_id, 0, total_switches, b"SW_OPEN_");
-    let mut rho = random_nonzero_share4();
-    let mut z_blind = mpc_mul_triple_3_of_4_ctr(&dom_blind, &rho, &z, blind_triple)?;
-    zeroize_share4_nofence(&mut rho);
-    zeroize_share4_nofence(&mut z);
+    let rho = Share4Guard(random_nonzero_share4());
+    let z_blind = Share4Guard(mpc_mul_triple_3_of_4_ctr(&dom_blind, &rho, &z, blind_triple)?);
+    drop(rho);
+    drop(z);
     let opened = commit_then_reveal_share4(&dom_open, &z_blind)?;
-    zeroize_share4(&mut z_blind);
+    drop(z_blind);
     if opened != 0 {
         return Err(ObliviousShuffleError::SwitchProofFailed);
     }
@@ -1531,8 +1688,8 @@ fn oblivious_apply_benes_pair(
     let total_switches = num_layers * switches_per_layer;
     let dir_epoch = epoch_id ^ if reverse { 0xA5A5_5A5A_u64 } else { 0 };
     let mut stars2 = BeaverStar2::generate_batch(dir_epoch, dealer_id, total_switches)?.into_iter();
-    let mut w0_vec = vec0.to_vec();
-    let mut w1_vec = vec1.to_vec();
+    let mut w0_vec = Share4VecGuard(vec0.to_vec());
+    let mut w1_vec = Share4VecGuard(vec1.to_vec());
 
     for step in 0..num_layers {
         let layer = if reverse {
@@ -1550,28 +1707,30 @@ fn oblivious_apply_benes_pair(
             let i0 = (a << (d + 1)) | offset;
             let i1 = i0 | stride;
 
-            let mut diff0 = share4_sub(&w0_vec[i1], &w0_vec[i0]);
-            let mut diff1 = share4_sub(&w1_vec[i1], &w1_vec[i0]);
+            let diff0 = Share4Guard(share4_sub(&w0_vec[i1], &w0_vec[i0]));
+            let diff1 = Share4Guard(share4_sub(&w1_vec[i1], &w1_vec[i0]));
             let star = stars2
                 .next()
                 .ok_or(ObliviousShuffleError::InvalidParameters(
                     "exhausted BeaverStar2 batch",
                 ))?;
-            let (mut delta0, mut delta1) =
+            let (raw_d0, raw_d1) =
                 star.multiply_pair(dir_epoch, dealer_id, layer, sw_idx, c_share, &diff0, &diff1)?;
-            zeroize_share4_nofence(&mut diff0);
-            zeroize_share4_nofence(&mut diff1);
+            let delta0 = Share4Guard(raw_d0);
+            let delta1 = Share4Guard(raw_d1);
+            drop(diff0);
+            drop(diff1);
 
             w0_vec[i0] = share4_add(&w0_vec[i0], &delta0);
             w0_vec[i1] = share4_sub(&w0_vec[i1], &delta0);
             w1_vec[i0] = share4_add(&w1_vec[i0], &delta1);
             w1_vec[i1] = share4_sub(&w1_vec[i1], &delta1);
-            zeroize_share4_nofence(&mut delta0);
-            zeroize_share4_nofence(&mut delta1);
+            drop(delta0);
+            drop(delta1);
         }
     }
     compiler_fence(Ordering::SeqCst);
-    Ok((w0_vec, w1_vec))
+    Ok((w0_vec.into_inner(), w1_vec.into_inner()))
 }
 
 /// Strictly single-use forward mask correlation `([a_bal], [b_bal] = [pi_k(a_bal)], [a_tag], [b_tag] = [pi_k(a_tag)])`
@@ -1718,22 +1877,27 @@ impl ShuffleMaskCorrelation {
         let log_n = n.trailing_zeros() as usize;
         let num_layers = net.num_layers();
 
-        // Secret-share every switch bit of dealer V_k's Beneš network.
-        let mut switch_shares = Vec::with_capacity(num_layers);
+        // Secret-share every switch bit of dealer V_k's Benes network (RAII-scrubbed on any `?`, M-12).
+        struct SwitchLayersGuard(Vec<Vec<Share4>>);
+        impl Drop for SwitchLayersGuard {
+            fn drop(&mut self) {
+                for layer in self.0.iter_mut() {
+                    zeroize_share4_slice(layer);
+                }
+            }
+        }
+        let mut switch_shares = SwitchLayersGuard(Vec::with_capacity(num_layers));
         for l in 0..num_layers {
-            let bits_u128: Vec<u128> = net
-                .layer_switches(l)
-                .iter()
-                .map(|&sw| if sw { 1u128 } else { 0u128 })
-                .collect();
-            switch_shares.push(split_vector(&bits_u128)?);
+            let bits_u128 = U128VecGuard(
+                net.layer_switches(l)
+                    .iter()
+                    .map(|&sw| if sw { 1u128 } else { 0u128 })
+                    .collect(),
+            );
+            switch_shares.0.push(split_vector(&bits_u128)?);
         }
 
-        let res = Self::generate_from_switch_shares(dealer.dealer_id(), n, log_n, &switch_shares);
-        for layer in switch_shares.iter_mut() {
-            zeroize_share4_slice(layer);
-        }
-        res
+        Self::generate_from_switch_shares(dealer.dealer_id(), n, log_n, &switch_shares.0)
     }
 
     /// Lower-level offline preprocessing accepting secret-shared Beneš switch bits directly
@@ -1915,17 +2079,17 @@ impl AuthenticatedLedgerState {
                 return Err(ObliviousShuffleError::FieldElementOutOfRange);
             }
         }
-        let mut kappa = random_nonzero_field_elem();
-        let mac_key = TurboLagrange2Of4::split_secret(kappa)?;
-        let bal_shares = split_vector(balances)?;
-        let mut plain_tags: Vec<u128> = balances.iter().map(|&b| mul_mod(kappa, b)).collect();
-        let tag_shares = split_vector(&plain_tags)?;
-        zeroize_u128(&mut kappa);
-        zeroize_u128_slice(&mut plain_tags);
+        let kappa = U128Guard(random_nonzero_field_elem());
+        let mac_key = Share4Guard(TurboLagrange2Of4::split_secret(kappa.0)?);
+        let bal_shares = Share4VecGuard(split_vector(balances)?);
+        let plain_tags = U128VecGuard(balances.iter().map(|&b| mul_mod(kappa.0, b)).collect());
+        let tag_shares = Share4VecGuard(split_vector(&plain_tags)?);
+        drop(kappa);
+        drop(plain_tags);
         Ok(Self {
-            balances: bal_shares,
-            mac_tags: tag_shares,
-            mac_key,
+            balances: bal_shares.into_inner(),
+            mac_tags: tag_shares.into_inner(),
+            mac_key: mac_key.into_inner(),
         })
     }
 
@@ -2062,30 +2226,30 @@ pub fn verify_spdz_mac_rlc(
 
     // Horner evaluation in reverse order so index `i` is weighted by `eff_gamma^i`:
     // B_gamma = sum_{i=0}^{N-1} eff_gamma^i * bal'_i, T_gamma = sum_{i=0}^{N-1} eff_gamma^i * T'_i.
-    let mut b_gamma: Share4 = [0u128; 4];
-    let mut t_gamma: Share4 = [0u128; 4];
+    let mut b_gamma = Share4Guard([0u128; 4]);
+    let mut t_gamma = Share4Guard([0u128; 4]);
     for i in (0..balances.len()).rev() {
-        b_gamma = share4_add(&share4_scale(&b_gamma, eff_gamma), &balances[i]);
-        t_gamma = share4_add(&share4_scale(&t_gamma, eff_gamma), &mac_tags[i]);
+        *b_gamma = share4_add(&share4_scale(&b_gamma, eff_gamma), &balances[i]);
+        *t_gamma = share4_add(&share4_scale(&t_gamma, eff_gamma), &mac_tags[i]);
     }
 
     // Triple 1: [kappa * B_gamma] with domain-separated commit-then-reveal openings.
-    let mut kappa_b = mpc_mul_triple_3_of_4_ctr(&dom_kapb, mac_key, &b_gamma, mac_triple)?;
-    zeroize_share4_nofence(&mut b_gamma);
+    let kappa_b = Share4Guard(mpc_mul_triple_3_of_4_ctr(&dom_kapb, mac_key, &b_gamma, mac_triple)?);
+    drop(b_gamma);
 
     // [Z] = [T_gamma] - [kappa * B_gamma].
-    let mut z = share4_sub(&t_gamma, &kappa_b);
-    zeroize_share4_nofence(&mut t_gamma);
-    zeroize_share4_nofence(&mut kappa_b);
+    let z = Share4Guard(share4_sub(&t_gamma, &kappa_b));
+    drop(t_gamma);
+    drop(kappa_b);
 
     // Triple 2: [Z_blind] = [rho] * [Z] with fresh non-zero OS-random [rho].
-    let mut rho = random_nonzero_share4();
-    let mut z_blind = mpc_mul_triple_3_of_4_ctr(&dom_blind, &rho, &z, blind_triple)?;
-    zeroize_share4_nofence(&mut rho);
-    zeroize_share4_nofence(&mut z);
+    let rho = Share4Guard(random_nonzero_share4());
+    let z_blind = Share4Guard(mpc_mul_triple_3_of_4_ctr(&dom_blind, &rho, &z, blind_triple)?);
+    drop(rho);
+    drop(z);
 
     let opened = commit_then_reveal_share4(&dom_open, &z_blind)?;
-    zeroize_share4(&mut z_blind);
+    drop(z_blind);
 
     if opened != 0 {
         return Err(ObliviousShuffleError::SpdzMacCheckFailed);
@@ -2156,17 +2320,17 @@ impl ClientSlotMap {
 
         // Verify per-slot SPDZ MAC: [tag_u - val * kappa] == 0 (blinded via fresh non-zero rho
         // so failing tag verification leaks 0 bits of kappa).
-        let mut diff = share4_sub(tag, &share4_scale(&self.mac_key, val));
-        let mut rho = random_nonzero_share4();
+        let diff = Share4Guard(share4_sub(tag, &share4_scale(&self.mac_key, val)));
+        let rho = Share4Guard(random_nonzero_share4());
         let mut bank = TurboBeaverBank::new(0, 0, 1);
         let tr = bank.pop_triple()?;
         let dom_mac_mul = build_ctr_domain(self.epoch_id, 0, 1, user_id, b"CL_MACML");
         let dom_mac_opn = build_ctr_domain(self.epoch_id, 0, 2, user_id, b"CL_MACOP");
-        let mut blinded = mpc_mul_triple_3_of_4_ctr(&dom_mac_mul, &rho, &diff, tr)?;
-        zeroize_share4_nofence(&mut diff);
-        zeroize_share4_nofence(&mut rho);
+        let blinded = Share4Guard(mpc_mul_triple_3_of_4_ctr(&dom_mac_mul, &rho, &diff, tr)?);
+        drop(diff);
+        drop(rho);
         let mac_res = commit_then_reveal_share4(&dom_mac_opn, &blinded)?;
-        zeroize_share4(&mut blinded);
+        drop(blinded);
         if !ct_eq_u128(mac_res, 0) {
             return Err(ObliviousShuffleError::SpdzMacCheckFailed);
         }
@@ -2258,9 +2422,10 @@ impl ObliviousEpochMixer {
         }
 
         // 1-2. Mask with offline uniform [a_k] and open masked vector exclusively to dealer V_k.
-        // M-10: Bind `(epoch_id, hop_idx, item_idx)` into commit-then-reveal domain tags!
-        let mut masked0 = Vec::with_capacity(n);
-        let mut masked1 = Vec::with_capacity(n);
+        // M-10 / M-12: Bind `(epoch_id, hop_idx, item_idx)` into commit-then-reveal domain tags
+        // and RAII-scrub all share/plaintext buffers on any early `?` return!
+        let mut masked0 = U128VecGuard(Vec::with_capacity(n));
+        let mut masked1 = U128VecGuard(Vec::with_capacity(n));
         let mut dom0 = [0u8; 32];
         let mut dom1 = [0u8; 32];
         dom0[..8].copy_from_slice(b"HOP_M0__");
@@ -2272,43 +2437,43 @@ impl ObliviousEpochMixer {
         for i in 0..n {
             dom0[24..32].copy_from_slice(&(i as u64).to_be_bytes());
             dom1[24..32].copy_from_slice(&(i as u64).to_be_bytes());
-            let mut d0 = share4_sub(&balances[i], &a0[i]);
-            let mut d1 = share4_sub(&tags[i], &a1[i]);
+            let d0 = Share4Guard(share4_sub(&balances[i], &a0[i]));
+            let d1 = Share4Guard(share4_sub(&tags[i], &a1[i]));
             // H-18: Enforce 2-phase commit-then-reveal opening to block rushing-validator forgery.
             let m0 = commit_then_reveal_share4(&dom0, &d0)?;
             let m1 = commit_then_reveal_share4(&dom1, &d1)?;
-            zeroize_share4_nofence(&mut d0);
-            zeroize_share4_nofence(&mut d1);
+            drop(d0);
+            drop(d1);
             masked0.push(m0);
             masked1.push(m1);
         }
         compiler_fence(Ordering::SeqCst);
 
         // 3. Dealer V_k applies permutation in plaintext on the OTP-masked vector and re-shares.
-        let (mut permuted0, mut permuted1) = dealer_fn(&masked0, &masked1)?;
-        zeroize_u128_slice(&mut masked0);
-        zeroize_u128_slice(&mut masked1);
+        let (raw_perm0, raw_perm1) = dealer_fn(&masked0, &masked1)?;
+        let permuted0 = U128VecGuard(raw_perm0);
+        let permuted1 = U128VecGuard(raw_perm1);
+        drop(masked0);
+        drop(masked1);
 
         if permuted0.len() != n || permuted1.len() != n {
-            zeroize_u128_slice(&mut permuted0);
-            zeroize_u128_slice(&mut permuted1);
             return Err(ObliviousShuffleError::InvalidParameters(
                 "dealer returned wrong output vector length",
             ));
         }
 
-        let mut reshared0 = split_vector(&permuted0)?;
-        let mut reshared1 = split_vector(&permuted1)?;
-        zeroize_u128_slice(&mut permuted0);
-        zeroize_u128_slice(&mut permuted1);
+        let reshared0 = Share4VecGuard(split_vector(&permuted0)?);
+        let reshared1 = Share4VecGuard(split_vector(&permuted1)?);
+        drop(permuted0);
+        drop(permuted1);
 
         // 4. Committee locally adds offline permuted mask [b_k] = [pi_k(a_k)] (0 multiplications!).
         for i in 0..n {
             balances[i] = share4_add(&reshared0[i], &b0[i]);
             tags[i] = share4_add(&reshared1[i], &b1[i]);
         }
-        zeroize_share4_slice(&mut reshared0);
-        zeroize_share4_slice(&mut reshared1);
+        drop(reshared0);
+        drop(reshared1);
         Ok(())
     }
 

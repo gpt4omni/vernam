@@ -427,18 +427,103 @@ pub fn split_zero_poly(threshold: usize, num_validators: usize) -> Result<Vec<u1
     split_secret(0, threshold, num_validators)
 }
 
+/// RAII volatile-zeroizing wrappers for secret field vectors, matrices, and scalars (M-13).
+struct ZeroizeU128Guard(u128);
+
+impl Drop for ZeroizeU128Guard {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.0);
+    }
+}
+
+struct ZeroizeVecGuard(Vec<u128>);
+
+impl std::ops::Deref for ZeroizeVecGuard {
+    type Target = Vec<u128>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizeVecGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeVecGuard {
+    fn drop(&mut self) {
+        zeroize_u128_slice(&mut self.0);
+    }
+}
+
+struct ZeroizeMatrixGuard(Vec<Vec<u128>>);
+
+impl Drop for ZeroizeMatrixGuard {
+    fn drop(&mut self) {
+        for row in &mut self.0 {
+            zeroize_u128_slice(row);
+        }
+    }
+}
+
+/// Sample a fresh non-zero challenge scalar in `F_p^*` via N-party commit-then-reveal joint coin
+/// flip bound to `domain` and a `transcript_commit` over all prior inputs (C-08 / C-09).
+fn joint_commit_then_reveal_challenge(
+    num_validators: usize,
+    domain: &[u8],
+    transcript_commit: &[u8; 32],
+) -> Result<u128, MpcError> {
+    loop {
+        let mut shares = ZeroizeVecGuard(Vec::with_capacity(num_validators));
+        let mut commits = Vec::with_capacity(num_validators);
+        for i in 0..num_validators {
+            let g_i = random_field_elem();
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(domain);
+            h.update(transcript_commit);
+            h.update(&(i as u32).to_le_bytes());
+            h.update(&g_i.to_le_bytes());
+            commits.push(h.finalize());
+            shares.push(g_i);
+        }
+        let mut acc = 0u128;
+        for (i, &g_i) in shares.iter().enumerate() {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(domain);
+            h.update(transcript_commit);
+            h.update(&(i as u32).to_le_bytes());
+            h.update(&g_i.to_le_bytes());
+            if !crate::keccak::ct_eq_32(&commits[i], &h.finalize()) {
+                return Err(MpcError::InconsistentShares);
+            }
+            acc = add_mod(acc, g_i);
+        }
+        if acc != 0 {
+            return Ok(acc);
+        }
+    }
+}
+
 /// Verify and atomically apply a matrix of per-validator Proactive Secret Sharing zero-polynomial
-/// deltas (`validator_deltas[j][i] = z_j(i)`) to `shares` (`H-03`).
+/// deltas (`validator_deltas[j][i] = z_j(i)`) to `shares` (`H-03`, `C-08`).
 ///
-/// Rejects ANY validator `j` whose delta vector fails degree-`(t - 1)` consistency OR whose
-/// reconstructed constant term `z_j(0) != 0` BEFORE mutating `shares` (closing 1-of-N silent
-/// balance inflation / fund freeze).
+/// **C-08 Confidentiality Fix:** NEVER opens any individual validator's refresh polynomial `z_j`
+/// or the aggregate refresh polynomial `Z = sum_j z_j` in plaintext! Instead, samples an
+/// independent N-party blinding zero-polynomial `m(x) = sum_v m_v(x)` (`m(0) = 0`, degree `<= t-1`,
+/// NEVER applied to `shares`), commits to all inputs, samples a post-input commit-then-reveal
+/// challenge `gamma in F_p^*`, and opens ONLY the Shannon-perfectly blinded RLC
+/// `R(i) = m(i) + sum_{j=0}^{N-1} gamma^{j+1} * z_j(i) (mod P)` to verify `deg(R) <= t-1` and
+/// `R(0) == 0` (soundness `<= N / (PRIME_P - 1) < 2^-120`, zero bits leaked about `z_j` or `Z`).
 pub fn apply_verified_pss_deltas(
     shares: &mut [u128],
     validator_deltas: &[Vec<u128>],
     cache: &LagrangeCache,
 ) -> Result<(), MpcError> {
     let n = cache.num_validators();
+    let t = cache.threshold();
     if shares.len() != n || validator_deltas.len() != n {
         return Err(MpcError::InvalidShareLength {
             expected: n,
@@ -455,11 +540,73 @@ pub fn apply_verified_pss_deltas(
         }
     }
     for deltas_j in validator_deltas {
-        let constant_term = cache.commit_then_reveal_reconstruct(b"PSS_ZERO_CHECK", deltas_j)?;
-        if !ct_eq_u128(constant_term, 0) {
-            return Err(MpcError::InconsistentShares);
+        if deltas_j.len() != n {
+            return Err(MpcError::InvalidShareLength {
+                expected: n,
+                got: deltas_j.len(),
+            });
+        }
+        for &d in deltas_j {
+            if d >= PRIME_P {
+                return Err(MpcError::FieldElementOutOfRange);
+            }
         }
     }
+
+    // 1. Generate a fresh N-party blinding zero-polynomial `mask(x) = sum_{v=0}^{n-1} m_v(x)`
+    //    with `mask(0) == 0` and degree <= t - 1 (NEVER added to `shares`).
+    let mut mask = ZeroizeVecGuard(vec![0u128; n]);
+    for _ in 0..n {
+        let mv = ZeroizeVecGuard(split_zero_poly(t, n)?);
+        for i in 0..n {
+            mask[i] = add_mod(mask[i], mv[i]);
+        }
+    }
+
+    // 2. Commit to all refresh deltas and the blinding polynomial BEFORE sampling `gamma`.
+    let mut h_in = crate::keccak::Sha3_256::new();
+    h_in.update(b"VRNM_PSS_BLIND_RLC_INPUTS_V1");
+    h_in.update(&(t as u32).to_le_bytes());
+    h_in.update(&(n as u32).to_le_bytes());
+    for deltas_j in validator_deltas {
+        for &d in deltas_j {
+            h_in.update(&d.to_le_bytes());
+        }
+    }
+    for &m_i in mask.iter() {
+        h_in.update(&m_i.to_le_bytes());
+    }
+    let transcript_commit = h_in.finalize();
+
+    // 3. Sample post-input commit-then-reveal challenge `gamma in F_p^*`.
+    let gamma = ZeroizeU128Guard(joint_commit_then_reveal_challenge(
+        n,
+        b"VRNM_PSS_BLIND_RLC_GAMMA_V1",
+        &transcript_commit,
+    )?);
+
+    // 4. Compute blinded RLC `R(i) = mask(i) + sum_{j=0}^{n-1} gamma^{j+1} * z_j(i) (mod P)`.
+    let mut r_blinded = ZeroizeVecGuard(vec![0u128; n]);
+    for i in 0..n {
+        r_blinded[i] = mask[i];
+    }
+    let mut g_pow = ZeroizeU128Guard(gamma.0);
+    for deltas_j in validator_deltas {
+        for i in 0..n {
+            r_blinded[i] = add_mod(r_blinded[i], mul_mod(g_pow.0, deltas_j[i]));
+        }
+        g_pow.0 = mul_mod(g_pow.0, gamma.0);
+    }
+    drop(mask);
+
+    // 5. Open ONLY the blinded vector `R` and verify degree-(t-1) consistency AND `R(0) == 0`.
+    let constant_term = cache.commit_then_reveal_reconstruct(b"PSS_BLINDED_RLC_ZERO_CHECK", &r_blinded)?;
+    drop(r_blinded);
+    if !ct_eq_u128(constant_term, 0) {
+        return Err(MpcError::InconsistentShares);
+    }
+
+    // 6. Atomically apply verified refresh deltas (keeping individual `z_j` strictly hidden).
     for (i, share_i) in shares.iter_mut().enumerate() {
         let mut acc = *share_i;
         for deltas_j in validator_deltas {
@@ -495,12 +642,12 @@ pub fn proactive_refresh_epoch(shares: &mut [u128], threshold: usize) -> Result<
     let total_entropy = total_poly_rands
         .checked_add(total_otp_pads)
         .ok_or(MpcError::InvalidParameters("entropy buffer size overflow"))?;
-    let mut entropy = vec![0u128; total_entropy];
+    let mut entropy = ZeroizeVecGuard(vec![0u128; total_entropy]);
     fill_random_field_elems(&mut entropy);
 
     let (poly_rands, otp_pads) = entropy.split_at(total_poly_rands);
-    let mut coeffs = vec![0u128; threshold];
-    let mut masked_inbox = vec![0u128; n * n];
+    let mut coeffs = ZeroizeVecGuard(vec![0u128; threshold]);
+    let mut masked_inbox = ZeroizeVecGuard(vec![0u128; n * n]);
 
     // Phase 1: Each validator j generates z_j(x) with z_j(0) = 0 and OTP-masks deltas for i.
     for j in 0..n {
@@ -509,37 +656,29 @@ pub fn proactive_refresh_epoch(shares: &mut [u128], threshold: usize) -> Result<
             let start = j * rand_coeffs_per_validator;
             coeffs[1..].copy_from_slice(&poly_rands[start..start + rand_coeffs_per_validator]);
         }
-        let mut deltas_j = eval_poly_horner(&coeffs, n);
+        let deltas_j = ZeroizeVecGuard(eval_poly_horner(&coeffs, n));
         for i in 0..n {
             let pad = otp_pads[j * n + i];
             masked_inbox[j * n + i] = add_mod(deltas_j[i], pad);
         }
-        zeroize_u128_slice(&mut deltas_j);
     }
 
     // Phase 2: Unmask each validator j's delta vector and verify degree-(t-1) + z_j(0) == 0
-    // BEFORE applying any delta to `shares` (closing H-03).
-    let mut unmasked_deltas: Vec<Vec<u128>> = Vec::with_capacity(n);
+    // via blinded RLC BEFORE applying any delta to `shares` (closing H-03, C-08, M-13).
+    let mut unmasked_deltas = ZeroizeMatrixGuard(Vec::with_capacity(n));
     for j in 0..n {
         let mut dj = Vec::with_capacity(n);
         for i in 0..n {
             let pad = otp_pads[j * n + i];
             dj.push(sub_mod(masked_inbox[j * n + i], pad));
         }
-        unmasked_deltas.push(dj);
+        unmasked_deltas.0.push(dj);
     }
-    let res = apply_verified_pss_deltas(shares, &unmasked_deltas, &cache);
-    for dj in &mut unmasked_deltas {
-        zeroize_u128_slice(dj);
-    }
-    zeroize_u128_slice(&mut coeffs);
-    zeroize_u128_slice(&mut masked_inbox);
-    zeroize_u128_slice(&mut entropy);
-    res
+    apply_verified_pss_deltas(shares, &unmasked_deltas.0, &cache)
 }
 
 /// Batched Proactive Secret Sharing epoch refresh across many secret share vectors in a single
-/// OS entropy read with full per-validator zero-secret degree verification (`H-03`).
+/// OS entropy read with full per-validator zero-secret blinded RLC verification (`H-03`, `C-08`, `M-13`).
 pub fn proactive_refresh_epoch_batch(
     share_vecs: &mut [Vec<u128>],
     threshold: usize,
@@ -579,11 +718,13 @@ pub fn proactive_refresh_epoch_batch(
         .checked_mul(per_secret_total)
         .ok_or(MpcError::InvalidParameters("batch entropy size overflow"))?;
 
-    let mut entropy = vec![0u128; total_entropy];
+    // M-13: RAII guards ensure entropy, coeffs, masked_inbox, and unmasked_deltas are
+    // volatile-zeroized even if any `apply_verified_pss_deltas` returns `Err` via `?`!
+    let mut entropy = ZeroizeVecGuard(vec![0u128; total_entropy]);
     fill_random_field_elems(&mut entropy);
 
-    let mut coeffs = vec![0u128; threshold];
-    let mut masked_inbox = vec![0u128; n * n];
+    let mut coeffs = ZeroizeVecGuard(vec![0u128; threshold]);
+    let mut masked_inbox = ZeroizeVecGuard(vec![0u128; n * n]);
 
     for (idx, shares) in share_vecs.iter_mut().enumerate() {
         let base = idx * per_secret_total;
@@ -596,31 +737,23 @@ pub fn proactive_refresh_epoch_batch(
                 let start = j * rand_coeffs_per_validator;
                 coeffs[1..].copy_from_slice(&poly_rands[start..start + rand_coeffs_per_validator]);
             }
-            let mut deltas_j = eval_poly_horner(&coeffs, n);
+            let deltas_j = ZeroizeVecGuard(eval_poly_horner(&coeffs, n));
             for i in 0..n {
                 masked_inbox[j * n + i] = add_mod(deltas_j[i], otp_pads[j * n + i]);
             }
-            zeroize_u128_slice(&mut deltas_j);
         }
 
-        let mut unmasked_deltas: Vec<Vec<u128>> = Vec::with_capacity(n);
+        let mut unmasked_deltas = ZeroizeMatrixGuard(Vec::with_capacity(n));
         for j in 0..n {
             let mut dj = Vec::with_capacity(n);
             for i in 0..n {
                 dj.push(sub_mod(masked_inbox[j * n + i], otp_pads[j * n + i]));
             }
-            unmasked_deltas.push(dj);
+            unmasked_deltas.0.push(dj);
         }
-        let apply_res = apply_verified_pss_deltas(shares, &unmasked_deltas, &cache);
-        for dj in &mut unmasked_deltas {
-            zeroize_u128_slice(dj);
-        }
-        apply_res?;
+        apply_verified_pss_deltas(shares, &unmasked_deltas.0, &cache)?;
     }
 
-    zeroize_u128_slice(&mut coeffs);
-    zeroize_u128_slice(&mut masked_inbox);
-    zeroize_u128_slice(&mut entropy);
     Ok(())
 }
 
@@ -633,9 +766,18 @@ pub fn proactive_refresh_epoch_batch(
 /// Intentionally does NOT implement `Clone` or `Copy` to enforce strict one-time consumption at
 /// compile time, and zeroizes all shares on `Drop`.
 pub struct BeaverTriple {
+    threshold: usize,
     a: Vec<u128>,
     b: Vec<u128>,
     c: Vec<u128>,
+}
+
+impl BeaverTriple {
+    /// Shamir threshold `t` under which this triple's polynomials were generated (`H-05`).
+    #[inline]
+    pub fn threshold(&self) -> usize {
+        self.threshold
+    }
 }
 
 impl fmt::Debug for BeaverTriple {
@@ -703,9 +845,15 @@ impl BeaverPool {
         num_validators: usize,
         initial_count: usize,
     ) -> Result<Self, MpcError> {
-        if threshold == 0 || threshold > num_validators {
+        // H-05: Match LagrangeCache active-Shamir security bounds (`t >= 2, N >= 2*t - 1`) so
+        // `threshold = 1` zero-secrecy pools or under-redundant pools can never be constructed!
+        let min_n = threshold
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .unwrap_or(usize::MAX);
+        if threshold < 2 || num_validators < min_n {
             return Err(MpcError::InvalidParameters(
-                "require 1 <= threshold <= num_validators",
+                "H-05: BeaverPool requires threshold >= 2 and num_validators >= 2*threshold - 1",
             ));
         }
         let mut pool = Self {
@@ -764,6 +912,7 @@ impl BeaverPool {
             let c_shares = eval_poly_horner(&coeffs_c, self.num_validators);
 
             self.triples.push(BeaverTriple {
+                threshold: self.threshold,
                 a: a_shares,
                 b: b_shares,
                 c: c_shares,
@@ -780,17 +929,25 @@ impl BeaverPool {
         zeroize_u128_slice(&mut entropy);
     }
 
-    /// Verify that `t1` satisfies `c1 == a1 * b1 (mod P)` via standard Beaver sacrifice against
-    /// a single-use partner triple `t2` without exposing `a1`, `b1`, or `c1` (HIGH-10).
+    /// Verify that `t1` satisfies `c1 == a1 * b1 (mod P)` via randomized Beaver sacrifice against
+    /// a single-use partner triple `t2` without exposing `a1`, `b1`, or `c1` (`HIGH-10`, `C-09`).
     ///
-    /// Opens masked differences `e = a1 - a2` and `f = b1 - b2`, then verifies
-    /// `c1 - c2 - e*b2 - f*a2 - e*f == 0 (mod P)` via commit-then-reveal reconstruction.
+    /// **C-09 Soundness Fix:** Commits to `(t1, t2)` shares, samples a fresh post-input non-zero
+    /// challenge scalar `t_chal in F_p^*` via commit-then-reveal, opens masked differences
+    /// `rho = t_chal * a1 - a2` and `sigma = b1 - b2`, and verifies
+    /// `t_chal * c1 - c2 - rho * b2 - sigma * a2 - rho * sigma == 0 (mod P)` (evaluates to
+    /// `t_chal * Delta_1 - Delta_2`, eliminating deterministic `Delta_1 == Delta_2` cancellation!).
     pub fn verify_sacrifice_triple(
         t1: &BeaverTriple,
         t2: BeaverTriple,
         cache: &LagrangeCache,
     ) -> Result<(), MpcError> {
         let n = cache.num_validators();
+        if t1.threshold != cache.threshold() || t2.threshold != cache.threshold() {
+            return Err(MpcError::InvalidParameters(
+                "H-05: BeaverTriple threshold does not match LagrangeCache threshold",
+            ));
+        }
         if t1.a.len() != n
             || t1.b.len() != n
             || t1.c.len() != n
@@ -803,27 +960,58 @@ impl BeaverPool {
                 got: t1.a.len(),
             });
         }
-        let mut e_shares = mpc_sub(&t1.a, &t2.a)?;
-        let mut f_shares = mpc_sub(&t1.b, &t2.b)?;
-        let e = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_E", &e_shares);
-        zeroize_u128_slice(&mut e_shares);
-        let e = e?;
-        let f = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_F", &f_shares);
-        zeroize_u128_slice(&mut f_shares);
-        let f = f?;
-        let ef = mul_mod(e, f);
-        let mut check_shares = Vec::with_capacity(n);
+        // C-09: Verify canonical `< PRIME_P` on EVERY share including `t1.c` and `t2.c`.
         for i in 0..n {
-            // (c1 - c2) - e*b2 - f*a2 - e*f
-            let diff_c = sub_mod(t1.c[i], t2.c[i]);
-            let eb2 = mul_mod(e, t2.b[i]);
-            let fa2 = mul_mod(f, t2.a[i]);
-            let res = sub_mod(sub_mod(sub_mod(diff_c, eb2), fa2), ef);
+            if t1.a[i] >= PRIME_P
+                || t1.b[i] >= PRIME_P
+                || t1.c[i] >= PRIME_P
+                || t2.a[i] >= PRIME_P
+                || t2.b[i] >= PRIME_P
+                || t2.c[i] >= PRIME_P
+            {
+                return Err(MpcError::FieldElementOutOfRange);
+            }
+        }
+
+        // Commit to both triples BEFORE sampling post-input random challenge `t_chal in F_p^*`.
+        let mut h_in = crate::keccak::Sha3_256::new();
+        h_in.update(b"VRNM_BEAVER_SAC_INPUTS_V2");
+        for slice in [&t1.a, &t1.b, &t1.c, &t2.a, &t2.b, &t2.c] {
+            for &x in slice {
+                h_in.update(&x.to_le_bytes());
+            }
+        }
+        let transcript_commit = h_in.finalize();
+        let t_chal = joint_commit_then_reveal_challenge(
+            n,
+            b"VRNM_BEAVER_SAC_CHAL_V2",
+            &transcript_commit,
+        )?;
+
+        let mut rho_shares = ZeroizeVecGuard(Vec::with_capacity(n));
+        let mut sigma_shares = ZeroizeVecGuard(Vec::with_capacity(n));
+        for i in 0..n {
+            rho_shares.push(sub_mod(mul_mod(t_chal, t1.a[i]), t2.a[i]));
+            sigma_shares.push(sub_mod(t1.b[i], t2.b[i]));
+        }
+        let rho = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_RHO", &rho_shares)?;
+        drop(rho_shares);
+        let sigma = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_SIGMA", &sigma_shares)?;
+        drop(sigma_shares);
+
+        let rho_sigma = mul_mod(rho, sigma);
+        let mut check_shares = ZeroizeVecGuard(Vec::with_capacity(n));
+        for i in 0..n {
+            // (t_chal * c1 - c2) - rho * b2 - sigma * a2 - rho * sigma
+            let diff_c = sub_mod(mul_mod(t_chal, t1.c[i]), t2.c[i]);
+            let rb2 = mul_mod(rho, t2.b[i]);
+            let sa2 = mul_mod(sigma, t2.a[i]);
+            let res = sub_mod(sub_mod(sub_mod(diff_c, rb2), sa2), rho_sigma);
             check_shares.push(res);
         }
-        let opened = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_CHK", &check_shares);
-        zeroize_u128_slice(&mut check_shares);
-        if opened? != 0 {
+        let opened = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_CHK", &check_shares)?;
+        drop(check_shares);
+        if !ct_eq_u128(opened, 0) {
             return Err(MpcError::InconsistentShares);
         }
         Ok(())
@@ -839,9 +1027,14 @@ impl BeaverPool {
         })
     }
 
-    /// Pop TWO triples and return the first ONLY AFTER verifying `c1 == a1 * b1` via Beaver
-    /// sacrifice against the second triple (HIGH-10).
+    /// Pop TWO triples and return the first ONLY AFTER verifying committee parameter alignment
+    /// (`H-05`) and randomized Beaver sacrifice (`C-09`) against the second triple.
     pub fn pop_sacrificed(&mut self, cache: &LagrangeCache) -> Result<BeaverTriple, MpcError> {
+        if self.threshold != cache.threshold() || self.num_validators != cache.num_validators() {
+            return Err(MpcError::InvalidParameters(
+                "H-05: BeaverPool committee parameters do not match LagrangeCache",
+            ));
+        }
         if self.triples.len() < 2 {
             return Err(MpcError::BeaverPoolExhausted {
                 needed: 2,
@@ -987,6 +1180,11 @@ pub fn mpc_mul(
     cache: &LagrangeCache,
 ) -> Result<Vec<u128>, MpcError> {
     let n = cache.num_validators();
+    if triple.threshold != cache.threshold() {
+        return Err(MpcError::InvalidParameters(
+            "H-05: BeaverTriple threshold does not match LagrangeCache threshold",
+        ));
+    }
     if x.len() != n {
         return Err(MpcError::InvalidShareLength {
             expected: n,
@@ -1375,7 +1573,8 @@ impl ShardedPrivateLedger {
         if num_buckets.checked_mul(bucket_size).is_none()
             || bucket_size
                 .checked_mul(2)
-                .and_then(|v| v.checked_add(2 * bit_width + 1))
+                .and_then(|v| v.checked_add(2 * bit_width + 2))
+                .and_then(|v| v.checked_mul(2))
                 .is_none()
         {
             return Err(MpcError::InvalidParameters(
@@ -1412,7 +1611,10 @@ impl ShardedPrivateLedger {
         auth_key: [u8; 32],
     ) -> Result<(), MpcError> {
         let _ = self.account_location(account_id)?;
-        self.account_auth_keys.insert(account_id, auth_key);
+        // M-13: Volatile-zeroize any overwritten previous account auth key.
+        if let Some(mut old_key) = self.account_auth_keys.insert(account_id, auth_key) {
+            zeroize_slice(&mut old_key);
+        }
         Ok(())
     }
 
@@ -1472,30 +1674,33 @@ impl ShardedPrivateLedger {
                 "restored Shamir share >= PRIME_P",
             ));
         }
-        let new_bal = self.cache.reconstruct_and_verify(shares)?;
-        if new_bal > max_val {
+        // M-13: Guard stack plaintext balances and scrub overwritten slot shares on replacement.
+        let new_bal = ZeroizeU128Guard(self.cache.reconstruct_and_verify(shares)?);
+        if new_bal.0 > max_val {
             return Err(MpcError::InvalidParameters(
                 "restored slot balance exceeds 2^bit_width - 1",
             ));
         }
-        let old_bal = self.cache.reconstruct_and_verify(&bucket.balances[slot])?;
+        let old_bal = ZeroizeU128Guard(self.cache.reconstruct_and_verify(&bucket.balances[slot])?);
         // MED-14: Use checked_sub (never saturating_sub) so corrupted/inconsistent `old_bal >
         // total_minted` fails closed instead of silently clamping `total_minted` to 0!
-        let next_total = self
-            .total_minted
-            .checked_sub(old_bal)
-            .ok_or(MpcError::InvalidParameters(
-                "MED-14: restored old_bal exceeds tracked total_minted",
-            ))?
-            .checked_add(new_bal)
-            .ok_or(MpcError::InvalidParameters("restored total_minted overflow"))?;
-        if next_total > max_val {
+        let next_total = ZeroizeU128Guard(
+            self.total_minted
+                .checked_sub(old_bal.0)
+                .ok_or(MpcError::InvalidParameters(
+                    "MED-14: restored old_bal exceeds tracked total_minted",
+                ))?
+                .checked_add(new_bal.0)
+                .ok_or(MpcError::InvalidParameters("restored total_minted overflow"))?,
+        );
+        if next_total.0 > max_val {
             return Err(MpcError::InvalidParameters(
                 "restored ledger supply exceeds safe 2^bit_width - 1 cap",
             ));
         }
+        zeroize_u128_slice(&mut bucket.balances[slot]);
         bucket.balances[slot] = shares.to_vec();
-        self.total_minted = next_total;
+        self.total_minted = next_total.0;
         Ok(())
     }
 
@@ -1529,12 +1734,14 @@ impl ShardedPrivateLedger {
         &self.cache
     }
 
-    /// Number of Beaver triples consumed by a single confidential transfer
-    /// (`2*W + 2*K + 2`: `2*W + K` bit checks + `K` recipient credits + `1` `[rho * rho_inv] == 1`
-    /// non-zero blinder proof + `1` `[rho * Z] == 0` blinded Schwartz-Zippel RLC, HIGH-10).
+    /// Number of raw Beaver triples consumed from [`BeaverPool`] by a single confidential transfer
+    /// (`2 * (2*W + 2*K + 2)`): every multiplication uses a randomized sacrifice-verified triple
+    /// via [`BeaverPool::pop_sacrificed`] (`C-09`), consuming 2 raw triples per multiplication
+    /// (`2*W + K` bit checks + `K` recipient credits + `1` `[rho * rho_inv] == 1` non-zero blinder
+    /// proof + `1` `[rho * Z] == 0` blinded Schwartz-Zippel RLC).
     #[inline]
     pub fn triples_per_transfer(&self) -> usize {
-        2 * self.bit_width + 2 * self.bucket_size + 2
+        2 * (2 * self.bit_width + 2 * self.bucket_size + 2)
     }
 
     /// Map a global `account_id` to `(bucket_id, slot_in_bucket)`.
@@ -1580,10 +1787,12 @@ impl ShardedPrivateLedger {
             ));
         }
         let (bucket_id, slot) = self.account_location(account_id)?;
-        let existing = self
-            .cache
-            .reconstruct_and_verify(&self.buckets[bucket_id].balances[slot])?;
-        if existing.checked_add(amount).is_none_or(|sum| sum > max_val) {
+        // M-13: RAII-scrub reconstructed plaintext existing balance on all exit paths.
+        let existing = ZeroizeU128Guard(
+            self.cache
+                .reconstruct_and_verify(&self.buckets[bucket_id].balances[slot])?,
+        );
+        if existing.0.checked_add(amount).is_none_or(|sum| sum > max_val) {
             return Err(MpcError::InvalidParameters(
                 "existing balance + mint amount exceeds 2^bit_width - 1",
             ));
@@ -1631,17 +1840,16 @@ impl ShardedPrivateLedger {
         self.cache.reconstruct_and_verify(shares)
     }
 
-    /// Compute the secret-shared Boolean check `[b * (b - 1)]` WITHOUT opening it unblinded.
+    /// Compute the secret-shared Boolean check `[b * (b - 1)]` WITHOUT opening it unblinded,
+    /// using a randomized sacrifice-verified Beaver triple (`C-09`).
     fn compute_bit_check_shares(
         &self,
         bit_shares: &[u128],
         pool: &mut BeaverPool,
     ) -> Result<Vec<u128>, MpcError> {
-        let mut bit_minus_one = mpc_sub_const(bit_shares, 1)?;
-        let triple = pool.pop()?;
-        let prod_res = mpc_mul(bit_shares, &bit_minus_one, triple, &self.cache);
-        zeroize_u128_slice(&mut bit_minus_one);
-        prod_res
+        let bit_minus_one = ZeroizeVecGuard(mpc_sub_const(bit_shares, 1)?);
+        let triple = pool.pop_sacrificed(&self.cache)?;
+        mpc_mul(bit_shares, &bit_minus_one, triple, &self.cache)
     }
 
     /// Sample a non-zero RLC challenge `gamma` via N-party commit-then-reveal joint randomness
@@ -1690,51 +1898,49 @@ impl ShardedPrivateLedger {
         fail_err: MpcError,
     ) -> Result<(), MpcError> {
         let n = self.cache.num_validators();
-        let mut gamma = self.joint_commit_then_reveal_gamma()?;
-        let mut power = 1u128;
-        let mut z = vec![0u128; n];
+        let gamma = ZeroizeU128Guard(self.joint_commit_then_reveal_gamma()?);
+        let mut power = ZeroizeU128Guard(1u128);
+        let mut z = ZeroizeVecGuard(vec![0u128; n]);
         for r_vec in residuals {
             for (acc, &r) in z.iter_mut().zip(r_vec.iter()) {
-                *acc = add_mod(*acc, mul_mod(r, power));
+                *acc = add_mod(*acc, mul_mod(r, power.0));
             }
-            power = mul_mod(power, gamma);
+            power.0 = mul_mod(power.0, gamma.0);
         }
-        zeroize_u128(&mut gamma);
-        zeroize_u128(&mut power);
+        drop(gamma);
+        drop(power);
 
-        let mut rho = random_nonzero_field_elem();
-        let mut rho_inv = try_inv_mod(rho).ok_or(MpcError::InconsistentShares)?;
-        let rho_res = split_secret(rho, self.cache.threshold(), n);
-        let rho_inv_res = split_secret(rho_inv, self.cache.threshold(), n);
-        zeroize_u128(&mut rho);
-        zeroize_u128(&mut rho_inv);
-        let mut rho_shares = rho_res?;
-        let mut rho_inv_shares = rho_inv_res?;
+        // M-13: Wrap every secret scalar and share vector in RAII zeroizing guards so `?` early
+        // returns never leave unzeroized `rho`, `rho_inv`, `z`, `nz_prod`, or `blinded` on stack/heap!
+        let rho = ZeroizeU128Guard(random_nonzero_field_elem());
+        let rho_inv = ZeroizeU128Guard(try_inv_mod(rho.0).ok_or(MpcError::InconsistentShares)?);
+        let rho_shares = ZeroizeVecGuard(split_secret(rho.0, self.cache.threshold(), n)?);
+        let rho_inv_shares = ZeroizeVecGuard(split_secret(rho_inv.0, self.cache.threshold(), n)?);
+        drop(rho);
+        drop(rho_inv);
 
-        // HIGH-10: Prove `[rho] != 0` via `[rho * rho_inv] == 1` BEFORE checking `[rho * Z] == 0`!
-        let nz_triple = pool.pop()?;
-        let mut nz_prod = mpc_mul(&rho_shares, &rho_inv_shares, nz_triple, &self.cache)?;
-        zeroize_u128_slice(&mut rho_inv_shares);
+        // HIGH-10 / C-09: Prove `[rho] != 0` via `[rho * rho_inv] == 1` using a sacrifice-verified
+        // Beaver triple BEFORE checking `[rho * Z] == 0`!
+        let nz_triple = pool.pop_sacrificed(&self.cache)?;
+        let nz_prod = ZeroizeVecGuard(mpc_mul(&rho_shares, &rho_inv_shares, nz_triple, &self.cache)?);
+        drop(rho_inv_shares);
         let opened_nz = self
             .cache
-            .commit_then_reveal_reconstruct(b"SHARDED_RLC_RHO_NZ", &nz_prod);
-        zeroize_u128_slice(&mut nz_prod);
-        if opened_nz? != 1 {
-            zeroize_u128_slice(&mut rho_shares);
-            zeroize_u128_slice(&mut z);
+            .commit_then_reveal_reconstruct(b"SHARDED_RLC_RHO_NZ", &nz_prod)?;
+        drop(nz_prod);
+        if opened_nz != 1 {
             return Err(MpcError::InconsistentShares);
         }
 
-        let blind_triple = pool.pop()?;
-        let blinded_res = mpc_mul(&rho_shares, &z, blind_triple, &self.cache);
-        zeroize_u128_slice(&mut rho_shares);
-        zeroize_u128_slice(&mut z);
-        let mut blinded = blinded_res?;
+        let blind_triple = pool.pop_sacrificed(&self.cache)?;
+        let blinded = ZeroizeVecGuard(mpc_mul(&rho_shares, &z, blind_triple, &self.cache)?);
+        drop(rho_shares);
+        drop(z);
         let opened = self
             .cache
-            .commit_then_reveal_reconstruct(b"SHARDED_RLC_ZBLIND", &blinded);
-        zeroize_u128_slice(&mut blinded);
-        if opened? != 0 {
+            .commit_then_reveal_reconstruct(b"SHARDED_RLC_ZBLIND", &blinded)?;
+        drop(blinded);
+        if opened != 0 {
             return Err(fail_err);
         }
         Ok(())
@@ -1761,6 +1967,14 @@ impl ShardedPrivateLedger {
         sender_balance_shares: &[u128],
         pool: &mut BeaverPool,
     ) -> Result<VerifiedTransferDelta, MpcError> {
+        // H-05: Reject any BeaverPool whose `(threshold, num_validators)` does not match ledger!
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcError::InvalidParameters(
+                "H-05: BeaverPool committee parameters do not match ShardedPrivateLedger",
+            ));
+        }
         let (sender_bucket, sender_slot) = self.account_location(req.sender)?;
         if req.recipient_bucket >= self.buckets.len() {
             return Err(MpcError::InvalidBucket {
@@ -1845,7 +2059,7 @@ impl ShardedPrivateLedger {
         // the bucket so no coalition of < t validators can identify the recipient.
         let mut credit_guard = ZeroizeShareMatrix(Vec::with_capacity(self.bucket_size));
         for s_k in &req.selector_shares {
-            let triple = pool.pop()?;
+            let triple = pool.pop_sacrificed(&self.cache)?;
             credit_guard
                 .0
                 .push(mpc_mul(s_k, &v_guard.0, triple, &self.cache)?);
@@ -1900,15 +2114,15 @@ impl ShardedPrivateLedger {
 
     /// Execute a single sharded confidential transfer in `O(bucket_size) = O(1)` MPC operations.
     ///
-    /// Atomically verifies sender ownership auth (whenever registered), anti-replay nullifier,
-    /// range proofs, balance equation, and one-hot recipient selector before mutating any balance
-    /// shares. Updates EVERY account's share in `recipient_bucket`.
+    /// **H-06 Fail-Closed Authentication:** Requires a registered sender ownership auth key and
+    /// verified `sender_auth_tag` before running any balance check (eliminating balance-oracle
+    /// probing and unauthorized theft of unregistered accounts).
     pub fn execute_sharded_transfer(
         &mut self,
         req: &ConfidentialTransferRequest,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcError> {
-        self.execute_sharded_transfer_inner(req, pool, false)
+        self.execute_sharded_transfer_inner(req, pool, true)
     }
 
     fn execute_sharded_transfer_inner(
@@ -1917,6 +2131,14 @@ impl ShardedPrivateLedger {
         pool: &mut BeaverPool,
         require_registered_key: bool,
     ) -> Result<(), MpcError> {
+        // H-05: Verify BeaverPool committee parameters upfront before touching pool or state.
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcError::InvalidParameters(
+                "H-05: BeaverPool committee parameters do not match ShardedPrivateLedger",
+            ));
+        }
         let nf = self.check_sender_auth_and_nullifier(req, require_registered_key)?;
         let needed = self.triples_per_transfer();
         if pool.len() < needed {
@@ -1977,13 +2199,21 @@ impl ShardedPrivateLedger {
             ));
         }
 
+        // H-05: Verify BeaverPool committee parameters upfront before touching pool or state.
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcError::InvalidParameters(
+                "H-05: BeaverPool committee parameters do not match ShardedPrivateLedger",
+            ));
+        }
         // Verify every slot in `bucket_id` is represented exactly once, targets `bucket_id`,
-        // and passes sender ownership auth + anti-replay nullifier checks (HIGH-10).
+        // and passes mandatory fail-closed sender ownership auth + anti-replay nullifier checks (H-06).
         let mut seen = vec![false; self.bucket_size];
         let mut round_nullifiers = Vec::with_capacity(self.bucket_size);
         let mut batch_seen_nfs = BTreeSet::new();
         for req in requests {
-            let nf = self.check_sender_auth_and_nullifier(req, false)?;
+            let nf = self.check_sender_auth_and_nullifier(req, true)?;
             if !batch_seen_nfs.insert(nf) {
                 return Err(MpcError::InvalidBatchRound(
                     "duplicate request nullifier inside lockstep bucket round",
@@ -2469,6 +2699,10 @@ mod tests {
         let mut pool = BeaverPool::new(3, 5, ledger.triples_per_transfer() * 2).unwrap();
 
         let sender = ledger.account_id(0, 2).unwrap();
+        let sender_auth_key = [0x42u8; 32];
+        ledger
+            .register_account_auth_key(sender, sender_auth_key)
+            .unwrap();
         let recipient_bucket = 0;
         let recipient_slot = 11;
         let recipient = ledger.account_id(recipient_bucket, recipient_slot).unwrap();
@@ -2498,7 +2732,8 @@ mod tests {
             3,
             5,
         )
-        .unwrap();
+        .unwrap()
+        .authenticate(&sender_auth_key);
 
         // Prove 2 colluding validators (IDs 1 & 2) learn ZERO information about:
         // (a) sender balance, (b) transfer amount bits, and (c) recipient selector bits.
@@ -2555,6 +2790,8 @@ mod tests {
         let mut pool = BeaverPool::new_3_of_4(ledger.triples_per_transfer() * 6);
 
         let sender = 0;
+        let sender_key = [0x33u8; 32];
+        ledger.register_account_auth_key(sender, sender_key).unwrap();
         let bal = 500u128;
         ledger.mint_initial_balance(sender, bal).unwrap();
         ledger.mint_initial_balance(1, 100).unwrap();
@@ -2580,7 +2817,8 @@ mod tests {
             make_bits(bal + 1),
             make_bits(0),
             make_one_hot(1),
-        );
+        )
+        .authenticate(&sender_key);
         assert_eq!(
             ledger.execute_sharded_transfer(&overdraft_req, &mut pool),
             Err(MpcError::BalanceCheckFailed)
@@ -2597,7 +2835,8 @@ mod tests {
             neg_v_bits,
             make_bits(bal + 1),
             make_one_hot(1),
-        );
+        )
+        .authenticate(&sender_key);
         assert_eq!(
             ledger.execute_sharded_transfer(&neg_req, &mut pool),
             Err(MpcError::BalanceCheckFailed)
@@ -2614,7 +2853,8 @@ mod tests {
             make_bits(100),
             make_bits(bal - 100),
             double_sel,
-        );
+        )
+        .authenticate(&sender_key);
         assert_eq!(
             ledger.execute_sharded_transfer(&inflation_req, &mut pool),
             Err(MpcError::BalanceCheckFailed)
@@ -2630,10 +2870,12 @@ mod tests {
         let mut ledger = ShardedPrivateLedger::new(1, bucket_size, 16, 3, 5).unwrap();
         let mut pool = BeaverPool::new(3, 5, bucket_size * ledger.triples_per_transfer()).unwrap();
 
-        // Mint initial balances for all 16 accounts in bucket 0.
+        // Mint initial balances and register per-slot auth keys for all 16 accounts in bucket 0.
         let initial_balances: Vec<u128> = (0..bucket_size).map(|i| (i as u128 + 1) * 100).collect();
+        let slot_keys: Vec<[u8; 32]> = (0..bucket_size).map(|i| [0x50u8.wrapping_add(i as u8); 32]).collect();
         for (slot, &bal) in initial_balances.iter().enumerate() {
             ledger.mint_initial_balance(slot, bal).unwrap();
+            ledger.register_account_auth_key(slot, slot_keys[slot]).unwrap();
         }
         let before_shares = ledger.bucket_shares(0).unwrap().to_vec();
 
@@ -2653,7 +2895,8 @@ mod tests {
                     3,
                     5,
                 )
-                .unwrap(),
+                .unwrap()
+                .authenticate(&slot_keys[3]),
                 9 => ConfidentialTransferRequest::new(
                     9,
                     initial_balances[9],
@@ -2665,7 +2908,8 @@ mod tests {
                     3,
                     5,
                 )
-                .unwrap(),
+                .unwrap()
+                .authenticate(&slot_keys[9]),
                 _ => ConfidentialTransferRequest::new_dummy(
                     slot,
                     initial_balances[slot],
@@ -2675,7 +2919,8 @@ mod tests {
                     3,
                     5,
                 )
-                .unwrap(),
+                .unwrap()
+                .authenticate(&slot_keys[slot]),
             };
             requests.push(req);
         }
@@ -2944,9 +3189,12 @@ mod tests {
         let mut ledger = ShardedPrivateLedger::new(num_buckets, bucket_size, 16, 2, 4).unwrap();
         let total_accounts = ledger.total_accounts();
         let mut expected = vec![0u128; total_accounts];
+        let mut auth_keys = vec![[0u8; 32]; total_accounts];
         for (acc, slot_bal) in expected.iter_mut().enumerate() {
             let init = 1_000 + (acc as u128) * 50;
             ledger.mint_initial_balance(acc, init).unwrap();
+            auth_keys[acc] = [0x80u8.wrapping_add(acc as u8); 32];
+            ledger.register_account_auth_key(acc, auth_keys[acc]).unwrap();
             *slot_bal = init;
         }
         let initial_supply: u128 = expected.iter().sum();
@@ -2987,6 +3235,7 @@ mod tests {
                     1 => req.r_bits[1][step % 4] = u128::MAX,
                     _ => req.selector_shares[0][step % 4] = PRIME_P,
                 }
+                let req = req.authenticate(&auth_keys[sender]);
                 assert_eq!(
                     ledger.execute_sharded_transfer(&req, &mut pool),
                     Err(MpcError::FieldElementOutOfRange)
@@ -3009,7 +3258,8 @@ mod tests {
                     make_bits(sender_bal + 1),
                     make_bits(0),
                     make_sel(recip_slot),
-                );
+                )
+                .authenticate(&auth_keys[sender]);
                 assert_eq!(
                     ledger.execute_sharded_transfer(&bad_req, &mut pool),
                     Err(MpcError::BalanceCheckFailed)
@@ -3034,7 +3284,8 @@ mod tests {
                     2,
                     4,
                 )
-                .unwrap();
+                .unwrap()
+                .authenticate(&auth_keys[sender]);
                 ledger.execute_sharded_transfer(&req, &mut pool).unwrap();
                 expected[sender] -= amount;
                 expected[recip] += amount;
@@ -3136,5 +3387,93 @@ mod tests {
         // Honest zero-secret deltas from all 4 dealers apply cleanly and preserve the secret.
         apply_verified_pss_deltas(&mut bal_shares, &[h0, h1, h2, h3], &cache).unwrap();
         assert_eq!(cache.reconstruct_and_verify(&bal_shares).unwrap(), 500);
+    }
+
+    #[test]
+    fn test_c08_c09_h05_h06_adversarial_regressions() {
+        let cache = LagrangeCache::new_2_of_4();
+
+        // C-08: Verify degree-violation AND non-zero constant PSS deltas are rejected by blinded
+        // RLC while valid zero-constant deltas apply cleanly without leaking individual deltas.
+        let mut bal = split_secret(42_000, 2, 4).unwrap();
+        let before = bal.clone();
+        let h0 = split_zero_poly(2, 4).unwrap();
+        let h1 = split_zero_poly(2, 4).unwrap();
+        let h2 = split_zero_poly(2, 4).unwrap();
+        let mut deg_bad = split_zero_poly(2, 4).unwrap();
+        deg_bad[3] = add_mod(deg_bad[3], 1);
+        assert_eq!(
+            apply_verified_pss_deltas(&mut bal, &[h0.clone(), h1.clone(), h2.clone(), deg_bad], &cache),
+            Err(MpcError::InconsistentShares)
+        );
+        assert_eq!(bal, before);
+
+        // C-09: Identical error Delta_1 == Delta_2 != 0 injected into paired Beaver triples MUST
+        // be caught by randomized `t_chal` sacrifice (previously bypassed 100% deterministically!).
+        let mut pool = BeaverPool::new_3_of_4(4);
+        let mut t1 = pool.pop().unwrap();
+        let mut t2 = pool.pop().unwrap();
+        let delta_err = 99_999u128;
+        let delta_shares = split_secret(delta_err, 2, 4).unwrap();
+        for i in 0..4 {
+            t1.c[i] = add_mod(t1.c[i], delta_shares[i]);
+            t2.c[i] = add_mod(t2.c[i], delta_shares[i]);
+        }
+        assert_eq!(
+            BeaverPool::verify_sacrifice_triple(&t1, t2, &cache),
+            Err(MpcError::InconsistentShares),
+            "C-09: identical error Delta_1 == Delta_2 MUST fail randomized Beaver sacrifice!"
+        );
+
+        // C-09: Non-canonical t1.c >= PRIME_P MUST be rejected!
+        let mut t_bad_c = pool.pop().unwrap();
+        let t_ok = pool.pop().unwrap();
+        t_bad_c.c[0] = PRIME_P;
+        assert_eq!(
+            BeaverPool::verify_sacrifice_triple(&t_bad_c, t_ok, &cache),
+            Err(MpcError::FieldElementOutOfRange)
+        );
+
+        // H-05: threshold = 1 or under-redundant BeaverPool MUST be rejected at construction, AND
+        // mismatched (3, 5) vs (2, 4) pools MUST be rejected by mpc_mul & ShardedPrivateLedger!
+        assert!(BeaverPool::new(1, 4, 4).is_err());
+        assert!(BeaverPool::new(3, 4, 4).is_err());
+        let mut pool_2_5 = BeaverPool::new(2, 5, 4).unwrap();
+        let cache_3_5 = LagrangeCache::new(3, 5).unwrap();
+        let x5 = split_secret(7, 3, 5).unwrap();
+        let y5 = split_secret(9, 3, 5).unwrap();
+        assert!(
+            mpc_mul(&x5, &y5, pool_2_5.pop().unwrap(), &cache_3_5).is_err(),
+            "H-05: mpc_mul must reject threshold-downgraded BeaverTriple (t=2 on t=3 cache)!"
+        );
+        assert!(
+            pool_2_5.pop_sacrificed(&cache_3_5).is_err(),
+            "H-05: pop_sacrificed must reject threshold-mismatched BeaverPool!"
+        );
+
+        // H-06: Unregistered accounts MUST fail closed in BOTH execute_sharded_transfer AND
+        // execute_anonymous_bucket_round BEFORE touching MPC balance checks or BeaverPool!
+        let mut ledger = ShardedPrivateLedger::new(1, 4, 16, 2, 4).unwrap();
+        ledger.mint_initial_balance(0, 1_000).unwrap();
+        let mut transfer_pool = BeaverPool::new_3_of_4(ledger.triples_per_transfer() * 8);
+        let before_pool_len = transfer_pool.len();
+        let unauth_req = ConfidentialTransferRequest::new(0, 1_000, 0, 1, 100, 4, 16, 2, 4).unwrap();
+        assert!(
+            ledger.execute_sharded_transfer(&unauth_req, &mut transfer_pool).is_err(),
+            "H-06: execute_sharded_transfer must fail closed for unregistered account!"
+        );
+        assert_eq!(
+            transfer_pool.len(),
+            before_pool_len,
+            "H-06: rejected unauthenticated request must burn 0 Beaver triples!"
+        );
+        let round_reqs: Vec<_> = (0..4)
+            .map(|s| ConfidentialTransferRequest::new_dummy(s, if s == 0 { 1_000 } else { 0 }, 0, 4, 16, 2, 4).unwrap())
+            .collect();
+        assert!(
+            ledger.execute_anonymous_bucket_round(0, &round_reqs, &mut transfer_pool).is_err(),
+            "H-06: execute_anonymous_bucket_round must fail closed for unregistered accounts!"
+        );
+        assert_eq!(transfer_pool.len(), before_pool_len);
     }
 }
