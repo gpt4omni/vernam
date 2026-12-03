@@ -5,9 +5,11 @@
 //! (`localnet-chaos`) outside the core `vernam-rs` L1 binary.
 
 use std::env;
+use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+use vernam_bench::fuzzer::{FuzzConfig, run_continuous_fuzzer};
 use vernam_bench::hyper_bench::{run_hyper_benchmark, run_wan_sol_benchmark};
 use vernam_bench::localnet_harness::{
     LocalnetController, run_adversarial_parser_fuzz_suite, run_wan_sol_tcp_proof,
@@ -38,6 +40,8 @@ COMMANDS:
   hyper           Run honest multi-track benchmark suite (L1 SIMD, SPDZ, TCP, 2D-RS-DAS, L2 Streams, Track G Durable L1)
   wan-sol         Run empirical 100ms cross-continent delay-pipe pipelined TCP proof
   localnet-chaos  Run live 4-node TCP fault-injection chaos + Glass-Break recovery + 2,000-iter parser fuzz suite
+  fuzz            Run zero-dependency multi-core continuous mutation fuzzer across all 7 critical Vernam targets
+                  Options: [--seconds N] [--threads T] [--seed S] [--corpus DIR]
   help            Show this help message
 "#
     );
@@ -234,6 +238,78 @@ fn cmd_localnet_chaos() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_u64_seed(raw: &str) -> Result<u64, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed '{raw}': {e}"))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|e| format!("invalid integer seed '{raw}': {e}"))
+    }
+}
+
+fn cmd_fuzz(args: &[String]) -> Result<(), String> {
+    let mut cfg = FuzzConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seconds".to_string())?;
+                cfg.seconds = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seconds '{v}': {e}"))?;
+                if cfg.seconds == 0 {
+                    return Err("--seconds must be >= 1".to_string());
+                }
+            }
+            "--threads" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --threads".to_string())?;
+                cfg.threads = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --threads '{v}': {e}"))?;
+                if cfg.threads == 0 {
+                    return Err("--threads must be >= 1".to_string());
+                }
+            }
+            "--seed" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seed".to_string())?;
+                cfg.seed = parse_u64_seed(v)?;
+            }
+            "--corpus" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --corpus".to_string())?;
+                cfg.corpus_dir = Some(PathBuf::from(v));
+            }
+            other => {
+                return Err(format!(
+                    "unknown fuzz option '{other}' (expected --seconds, --threads, --seed, --corpus)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let report = run_continuous_fuzzer(&cfg)?;
+    println!("{}", report.format_summary());
+    if !report.crashes.is_empty() {
+        return Err(format!(
+            "continuous fuzzer caught {} crash(es) / invariant breach(es)",
+            report.crashes.len()
+        ));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
@@ -242,6 +318,7 @@ fn main() {
         "hyper" | "--hyper" => cmd_hyper(),
         "wan-sol" | "--wan-sol" => cmd_wan_sol(),
         "localnet-chaos" => cmd_localnet_chaos(),
+        "fuzz" => cmd_fuzz(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())

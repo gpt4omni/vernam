@@ -1,0 +1,2 @@
+41494ba2e9d0f04e77fd61d7267bd13eacfe32e6ad5cc095346f3f11dc37d4b7  genesis/mainnet.json
+d1e67dcf88096624bab8f6027ff334f5acfa7413195a30f12228059c885344ee  genesis/testnet.json

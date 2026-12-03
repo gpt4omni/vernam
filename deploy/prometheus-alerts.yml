@@ -1,0 +1,53 @@
+groups:
+  - name: vernam-mainnet-alerts
+    interval: 15s
+    rules:
+      - alert: VernamSafetyFrozen
+        expr: vernam_safety_frozen == 1
+        for: 0m
+        labels:
+          severity: critical
+          component: consensus
+        annotations:
+          summary: "Vernam node entered Emergency Safety Freeze ({{ $labels.instance }})"
+          description: "DurableKernel or LightClient latched SafetyFreezeState::Frozen. Finality is halted. Do not delete MANIFEST files; follow docs/MAINNET_RUNBOOK.md Glass-Break recovery."
+
+      - alert: VernamChainStalled
+        expr: increase(vernam_block_height[5m]) == 0 and up{job="vernam"} == 1
+        for: 5m
+        labels:
+          severity: critical
+          component: consensus
+        annotations:
+          summary: "Vernam chain height stalled on {{ $labels.instance }}"
+          description: "vernam_block_height has not advanced in 5 minutes while the node process is up. Check BFT quorum liveness, peer connectivity, and safety freeze status."
+
+      - alert: VernamLowPeerCount
+        expr: vernam_peer_count < 3 and up{job="vernam"} == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: p2p
+        annotations:
+          summary: "Vernam node has low peer count ({{ $value }}) on {{ $labels.instance }}"
+          description: "Verified peer count has remained below 3 for 5 minutes. Inspect sentry firewall rules, WireGuard links, and NTP clock offset."
+
+      - alert: VernamBootSyncStuck
+        expr: vernam_boot_sync_complete == 0 and up{job="vernam"} == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: sync
+        annotations:
+          summary: "Vernam boot sync gate stuck on {{ $labels.instance }}"
+          description: "Node has not completed BootSyncGate quorum verification after 10 minutes. Verify peer reachability, committee pubkeys, and MANIFEST.anchor integrity."
+
+      - alert: VernamNodeDown
+        expr: up{job="vernam"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: host
+        annotations:
+          summary: "Vernam node unreachable ({{ $labels.instance }})"
+          description: "Prometheus cannot scrape /metrics from {{ $labels.instance }} for 1 minute. Check systemd service status, disk space, and host networking."
