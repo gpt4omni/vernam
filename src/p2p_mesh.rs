@@ -1474,6 +1474,24 @@ impl AntiEclipsePeerTable {
         self.new_table.remove(addr);
     }
 
+    /// HIGH-2: Disconnect a dead or evicted peer from active `outbound` slots without penalizing
+    /// subnet neighbors, freeing the outbound slot immediately.
+    pub fn disconnect_outbound(&mut self, addr: &str) -> bool {
+        self.outbound.remove(addr).is_some()
+    }
+
+    /// HIGH-2: Evict a persistently unreachable non-anchor peer from `outbound`, `inbound`,
+    /// `new_table`, and `tried` so dead addresses can NEVER wedge all 12 outbound slots and halt
+    /// gossip/sync! Anchors are preserved in `tried`/`anchors`.
+    pub fn remove_unreachable(&mut self, addr: &str) {
+        self.outbound.remove(addr);
+        self.inbound.remove(addr);
+        self.new_table.remove(addr);
+        if !self.is_tried_anchor(addr) {
+            self.tried.remove(addr);
+        }
+    }
+
     /// Remove a banned peer AND any non-anchor entries sharing its exact resolved IP (without
     /// collateral `/24` or `/48` subnet eviction on a single strike, `M-03`).
     pub fn evict_banned(&mut self, addr: &str) {

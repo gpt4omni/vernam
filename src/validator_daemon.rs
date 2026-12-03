@@ -743,16 +743,27 @@ pub struct ValidatorDaemon {
     ephemeral_kernel_dir: Option<PathBuf>,
     /// Latched Emergency Safety Freeze flag propagated from cluster `FinalityGuard` (`HIGH-09`).
     safety_frozen: bool,
+    /// True when this daemon was started with externally provisioned OTP tapes and Beaver bank
+    /// (`start_with_provisioned_tapes*`) so `defer_live_mpc_backend_for_boot_sync` never silently
+    /// destroys and regenerates random local tapes (`HIGH-9`).
+    externally_provisioned_tapes: bool,
     stopped: bool,
 }
 
 fn resolve_validator_chain_id() -> Result<u64, String> {
+    let mainnet_cid = crate::address::Network::Mainnet.chain_id();
     if let Ok(raw) = std::env::var("VRNM_CHAIN_ID") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return trimmed
+            let parsed = trimmed
                 .parse::<u64>()
-                .map_err(|e| format!("CRIT-02: invalid VRNM_CHAIN_ID '{trimmed}': {e}"));
+                .map_err(|e| format!("CRIT-02: invalid VRNM_CHAIN_ID '{trimmed}': {e}"))?;
+            if cfg!(feature = "mainnet") && parsed != mainnet_cid {
+                return Err(format!(
+                    "MED-3: VRNM_CHAIN_ID={parsed} is forbidden under --features mainnet (must equal canonical mainnet chain_id {mainnet_cid})"
+                ));
+            }
+            return Ok(parsed);
         }
     }
     if cfg!(feature = "mainnet") {
@@ -1051,6 +1062,7 @@ impl ValidatorDaemon {
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
             safety_frozen: false,
+            externally_provisioned_tapes: false,
             stopped: false,
         })
     }
@@ -1114,6 +1126,7 @@ impl ValidatorDaemon {
             durable_kernel: None,
             ephemeral_kernel_dir: None,
             safety_frozen: false,
+            externally_provisioned_tapes: false,
             stopped: false,
         })
     }
@@ -1128,6 +1141,64 @@ impl ValidatorDaemon {
         peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
         client_in_tapes: Vec<OtpPadTape>,
         client_out_tapes: Vec<OtpPadTape>,
+    ) -> Result<Self, String> {
+        let chain_id = resolve_validator_chain_id()?;
+        Self::start_with_provisioned_tapes_inner(
+            config,
+            beaver_bank,
+            peer_in_tapes,
+            peer_out_tapes,
+            client_in_tapes,
+            client_out_tapes,
+            None,
+            chain_id,
+            None,
+        )
+    }
+
+    /// Start a single-share [`ValidatorDaemon`] wired with externally provisioned pairwise OTP
+    /// tapes, a single-validator [`LocalBeaverBank`], and a Ring 2 `HardenedCommittee`
+    /// `DurableKernel` opened BEFORE binding the live TCP `MpcValidatorDaemon` (`HIGH-9`).
+    ///
+    /// When the reopened kernel has `is_boot_sync_pending() == true`, the exact provisioned
+    /// `MpcDaemonConfig` is preserved intact inside `MpcBackend::DeferredBootSync` and bound
+    /// unchanged when [`Self::complete_kernel_boot_sync`] succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_provisioned_tapes_and_hardened_kernel(
+        config: ValidatorDaemonConfig,
+        beaver_bank: LocalBeaverBank,
+        peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+        peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+        client_in_tapes: Vec<OtpPadTape>,
+        client_out_tapes: Vec<OtpPadTape>,
+        data_dir: impl AsRef<Path>,
+        chain_id: u64,
+        committee_pubkeys: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
+        Self::start_with_provisioned_tapes_inner(
+            config,
+            beaver_bank,
+            peer_in_tapes,
+            peer_out_tapes,
+            client_in_tapes,
+            client_out_tapes,
+            Some(data_dir.as_ref()),
+            chain_id,
+            Some(committee_pubkeys),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_provisioned_tapes_inner(
+        config: ValidatorDaemonConfig,
+        beaver_bank: LocalBeaverBank,
+        peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+        peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+        client_in_tapes: Vec<OtpPadTape>,
+        client_out_tapes: Vec<OtpPadTape>,
+        data_dir: Option<&Path>,
+        chain_id: u64,
+        committee_pubkeys: Option<Vec<[u8; 32]>>,
     ) -> Result<Self, String> {
         config.validate()?;
         if (config.validator_id as usize) >= DIST_NUM_VALIDATORS
@@ -1145,14 +1216,13 @@ impl ValidatorDaemon {
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
         let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
             .map_err(|e| format!("epoch clock: {e}"))?;
-        // M-05: Open Ring 2 DurableKernel and inspect persisted Emergency Safety Freeze latch
-        // STRICTLY BEFORE binding the live TCP `MpcValidatorDaemon` socket!
-        let chain_id = resolve_validator_chain_id()?;
+        // M-05 / HIGH-9: Open Ring 2 DurableKernel and inspect persisted Emergency Safety Freeze
+        // latch and Boot Catch-Up Barrier STRICTLY BEFORE binding the live TCP `MpcValidatorDaemon`!
         let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
             config.validator_id,
-            None,
+            data_dir,
             chain_id,
-            None,
+            committee_pubkeys,
         )?;
         if dk.is_frozen() {
             if let Some(eph) = ephemeral_kernel_dir {
@@ -1227,6 +1297,7 @@ impl ValidatorDaemon {
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
             safety_frozen: false,
+            externally_provisioned_tapes: true,
             stopped: false,
         })
     }
@@ -1310,6 +1381,7 @@ impl ValidatorDaemon {
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
             safety_frozen: initially_frozen,
+            externally_provisioned_tapes: false,
             stopped: false,
         })
     }
@@ -1375,6 +1447,7 @@ impl ValidatorDaemon {
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
             safety_frozen: initially_frozen,
+            externally_provisioned_tapes: false,
             stopped: false,
         })
     }
@@ -1569,17 +1642,19 @@ impl ValidatorDaemon {
         data_dir: impl AsRef<Path>,
         chain_id: u64,
     ) -> Result<(), String> {
+        let was_frozen = self.is_safety_or_kernel_frozen();
         let (mut dk, _) = init_validator_durable_kernel(
             self.config.validator_id,
             Some(data_dir.as_ref()),
             chain_id,
             None,
         )?;
-        // M-05: Propagate existing in-memory safety freeze onto the newly attached DurableKernel!
-        if self.safety_frozen && !dk.is_frozen() {
+        // M-05 / HIGH-8: Propagate existing daemon OR prior-kernel freeze onto the newly attached
+        // DurableKernel so re-attaching a kernel NEVER silently clears an active safety freeze!
+        if was_frozen && !dk.is_frozen() {
             dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze")?;
         }
-        if dk.is_frozen() {
+        if was_frozen || dk.is_frozen() {
             self.safety_frozen = true;
             self.halt_live_mpc_backend();
         } else if dk.is_boot_sync_pending() {
@@ -1603,17 +1678,19 @@ impl ValidatorDaemon {
         chain_id: u64,
         committee_pubkeys: Vec<[u8; 32]>,
     ) -> Result<(), String> {
+        let was_frozen = self.is_safety_or_kernel_frozen();
         let (mut dk, _) = init_validator_durable_kernel(
             self.config.validator_id,
             Some(data_dir.as_ref()),
             chain_id,
             Some(committee_pubkeys),
         )?;
-        // M-05: Propagate existing in-memory safety freeze onto the newly attached DurableKernel!
-        if self.safety_frozen && !dk.is_frozen() {
+        // M-05 / HIGH-8: Propagate existing daemon OR prior-kernel freeze onto the newly attached
+        // DurableKernel so re-attaching a kernel NEVER silently clears an active safety freeze!
+        if was_frozen && !dk.is_frozen() {
             dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze")?;
         }
-        if dk.is_frozen() {
+        if was_frozen || dk.is_frozen() {
             self.safety_frozen = true;
             self.halt_live_mpc_backend();
         } else if dk.is_boot_sync_pending() {
@@ -1635,19 +1712,29 @@ impl ValidatorDaemon {
         &mut self,
         peer_acks: &[vernam_primitives::proof_tokens::BootStatusAck],
     ) -> Result<(), String> {
-        let dk = self
-            .durable_kernel
-            .as_mut()
-            .ok_or_else(|| "no DurableKernel attached to ValidatorDaemon".to_string())?;
-        dk.complete_boot_sync_with_peer_acks(peer_acks)?;
-        if dk.is_frozen() || self.safety_frozen {
+        let (res, kernel_frozen) = {
+            let dk = self
+                .durable_kernel
+                .as_mut()
+                .ok_or_else(|| "no DurableKernel attached to ValidatorDaemon".to_string())?;
+            let res = dk.complete_boot_sync_with_peer_acks(peer_acks);
+            (res, dk.is_frozen())
+        };
+        // HIGH-8: Even when `complete_boot_sync_with_peer_acks` returns `Err(...)`, inspect
+        // `dk.is_frozen()` so a kernel freeze transition immediately latches `safety_frozen` and
+        // halts the live TCP MPC backend!
+        if kernel_frozen || self.safety_frozen {
             self.safety_frozen = true;
             self.halt_live_mpc_backend();
+            if let Err(err) = res {
+                return Err(err);
+            }
             return Err(
                 "H-11: DurableKernel is frozen after boot sync; refusing to bind TCP MPC listener"
                     .to_string(),
             );
         }
+        res?;
         if let MpcBackend::DeferredBootSync { pending_config, .. } = &mut self.backend
             && let Some(cfg) = pending_config.take()
         {
@@ -1711,6 +1798,15 @@ impl ValidatorDaemon {
             MpcBackend::DeferredBootSync { .. } => Ok(()),
             MpcBackend::Stopped { .. } => Ok(()),
             MpcBackend::Owned(mpc) => {
+                // HIGH-9: Never stop and discard an externally provisioned MpcValidatorDaemon
+                // (whose paired OTP tapes, Beaver bank, and live Shamir shares cannot be
+                // regenerated locally without permanently desyncing peer OTP cursors!).
+                if self.externally_provisioned_tapes {
+                    return Err(
+                        "HIGH-9: refusing to discard externally provisioned OTP tapes and Beaver bank during boot-sync deferral; open the hardened DurableKernel at startup via start_with_provisioned_tapes_and_hardened_kernel before binding MPC"
+                            .to_string(),
+                    );
+                }
                 mpc.stop();
                 let bind_addr: SocketAddr = self
                     .config
@@ -1816,13 +1912,22 @@ impl ValidatorDaemon {
         votes: &[vernam_primitives::proof_tokens::QuorumVoteInput],
     ) -> Result<u64, String> {
         if self.is_safety_or_kernel_frozen() {
+            self.safety_frozen = true;
+            self.halt_live_mpc_backend();
             return Err(
                 "HIGH-09: daemon safety freeze active; refusing DurableKernel commit".to_string(),
             );
         }
         let epoch = self.epoch_clock.current_epoch();
         if let Some(ref mut dk) = self.durable_kernel {
-            dk.commit_block_checkpoint_with_votes(view, epoch, circulating_supply, votes)
+            let res = dk.commit_block_checkpoint_with_votes(view, epoch, circulating_supply, votes);
+            // HIGH-8: Propagate any kernel-side Emergency Safety Freeze transition into
+            // `safety_frozen` + `halt_live_mpc_backend()` EVEN WHEN the commit returns `Err(...)`!
+            if dk.is_frozen() {
+                self.safety_frozen = true;
+                self.halt_live_mpc_backend();
+            }
+            res
         } else {
             Ok(0)
         }
@@ -1845,13 +1950,22 @@ impl ValidatorDaemon {
             );
         }
         if self.is_safety_or_kernel_frozen() {
+            self.safety_frozen = true;
+            self.halt_live_mpc_backend();
             return Err(
                 "HIGH-09: daemon safety freeze active; refusing DurableKernel commit".to_string(),
             );
         }
         let epoch = self.epoch_clock.current_epoch();
         if let Some(ref mut dk) = self.durable_kernel {
-            dk.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply)
+            let res = dk.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply);
+            // HIGH-8: Propagate any kernel-side Emergency Safety Freeze transition into
+            // `safety_frozen` + `halt_live_mpc_backend()` EVEN WHEN the commit returns `Err(...)`!
+            if dk.is_frozen() {
+                self.safety_frozen = true;
+                self.halt_live_mpc_backend();
+            }
+            res
         } else {
             Ok(0)
         }
@@ -1978,6 +2092,9 @@ pub struct ValidatorClusterOrchestrator {
     /// Explicit devnet/test opt-in allowing software-simulated `Bb84Channel` PoP mining
     /// (`PopTransportProvenance::SimulatedDevnet`). Defaults to `false` (fail-closed, CRIT-07)!
     allow_simulated_provenance: bool,
+    /// Latched fail-closed halt reason if a mid-loop per-daemon `DurableKernel` commit failed
+    /// after BFT finalization (`MED-4`), preventing continued execution on diverged heights.
+    diverged_halt_reason: Option<String>,
     /// Monotonic counter for test-only extended-committee shielded transfer IDs & PSS refresh IDs.
     #[cfg(test)]
     next_extended_tx_id: u64,
@@ -2267,6 +2384,7 @@ impl ValidatorClusterOrchestrator {
             finality_guard,
             chain_height: 0,
             allow_simulated_provenance: false,
+            diverged_halt_reason: None,
             #[cfg(test)]
             next_extended_tx_id: 0,
             #[cfg(test)]
@@ -2284,11 +2402,18 @@ impl ValidatorClusterOrchestrator {
         self.allow_simulated_provenance = allow;
     }
 
-    /// Returns `true` if either `FinalityGuard` or any daemon's Ring 2 `DurableKernel` has
-    /// latched an Emergency Safety Freeze (`HIGH-09`).
+    /// Returns `true` if either `FinalityGuard`, any daemon's Ring 2 `DurableKernel`, or a
+    /// mid-commit divergence halt (`MED-4`) has latched an Emergency Safety Freeze (`HIGH-09`).
     pub fn is_safety_or_kernel_frozen(&self) -> bool {
-        self.finality_guard.is_safety_frozen()
+        self.diverged_halt_reason.is_some()
+            || self.finality_guard.is_safety_frozen()
             || self.daemons.iter().any(|d| d.is_safety_or_kernel_frozen())
+    }
+
+    /// Returns the latched fail-closed divergence reason if a mid-loop per-daemon kernel commit
+    /// failed after BFT finalization (`MED-4`).
+    pub fn diverged_halt_reason(&self) -> Option<&str> {
+        self.diverged_halt_reason.as_deref()
     }
 
     /// Returns `true` if any daemon's Ring 2 `DurableKernel` Boot Catch-Up Barrier is pending (`H-24`).
@@ -2804,10 +2929,30 @@ impl ValidatorClusterOrchestrator {
         let height = self.chain_height;
         // Commit all daemons' Ring 2 DurableKernels BEFORE advancing any daemon's epoch_clock /
         // metrics so an unexpected mid-loop I/O error never advances only a subset of epoch clocks.
+        // MED-4: If any daemon fails mid-loop after BFT finalization, immediately latch a cluster
+        // divergence halt, mark all daemons frozen, and halt live TCP MPC backends fail-closed!
+        let mut commit_err: Option<String> = None;
         for d in &mut self.daemons {
             // CRIT-01: Commit every finalized block through Ring 2 DurableKernel enforcing
             // supply/conservation/freeze invariants & atomic MANIFEST.current durability!
-            d.commit_block_to_kernel(0, circulating_check)?;
+            if let Err(e) = d.commit_block_to_kernel(0, circulating_check) {
+                commit_err = Some(format!(
+                    "MED-4: daemon {} DurableKernel commit failed mid-loop at height {height}: {e}",
+                    d.validator_id()
+                ));
+                break;
+            }
+        }
+        if let Some(msg) = commit_err {
+            self.diverged_halt_reason = Some(msg.clone());
+            if let Some(ref c) = self.mpc_cluster {
+                c.stop_all();
+            }
+            for d in &mut self.daemons {
+                d.safety_frozen = true;
+                d.halt_live_mpc_backend();
+            }
+            return Err(msg);
         }
         for d in &mut self.daemons {
             let _ = d.epoch_clock.on_block_finalized(height);
@@ -2966,7 +3111,13 @@ impl ValidatorClusterOrchestrator {
             .map_err(|e| format!("failed to open pre-beacon commit window: {e}"))?;
         let mut peer_keys: BTreeMap<(ValidatorId, ValidatorId), PeerReceiptKey> = BTreeMap::new();
         let mut verified_liveness: BTreeMap<ValidatorId, (u64, u64)> = BTreeMap::new();
-        let mut pending_batches = Vec::with_capacity(n);
+        let mut pending_batches: Vec<(
+            u32,
+            u32,
+            crate::pop_mining::MinedPadBatch,
+            AuthenticatedPopCommitment,
+            crate::pop_mining::BilateralDeliveryReceipt,
+        )> = Vec::with_capacity(n);
 
         for vid in 0..n as u32 {
             let expected_cp = pairing_schedule
@@ -2976,36 +3127,55 @@ impl ValidatorClusterOrchestrator {
             let chosen_cp = counterparty_selector(vid, expected_cp);
 
             let peer_key = PeerReceiptKey::generate();
-            let (batch, commitment, receipt) = PopMiner::mine_bilateral_pad_batch(
-                vid as u64,
-                chosen_cp as u64,
-                epoch,
-                DEFAULT_POP_PAD_PAGES,
-                DEFAULT_POP_BEAVER_TRIPLES,
-                &peer_key,
-            )
-            .map_err(|e| format!("validator {vid} bilateral PoP mining failed: {e}"))?;
+            #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+            {
+                let _ = (
+                    &mut commit_window,
+                    &mut peer_keys,
+                    &mut verified_liveness,
+                    &mut pending_batches,
+                    &peer_key,
+                    chosen_cp,
+                    blocks_finalized_in_epoch,
+                );
+                return Err(
+                    "HIGH-15: software BB84 PoP mining is compiled out under --features mainnet; supply hardware ETSI-014/QRNG pads"
+                        .to_string(),
+                );
+            }
+            #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+            {
+                let (batch, commitment, receipt) = PopMiner::mine_bilateral_pad_batch(
+                    vid as u64,
+                    chosen_cp as u64,
+                    epoch,
+                    DEFAULT_POP_PAD_PAGES,
+                    DEFAULT_POP_BEAVER_TRIPLES,
+                    &peer_key,
+                )
+                .map_err(|e| format!("validator {vid} bilateral PoP mining failed: {e}"))?;
 
-            peer_keys.insert((vid as u64, chosen_cp as u64), peer_key);
-            verified_liveness.insert(vid as u64, (blocks_finalized_in_epoch.max(1), 1));
+                peer_keys.insert((vid as u64, chosen_cp as u64), peer_key);
+                verified_liveness.insert(vid as u64, (blocks_finalized_in_epoch.max(1), 1));
 
-            let placeholder_sig = ValidatorVoteSig {
-                validator_id: vid as u64,
-                ots_sig_bytes: Vec::new(),
-                uss_tag: None,
-            };
-            let mut auth_commit = AuthenticatedPopCommitment {
-                commitment,
-                validator_sig: placeholder_sig,
-            };
-            auth_commit.validator_sig = self.validator_keys[vid as usize]
-                .try_sign_message(&auth_commit.canonical_sign_bytes())
-                .map_err(|e| format!("MED-06: validator {vid} commit signing failed: {e}"))?;
-            commit_window
-                .register_commitment(auth_commit.clone(), &self.auth_registry)
-                .map_err(|e| format!("validator {vid} pre-beacon commit lock failed: {e}"))?;
+                let placeholder_sig = ValidatorVoteSig {
+                    validator_id: vid as u64,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                };
+                let mut auth_commit = AuthenticatedPopCommitment {
+                    commitment,
+                    validator_sig: placeholder_sig,
+                };
+                auth_commit.validator_sig = self.validator_keys[vid as usize]
+                    .try_sign_message(&auth_commit.canonical_sign_bytes())
+                    .map_err(|e| format!("MED-06: validator {vid} commit signing failed: {e}"))?;
+                commit_window
+                    .register_commitment(auth_commit.clone(), &self.auth_registry)
+                    .map_err(|e| format!("validator {vid} pre-beacon commit lock failed: {e}"))?;
 
-            pending_batches.push((vid, chosen_cp, batch, auth_commit, receipt));
+                pending_batches.push((vid, chosen_cp, batch, auth_commit, receipt));
+            }
         }
 
         // Phase 3b (C-14): Reveal a fresh threshold challenge beacon STRICTLY AFTER all
@@ -4950,6 +5120,7 @@ mod tests {
                 durable_kernel: Some(dk_reopen),
                 ephemeral_kernel_dir: None,
                 safety_frozen: false,
+                externally_provisioned_tapes: false,
                 stopped: false,
             };
             assert!(
@@ -5262,6 +5433,219 @@ mod tests {
             for dir in dirs {
                 let _ = std::fs::remove_dir_all(dir);
             }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "mainnet"))]
+    fn test_r15_high8_high9_med4_validator_daemon_security() {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{BootStatusAck, PqSignerKey, QuorumVoteInput};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        // --- HIGH-8: Re-attaching a fresh DurableKernel when the prior attached kernel is
+        // frozen (even if daemon.safety_frozen was false) MUST propagate the freeze and halt MPC.
+        {
+            let mut cfg = ValidatorDaemonConfig::default();
+            cfg.validator_id = 0;
+            cfg.mpc_bind_addr = "127.0.0.1:0".to_string();
+            let mut daemon = ValidatorDaemon::start(cfg).expect("start daemon");
+            assert!(daemon.is_mpc_listener_bound());
+            daemon
+                .durable_kernel
+                .as_mut()
+                .unwrap()
+                .latch_safety_freeze("HIGH-8 direct kernel freeze")
+                .unwrap();
+            assert!(!daemon.safety_frozen);
+            assert!(daemon.is_safety_or_kernel_frozen());
+
+            let fresh_dir = std::env::temp_dir().join(format!("vrnm_r15_h8_fresh_{ts}"));
+            let _ = std::fs::remove_dir_all(&fresh_dir);
+            daemon
+                .enable_durable_kernel(&fresh_dir, crate::address::Network::Testnet.chain_id())
+                .expect("enable_durable_kernel");
+            assert!(
+                daemon.safety_frozen,
+                "HIGH-8: daemon.safety_frozen must latch when prior kernel was frozen"
+            );
+            assert!(
+                daemon.durable_kernel().unwrap().is_frozen(),
+                "HIGH-8: newly attached kernel must inherit prior freeze latch"
+            );
+            assert!(
+                !daemon.is_mpc_listener_bound(),
+                "HIGH-8: live TCP MPC backend must be halted on freeze propagation"
+            );
+            daemon.shutdown();
+            let _ = std::fs::remove_dir_all(&fresh_dir);
+        }
+
+        // --- HIGH-9: Externally provisioned tapes must NEVER be silently destroyed when
+        // attaching a boot-sync-pending hardened kernel; startup constructor preserves them!
+        {
+            let mut signers: Vec<PqSignerKey> = (0..4u8)
+                .map(|i| PqSignerKey::from_seed([0x91u8.wrapping_add(i); 32], 4).unwrap())
+                .collect();
+            signers.sort_by_key(PqSignerKey::public_key);
+            let pubkeys: Vec<[u8; 32]> = signers.iter().map(PqSignerKey::public_key).collect();
+            let chain_id = crate::address::Network::Testnet.chain_id();
+            let h_dir = std::env::temp_dir().join(format!("vrnm_r15_h9_{ts}"));
+            let _ = std::fs::remove_dir_all(&h_dir);
+            {
+                let seed = crate::storage::load_or_create_node_kernel_seed(&h_dir).unwrap();
+                let mut dk = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+                    &h_dir,
+                    chain_id,
+                    seed,
+                    pubkeys.clone(),
+                    &[],
+                )
+                .unwrap();
+                let (h1_hash, h1) = dk.preview_wave_header_hash(&[], &[], None, 1).unwrap();
+                let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+                let croot0 = dk.committee_root();
+                let votes: Vec<QuorumVoteInput> = (0..3u64)
+                    .map(|vid| QuorumVoteInput {
+                        validator_id: vid,
+                        signature: signers[vid as usize]
+                            .sign_qc_vote(0, &qc_ctx, vid, h1, 1, &h1_hash, &croot0)
+                            .unwrap(),
+                    })
+                    .collect();
+                dk.commit_verified_wave_with_votes(&[], &[], None, 1, 0, 0, &votes)
+                    .unwrap();
+            }
+
+            let make_provisioned = || {
+                let mut banks = LocalBeaverBank::generate_split_banks(64)
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>();
+                let my_bank = banks[0].take().unwrap();
+                let mut pin: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] = [None, None, None, None];
+                let mut pout: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] = [None, None, None, None];
+                for peer_id in 1..DIST_NUM_VALIDATORS {
+                    let (a, _) = OtpPadTape::generate_pair(4096, 64);
+                    let (b, _) = OtpPadTape::generate_pair(4096, 64);
+                    pin[peer_id] = Some(a);
+                    pout[peer_id] = Some(b);
+                }
+                let (cin, _) = OtpPadTape::generate_pair(4096, 64);
+                let (cout, _) = OtpPadTape::generate_pair(4096, 64);
+                (my_bank, pin, pout, vec![cin], vec![cout])
+            };
+
+            let mut cfg = ValidatorDaemonConfig::default();
+            cfg.validator_id = 0;
+            cfg.mpc_bind_addr = "127.0.0.1:0".to_string();
+            let (bank, pin, pout, cin, cout) = make_provisioned();
+            let mut live = ValidatorDaemon::start_with_provisioned_tapes(
+                cfg.clone(),
+                bank,
+                pin,
+                pout,
+                cin,
+                cout,
+            )
+            .expect("start_with_provisioned_tapes");
+            let err = live
+                .enable_hardened_durable_kernel(&h_dir, chain_id, pubkeys.clone())
+                .expect_err("HIGH-9: must refuse destroying externally provisioned tapes");
+            assert!(err.contains("HIGH-9"), "unexpected error for HIGH-9: {err}");
+            assert!(
+                live.is_mpc_listener_bound(),
+                "HIGH-9: original provisioned MPC listener must remain untouched on error"
+            );
+            live.shutdown();
+
+            let (bank2, pin2, pout2, cin2, cout2) = make_provisioned();
+            let mut deferred = ValidatorDaemon::start_with_provisioned_tapes_and_hardened_kernel(
+                cfg,
+                bank2,
+                pin2,
+                pout2,
+                cin2,
+                cout2,
+                &h_dir,
+                chain_id,
+                pubkeys.clone(),
+            )
+            .expect("start_with_provisioned_tapes_and_hardened_kernel");
+            assert!(deferred.is_boot_sync_pending());
+            assert!(!deferred.is_mpc_listener_bound());
+            let boot_nonce = deferred.durable_kernel().unwrap().boot_nonce();
+            let tip_h = deferred.durable_kernel().unwrap().header().height();
+            let tip_hash = deferred
+                .durable_kernel()
+                .unwrap()
+                .header()
+                .compute_header_hash();
+            let croot = deferred.durable_kernel().unwrap().committee_root();
+            let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
+            let acks: Vec<BootStatusAck> = (0..3u64)
+                .map(|vid| {
+                    let sig = signers[vid as usize]
+                        .sign_boot_ack(
+                            1,
+                            &boot_ctx,
+                            vid,
+                            &boot_nonce,
+                            tip_h,
+                            &tip_hash,
+                            &croot,
+                        )
+                        .unwrap();
+                    BootStatusAck::verify_and_mint(
+                        vid, boot_ctx, boot_nonce, tip_h, tip_hash, croot, &pubkeys, &sig,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            deferred.complete_kernel_boot_sync(&acks).unwrap();
+            assert!(!deferred.is_boot_sync_pending());
+            assert!(deferred.is_mpc_listener_bound());
+            deferred.shutdown();
+            let _ = std::fs::remove_dir_all(&h_dir);
+        }
+
+        // --- MED-4: Mid-loop kernel failure in finalize_express_bft_block must latch cluster
+        // divergence halt and halt all daemons' MPC backends fail-closed.
+        {
+            let mut cluster =
+                ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 2).expect("spawn cluster");
+            cluster.finalize_express_bft_block(Vec::new()).unwrap();
+            let d2_dir = cluster.daemons[2]
+                .ephemeral_kernel_dir
+                .as_ref()
+                .unwrap()
+                .clone();
+            std::fs::remove_dir_all(&d2_dir).unwrap();
+            let err = cluster
+                .finalize_express_bft_block(Vec::new())
+                .expect_err("MED-4: mid-loop kernel commit I/O failure must abort");
+            assert!(err.contains("MED-4"), "unexpected MED-4 error: {err}");
+            assert!(
+                cluster.diverged_halt_reason().is_some(),
+                "MED-4: cluster must latch diverged_halt_reason"
+            );
+            assert!(
+                cluster.is_safety_or_kernel_frozen(),
+                "MED-4: cluster must report frozen/halted after mid-loop divergence"
+            );
+            assert!(
+                cluster.daemons.iter().all(|d| !d.is_mpc_listener_bound()),
+                "MED-4: all daemons' live MPC listeners must be halted"
+            );
+            assert!(
+                cluster.finalize_express_bft_block(Vec::new()).is_err(),
+                "MED-4: subsequent block finalization must remain blocked"
+            );
+            cluster.shutdown();
         }
     }
 }

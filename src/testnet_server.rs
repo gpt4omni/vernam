@@ -57,11 +57,11 @@ use crate::ots_sig::{
 use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
 #[cfg(not(feature = "mainnet"))]
 use crate::pop_mining::{
-    BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt,
-    PeerReceiptKey, PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopError, PopProof,
-    PopReplayRegistry, PopTransportProvenance, PopVerificationReceipt, QkdTelemetry,
-    compute_beaver_sha3_root, compute_pages_sha3_root, sha3_page_digest, sha3_triple_digest,
-    verify_pop_difficulty,
+    BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, EntropyAuditStats,
+    MAX_POP_BEAVER_TRIPLES, MAX_POP_PAD_PAGES, PeerReceiptKey, PopAuditPolicy, PopAuditor,
+    PopChallenge, PopCommitment, PopError, PopProof, PopReplayRegistry, PopTransportProvenance,
+    PopVerificationReceipt, QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root,
+    sha3_page_digest, sha3_triple_digest, verify_pop_difficulty,
 };
 #[cfg(not(feature = "mainnet"))]
 use crate::privacy_mpc::{
@@ -1424,6 +1424,329 @@ struct StagedHttpPopSubmission {
     verified_receipt: PopVerificationReceipt,
 }
 
+#[cfg(not(feature = "mainnet"))]
+impl StagedHttpPopSubmission {
+    fn encode_to(&self, out: &mut Vec<u8>) {
+        let put_qkd = |buf: &mut Vec<u8>, q: &QkdTelemetry| {
+            buf.extend_from_slice(&q.qber.to_bits().to_le_bytes());
+            buf.extend_from_slice(&(q.sifted_bits as u64).to_le_bytes());
+            buf.extend_from_slice(&q.signal_yield.to_bits().to_le_bytes());
+            buf.extend_from_slice(&q.decoy_yield.to_bits().to_le_bytes());
+            buf.extend_from_slice(&q.vacuum_yield.to_bits().to_le_bytes());
+            buf.extend_from_slice(&q.decoy_yield_ratio.to_bits().to_le_bytes());
+            buf.extend_from_slice(&q.single_photon_yield_lower_bound.to_bits().to_le_bytes());
+        };
+        out.extend_from_slice(&self.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        // PopCommitment
+        out.extend_from_slice(&self.commitment.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.commitment.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.commitment.pad_pages_mined as u32).to_le_bytes());
+        out.extend_from_slice(&(self.commitment.beaver_triples_mined as u32).to_le_bytes());
+        out.extend_from_slice(&(self.commitment.page_digests.len() as u32).to_le_bytes());
+        for d in &self.commitment.page_digests {
+            out.extend_from_slice(d);
+        }
+        out.extend_from_slice(&self.commitment.batch_commitment);
+        out.extend_from_slice(&(self.commitment.beaver_triple_digests.len() as u32).to_le_bytes());
+        for d in &self.commitment.beaver_triple_digests {
+            out.extend_from_slice(d);
+        }
+        out.extend_from_slice(&self.commitment.beaver_commitment);
+        // PopProof
+        out.extend_from_slice(&self.proof.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.proof.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.proof.pad_pages_mined as u32).to_le_bytes());
+        out.extend_from_slice(&(self.proof.beaver_triples_mined as u32).to_le_bytes());
+        out.extend_from_slice(&(self.proof.audited_pad_index as u32).to_le_bytes());
+        out.extend_from_slice(&(self.proof.audited_triple_index as u32).to_le_bytes());
+        out.extend_from_slice(&(self.proof.audit_pad_sample.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.proof.audit_pad_sample);
+        out.extend_from_slice(&(self.proof.audited_pad_samples.len() as u32).to_le_bytes());
+        for (slot_idx, sample) in &self.proof.audited_pad_samples {
+            out.extend_from_slice(&(*slot_idx as u32).to_le_bytes());
+            out.extend_from_slice(&(sample.len() as u32).to_le_bytes());
+            out.extend_from_slice(sample);
+        }
+        out.extend_from_slice(&self.proof.sacrificed_triple.a.to_le_bytes());
+        out.extend_from_slice(&self.proof.sacrificed_triple.b.to_le_bytes());
+        out.extend_from_slice(&self.proof.sacrificed_triple.c.to_le_bytes());
+        out.extend_from_slice(&(self.proof.page_digests.len() as u32).to_le_bytes());
+        for &d in &self.proof.page_digests {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&self.proof.batch_commitment);
+        out.extend_from_slice(&self.proof.sample_commitment_tag);
+        out.extend_from_slice(&self.proof.challenged_slots_tag);
+        put_qkd(out, &self.proof.qkd_telemetry);
+        out.extend_from_slice(&self.proof.blocks_finalized.to_le_bytes());
+        out.extend_from_slice(&self.proof.pss_refreshes_completed.to_le_bytes());
+        // BilateralDeliveryReceipt
+        out.extend_from_slice(&self.peer_receipt.provider_id.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.counterparty_id.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.peer_receipt.pad_pages_delivered as u32).to_le_bytes());
+        out.extend_from_slice(&(self.peer_receipt.beaver_triples_delivered as u32).to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.pages_commitment_root);
+        out.extend_from_slice(&self.peer_receipt.beaver_commitment_root);
+        put_qkd(out, &self.peer_receipt.observed_qkd);
+        out.extend_from_slice(&self.peer_receipt.counterparty_mac);
+        // PopVerificationReceipt
+        out.extend_from_slice(&self.verified_receipt.validator_id.to_le_bytes());
+        match self.verified_receipt.counterparty_id {
+            Some(cp) => {
+                out.push(1);
+                out.extend_from_slice(&cp.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&self.verified_receipt.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.verified_receipt.mined_pad_pages as u32).to_le_bytes());
+        out.extend_from_slice(&(self.verified_receipt.usable_pad_pages as u32).to_le_bytes());
+        out.extend_from_slice(&(self.verified_receipt.mined_beaver_triples as u32).to_le_bytes());
+        out.extend_from_slice(&(self.verified_receipt.usable_beaver_triples as u32).to_le_bytes());
+        let es = &self.verified_receipt.entropy_stats;
+        out.extend_from_slice(&(es.sample_bytes as u32).to_le_bytes());
+        out.extend_from_slice(&(es.total_bits as u32).to_le_bytes());
+        out.extend_from_slice(&(es.ones_count as u32).to_le_bytes());
+        out.extend_from_slice(&es.ones_ratio.to_bits().to_le_bytes());
+        out.extend_from_slice(&es.monobit_z_score.to_bits().to_le_bytes());
+        out.extend_from_slice(&(es.runs_count as u32).to_le_bytes());
+        out.extend_from_slice(&es.expected_runs.to_bits().to_le_bytes());
+        out.extend_from_slice(&es.runs_z_score.to_bits().to_le_bytes());
+        out.extend_from_slice(&(es.unique_bytes as u32).to_le_bytes());
+        out.extend_from_slice(&(es.non_zero_bytes as u32).to_le_bytes());
+        put_qkd(out, &self.verified_receipt.qkd_telemetry);
+        let ct = &self.verified_receipt.contribution;
+        out.extend_from_slice(&ct.pad_pages_supplied.to_le_bytes());
+        out.extend_from_slice(&ct.beaver_triples_contributed.to_le_bytes());
+        out.extend_from_slice(&ct.blocks_finalized.to_le_bytes());
+        out.extend_from_slice(&ct.pss_refreshes_completed.to_le_bytes());
+        out.extend_from_slice(&self.verified_receipt.verified_commitment_tag);
+    }
+
+    fn decode_from(bytes: &[u8], off: &mut usize) -> Result<Self, String> {
+        let rd_u32 = |o: &mut usize| -> Result<u32, String> {
+            if *o + 4 > bytes.len() {
+                return Err("HIGH-7: truncated staged PoP u32".into());
+            }
+            let v = u32::from_le_bytes(bytes[*o..*o + 4].try_into().unwrap());
+            *o += 4;
+            Ok(v)
+        };
+        let rd_u64 = |o: &mut usize| -> Result<u64, String> {
+            if *o + 8 > bytes.len() {
+                return Err("HIGH-7: truncated staged PoP u64".into());
+            }
+            let v = u64::from_le_bytes(bytes[*o..*o + 8].try_into().unwrap());
+            *o += 8;
+            Ok(v)
+        };
+        let rd_u128 = |o: &mut usize| -> Result<u128, String> {
+            if *o + 16 > bytes.len() {
+                return Err("HIGH-7: truncated staged PoP u128".into());
+            }
+            let v = u128::from_le_bytes(bytes[*o..*o + 16].try_into().unwrap());
+            *o += 16;
+            Ok(v)
+        };
+        let rd_16 = |o: &mut usize| -> Result<[u8; 16], String> {
+            if *o + 16 > bytes.len() {
+                return Err("HIGH-7: truncated staged PoP 16B".into());
+            }
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&bytes[*o..*o + 16]);
+            *o += 16;
+            Ok(a)
+        };
+        let rd_32 = |o: &mut usize| -> Result<[u8; 32], String> {
+            if *o + 32 > bytes.len() {
+                return Err("HIGH-7: truncated staged PoP 32B".into());
+            }
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&bytes[*o..*o + 32]);
+            *o += 32;
+            Ok(a)
+        };
+        let rd_qkd = |o: &mut usize| -> Result<QkdTelemetry, String> {
+            Ok(QkdTelemetry {
+                qber: f64::from_bits(rd_u64(o)?),
+                sifted_bits: rd_u64(o)? as usize,
+                signal_yield: f64::from_bits(rd_u64(o)?),
+                decoy_yield: f64::from_bits(rd_u64(o)?),
+                vacuum_yield: f64::from_bits(rd_u64(o)?),
+                decoy_yield_ratio: f64::from_bits(rd_u64(o)?),
+                single_photon_yield_lower_bound: f64::from_bits(rd_u64(o)?),
+            })
+        };
+
+        let validator_id = rd_u64(off)?;
+        let epoch = rd_u64(off)?;
+        let c_vid = rd_u64(off)?;
+        let c_ep = rd_u64(off)?;
+        let c_pages = rd_u32(off)? as usize;
+        let c_triples = rd_u32(off)? as usize;
+        let pd_cnt = rd_u32(off)? as usize;
+        if pd_cnt > MAX_POP_PAD_PAGES {
+            return Err("HIGH-7: staged PoP page_digests exceeds cap".into());
+        }
+        let mut page_digests = Vec::with_capacity(pd_cnt);
+        for _ in 0..pd_cnt {
+            page_digests.push(rd_32(off)?);
+        }
+        let batch_commitment = rd_32(off)?;
+        let bd_cnt = rd_u32(off)? as usize;
+        if bd_cnt > MAX_POP_BEAVER_TRIPLES {
+            return Err("HIGH-7: staged PoP beaver_triple_digests exceeds cap".into());
+        }
+        let mut beaver_triple_digests = Vec::with_capacity(bd_cnt);
+        for _ in 0..bd_cnt {
+            beaver_triple_digests.push(rd_32(off)?);
+        }
+        let beaver_commitment = rd_32(off)?;
+        let commitment = PopCommitment {
+            validator_id: c_vid,
+            epoch: c_ep,
+            pad_pages_mined: c_pages,
+            beaver_triples_mined: c_triples,
+            page_digests,
+            batch_commitment,
+            beaver_triple_digests,
+            beaver_commitment,
+        };
+
+        let p_vid = rd_u64(off)?;
+        let p_ep = rd_u64(off)?;
+        let p_pages = rd_u32(off)? as usize;
+        let p_triples = rd_u32(off)? as usize;
+        let audited_pad_index = rd_u32(off)? as usize;
+        let audited_triple_index = rd_u32(off)? as usize;
+        let s_len = rd_u32(off)? as usize;
+        if s_len > 4096 || *off + s_len > bytes.len() {
+            return Err("HIGH-7: staged PoP audit_pad_sample invalid length".into());
+        }
+        let audit_pad_sample = bytes[*off..*off + s_len].to_vec();
+        *off += s_len;
+        let samples_cnt = rd_u32(off)? as usize;
+        if samples_cnt > MAX_POP_PAD_PAGES {
+            return Err("HIGH-7: staged PoP audited_pad_samples exceeds cap".into());
+        }
+        let mut audited_pad_samples = Vec::with_capacity(samples_cnt);
+        for _ in 0..samples_cnt {
+            let slot_idx = rd_u32(off)? as usize;
+            let len = rd_u32(off)? as usize;
+            if len > 4096 || *off + len > bytes.len() {
+                return Err("HIGH-7: staged PoP sample invalid length".into());
+            }
+            let sample = bytes[*off..*off + len].to_vec();
+            *off += len;
+            audited_pad_samples.push((slot_idx, sample));
+        }
+        let sacrificed_triple = BeaverTriple {
+            a: rd_u128(off)?,
+            b: rd_u128(off)?,
+            c: rd_u128(off)?,
+        };
+        let cw_cnt = rd_u32(off)? as usize;
+        if cw_cnt > MAX_POP_PAD_PAGES {
+            return Err("HIGH-7: staged PoP proof page_digests exceeds cap".into());
+        }
+        let mut proof_page_digests = Vec::with_capacity(cw_cnt);
+        for _ in 0..cw_cnt {
+            proof_page_digests.push(rd_u128(off)?);
+        }
+        let proof = PopProof {
+            validator_id: p_vid,
+            epoch: p_ep,
+            pad_pages_mined: p_pages,
+            beaver_triples_mined: p_triples,
+            audited_pad_index,
+            audited_triple_index,
+            audit_pad_sample,
+            audited_pad_samples,
+            sacrificed_triple,
+            page_digests: proof_page_digests,
+            batch_commitment: rd_16(off)?,
+            sample_commitment_tag: rd_16(off)?,
+            challenged_slots_tag: rd_16(off)?,
+            qkd_telemetry: rd_qkd(off)?,
+            blocks_finalized: rd_u64(off)?,
+            pss_refreshes_completed: rd_u64(off)?,
+        };
+
+        let peer_receipt = BilateralDeliveryReceipt {
+            provider_id: rd_u64(off)?,
+            counterparty_id: rd_u64(off)?,
+            epoch: rd_u64(off)?,
+            pad_pages_delivered: rd_u32(off)? as usize,
+            beaver_triples_delivered: rd_u32(off)? as usize,
+            pages_commitment_root: rd_32(off)?,
+            beaver_commitment_root: rd_32(off)?,
+            observed_qkd: rd_qkd(off)?,
+            counterparty_mac: rd_16(off)?,
+        };
+
+        let vr_vid = rd_u64(off)?;
+        if *off >= bytes.len() {
+            return Err("HIGH-7: truncated staged PoP counterparty tag".into());
+        }
+        let has_cp = bytes[*off];
+        *off += 1;
+        let vr_cp = match has_cp {
+            0 => None,
+            1 => Some(rd_u64(off)?),
+            _ => return Err("HIGH-7: invalid staged PoP counterparty tag".into()),
+        };
+        let vr_ep = rd_u64(off)?;
+        let mined_pad_pages = rd_u32(off)? as usize;
+        let usable_pad_pages = rd_u32(off)? as usize;
+        let mined_beaver_triples = rd_u32(off)? as usize;
+        let usable_beaver_triples = rd_u32(off)? as usize;
+        let entropy_stats = EntropyAuditStats {
+            sample_bytes: rd_u32(off)? as usize,
+            total_bits: rd_u32(off)? as usize,
+            ones_count: rd_u32(off)? as usize,
+            ones_ratio: f64::from_bits(rd_u64(off)?),
+            monobit_z_score: f64::from_bits(rd_u64(off)?),
+            runs_count: rd_u32(off)? as usize,
+            expected_runs: f64::from_bits(rd_u64(off)?),
+            runs_z_score: f64::from_bits(rd_u64(off)?),
+            unique_bytes: rd_u32(off)? as usize,
+            non_zero_bytes: rd_u32(off)? as usize,
+        };
+        let vr_qkd = rd_qkd(off)?;
+        let contribution = EpochContribution {
+            pad_pages_supplied: rd_u64(off)?,
+            beaver_triples_contributed: rd_u64(off)?,
+            blocks_finalized: rd_u64(off)?,
+            pss_refreshes_completed: rd_u64(off)?,
+        };
+        let verified_commitment_tag = rd_16(off)?;
+        let verified_receipt = PopVerificationReceipt {
+            validator_id: vr_vid,
+            counterparty_id: vr_cp,
+            epoch: vr_ep,
+            mined_pad_pages,
+            usable_pad_pages,
+            mined_beaver_triples,
+            usable_beaver_triples,
+            entropy_stats,
+            qkd_telemetry: vr_qkd,
+            contribution,
+            verified_commitment_tag,
+        };
+
+        Ok(Self {
+            validator_id,
+            epoch,
+            commitment,
+            proof,
+            peer_receipt,
+            verified_receipt,
+        })
+    }
+}
+
 /// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`, `M-16`, `M-17`, `H-13`).
 #[cfg(not(feature = "mainnet"))]
 struct TestnetRollbackCheckpoint {
@@ -1838,6 +2161,8 @@ impl TestnetState {
         let mut restored_current_epoch_beacon: Option<(u64, u128)> = None;
         let mut restored_epoch_pop_verified: BTreeSet<u64> = BTreeSet::new();
         let mut restored_epoch_pop_payouts: BTreeMap<u64, (String, VernamAddress)> = BTreeMap::new();
+        let mut restored_staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission> =
+            BTreeMap::new();
         let mut restored_cosigned_pop_sessions: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut spent_leaf_registry = SpentLeafRegistry::default();
         let mut uss_verifier_store =
@@ -1896,6 +2221,7 @@ impl TestnetState {
             restored_current_epoch_beacon = aux.current_epoch_beacon;
             restored_epoch_pop_verified = aux.epoch_pop_verified_validators;
             restored_epoch_pop_payouts = aux.epoch_pop_payout_targets;
+            restored_staged_epoch_pop_submissions = aux.staged_epoch_pop_submissions;
             restored_cosigned_pop_sessions = aux.cosigned_pop_sessions;
         }
 
@@ -2109,7 +2435,7 @@ impl TestnetState {
             current_epoch_beacon: restored_current_epoch_beacon,
             epoch_pop_verified_validators: restored_epoch_pop_verified,
             epoch_pop_payout_targets: restored_epoch_pop_payouts,
-            staged_epoch_pop_submissions: BTreeMap::new(),
+            staged_epoch_pop_submissions: restored_staged_epoch_pop_submissions,
             cosigned_pop_sessions: restored_cosigned_pop_sessions,
             registered_peer_receipt_keys: BTreeMap::new(),
             express_txs,
@@ -2788,7 +3114,7 @@ impl TestnetState {
                     + self.seen_fraud_proof_ids.len())
                     * 32,
         );
-        out.extend_from_slice(b"VTNAUX08");
+        out.extend_from_slice(b"VTNAUX09");
         out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
         out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
         out.extend_from_slice(&bound_snapshot_commitment);
@@ -2883,6 +3209,12 @@ impl TestnetState {
         for &(vid, ep) in &self.cosigned_pop_sessions {
             out.extend_from_slice(&vid.to_le_bytes());
             out.extend_from_slice(&ep.to_le_bytes());
+        }
+        // HIGH-7: Persist staged verified HTTP PoP submissions in VTNAUX09 so mid-epoch restarts
+        // preserve batch Sattolo hijack attribution, PopReplayRegistry recording, and epoch rewards!
+        out.extend_from_slice(&(self.staged_epoch_pop_submissions.len() as u32).to_le_bytes());
+        for staged in self.staged_epoch_pop_submissions.values() {
+            staged.encode_to(&mut out);
         }
         out
     }
@@ -4572,6 +4904,13 @@ pub fn pop_http_receipt_sign_bytes(
     out.extend_from_slice(&peer_receipt.pages_commitment_root);
     out.extend_from_slice(&peer_receipt.beaver_commitment_root);
     out.extend_from_slice(&peer_receipt.observed_qkd.qber.to_bits().to_le_bytes());
+    // CRIT-6: Exact bit-for-bit parity with `BilateralDeliveryReceipt::compute_mac` and
+    // `AuthenticatedPopSubmission::receipt_sign_bytes` so a malicious provider can NEVER alter
+    // `sifted_bits` (or yields) after receiving an honest counterparty signature to frame/slash!
+    out.extend_from_slice(&(peer_receipt.observed_qkd.sifted_bits as u64).to_le_bytes());
+    out.extend_from_slice(&peer_receipt.observed_qkd.signal_yield.to_bits().to_le_bytes());
+    out.extend_from_slice(&peer_receipt.observed_qkd.decoy_yield.to_bits().to_le_bytes());
+    out.extend_from_slice(&peer_receipt.observed_qkd.vacuum_yield.to_bits().to_le_bytes());
     out.extend_from_slice(
         &peer_receipt
             .observed_qkd
@@ -4861,6 +5200,7 @@ struct DecodedTestnetAuxState {
     current_epoch_beacon: Option<(u64, u128)>,
     epoch_pop_verified_validators: BTreeSet<u64>,
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
+    staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission>,
     cosigned_pop_sessions: BTreeSet<(u64, u64)>,
 }
 
@@ -4869,21 +5209,27 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    // M-19, M-23, CRIT-03, L-06, M-17: Strict fail-closed sequence-bound VTNAUX08..04 format only.
-    let (has_seen_fraud_ids, has_v2_auth_stores, has_path_b_nullifiers, has_epoch_pop_state) =
-        match &bytes[0..8] {
-            b"VTNAUX08" => (true, true, true, true),
-            b"VTNAUX07" => (true, true, true, false),
-            b"VTNAUX06" => (true, true, false, false),
-            b"VTNAUX05" => (true, false, false, false),
-            b"VTNAUX04" => (false, false, false, false),
-            _ => {
-                return Err(
-                    "invalid aux_state.bin magic (expected sequence-bound VTNAUX08/VTNAUX07/VTNAUX06/VTNAUX05)"
-                        .to_string(),
-                );
-            }
-        };
+    // M-19, M-23, CRIT-03, L-06, M-17, HIGH-7: Strict fail-closed sequence-bound VTNAUX09..04 format.
+    let (
+        has_seen_fraud_ids,
+        has_v2_auth_stores,
+        has_path_b_nullifiers,
+        has_epoch_pop_state,
+        has_staged_pop_subs,
+    ) = match &bytes[0..8] {
+        b"VTNAUX09" => (true, true, true, true, true),
+        b"VTNAUX08" => (true, true, true, true, false),
+        b"VTNAUX07" => (true, true, true, false, false),
+        b"VTNAUX06" => (true, true, false, false, false),
+        b"VTNAUX05" => (true, false, false, false, false),
+        b"VTNAUX04" => (false, false, false, false, false),
+        _ => {
+            return Err(
+                "invalid aux_state.bin magic (expected sequence-bound VTNAUX09/VTNAUX08/VTNAUX07/VTNAUX06/VTNAUX05)"
+                    .to_string(),
+            );
+        }
+    };
     let mut off = 8usize;
     let read_u32 = |o: &mut usize| -> Result<u32, String> {
         if *o + 4 > bytes.len() {
@@ -5096,6 +5442,17 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
             cosigned_pop_sessions.insert((vid, ep));
         }
     }
+    let mut staged_epoch_pop_submissions = BTreeMap::new();
+    if has_staged_pop_subs {
+        let staged_cnt = read_u32(&mut off)? as usize;
+        if staged_cnt > 1_024 {
+            return Err("HIGH-7: aux_state.bin staged_epoch_pop_submissions exceeds cap".to_string());
+        }
+        for _ in 0..staged_cnt {
+            let sub = StagedHttpPopSubmission::decode_from(bytes, &mut off)?;
+            staged_epoch_pop_submissions.insert(sub.validator_id, sub);
+        }
+    }
 
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
@@ -5124,6 +5481,7 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         current_epoch_beacon,
         epoch_pop_verified_validators,
         epoch_pop_payout_targets,
+        staged_epoch_pop_submissions,
         cosigned_pop_sessions,
     })
 }
@@ -7079,12 +7437,18 @@ impl TestnetServer {
                         );
                     }
                 }
+                let signal_yield_bits = parse_json_u64(&req.body, "signal_yield_bits")
+                    .unwrap_or_else(|| 0.40_f64.to_bits());
+                let decoy_yield_bits = parse_json_u64(&req.body, "decoy_yield_bits")
+                    .unwrap_or_else(|| 0.16_f64.to_bits());
+                let vacuum_yield_bits = parse_json_u64(&req.body, "vacuum_yield_bits")
+                    .unwrap_or_else(|| 0.0_f64.to_bits());
                 let observed_qkd = QkdTelemetry {
                     qber: f64::from_bits(qber_bits),
                     sifted_bits: sifted_bits_u64 as usize,
-                    signal_yield: 0.40,
-                    decoy_yield: 0.16,
-                    vacuum_yield: 0.0,
+                    signal_yield: f64::from_bits(signal_yield_bits),
+                    decoy_yield: f64::from_bits(decoy_yield_bits),
+                    vacuum_yield: f64::from_bits(vacuum_yield_bits),
                     decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
                     single_photon_yield_lower_bound: f64::from_bits(y1_bits),
                 };
@@ -7465,12 +7829,18 @@ impl TestnetServer {
                     }
                 }
 
+                let signal_yield_bits = parse_json_u64(&req.body, "signal_yield_bits")
+                    .unwrap_or_else(|| 0.40_f64.to_bits());
+                let decoy_yield_bits = parse_json_u64(&req.body, "decoy_yield_bits")
+                    .unwrap_or_else(|| 0.16_f64.to_bits());
+                let vacuum_yield_bits = parse_json_u64(&req.body, "vacuum_yield_bits")
+                    .unwrap_or_else(|| 0.0_f64.to_bits());
                 let qkd_telemetry = QkdTelemetry {
                     qber: f64::from_bits(qber_bits),
                     sifted_bits: sifted_bits_u64 as usize,
-                    signal_yield: 0.40,
-                    decoy_yield: 0.16,
-                    vacuum_yield: 0.0,
+                    signal_yield: f64::from_bits(signal_yield_bits),
+                    decoy_yield: f64::from_bits(decoy_yield_bits),
+                    vacuum_yield: f64::from_bits(vacuum_yield_bits),
                     decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
                     single_photon_yield_lower_bound: f64::from_bits(y1_bits),
                 };
@@ -7776,6 +8146,25 @@ impl TestnetServer {
                                 && (receipt.contribution.pad_pages_supplied == 0
                                     || receipt.contribution.beaver_triples_contributed == 0)
                             {
+                                // MED-2: Atomically roll back `used_pop_submit_digests` and
+                                // `pending_pop_commits` on error so RAM and disk never diverge!
+                                if let Some(cp) = rollback_cp {
+                                    guard.restore_rollback_checkpoint(cp);
+                                } else {
+                                    guard.used_pop_submit_digests.remove(&submit_msg);
+                                    guard.pending_pop_commits.insert(
+                                        validator_id,
+                                        (
+                                            session_epoch,
+                                            beacon_gamma,
+                                            challenge_beacon_gamma,
+                                            expected_counterparty,
+                                            commitment,
+                                            challenge,
+                                            peer_key,
+                                        ),
+                                    );
+                                }
                                 return HttpResponse::err_json(
                                     400,
                                     "Bad Request",
@@ -10040,13 +10429,16 @@ mod tests {
         }
         triples_json.push(']');
         let body = format!(
-            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"beaver_triples_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
+            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"beaver_triples_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"signal_yield_bits\":{},\"decoy_yield_bits\":{},\"vacuum_yield_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
             validator_id,
             epoch,
             pages_json,
             triples_json,
             batch.qkd_telemetry.qber.to_bits(),
             batch.qkd_telemetry.sifted_bits,
+            batch.qkd_telemetry.signal_yield.to_bits(),
+            batch.qkd_telemetry.decoy_yield.to_bits(),
+            batch.qkd_telemetry.vacuum_yield.to_bits(),
             batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
             batch.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
         );
@@ -10125,6 +10517,9 @@ mod tests {
                 "\"challenged_slots_tag\":\"{}\",",
                 "\"qber_bits\":{},",
                 "\"sifted_bits\":{},",
+                "\"signal_yield_bits\":{},",
+                "\"decoy_yield_bits\":{},",
+                "\"vacuum_yield_bits\":{},",
                 "\"decoy_ratio_bits\":{},",
                 "\"y1_bits\":{},",
                 "\"counterparty_id\":{},",
@@ -10147,6 +10542,9 @@ mod tests {
             hex_encode(&proof.challenged_slots_tag),
             proof.qkd_telemetry.qber.to_bits(),
             proof.qkd_telemetry.sifted_bits,
+            proof.qkd_telemetry.signal_yield.to_bits(),
+            proof.qkd_telemetry.decoy_yield.to_bits(),
+            proof.qkd_telemetry.vacuum_yield.to_bits(),
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             receipt.counterparty_id,
@@ -11096,34 +11494,19 @@ mod tests {
             100_000,
         )
         .expect("grind diff2");
-        let overlap = proof2
-            .audited_pad_samples
-            .iter()
-            .any(|(_, s)| proof0.audited_pad_samples.iter().any(|(_, s0)| s == s0));
-        if !overlap {
-            let mut bad_receipt = peer_receipt2.clone();
-            bad_receipt.counterparty_mac[0] ^= 0xff;
-            let slash_resp2 = TestnetServer::route_request(
-                &state,
-                &HttpRequest::post_json(
-                    "/pop/submit",
-                    sign_pop_submit_body(&proof2, &bad_receipt, "", Some(nonce2), &k2),
-                ),
-            );
-            assert_eq!(slash_resp2.status_code, 400);
-            assert!(slash_resp2.body.contains("\"slashed\":true"));
-        } else {
-            let slash_resp2 = TestnetServer::route_request(
-                &state,
-                &HttpRequest::post_json(
-                    "/pop/submit",
-                    sign_pop_submit_body(&proof2, &peer_receipt2, "", Some(nonce2), &k2),
-                ),
-            );
-            assert_eq!(slash_resp2.status_code, 400);
-            assert!(slash_resp2.body.contains("\"slashed\":true"));
-            assert!(slash_resp2.body.contains("replay"));
-        }
+        // CRIT-2: Cross-epoch pad replay is caught 100% deterministically against all committed
+        // prior-epoch digests even when random challenged slots do not overlap!
+        let _ = &proof0;
+        let slash_resp2 = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/pop/submit",
+                sign_pop_submit_body(&proof2, &peer_receipt2, "", Some(nonce2), &k2),
+            ),
+        );
+        assert_eq!(slash_resp2.status_code, 400, "replay body: {}", slash_resp2.body);
+        assert!(slash_resp2.body.contains("\"slashed\":true"), "body: {}", slash_resp2.body);
+        assert!(slash_resp2.body.contains("replay"), "body: {}", slash_resp2.body);
         let _ = compute_pages_sha3_root(2, 1, &c2.page_digests);
         let _ = &mut proof2;
         assert_eq!(
@@ -14768,5 +15151,130 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir_m15);
         }
+    }
+
+    #[test]
+    fn test_r15_crit6_high7_testnet_pop_security() {
+        use crate::pop_mining::{AuthenticatedPopCommitment, AuthenticatedPopSubmission, PopMiner};
+
+        // 1. CRIT-6: `pop_http_receipt_sign_bytes` MUST bind `sifted_bits`, `signal_yield`,
+        //    `decoy_yield`, and `vacuum_yield` (exact parity with `BilateralDeliveryReceipt::compute_mac`
+        //    and `AuthenticatedPopSubmission::receipt_sign_bytes`) so tampering `sifted_bits` cannot
+        //    frame and 50%-slash an honest counterparty!
+        let peer_key = PeerReceiptKey::generate();
+        let (batch, commit, receipt) =
+            PopMiner::mine_bilateral_pad_batch(0, 1, 1, 6, 4, &peer_key).unwrap();
+        let mut tampered_sifted = receipt.clone();
+        tampered_sifted.observed_qkd.sifted_bits += 1;
+        let orig_bytes =
+            pop_http_receipt_sign_bytes(&receipt, PopTransportProvenance::Tier1EtsiQkd);
+        let tampered_bytes =
+            pop_http_receipt_sign_bytes(&tampered_sifted, PopTransportProvenance::Tier1EtsiQkd);
+        assert_ne!(
+            orig_bytes, tampered_bytes,
+            "CRIT-6: altering sifted_bits MUST invalidate pop_http_receipt_sign_bytes"
+        );
+        let dummy_sig = ValidatorVoteSig {
+            validator_id: 0,
+            ots_sig_bytes: vec![],
+            uss_tag: None,
+        };
+        let auth_sub = AuthenticatedPopSubmission {
+            authenticated_commitment: AuthenticatedPopCommitment {
+                commitment: commit.clone(),
+                validator_sig: dummy_sig.clone(),
+            },
+            proof: PopProof {
+                validator_id: 0,
+                epoch: 1,
+                pad_pages_mined: 6,
+                beaver_triples_mined: 4,
+                audited_pad_index: 0,
+                audited_triple_index: 0,
+                audit_pad_sample: batch.pad_pages[0].clone(),
+                audited_pad_samples: vec![(0, batch.pad_pages[0].clone())],
+                sacrificed_triple: batch.beaver_triples[0].clone(),
+                page_digests: vec![1; 6],
+                batch_commitment: [0u8; 16],
+                sample_commitment_tag: [0u8; 16],
+                challenged_slots_tag: [0u8; 16],
+                qkd_telemetry: batch.qkd_telemetry,
+                blocks_finalized: 1,
+                pss_refreshes_completed: 1,
+            },
+            proof_sig: dummy_sig.clone(),
+            peer_receipt: receipt.clone(),
+            counterparty_sig: dummy_sig,
+            provenance: PopTransportProvenance::Tier1EtsiQkd,
+        };
+        assert_eq!(
+            orig_bytes,
+            auth_sub.receipt_sign_bytes(),
+            "CRIT-6: pop_http_receipt_sign_bytes MUST match AuthenticatedPopSubmission::receipt_sign_bytes bit-for-bit"
+        );
+
+        // 2. HIGH-7: `staged_epoch_pop_submissions` MUST survive VTNAUX09 persist + restart!
+        let dir_h7 = std::env::temp_dir().join(format!(
+            "vernam_r15_high7_staged_pop_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_h7);
+        let mut cfg = TestnetConfig::default();
+        cfg.data_dir = Some(dir_h7.clone());
+        {
+            let mut st = TestnetState::new(cfg.clone()).unwrap();
+            let staged = StagedHttpPopSubmission {
+                validator_id: 0,
+                epoch: 1,
+                commitment: commit.clone(),
+                proof: auth_sub.proof.clone(),
+                peer_receipt: receipt.clone(),
+                verified_receipt: PopVerificationReceipt {
+                    validator_id: 0,
+                    counterparty_id: Some(1),
+                    epoch: 1,
+                    mined_pad_pages: 6,
+                    usable_pad_pages: 5,
+                    mined_beaver_triples: 4,
+                    usable_beaver_triples: 3,
+                    entropy_stats: EntropyAuditStats {
+                        sample_bytes: 256,
+                        total_bits: 2048,
+                        ones_count: 1024,
+                        ones_ratio: 0.5,
+                        monobit_z_score: 0.0,
+                        runs_count: 1024,
+                        expected_runs: 1025.0,
+                        runs_z_score: 0.04,
+                        unique_bytes: 160,
+                        non_zero_bytes: 255,
+                    },
+                    qkd_telemetry: batch.qkd_telemetry,
+                    contribution: EpochContribution {
+                        pad_pages_supplied: 5,
+                        beaver_triples_contributed: 3,
+                        blocks_finalized: 1,
+                        pss_refreshes_completed: 1,
+                    },
+                    verified_commitment_tag: [0xAB; 16],
+                },
+            };
+            st.epoch_pop_verified_validators.insert(0);
+            st.staged_epoch_pop_submissions.insert(0, staged);
+            st.try_persist_snapshot().unwrap();
+        }
+        {
+            let st_reopen = TestnetState::new(cfg).unwrap();
+            assert!(
+                st_reopen.staged_epoch_pop_submissions.contains_key(&0),
+                "HIGH-7: staged_epoch_pop_submissions MUST survive restart in VTNAUX09!"
+            );
+            let restored = &st_reopen.staged_epoch_pop_submissions[&0];
+            assert_eq!(restored.validator_id, 0);
+            assert_eq!(restored.commitment.batch_commitment, commit.batch_commitment);
+            assert_eq!(restored.peer_receipt.counterparty_mac, receipt.counterparty_mac);
+            assert_eq!(restored.verified_receipt.contribution.pad_pages_supplied, 5);
+        }
+        let _ = std::fs::remove_dir_all(&dir_h7);
     }
 }

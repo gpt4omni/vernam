@@ -742,6 +742,15 @@ impl LinuxHwrngSource {
                     device_path.display()
                 )));
             }
+            // LOW-6: Reject OS software PRNGs (/dev/urandom, /dev/random) and virtual char devices
+            // (/dev/zero, /dev/null, /dev/full, plus Linux st_rdev major=1 minor=3/5/7/8/9) so a
+            // misconfigured VRNM_QRNG_DEVICE can NEVER forge 2-source hardware entropy!
+            if crate::qkd::is_os_prng_or_virtual_char_device(&device_path, &meta) {
+                return Err(HwEntropyError::DeviceUnavailable(format!(
+                    "LOW-6: refusing OS PRNG or virtual character device '{}' as independent hardware QRNG source",
+                    device_path.display()
+                )));
+            }
         }
         Ok(Self {
             device_path,
@@ -2247,7 +2256,8 @@ impl ConsumedKeyHistory {
         path: &Path,
         max_entries: usize,
         auth_key: Option<&[u8; 32]>,
-    ) -> Result<Self, HwEntropyError> {
+        fail_if_missing: bool,
+    ) -> Result<(Self, bool), HwEntropyError> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -2260,7 +2270,13 @@ impl ConsumedKeyHistory {
         let file = match opts.open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Self::with_capacity(max_entries));
+                if fail_if_missing {
+                    return Err(HwEntropyError::InvalidResponse(format!(
+                        "HIGH-14: QKD consumed key history '{}' is missing despite prior initialization; refusing silent reset to kme_epoch=0",
+                        path.display()
+                    )));
+                }
+                return Ok((Self::with_capacity(max_entries), false));
             }
             Err(e) => {
                 return Err(HwEntropyError::Io(format!(
@@ -2301,7 +2317,7 @@ impl ConsumedKeyHistory {
                 "H-31: QKD consumed key history exceeds MAX_CONSUMED_HISTORY_FILE_BYTES".into(),
             ));
         }
-        Self::decode(&raw, max_entries, auth_key)
+        Ok((Self::decode(&raw, max_entries, auth_key)?, true))
     }
 
     fn persist_atomic(
@@ -2364,6 +2380,150 @@ impl ConsumedKeyHistory {
     }
 }
 
+const QKD_HISTORY_LOCK_SENTINEL: &[u8; 8] = b"VRNMQLK1";
+
+fn qkd_history_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// HIGH-14: Acquire an exclusive `O_NOFOLLOW` `0o600` kernel advisory lock (`<hist_path>.lock`)
+/// held for the entire lifetime of `Etsi014QkdClient`, and return `(lock_file, was_initialized)`.
+fn acquire_qkd_history_lock(hist_path: &Path) -> Result<(File, bool), HwEntropyError> {
+    if let Some(parent) = hist_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(HwEntropyError::from)?;
+    }
+    let lock_path = qkd_history_sidecar_path(hist_path, ".lock");
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let mut file = opts.open(&lock_path).map_err(|e| {
+        HwEntropyError::Io(format!(
+            "HIGH-14: cannot open QKD history lock '{}': {e}",
+            lock_path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(HwEntropyError::from)?;
+    if !meta.file_type().is_file() {
+        return Err(HwEntropyError::InvalidResponse(format!(
+            "HIGH-14: QKD history lock '{}' is not a regular file",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(HwEntropyError::from)?;
+    }
+    file.try_lock().map_err(|_| {
+        HwEntropyError::Io(format!(
+            "HIGH-14: QKD consumed key history '{}' is already exclusively locked by another client or process",
+            hist_path.display()
+        ))
+    })?;
+    let mut hdr = [0u8; 8];
+    let n = file.read(&mut hdr).map_err(HwEntropyError::from)?;
+    let was_initialized = n == 8 && &hdr == QKD_HISTORY_LOCK_SENTINEL;
+    Ok((file, was_initialized))
+}
+
+/// HIGH-14: Resolve or persist a `0o600` 32-byte keyed MAC secret for `consumed_history_path` so
+/// loopback KME history files NEVER fall back to an unkeyed SHA3-256 checksum!
+fn load_or_create_qkd_history_mac_key(
+    hist_path: &Path,
+    explicit_transport_key: Option<&[u8; 32]>,
+    must_exist: bool,
+) -> Result<([u8; 32], bool), HwEntropyError> {
+    if let Some(k) = explicit_transport_key {
+        return Ok((*k, true));
+    }
+    let key_path = qkd_history_sidecar_path(hist_path, ".mackey");
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            read_opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    match read_opts.open(&key_path) {
+        Ok(mut f) => {
+            let meta = f.metadata().map_err(HwEntropyError::from)?;
+            if !meta.file_type().is_file() {
+                return Err(HwEntropyError::InvalidResponse(
+                    "HIGH-14: QKD history MAC key path is not a regular file".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    return Err(HwEntropyError::InvalidResponse(
+                        "HIGH-14: QKD history MAC key file has insecure permissions (must be 0600)"
+                            .into(),
+                    ));
+                }
+            }
+            let mut key = [0u8; 32];
+            if meta.len() != 32 || f.read_exact(&mut key).is_err() {
+                zeroize_slice(&mut key);
+                return Err(HwEntropyError::InvalidResponse(
+                    "HIGH-14: corrupted QKD history MAC key file (expected exact 32 bytes)".into(),
+                ));
+            }
+            Ok((key, true))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if must_exist {
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "HIGH-14: missing QKD history MAC key '{}' for already-initialized history",
+                    key_path.display()
+                )));
+            }
+            let mut key = [0u8; 32];
+            crate::field::fill_os_random(&mut key);
+            let mut create_opts = OpenOptions::new();
+            create_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                create_opts.mode(0o600);
+                if UNIX_O_NOFOLLOW != 0 {
+                    create_opts.custom_flags(UNIX_O_NOFOLLOW);
+                }
+            }
+            let write_res = create_opts.open(&key_path).and_then(|mut f| {
+                f.write_all(&key)?;
+                f.sync_all()
+            });
+            if let Err(err) = write_res {
+                zeroize_slice(&mut key);
+                return Err(HwEntropyError::Io(format!(
+                    "HIGH-14: failed creating QKD history MAC key '{}': {err}",
+                    key_path.display()
+                )));
+            }
+            Ok((key, false))
+        }
+        Err(e) => Err(HwEntropyError::Io(format!(
+            "HIGH-14: cannot open QKD history MAC key '{}': {e}",
+            key_path.display()
+        ))),
+    }
+}
+
 /// Zero-dependency HTTP/1.1 TCP client for **ETSI GS QKD 014** KME servers.
 ///
 /// Every key retrieved via [`Self::request_enc_keys`] or [`Self::request_dec_keys`] is strictly
@@ -2376,6 +2536,18 @@ pub struct Etsi014QkdClient {
     monitor: Mutex<ContinuousHealthMonitor>,
     consumed_keys: Mutex<ConsumedKeyHistory>,
     total_delivered_bytes: Mutex<u64>,
+    /// Keyed MAC secret used to authenticate `consumed_history_path` (`HIGH-14`), zeroized on Drop.
+    history_mac_key: Option<[u8; 32]>,
+    /// Exclusive advisory file lock held for the lifetime of this client (`HIGH-14`).
+    _history_lock: Option<File>,
+}
+
+impl Drop for Etsi014QkdClient {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.history_mac_key {
+            zeroize_slice(key);
+        }
+    }
 }
 
 impl fmt::Debug for Etsi014QkdClient {
@@ -2401,26 +2573,76 @@ impl Etsi014QkdClient {
 
     /// Construct a new ETSI GS QKD 014 client from a validated [`Etsi014Config`].
     ///
-    /// `H-31`: When `config.consumed_history_path` is set (mandatory under `--features mainnet`),
-    /// loads and verifies existing durable consumed-key state from disk on startup (failing closed
-    /// on corruption, truncation, symlink, or loose Unix permissions).
+    /// `H-31` / `HIGH-14`: When `config.consumed_history_path` is set (mandatory under
+    /// `--features mainnet`), acquires an exclusive `<path>.lock` kernel lock held for the
+    /// client's lifetime, authenticates the history with a persistent keyed 256-bit MAC, and
+    /// fails closed if the history file was deleted after initialization (never resetting to
+    /// `kme_epoch = 0`!).
     pub fn with_config(config: Etsi014Config) -> Result<Self, HwEntropyError> {
+        Self::open_inner(config, false)
+    }
+
+    /// Reopen an existing persisted ETSI GS QKD 014 client, unconditionally failing closed if
+    /// `consumed_history_path` does not exist on disk (`HIGH-14`).
+    pub fn open_existing(config: Etsi014Config) -> Result<Self, HwEntropyError> {
+        Self::open_inner(config, true)
+    }
+
+    fn open_inner(config: Etsi014Config, require_existing: bool) -> Result<Self, HwEntropyError> {
         config.validate()?;
         let monitor = ContinuousHealthMonitor::with_config(config.health_config);
-        let history = if let Some(ref hist_path) = config.consumed_history_path {
-            ConsumedKeyHistory::load_from_disk(
+        let (history, history_mac_key, history_lock) = if let Some(ref hist_path) =
+            config.consumed_history_path
+        {
+            let (mut lock_file, lock_initialized) = acquire_qkd_history_lock(hist_path)?;
+            let hist_exists = fs::symlink_metadata(hist_path).is_ok();
+            let must_exist = require_existing || lock_initialized;
+            let (mac_key, key_existed) = load_or_create_qkd_history_mac_key(
+                hist_path,
+                config.authenticated_transport_key.as_ref(),
+                must_exist && !hist_exists,
+            )?;
+            let fail_if_missing =
+                require_existing || lock_initialized || (config.authenticated_transport_key.is_none() && key_existed);
+            let (history, loaded) = ConsumedKeyHistory::load_from_disk(
                 hist_path,
                 config.max_consumed_history_entries,
-                config.authenticated_transport_key.as_ref(),
-            )?
+                Some(&mac_key),
+                fail_if_missing,
+            )?;
+            if !loaded {
+                // First-time initialization: persist initial empty history + write lock sentinel
+                // atomically so any future deletion of `hist_path` is caught fail-closed!
+                history.persist_atomic(hist_path, Some(&mac_key))?;
+            }
+            if !lock_initialized {
+                use std::io::{Seek, SeekFrom};
+                lock_file.seek(SeekFrom::Start(0)).map_err(HwEntropyError::from)?;
+                lock_file
+                    .write_all(QKD_HISTORY_LOCK_SENTINEL)
+                    .map_err(HwEntropyError::from)?;
+                lock_file.sync_all().map_err(HwEntropyError::from)?;
+            }
+            (history, Some(mac_key), Some(lock_file))
         } else {
-            ConsumedKeyHistory::with_capacity(config.max_consumed_history_entries)
+            if require_existing {
+                return Err(HwEntropyError::InvalidResponse(
+                    "HIGH-14: open_existing requires consumed_history_path to be configured".into(),
+                ));
+            }
+            (
+                ConsumedKeyHistory::with_capacity(config.max_consumed_history_entries),
+                None,
+                None,
+            )
         };
         Ok(Self {
             config,
             monitor: Mutex::new(monitor),
             consumed_keys: Mutex::new(history),
             total_delivered_bytes: Mutex::new(0),
+            history_mac_key,
+            _history_lock: history_lock,
         })
     }
 
@@ -2457,7 +2679,7 @@ impl Etsi014QkdClient {
         let mut next = ConsumedKeyHistory::with_capacity(history.max_entries);
         next.kme_epoch = new_epoch;
         if let Some(ref hist_path) = self.config.consumed_history_path {
-            next.persist_atomic(hist_path, self.config.authenticated_transport_key.as_ref())?;
+            next.persist_atomic(hist_path, self.history_mac_key.as_ref())?;
         }
         *history = next;
         Ok(())
@@ -2801,7 +3023,7 @@ impl Etsi014QkdClient {
         }
         if let Some(ref hist_path) = self.config.consumed_history_path
             && let Err(err) =
-                next_history.persist_atomic(hist_path, self.config.authenticated_transport_key.as_ref())
+                next_history.persist_atomic(hist_path, self.history_mac_key.as_ref())
         {
             monitor.latch_fault(err.clone());
             return Err(err);
@@ -3697,15 +3919,22 @@ mod tests {
             "M-22: LinuxHwrngSource::open must reject regular files on Unix"
         );
 
-        let mut dev = if Path::new("/dev/urandom").exists() {
-            LinuxHwrngSource::open("/dev/urandom").expect("/dev/urandom char device should open")
-        } else {
-            LinuxHwrngSource::open_regular_file_for_test(
-                &healthy_path,
-                HealthMonitorConfig::default(),
-            )
-            .expect("mock device should open")
-        };
+        #[cfg(unix)]
+        if Path::new("/dev/urandom").exists() {
+            assert!(
+                matches!(
+                    LinuxHwrngSource::open("/dev/urandom"),
+                    Err(HwEntropyError::DeviceUnavailable(_))
+                ),
+                "LOW-6: LinuxHwrngSource::open must reject OS PRNG /dev/urandom"
+            );
+        }
+
+        let mut dev = LinuxHwrngSource::open_regular_file_for_test(
+            &healthy_path,
+            HealthMonitorConfig::default(),
+        )
+        .expect("mock device should open");
         let startup = dev.run_startup_health_test(256).expect("startup test should pass");
         assert_eq!(startup.bytes_checked, 256);
         assert!(dev.is_healthy());
@@ -3719,14 +3948,14 @@ mod tests {
         dev.fill_random(&mut large).expect("large EntropySource read should pass");
         check_entropy_health(&large, 6.0).expect("large output should be healthy");
 
-        // Auto-discovery picks real char device (/dev/urandom) as HardwareMixed.
+        // LOW-6: Auto-discovery MUST reject /dev/urandom and fall back cleanly to OsFallback.
         if Path::new("/dev/urandom").exists() {
             let mut discovered = discover_best_entropy_source_with_candidates(&[
                 PathBuf::from("/nonexistent/vernam_qrng_0"),
                 PathBuf::from("/dev/urandom"),
             ]);
-            assert!(discovered.is_hardware_backed());
-            assert!(discovered.diagnostic().contains("hardware QRNG"));
+            assert!(!discovered.is_hardware_backed());
+            assert!(discovered.diagnostic().contains("fallback"));
             let mut disc_buf = [0u8; 128];
             discovered.fill_random(&mut disc_buf).unwrap();
             check_entropy_health(&disc_buf, 6.0).unwrap();
@@ -4335,6 +4564,8 @@ mod tests {
             monitor: Mutex::new(ContinuousHealthMonitor::new()),
             consumed_keys: Mutex::new(ConsumedKeyHistory::default()),
             total_delivered_bytes: Mutex::new(0),
+            history_mac_key: None,
+            _history_lock: None,
         };
         let err = bad_client
             .get_status()
@@ -4574,5 +4805,99 @@ mod tests {
         );
         srv.join().unwrap();
         let _ = fs::remove_file(&hist_path);
+        let _ = fs::remove_file(qkd_history_sidecar_path(&hist_path, ".lock"));
+        let _ = fs::remove_file(qkd_history_sidecar_path(&hist_path, ".mackey"));
+    }
+
+    #[test]
+    fn test_r15_high14_low6_hw_entropy_security() {
+        // LOW-6: `/dev/urandom` and `/dev/random` MUST be rejected as hardware QRNG devices!
+        #[cfg(unix)]
+        {
+            let err_u = LinuxHwrngSource::open("/dev/urandom")
+                .expect_err("LOW-6: /dev/urandom must be rejected by LinuxHwrngSource::open");
+            assert!(
+                err_u.to_string().contains("LOW-6"),
+                "expected LOW-6 error for /dev/urandom, got: {err_u}"
+            );
+            let err_z = LinuxHwrngSource::open("/dev/zero")
+                .expect_err("LOW-6: /dev/zero must be rejected by LinuxHwrngSource::open");
+            assert!(
+                err_z.to_string().contains("LOW-6"),
+                "expected LOW-6 error for /dev/zero, got: {err_z}"
+            );
+            let disc = discover_best_entropy_source_with_candidates(&[
+                PathBuf::from("/dev/urandom"),
+                PathBuf::from("/dev/random"),
+            ]);
+            assert!(
+                !disc.is_hardware_backed(),
+                "LOW-6: discover_best_entropy_source must NOT certify /dev/urandom as HardwareMixed!"
+            );
+            let budget = disc.certified_entropy_budget(false).unwrap();
+            assert!(
+                format!("{budget:?}").contains("256"),
+                "LOW-6: /dev/urandom fallback must certify single-source 256-bit budget, got: {budget:?}"
+            );
+        }
+
+        // HIGH-14:
+        // 1) Exclusive `<hist_path>.lock` prevents concurrent `Etsi014QkdClient` opens on the
+        //    same `consumed_history_path` (eliminating cross-process lost-update replay!).
+        // 2) Loopback KME history file is ALWAYS authenticated with a persistent 32-byte keyed
+        //    MAC (`<hist_path>.mackey`), so an unkeyed SHA3-256 forged file is rejected!
+        // 3) Deleting `consumed_history_path` after initialization MUST fail closed instead of
+        //    silently resetting `kme_epoch = 0` and clearing consumed key history!
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hist_path = std::env::temp_dir().join(format!("vrnm_r15_high14_{ts}.bin"));
+        let make_cfg = || {
+            Etsi014Config::new("127.0.0.1:19443", "SAE-B", "SAE-A")
+                .with_consumed_history_path(hist_path.clone())
+        };
+        {
+            let _c1 = Etsi014QkdClient::with_config(make_cfg()).unwrap();
+            // Concurrent second open on the same history path MUST fail closed on exclusive lock!
+            let err_lock = Etsi014QkdClient::with_config(make_cfg())
+                .expect_err("HIGH-14: concurrent Etsi014QkdClient on same history path must fail");
+            assert!(
+                err_lock.to_string().contains("HIGH-14"),
+                "unexpected lock error: {err_lock}"
+            );
+            _c1.rotate_kme_epoch(7).unwrap();
+        }
+        // Forging an unkeyed SHA3-256 history (auth_key = None) MUST fail verification against
+        // the persisted keyed MAC!
+        let forged = ConsumedKeyHistory::with_capacity(64).encode(None);
+        fs::write(&hist_path, &forged).unwrap();
+        assert!(
+            Etsi014QkdClient::with_config(make_cfg()).is_err(),
+            "HIGH-14: unkeyed SHA3-256 forged history must be rejected"
+        );
+        // Deleting `consumed_history_path` after initialization MUST fail closed (NO reset to epoch 0)!
+        fs::remove_file(&hist_path).unwrap();
+        let err_missing = Etsi014QkdClient::with_config(make_cfg())
+            .expect_err("HIGH-14: deleting initialized history file must fail closed");
+        assert!(
+            err_missing.to_string().contains("HIGH-14"),
+            "expected HIGH-14 missing history error, got: {err_missing}"
+        );
+        // `open_existing` on a brand-new never-created path also fails closed!
+        let never_created = std::env::temp_dir().join(format!("vrnm_r15_never_{ts}.bin"));
+        assert!(
+            Etsi014QkdClient::open_existing(
+                Etsi014Config::new("127.0.0.1:19443", "SAE-B", "SAE-A")
+                    .with_consumed_history_path(never_created.clone())
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_file(&hist_path);
+        let _ = fs::remove_file(qkd_history_sidecar_path(&hist_path, ".lock"));
+        let _ = fs::remove_file(qkd_history_sidecar_path(&hist_path, ".mackey"));
+        let _ = fs::remove_file(qkd_history_sidecar_path(&never_created, ".lock"));
+        let _ = fs::remove_file(qkd_history_sidecar_path(&never_created, ".mackey"));
     }
 }

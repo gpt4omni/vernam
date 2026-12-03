@@ -161,12 +161,31 @@ struct OtsLockGuard {
 
 impl OtsLockGuard {
     fn acquire(dir: &Path) -> Result<Self, OtsError> {
-        // L-19: Create directory directly with owner-only `0o700` mode (no `0755 -> 0700` race).
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(dir)?;
+        // LOW-4: Reject symlinked keystore directories BEFORE creating/opening any lock file,
+        // and tighten pre-existing directory permissions to owner-only `0o700`.
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(OtsError::CorruptKeystore(format!(
+                    "LOW-4: keystore directory {} must not be a symlink",
+                    dir.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(OtsError::CorruptKeystore(format!(
+                    "LOW-4: keystore path {} is not a directory",
+                    dir.display()
+                )));
+            }
+            #[cfg(unix)]
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        } else {
+            // L-19: Create directory directly with owner-only `0o700` mode (no `0755 -> 0700` race).
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir)?;
+        }
         let path = dir.join(LOCK_FILENAME);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
@@ -366,9 +385,17 @@ impl OtsKeystoreWal {
         wal_file.sync_all()?;
         sync_dir(&dir)?;
 
-        let wal_mac_key = derive_wal_mac_key(&seed);
+        // LOW-4: RAII zeroizing wrapper ensures `wal_mac_key` is always volatile-zeroized even if
+        // `OtsWalStore::open` or `persist_hwm_anchor` returns an early `Err(...)`.
+        struct ZeroizeBytes32([u8; 32]);
+        impl Drop for ZeroizeBytes32 {
+            fn drop(&mut self) {
+                zeroize_slice(&mut self.0);
+            }
+        }
+        let wal_mac_guard = ZeroizeBytes32(derive_wal_mac_key(&seed));
         // Initialize Ring 2 sealed OtsWalStore in non-colliding `nest_ots_wal/` subdirectory (CRIT-01).
-        let mut nest_seed = derive_nest_ots_wal_seed(&wal_mac_key);
+        let mut nest_seed = derive_nest_ots_wal_seed(&wal_mac_guard.0);
         let nest_wal = vernam_persist::OtsWalStore::open(
             dir.join(NEST_OTS_WAL_DIR),
             network.chain_id(),
@@ -382,12 +409,14 @@ impl OtsKeystoreWal {
 
         // Initialize companion MAC-authenticated monotonic HWM anchor atomically
         // (tmp + sync_all + rename + dir sync_all) so WAL truncation rollback fails closed.
-        persist_hwm_anchor(&dir, 0, 0, &wal_mac_key)?;
+        persist_hwm_anchor(&dir, 0, 0, &wal_mac_guard.0)?;
 
         // Persist public Merkle tree cache so subsequent opens/signs are instant (< 1 ms).
         let cache_bytes = tree.to_cache_bytes();
         let _ = write_atomic_owner_file(&dir.join(CACHE_FILENAME), &cache_bytes);
 
+        let wal_mac_key = wal_mac_guard.0;
+        drop(wal_mac_guard);
         Ok(Self {
             dir,
             _lock: lock,
@@ -2773,6 +2802,37 @@ mod tests {
                 ks15.sign_tx_crash_safe(&tx0, None).is_err(),
                 "L-15: halted handle must refuse live retry returning stale leaf 0"
             );
+        }
+
+        // LOW-4: Symlinked keystore directory must be rejected, and pre-existing 0755 dir tightened to 0700.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = TempDir::new("r15_low4");
+            let real_dir = base.path().join("real");
+            let sym_dir = base.path().join("sym");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                OtsKeystoreWal::create_offline(
+                    &sym_dir,
+                    Network::Testnet,
+                    4,
+                    Some(b"r15-low4-pass")
+                )
+                .is_err(),
+                "LOW-4: symlinked keystore dir must be rejected"
+            );
+            let _ks = OtsKeystoreWal::create_offline(
+                &real_dir,
+                Network::Testnet,
+                4,
+                Some(b"r15-low4-pass"),
+            )
+            .expect("real_dir create must succeed");
+            let mode = fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "LOW-4: pre-existing 0755 keystore dir must be tightened to 0700");
         }
     }
 }
