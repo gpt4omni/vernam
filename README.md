@@ -61,6 +61,8 @@ cargo build --release --offline
 ./target/release/vernam-rs subnet verify swarm.json
 ./target/release/vernam-rs x402-demo
 ./target/release/vernam-rs hyperscale-demo
+./target/release/vernam-rs vm-bench
+./target/release/vernam-rs trillion-bench
 ```
 
 Verify, benchmark, and run full test & formal gates:

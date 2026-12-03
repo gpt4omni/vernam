@@ -236,6 +236,8 @@ v6.0 SOVEREIGN ASSETS, SUBNETS, x402/MCP & HYPERSCALE COMMANDS:
                                         (cold-signed AgentCapabilityCert + ItStreamChannel + prompt-injection cap block)
   hyperscale-demo                       Run live v6.0 1.024B Global L1 TPS core proof (2D-RS-DAS + 3 DA fraud proofs +
                                         3-level Fractal Sum-Tree + gross Delta_out turnstile + 10x256 Beacon + w=48 watchtowers + NIC budgets)
+  vm-bench                              Benchmark v6.0 ASI-speed capability-safe custom-code Micro-VM (compile+deploy us + single-core execs/sec + rollback)
+  trillion-bench                        Run honest multi-core lock-free L1+L2 netted stream mesh benchmark (FastCwStreamLane + ItStreamChannel -> 1T TPS fleet calc)
 
 BENCHMARKS, SECURITY AUDIT, AGI RUNTIME & CHAOS HARNESS:
   bench --hyper                         Run honest AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream, Fractal Mesh & Track G Durable L1 suite
@@ -7467,6 +7469,169 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "mainnet"))]
+fn cmd_vm_bench() -> Result<(), String> {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use vernam_rs::sovereign_vm::{
+        VernamCustomVm, VmAssetCapability, VmExecutionContext, VmKvStore, VmOp, VmScratchpad,
+        VmSubnetEngine,
+    };
+
+    println!("=== Vernam (VRNM) v6.0 ASI-Speed Capability-Safe Custom-Code Micro-VM ===");
+    if VmOp::has_external_call_opcode() {
+        return Err("ISA violation: external call opcode present".to_string());
+    }
+    let script = r#"
+        LOAD_ARG r0, 0
+        LOAD_ARG r1, 1
+        KV_GET r2, 10
+        ADD r2, r2, r0
+        FIELD_MUL r3, r2, r1
+        KV_PUT 10, r2
+        MOV r0, r3
+        HALT
+    "#;
+
+    let mut engine = VmSubnetEngine::new("asi-speed-vm", 100_000).map_err(|e| format!("{e}"))?;
+    let compile_iters: u128 = 500;
+    let t0 = Instant::now();
+    let mut last_id = [0u8; 32];
+    for _ in 0..compile_iters {
+        last_id = engine
+            .deploy_program_fast(black_box(script))
+            .map_err(|e| format!("fast deploy failed: {e}"))?;
+    }
+    let compile_ns = t0.elapsed().as_nanos().max(1);
+    let avg_deploy_us = (compile_ns as f64) / (compile_iters as f64 * 1_000.0);
+    black_box(last_id);
+
+    let prog = engine
+        .registry()
+        .get(&last_id)
+        .ok_or_else(|| "deployed program missing".to_string())?
+        .clone();
+    let mut kv = VmKvStore::new();
+    kv.put(10, 1).map_err(|e| format!("{e}"))?;
+    let mut scratch = VmScratchpad::new();
+    let ctx = VmExecutionContext {
+        sender_id: 1,
+        timestamp_secs: 1_700_000_000,
+        block_height: 1,
+        gas_limit: 500,
+        args: vec![3, 7],
+        capabilities: vec![],
+    };
+
+    let exec_iters: u128 = 200_000;
+    let t1 = Instant::now();
+    let mut acc: u128 = 0;
+    for _ in 0..exec_iters {
+        let summary = VernamCustomVm::execute_with_scratch(
+            black_box(&prog),
+            black_box(&ctx),
+            &mut kv,
+            &mut scratch,
+        )
+        .map_err(|e| format!("exec failed: {e}"))?;
+        acc = acc.wrapping_add(summary.return_value);
+    }
+    let exec_secs = t1.elapsed().as_secs_f64().max(1e-9);
+    let execs_per_sec = (exec_iters as f64) / exec_secs;
+    let ns_per_exec = (exec_secs * 1e9) / (exec_iters as f64);
+    black_box(acc);
+
+    // Verify capability-cap atomic rollback on breach
+    let cap_script = r#"
+        LOAD_ARG r0, 0
+        LOAD_ARG r1, 1
+        KV_PUT 99, r1
+        EMIT_TRANSFER 0, r0, r1
+        HALT
+    "#;
+    let cap_id = engine
+        .deploy_program_fast(cap_script)
+        .map_err(|e| format!("{e}"))?;
+    let cap_prog = engine
+        .registry()
+        .get(&cap_id)
+        .ok_or_else(|| "cap prog missing".to_string())?
+        .clone();
+    let mut kv_cap = VmKvStore::new();
+    let breach_ctx = VmExecutionContext {
+        sender_id: 1,
+        timestamp_secs: 1_700_000_000,
+        block_height: 2,
+        gas_limit: 500,
+        args: vec![42, 1_000],
+        capabilities: vec![VmAssetCapability {
+            asset_id: [0u8; 32],
+            max_amount: 500,
+            allowed_recipients: vec![42],
+            allow_any_recipient: false,
+        }],
+    };
+    let breach_res = VernamCustomVm::execute(&cap_prog, &breach_ctx, &mut kv_cap);
+    if breach_res.is_ok() || kv_cap.get(99).is_some() {
+        return Err("capability cap breach failed to roll back KV state atomically".to_string());
+    }
+
+    println!("  Zero-Reentrancy ISA  : PASS (has_external_call_opcode=false, 0 floats, #![forbid(unsafe_code)])");
+    println!("  Compile+Deploy Speed : {:.2} us/op ({} iters, single-pass text -> verified bytecode + SHA3-256 id)", avg_deploy_us, compile_iters);
+    println!("  Single-Core Exec TPS : {:.0} execs/sec ({:.1} ns/exec, {} iters, zero-alloc VmScratchpad)", execs_per_sec, ns_per_exec, exec_iters);
+    println!("  Capability Rollback  : PASS (over-cap 1000 > 500 rejected, KV key 99 rolled back cleanly)");
+    Ok(())
+}
+
+#[cfg(not(feature = "mainnet"))]
+fn cmd_trillion_bench() -> Result<(), String> {
+    use vernam_rs::trillion_stream_mesh::{MultiCoreMeshConfig, MultiCoreStreamMesh};
+
+    println!("=== Vernam (VRNM) v6.0 Multi-Core Lock-Free L1+L2 Netted Stream Mesh ===");
+    let cfg = MultiCoreMeshConfig {
+        num_workers: 0,
+        channels_per_worker: 1,
+        ticks_per_channel: 65_536,
+        unit_amount_per_tick: 10,
+        cheater_bond_per_channel: 50_000,
+        fast_cw_checkpoint_interval: 32_768,
+        target_netting_ratio: 1_000_000,
+        ..MultiCoreMeshConfig::default()
+    };
+    let mesh = MultiCoreStreamMesh::new(cfg).map_err(|e| format!("{e}"))?;
+    let dual = mesh.run_dual_lane_benchmark().map_err(|e| format!("{e}"))?;
+
+    for (label, rep) in [
+        ("Pure-IT FastCwStreamLane (CW-MAC + pad burn + WOTS+ ckpt)", &dual.fast_cw_lane),
+        ("Full ItStreamChannel (SHA3 chain + CW-MAC + pad burn + WOTS+)", &dual.full_it_channel),
+    ] {
+        if !rep.conservation_verified {
+            return Err(format!("{label}: balance conservation check failed"));
+        }
+        println!("[Lane] {label}");
+        println!(
+            "  Local Measured TPS   : {} ticks/sec ({} E2E TPS incl. L1 Turnstile settlement | {} workers, {} ticks, {:.3}s exec)",
+            rep.measured_local_tps,
+            rep.measured_end_to_end_tps,
+            rep.num_workers,
+            rep.total_ticks,
+            rep.execution_secs
+        );
+        println!(
+            "  1 Trillion TPS Fleet : {} ordinary machines | L1 @ 1,000,000:1 netting = {} L1 TPS ({:.3}% of 1.024B L1 cap)",
+            rep.machines_for_1t_tps,
+            rep.required_l1_settlement_tps,
+            rep.l1_capacity_utilization_pct
+        );
+        println!(
+            "  Conservation & Anti-DCE : {} == {} (PASS) | checksum=0x{:032x}",
+            rep.initial_deposits_sum, rep.final_balances_sum, rep.anti_dce_checksum
+        );
+        println!("  Scope Note           : {}", rep.honest_disclosure);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     #[cfg(feature = "mainnet")]
@@ -7547,6 +7712,14 @@ fn main() {
         "hyperscale-demo" => cmd_hyperscale_demo(),
         #[cfg(feature = "mainnet")]
         "hyperscale-demo" => Err("H-17: `hyperscale-demo` is disabled in mainnet builds".to_string()),
+        #[cfg(not(feature = "mainnet"))]
+        "vm-bench" => cmd_vm_bench(),
+        #[cfg(feature = "mainnet")]
+        "vm-bench" => Err("H-17: `vm-bench` is disabled in mainnet builds".to_string()),
+        #[cfg(not(feature = "mainnet"))]
+        "trillion-bench" => cmd_trillion_bench(),
+        #[cfg(feature = "mainnet")]
+        "trillion-bench" => Err("H-17: `trillion-bench` is disabled in mainnet builds".to_string()),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
