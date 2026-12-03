@@ -6607,7 +6607,7 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
         .update_shard(42, [0x42u8; 32], s42_prev)
         .map_err(|e| e.to_string())?;
     let ckpt_prev = wt_tree
-        .finalize_checkpoint(CheckpointSeq(99), 9_968, EmissionEpoch(0))
+        .finalize_checkpoint(CheckpointSeq(99), 4_768, EmissionEpoch(0))
         .map_err(|e| e.to_string())?;
     let prev_incl = wt_tree
         .build_shard_inclusion_proof(42)
@@ -6629,7 +6629,7 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
         .update_shard(42, forged_s42_root, s42_forged)
         .map_err(|e| e.to_string())?;
     let ckpt_curr = wt_tree
-        .finalize_checkpoint(CheckpointSeq(100), 10_000, EmissionEpoch(0))
+        .finalize_checkpoint(CheckpointSeq(100), 4_800, EmissionEpoch(0))
         .map_err(|e| e.to_string())?;
     let curr_incl = wt_tree
         .build_shard_inclusion_proof(42)
@@ -6638,7 +6638,7 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
         expected_global_root: &ckpt_curr.global_root,
         anchored_global_ckpt: &ckpt_curr,
         prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
-        l1_now_secs: 10_015,
+        l1_now_secs: 4_815,
         prev_shard_total_bond: Some(500_000_000),
         expected_wave_header_digest: None,
     };
@@ -6654,8 +6654,8 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
         wt_idx,
         wt_key,
         100,
-        10_000,
-        10_012,
+        4_800,
+        4_812,
         45_000,
         WatchtowerFaultKind::ForgedCumIn {
             claimed_cum_in: 500_000_000,
