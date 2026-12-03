@@ -29,8 +29,8 @@ use vernam_primitives::field::{add_mod, mul_mod};
 use crate::address::VernamAddress;
 use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::ots_sig::{
-    OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
-    TxDomain, verify_ots_signature,
+    OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
+    SpentLeafRegistry, TxDomain, verify_ots_signature,
 };
 use crate::sovereign_assets::is_safe_ascii_name;
 use crate::sovereign_subnet::{
@@ -43,6 +43,12 @@ pub const VM_NUM_REGS: usize = 32;
 
 /// Maximum number of instructions permitted in a single [`VmProgram`].
 pub const MAX_VM_PROGRAM_OPS: usize = 4_096;
+
+/// Maximum script source byte length accepted by [`compile_vernam_script`] (`256 KiB`, `MED-06`).
+pub const MAX_VM_SOURCE_BYTES: usize = 262_144;
+
+/// Maximum number of label declarations accepted by [`compile_vernam_script`] (`MED-06`).
+pub const MAX_VM_LABELS: usize = MAX_VM_PROGRAM_OPS;
 
 /// Maximum canonical binary byte length of a serialized [`VmProgram`] (`128 KiB`).
 pub const MAX_VM_PROGRAM_BYTES: usize = 131_072;
@@ -106,6 +112,15 @@ const VM_CAP_SUB_DOMAIN: &[u8] = b"VRNM-CAP-SUB-V1";
 
 /// Domain tag for swarm spend request signing.
 const VM_CAP_SPEND_DOMAIN: &[u8] = b"VRNM-CAP-SPEND-V1";
+
+/// Domain tag for WOTS+-authenticated capability tree revocation requests (`HIGH-05`).
+const VM_CAP_REVOKE_DOMAIN: &[u8] = b"VRNM-CAP-REVOKE-V1";
+
+/// Domain tag for WOTS+-authenticated [`VmBlockPayload`] execution requests (`MED-07`).
+const VM_PAYLOAD_SIGN_DOMAIN: &[u8] = b"VRNM-VM-PAYLOAD-V1";
+
+/// Domain tag for deterministic in-KV balance settlement keys (`MED-07`).
+const VM_BAL_KEY_DOMAIN: &[u8] = b"VRNM-VM-BAL-V1";
 
 // ============================================================================
 // Errors
@@ -179,6 +194,7 @@ pub enum VmError {
     },
     ProgramNotFound([u8; 32]),
     ProgramAlreadyRegistered([u8; 32]),
+    RegistryFrozen,
     InvalidCapabilityConfig(&'static str),
     CapTreeError(String),
 }
@@ -252,6 +268,9 @@ impl fmt::Display for VmError {
             Self::ProgramNotFound(_) => f.write_str("VM program_id not found in registry"),
             Self::ProgramAlreadyRegistered(_) => {
                 f.write_str("VM program_id already registered")
+            }
+            Self::RegistryFrozen => {
+                f.write_str("VM ProgramRegistry is frozen at genesis; out-of-state deployment forbidden")
             }
             Self::InvalidCapabilityConfig(msg) => {
                 write!(f, "invalid VM capability configuration: {msg}")
@@ -973,8 +992,17 @@ struct BranchFixup<'a> {
 /// - Immediate integers accept decimal (`42`, `1_000`) or hexadecimal (`0xFF`).
 /// - Branch targets accept either a declared label name or a numeric instruction index.
 pub fn compile_vernam_script(source: &str) -> Result<VmProgram, VmError> {
+    if source.len() > MAX_VM_SOURCE_BYTES {
+        return Err(VmError::CompileError {
+            line: 0,
+            message: format!(
+                "script source length {} exceeds strict limit {MAX_VM_SOURCE_BYTES}",
+                source.len()
+            ),
+        });
+    }
     let mut ops: Vec<VmOp> = Vec::with_capacity(64);
-    let mut labels: Vec<(&str, u32)> = Vec::with_capacity(16);
+    let mut labels: BTreeMap<&str, u32> = BTreeMap::new();
     let mut fixups: Vec<BranchFixup<'_>> = Vec::with_capacity(16);
 
     for (zero_line, raw_line) in source.lines().enumerate() {
@@ -997,13 +1025,18 @@ pub fn compile_vernam_script(source: &str) -> Result<VmProgram, VmError> {
                             message: format!("invalid label name '{candidate}'"),
                         });
                     }
-                    if labels.iter().any(|(name, _)| *name == candidate) {
+                    if labels.len() >= MAX_VM_LABELS {
+                        return Err(VmError::CompileError {
+                            line: line_no,
+                            message: format!("label count exceeds strict limit {MAX_VM_LABELS}"),
+                        });
+                    }
+                    if labels.insert(candidate, ops.len() as u32).is_some() {
                         return Err(VmError::CompileError {
                             line: line_no,
                             message: format!("duplicate label '{candidate}'"),
                         });
                     }
-                    labels.push((candidate, ops.len() as u32));
                     rest = rest[colon_pos + 1..].trim();
                     if rest.is_empty() {
                         break;
@@ -1267,10 +1300,10 @@ pub fn compile_vernam_script(source: &str) -> Result<VmProgram, VmError> {
         ops.push(op);
     }
 
-    // Resolve all deferred forward-branch label fixups.
+    // Resolve all deferred forward-branch label fixups in O(log L).
     let prog_len = ops.len();
     for fixup in fixups {
-        let Some(&(_, target)) = labels.iter().find(|(name, _)| *name == fixup.label) else {
+        let Some(&target) = labels.get(fixup.label) else {
             return Err(VmError::CompileError {
                 line: fixup.line,
                 message: format!("undefined branch label '{}'", fixup.label),
@@ -1452,7 +1485,7 @@ fn resolve_or_defer_branch<'a>(
     tok: &'a str,
     op_idx: usize,
     line: usize,
-    labels: &[(&'a str, u32)],
+    labels: &BTreeMap<&'a str, u32>,
     fixups: &mut Vec<BranchFixup<'a>>,
     kind: BranchFixupKind,
 ) -> Result<u32, VmError> {
@@ -1465,7 +1498,7 @@ fn resolve_or_defer_branch<'a>(
             message: format!("invalid branch target '{tok}'"),
         });
     }
-    if let Some(&(_, pc)) = labels.iter().find(|(name, _)| *name == tok) {
+    if let Some(&pc) = labels.get(tok) {
         return Ok(pc);
     }
     fixups.push(BranchFixup {
@@ -1668,13 +1701,20 @@ impl VmKvStore {
     }
 }
 
+/// Inline small-overlay capacity before spilling into `BTreeMap` (`HIGH-07`).
+/// Keeps single-tx hot paths (`<= 16` writes) zero-alloc L1-resident while guaranteeing worst-case
+/// `O(log N)` lookups and writes against adversarial 4,096-key DoS workloads.
+const VM_KV_SMALL_CAP: usize = 16;
+
 /// Reusable, pre-allocated workspace enabling zero-heap-allocation repeated VM executions.
 #[derive(Debug, Clone)]
 pub struct VmScratchpad {
     regs: [u128; VM_NUM_REGS],
     cap_remaining: [u64; MAX_VM_CAPABILITIES],
     cap_count: usize,
-    kv_overlay: Vec<(u64, u128)>,
+    kv_small: [(u64, u128); VM_KV_SMALL_CAP],
+    kv_small_len: usize,
+    kv_large: BTreeMap<u64, u128>,
     staged_transfers: Vec<VmTransfer>,
     staged_events: Vec<VmEvent>,
 }
@@ -1692,7 +1732,9 @@ impl VmScratchpad {
             regs: [0u128; VM_NUM_REGS],
             cap_remaining: [0u64; MAX_VM_CAPABILITIES],
             cap_count: 0,
-            kv_overlay: Vec::with_capacity(64),
+            kv_small: [(0u64, 0u128); VM_KV_SMALL_CAP],
+            kv_small_len: 0,
+            kv_large: BTreeMap::new(),
             staged_transfers: Vec::with_capacity(MAX_VM_TRANSFERS_PER_EXEC),
             staged_events: Vec::with_capacity(MAX_VM_EVENTS_PER_EXEC),
         }
@@ -1705,9 +1747,123 @@ impl VmScratchpad {
         for (i, cap) in caps.iter().enumerate() {
             self.cap_remaining[i] = cap.max_amount;
         }
-        self.kv_overlay.clear();
+        self.kv_small_len = 0;
+        if !self.kv_large.is_empty() {
+            self.kv_large.clear();
+        }
         self.staged_transfers.clear();
         self.staged_events.clear();
+    }
+
+    /// Purge all staged buffers, registers, and capability counters on any aborted execution
+    /// (`MED-05`).
+    #[cold]
+    fn clear_on_abort(&mut self) {
+        self.regs = [0u128; VM_NUM_REGS];
+        for slot in &mut self.cap_remaining[..self.cap_count] {
+            *slot = 0;
+        }
+        self.cap_count = 0;
+        self.kv_small_len = 0;
+        if !self.kv_large.is_empty() {
+            self.kv_large.clear();
+        }
+        self.staged_transfers.clear();
+        self.staged_events.clear();
+    }
+
+    #[inline(always)]
+    fn kv_overlay_get(&self, store: &VmKvStore, key: u64) -> u128 {
+        if self.kv_large.is_empty() {
+            let mut i = self.kv_small_len;
+            while i > 0 {
+                i -= 1;
+                let (k, v) = self.kv_small[i];
+                if k == key {
+                    return v;
+                }
+            }
+            store.get_or_zero(key)
+        } else if let Some(&v) = self.kv_large.get(&key) {
+            v
+        } else {
+            store.get_or_zero(key)
+        }
+    }
+
+    #[inline(always)]
+    fn kv_overlay_put(
+        &mut self,
+        store: &VmKvStore,
+        base_kv_len: usize,
+        new_kv_keys: &mut usize,
+        key: u64,
+        value: u128,
+    ) -> Result<(), VmError> {
+        if self.kv_large.is_empty() {
+            for i in 0..self.kv_small_len {
+                if self.kv_small[i].0 == key {
+                    self.kv_small[i].1 = value;
+                    return Ok(());
+                }
+            }
+            if store.get(key).is_none() {
+                let projected = base_kv_len + *new_kv_keys + 1;
+                if projected > MAX_VM_KV_ENTRIES {
+                    return Err(VmError::KvCapacityExceeded {
+                        max: MAX_VM_KV_ENTRIES,
+                    });
+                }
+                *new_kv_keys += 1;
+            }
+            if self.kv_small_len < VM_KV_SMALL_CAP {
+                self.kv_small[self.kv_small_len] = (key, value);
+                self.kv_small_len += 1;
+                return Ok(());
+            }
+            // Spill inline entries into O(log N) BTreeMap once > VM_KV_SMALL_CAP distinct keys are written.
+            for i in 0..self.kv_small_len {
+                let (k, v) = self.kv_small[i];
+                self.kv_large.insert(k, v);
+            }
+            self.kv_small_len = 0;
+            self.kv_large.insert(key, value);
+            Ok(())
+        } else {
+            if let Some(slot) = self.kv_large.get_mut(&key) {
+                *slot = value;
+                return Ok(());
+            }
+            if store.get(key).is_none() {
+                let projected = base_kv_len + *new_kv_keys + 1;
+                if projected > MAX_VM_KV_ENTRIES {
+                    return Err(VmError::KvCapacityExceeded {
+                        max: MAX_VM_KV_ENTRIES,
+                    });
+                }
+                *new_kv_keys += 1;
+            }
+            self.kv_large.insert(key, value);
+            Ok(())
+        }
+    }
+
+    #[inline(always)]
+    fn commit_kv_overlay(&self, store: &mut VmKvStore) -> usize {
+        if self.kv_large.is_empty() {
+            let count = self.kv_small_len;
+            for i in 0..count {
+                let (k, v) = self.kv_small[i];
+                store.entries.insert(k, v);
+            }
+            count
+        } else {
+            let count = self.kv_large.len();
+            for (&k, &v) in &self.kv_large {
+                store.entries.insert(k, v);
+            }
+            count
+        }
     }
 
     #[inline(always)]
@@ -1778,8 +1934,22 @@ impl VernamCustomVm {
     /// Zero-heap-allocation hot-path execution using a caller-owned [`VmScratchpad`].
     ///
     /// Transactional atomicity: `store` is NOT mutated until `VmOp::Halt` executes cleanly.
-    /// Any error leaves `store` bit-for-bit identical to its pre-execution state.
+    /// Any error leaves `store` bit-for-bit identical to its pre-execution state AND purges
+    /// all dirty scratchpad buffers (`MED-05`).
     pub fn execute_with_scratch(
+        program: &VmProgram,
+        ctx: &VmExecutionContext,
+        store: &mut VmKvStore,
+        scratch: &mut VmScratchpad,
+    ) -> Result<VmExecutionSummary, VmError> {
+        let res = Self::execute_with_scratch_inner(program, ctx, store, scratch);
+        if res.is_err() {
+            scratch.clear_on_abort();
+        }
+        res
+    }
+
+    fn execute_with_scratch_inner(
         program: &VmProgram,
         ctx: &VmExecutionContext,
         store: &mut VmKvStore,
@@ -1950,12 +2120,11 @@ impl VernamCustomVm {
                     pc += 1;
                 }
                 VmOp::KvGet { dst, key } => {
-                    regs[usize::from(dst)] = kv_overlay_get(&scratch.kv_overlay, store, key);
+                    regs[usize::from(dst)] = scratch.kv_overlay_get(store, key);
                     pc += 1;
                 }
                 VmOp::KvPut { key, src } => {
-                    kv_overlay_put(
-                        &mut scratch.kv_overlay,
+                    scratch.kv_overlay_put(
                         store,
                         base_kv_len,
                         &mut new_kv_keys,
@@ -1968,15 +2137,14 @@ impl VernamCustomVm {
                     let raw = regs[usize::from(key_reg)];
                     let key = u64::try_from(raw)
                         .map_err(|_| VmError::ArithmeticOverflow("KV_GET_REG key"))?;
-                    regs[usize::from(dst)] = kv_overlay_get(&scratch.kv_overlay, store, key);
+                    regs[usize::from(dst)] = scratch.kv_overlay_get(store, key);
                     pc += 1;
                 }
                 VmOp::KvPutReg { key_reg, src } => {
                     let raw = regs[usize::from(key_reg)];
                     let key = u64::try_from(raw)
                         .map_err(|_| VmError::ArithmeticOverflow("KV_PUT_REG key"))?;
-                    kv_overlay_put(
-                        &mut scratch.kv_overlay,
+                    scratch.kv_overlay_put(
                         store,
                         base_kv_len,
                         &mut new_kv_keys,
@@ -2044,10 +2212,7 @@ impl VernamCustomVm {
                 }
                 VmOp::Halt => {
                     // Atomic commit of transactional KV overlay on clean Halt.
-                    let kv_writes_committed = scratch.kv_overlay.len();
-                    for &(k, v) in &scratch.kv_overlay {
-                        store.entries.insert(k, v);
-                    }
+                    let kv_writes_committed = scratch.commit_kv_overlay(store);
                     scratch.regs = regs;
                     return Ok(VmExecutionSummary {
                         return_value: regs[0],
@@ -2062,44 +2227,6 @@ impl VernamCustomVm {
 
         Err(VmError::NoHaltReached)
     }
-}
-
-#[inline(always)]
-fn kv_overlay_get(overlay: &[(u64, u128)], store: &VmKvStore, key: u64) -> u128 {
-    for &(k, v) in overlay.iter().rev() {
-        if k == key {
-            return v;
-        }
-    }
-    store.get_or_zero(key)
-}
-
-#[inline(always)]
-fn kv_overlay_put(
-    overlay: &mut Vec<(u64, u128)>,
-    store: &VmKvStore,
-    base_kv_len: usize,
-    new_kv_keys: &mut usize,
-    key: u64,
-    value: u128,
-) -> Result<(), VmError> {
-    for entry in overlay.iter_mut() {
-        if entry.0 == key {
-            entry.1 = value;
-            return Ok(());
-        }
-    }
-    if store.get(key).is_none() {
-        let projected = base_kv_len + *new_kv_keys + 1;
-        if projected > MAX_VM_KV_ENTRIES {
-            return Err(VmError::KvCapacityExceeded {
-                max: MAX_VM_KV_ENTRIES,
-            });
-        }
-        *new_kv_keys += 1;
-    }
-    overlay.push((key, value));
-    Ok(())
 }
 
 // ============================================================================
@@ -2153,44 +2280,83 @@ impl ProgramRegistry {
     }
 }
 
-/// Canonical block payload handed to [`VmSubnetEngine`] inside `StfInput::payload`.
+/// Derive the deterministic in-KV balance key for `(asset_id, account_id)` used to settle
+/// emitted [`VmTransfer`]s inside [`VmSubnetEngine::execute_step`] (`MED-07`).
+pub fn vm_balance_key(asset_id: &[u8; 32], account_id: u128) -> u64 {
+    let mut h = Sha3_256::new();
+    h.update(VM_BAL_KEY_DOMAIN);
+    h.update(asset_id);
+    h.update(&account_id.to_le_bytes());
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Derive the canonical 128-bit `sender_id` bound to an [`OtsPublicKey`]'s [`VernamAddress`]
+/// (`MED-07`).
+pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
+    let addr = pubkey.address();
+    let b = addr.as_bytes();
+    u128::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    ])
+}
+
+/// Canonical WOTS+-authenticated block payload handed to [`VmSubnetEngine`] inside
+/// `StfInput::payload` (`MED-07`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmBlockPayload {
+    pub chain_id: u64,
+    pub nonce: u64,
     pub program_id: [u8; 32],
     pub sender_id: u128,
     pub timestamp_secs: u64,
     pub gas_limit: u64,
     pub args: Vec<u128>,
     pub capabilities: Vec<VmAssetCapability>,
+    pub sender_pubkey: OtsPublicKey,
+    pub sender_sig: OtsSignature,
 }
 
 impl VmBlockPayload {
-    /// Canonical bounded binary encoding for L1 payload hashing and rollup re-execution.
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, VmError> {
-        if self.args.len() > MAX_VM_ARGS {
+    /// Canonical unsigned payload body bytes used for WOTS+ authentication and serialization.
+    #[allow(clippy::too_many_arguments)]
+    fn write_unsigned_body(
+        chain_id: u64,
+        nonce: u64,
+        program_id: &[u8; 32],
+        sender_id: u128,
+        timestamp_secs: u64,
+        gas_limit: u64,
+        args: &[u128],
+        capabilities: &[VmAssetCapability],
+        sender_pubkey: &OtsPublicKey,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VmError> {
+        if args.len() > MAX_VM_ARGS {
             return Err(VmError::InvalidArgIndex {
-                idx: self.args.len().min(u8::MAX as usize) as u8,
+                idx: args.len().min(u8::MAX as usize) as u8,
                 available: MAX_VM_ARGS,
             });
         }
-        if self.capabilities.len() > MAX_VM_CAPABILITIES {
+        if capabilities.len() > MAX_VM_CAPABILITIES {
             return Err(VmError::InvalidCapabilityIndex {
-                idx: self.capabilities.len().min(u8::MAX as usize) as u8,
+                idx: capabilities.len().min(u8::MAX as usize) as u8,
                 available: MAX_VM_CAPABILITIES,
             });
         }
-        let mut out = Vec::with_capacity(72 + self.args.len() * 16 + self.capabilities.len() * 48);
-        out.extend_from_slice(&VM_PAYLOAD_MAGIC);
-        out.extend_from_slice(&self.program_id);
-        out.extend_from_slice(&self.sender_id.to_le_bytes());
-        out.extend_from_slice(&self.timestamp_secs.to_le_bytes());
-        out.extend_from_slice(&self.gas_limit.to_le_bytes());
-        out.push(self.args.len() as u8);
-        for &arg in &self.args {
+        out.extend_from_slice(&chain_id.to_le_bytes());
+        out.extend_from_slice(&nonce.to_le_bytes());
+        out.extend_from_slice(program_id);
+        out.extend_from_slice(&sender_id.to_le_bytes());
+        out.extend_from_slice(&timestamp_secs.to_le_bytes());
+        out.extend_from_slice(&gas_limit.to_le_bytes());
+        out.push(args.len() as u8);
+        for &arg in args {
             out.extend_from_slice(&arg.to_le_bytes());
         }
-        out.push(self.capabilities.len() as u8);
-        for cap in &self.capabilities {
+        out.push(capabilities.len() as u8);
+        for cap in capabilities {
             cap.validate()?;
             out.extend_from_slice(&cap.asset_id);
             out.extend_from_slice(&cap.max_amount.to_le_bytes());
@@ -2200,6 +2366,190 @@ impl VmBlockPayload {
                 out.extend_from_slice(&r.to_le_bytes());
             }
         }
+        out.extend_from_slice(&sender_pubkey.to_bytes());
+        Ok(())
+    }
+
+    /// Compute the canonical signing digest binding sender, program, args, and capabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_signing_digest(
+        chain_id: u64,
+        nonce: u64,
+        program_id: &[u8; 32],
+        sender_id: u128,
+        timestamp_secs: u64,
+        gas_limit: u64,
+        args: &[u128],
+        capabilities: &[VmAssetCapability],
+        sender_pubkey: &OtsPublicKey,
+    ) -> Result<[u8; 32], VmError> {
+        let mut body = Vec::with_capacity(192 + args.len() * 16 + capabilities.len() * 48);
+        body.extend_from_slice(VM_PAYLOAD_SIGN_DOMAIN);
+        Self::write_unsigned_body(
+            chain_id,
+            nonce,
+            program_id,
+            sender_id,
+            timestamp_secs,
+            gas_limit,
+            args,
+            capabilities,
+            sender_pubkey,
+            &mut body,
+        )?;
+        Ok(hash_domain(VM_PAYLOAD_SIGN_DOMAIN, &body))
+    }
+
+    /// Production constructor signing a [`VmBlockPayload`] with a durably WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`, `MED-07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        sender_tree: &OtsMerkleTree,
+        sender_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        nonce: u64,
+        program_id: [u8; 32],
+        timestamp_secs: u64,
+        gas_limit: u64,
+        args: Vec<u128>,
+        capabilities: Vec<VmAssetCapability>,
+    ) -> Result<Self, VmError> {
+        let sender_pubkey = sender_tree.public_key();
+        let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
+        let digest = Self::canonical_signing_digest(
+            chain_id,
+            nonce,
+            &program_id,
+            sender_id,
+            timestamp_secs,
+            gas_limit,
+            &args,
+            &capabilities,
+            &sender_pubkey,
+        )?;
+        let sender_sig = sender_tree.sign_with_verified_leaf(
+            sender_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            nonce,
+            program_id,
+            sender_id,
+            timestamp_secs,
+            gas_limit,
+            args,
+            capabilities,
+            sender_pubkey,
+            sender_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        sender_tree: &OtsMerkleTree,
+        sender_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        nonce: u64,
+        program_id: [u8; 32],
+        timestamp_secs: u64,
+        gas_limit: u64,
+        args: Vec<u128>,
+        capabilities: Vec<VmAssetCapability>,
+    ) -> Result<Self, VmError> {
+        let sender_pubkey = sender_tree.public_key();
+        let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
+        let digest = Self::canonical_signing_digest(
+            chain_id,
+            nonce,
+            &program_id,
+            sender_id,
+            timestamp_secs,
+            gas_limit,
+            &args,
+            &capabilities,
+            &sender_pubkey,
+        )?;
+        let sender_sig = sender_tree.sign_leaf_raw(
+            sender_seed,
+            leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            nonce,
+            program_id,
+            sender_id,
+            timestamp_secs,
+            gas_limit,
+            args,
+            capabilities,
+            sender_pubkey,
+            sender_sig,
+        })
+    }
+
+    /// Verify sender identity binding and WOTS+ signature on this block payload (`MED-07`).
+    pub fn verify_auth(&self) -> Result<[u8; 32], VmError> {
+        let expected_sender_id = vm_sender_id_from_pubkey(&self.sender_pubkey);
+        if self.sender_id != expected_sender_id {
+            return Err(VmError::CapTreeError(
+                "VmBlockPayload sender_id does not match sender_pubkey address".into(),
+            ));
+        }
+        let digest = Self::canonical_signing_digest(
+            self.chain_id,
+            self.nonce,
+            &self.program_id,
+            self.sender_id,
+            self.timestamp_secs,
+            self.gas_limit,
+            &self.args,
+            &self.capabilities,
+            &self.sender_pubkey,
+        )?;
+        verify_ots_signature(
+            &self.sender_pubkey,
+            TxDomain::Express,
+            self.chain_id,
+            &digest,
+            &self.sender_sig,
+        )?;
+        Ok(digest)
+    }
+
+    /// Canonical bounded binary encoding for L1 payload hashing and rollup re-execution.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, VmError> {
+        let sig_bytes = self.sender_sig.to_bytes();
+        let sig_len = u32::try_from(sig_bytes.len())
+            .map_err(|_| VmError::InvalidEncoding("signature exceeds u32 length".into()))?;
+        let mut out = Vec::with_capacity(
+            160 + self.args.len() * 16 + self.capabilities.len() * 48 + sig_bytes.len(),
+        );
+        out.extend_from_slice(&VM_PAYLOAD_MAGIC);
+        Self::write_unsigned_body(
+            self.chain_id,
+            self.nonce,
+            &self.program_id,
+            self.sender_id,
+            self.timestamp_secs,
+            self.gas_limit,
+            &self.args,
+            &self.capabilities,
+            &self.sender_pubkey,
+            &mut out,
+        )?;
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&sig_bytes);
         Ok(out)
     }
 
@@ -2210,6 +2560,8 @@ impl VmBlockPayload {
         if magic != VM_PAYLOAD_MAGIC {
             return Err(VmError::InvalidEncoding("bad VmBlockPayload magic".into()));
         }
+        let chain_id = cursor.read_u64()?;
+        let nonce = cursor.read_u64()?;
         let program_id = cursor.read_array_32()?;
         let sender_id = cursor.read_u128()?;
         let timestamp_secs = cursor.read_u64()?;
@@ -2263,31 +2615,50 @@ impl VmBlockPayload {
                 allow_any_recipient,
             });
         }
+        let pk_bytes = cursor.read_bytes(OTS_PUBKEY_BYTES)?;
+        let sender_pubkey = OtsPublicKey::from_bytes(pk_bytes)
+            .map_err(|e| VmError::InvalidEncoding(e.to_string()))?;
+        let sig_len = cursor.read_u32()? as usize;
+        if sig_len > MAX_STF_PAYLOAD_BYTES as usize {
+            return Err(VmError::InvalidEncoding(
+                "VmBlockPayload signature length exceeds limit".into(),
+            ));
+        }
+        let sig_bytes = cursor.read_bytes(sig_len)?;
+        let sender_sig = OtsSignature::from_bytes(sig_bytes)
+            .map_err(|e| VmError::InvalidEncoding(e.to_string()))?;
         cursor.finish()?;
         Ok(Self {
+            chain_id,
+            nonce,
             program_id,
             sender_id,
             timestamp_secs,
             gas_limit,
             args,
             capabilities,
+            sender_pubkey,
+            sender_sig,
         })
     }
 }
 
 /// First-class [`CustomStateMachine`] adapter that plugs any compiled [`VmProgram`] directly
-/// into [`crate::sovereign_subnet::OptimisticSubnetRollup`] with deterministic SHA3-256
-/// `state_root` and 1-of-N `OptimisticStfFraudProof` verification.
+/// into [`crate::sovereign_subnet::OptimisticSubnetRollup`] with genesis-frozen registry
+/// determinism, WOTS+-authenticated payloads, in-state transfer settlement, deterministic
+/// SHA3-256 `state_root` + `receipts_root`, and 1-of-N `OptimisticStfFraudProof` verification
+/// (`MED-07`).
 #[derive(Debug, Clone)]
 pub struct VmSubnetEngine {
     adapter_id: String,
     registry: ProgramRegistry,
+    frozen: bool,
     max_payload_bytes: usize,
     max_gas_limit: u64,
 }
 
 impl VmSubnetEngine {
-    /// Create a new VM subnet engine ready for microsecond program deployment.
+    /// Create a new VM subnet engine ready for microsecond genesis program deployment.
     pub fn new(
         adapter_id: impl Into<String>,
         max_gas_limit: u64,
@@ -2306,19 +2677,37 @@ impl VmSubnetEngine {
         Ok(Self {
             adapter_id,
             registry: ProgramRegistry::new(),
+            frozen: false,
             max_payload_bytes: MAX_STF_PAYLOAD_BYTES as usize,
             max_gas_limit,
         })
     }
 
+    /// Freeze the `ProgramRegistry` at genesis so sequencers and fraud-proof challengers are
+    /// guaranteed to execute against the exact same immutable program set (`MED-07`).
+    pub fn freeze_registry(&mut self) {
+        self.frozen = true;
+    }
+
+    #[inline]
+    pub const fn is_registry_frozen(&self) -> bool {
+        self.frozen
+    }
+
     /// Compile, validate, hash `program_id`, and activate a custom script in microseconds
-    /// with zero disk or subprocess overhead.
+    /// with zero disk or subprocess overhead (only allowed before [`Self::freeze_registry`]).
     pub fn deploy_program_fast(&mut self, source: &str) -> Result<[u8; 32], VmError> {
+        if self.frozen {
+            return Err(VmError::RegistryFrozen);
+        }
         self.registry.deploy_source(source)
     }
 
-    /// Deploy a pre-compiled [`VmProgram`] directly.
+    /// Deploy a pre-compiled [`VmProgram`] directly (only allowed before [`Self::freeze_registry`]).
     pub fn deploy_compiled_program(&mut self, program: VmProgram) -> Result<[u8; 32], VmError> {
+        if self.frozen {
+            return Err(VmError::RegistryFrozen);
+        }
         self.registry.deploy_program(program)
     }
 
@@ -2361,6 +2750,7 @@ impl CustomStateMachine for VmSubnetEngine {
         h.update(&(self.adapter_id.len() as u32).to_le_bytes());
         h.update(self.adapter_id.as_bytes());
         h.update(&self.max_gas_limit.to_le_bytes());
+        h.update(&[u8::from(self.frozen)]);
         h.update(&(self.registry.programs.len() as u32).to_le_bytes());
         for id in self.registry.programs.keys() {
             h.update(id);
@@ -2369,6 +2759,11 @@ impl CustomStateMachine for VmSubnetEngine {
     }
 
     fn execute_step(&self, input: &StfInput) -> Result<StfOutput, SovereignSubnetError> {
+        if !self.frozen {
+            return Err(SovereignSubnetError::StfExecutionFailed(
+                "VmSubnetEngine registry must be frozen via freeze_registry() before rollup execution".into(),
+            ));
+        }
         if input.payload.len() > self.max_payload_bytes {
             return Err(SovereignSubnetError::StfPayloadTooLarge {
                 actual: input.payload.len(),
@@ -2385,6 +2780,11 @@ impl CustomStateMachine for VmSubnetEngine {
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
         let block_payload = VmBlockPayload::from_canonical_bytes(&input.payload)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+        // MED-07: Authenticate sender identity and declared capabilities via WOTS+.
+        block_payload
+            .verify_auth()
+            .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+
         let program = self
             .registry
             .get(&block_payload.program_id)
@@ -2402,6 +2802,28 @@ impl CustomStateMachine for VmSubnetEngine {
         };
         let result = VernamCustomVm::execute(program, &ctx, &mut kv)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+
+        // MED-07: Settle every emitted VmTransfer deterministically into KV balance state.
+        for t in &result.transfers {
+            let amt = u128::from(t.amount);
+            let sender_key = vm_balance_key(&t.asset_id, ctx.sender_id);
+            let recip_key = vm_balance_key(&t.asset_id, t.recipient);
+            let sender_bal = kv.get_or_zero(sender_key);
+            let next_sender = sender_bal.checked_sub(amt).ok_or_else(|| {
+                SovereignSubnetError::StfExecutionFailed(
+                    "insufficient sender balance to settle emitted VmTransfer".into(),
+                )
+            })?;
+            kv.put(sender_key, next_sender)
+                .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+            let recip_bal = kv.get_or_zero(recip_key);
+            let next_recip = recip_bal
+                .checked_add(amt)
+                .ok_or(SovereignSubnetError::ArithmeticOverflow("vm_transfer_credit"))?;
+            kv.put(recip_key, next_recip)
+                .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+        }
+
         let new_state = kv.to_canonical_bytes();
         if new_state.len() > self.max_payload_bytes {
             return Err(SovereignSubnetError::StfOutputTooLarge {
@@ -2474,7 +2896,76 @@ impl RootCapGrant {
         out
     }
 
-    /// Issue and WOTS+-sign a cold human root grant to a top-level orchestrator agent.
+    /// Production constructor issuing a cold human root grant using a WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_verified_leaf(
+        owner_tree: &OtsMerkleTree,
+        owner_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        delegate_pubkey: OtsPublicKey,
+        chain_id: u64,
+        max_spend: u64,
+        epoch_start: u64,
+        epoch_end: u64,
+        mut allowed_recipients: Vec<VernamAddress>,
+        mut allowed_assets: Vec<[u8; 32]>,
+    ) -> Result<Self, VmError> {
+        if max_spend == 0 || epoch_start > epoch_end {
+            return Err(VmError::CapTreeError(
+                "root grant requires max_spend > 0 and epoch_start <= epoch_end".into(),
+            ));
+        }
+        if allowed_recipients.is_empty()
+            || allowed_recipients.len() > MAX_CAP_TREE_ALLOWLIST
+            || allowed_assets.is_empty()
+            || allowed_assets.len() > MAX_CAP_TREE_ALLOWLIST
+        {
+            return Err(VmError::CapTreeError(
+                "root grant requires non-empty bounded recipient and asset allowlists".into(),
+            ));
+        }
+        allowed_recipients.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        allowed_recipients.dedup();
+        allowed_assets.sort();
+        allowed_assets.dedup();
+
+        let root_owner_pubkey = owner_tree.public_key();
+        let body = Self::canonical_body(
+            chain_id,
+            &root_owner_pubkey,
+            &delegate_pubkey,
+            max_spend,
+            epoch_start,
+            epoch_end,
+            &allowed_recipients,
+            &allowed_assets,
+        );
+        let cap_id = hash_domain(VM_CAP_ROOT_DOMAIN, &body);
+        let owner_sig = owner_tree.sign_with_verified_leaf(
+            owner_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &body,
+        )?;
+        Ok(Self {
+            cap_id,
+            chain_id,
+            root_owner_pubkey,
+            delegate_pubkey,
+            max_spend,
+            epoch_start,
+            epoch_end,
+            allowed_recipients,
+            allowed_assets,
+            owner_sig,
+        })
+    }
+
+    /// Issue and WOTS+-sign a cold human root grant using a raw leaf index
+    /// (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn issue_signed(
         owner_tree: &OtsMerkleTree,
@@ -2651,7 +3142,90 @@ impl SubDelegationCert {
         out
     }
 
-    /// Issue and WOTS+-sign a strictly attenuated sub-delegation certificate.
+    /// Production constructor issuing a sub-delegation certificate using a WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_verified_leaf(
+        parent_tree: &OtsMerkleTree,
+        parent_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        child_pubkey: OtsPublicKey,
+        chain_id: u64,
+        root_cap_id: [u8; 32],
+        parent_cap_id: [u8; 32],
+        depth: u8,
+        max_spend: u64,
+        epoch_start: u64,
+        epoch_end: u64,
+        mut allowed_recipients: Vec<VernamAddress>,
+        mut allowed_assets: Vec<[u8; 32]>,
+    ) -> Result<Self, VmError> {
+        if depth == 0 || depth > MAX_CAP_TREE_DEPTH {
+            return Err(VmError::CapTreeError(format!(
+                "sub-delegation depth {depth} must be in 1..={MAX_CAP_TREE_DEPTH}"
+            )));
+        }
+        if max_spend == 0 || epoch_start > epoch_end {
+            return Err(VmError::CapTreeError(
+                "sub-delegation requires max_spend > 0 and epoch_start <= epoch_end".into(),
+            ));
+        }
+        if allowed_recipients.is_empty()
+            || allowed_recipients.len() > MAX_CAP_TREE_ALLOWLIST
+            || allowed_assets.is_empty()
+            || allowed_assets.len() > MAX_CAP_TREE_ALLOWLIST
+        {
+            return Err(VmError::CapTreeError(
+                "sub-delegation requires non-empty bounded recipient and asset allowlists".into(),
+            ));
+        }
+        allowed_recipients.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        allowed_recipients.dedup();
+        allowed_assets.sort();
+        allowed_assets.dedup();
+
+        let parent_pubkey = parent_tree.public_key();
+        let body = Self::canonical_body(
+            chain_id,
+            &root_cap_id,
+            &parent_cap_id,
+            depth,
+            &parent_pubkey,
+            &child_pubkey,
+            max_spend,
+            epoch_start,
+            epoch_end,
+            &allowed_recipients,
+            &allowed_assets,
+        );
+        let cert_id = hash_domain(VM_CAP_SUB_DOMAIN, &body);
+        let parent_sig = parent_tree.sign_with_verified_leaf(
+            parent_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &body,
+        )?;
+        Ok(Self {
+            cert_id,
+            chain_id,
+            root_cap_id,
+            parent_cap_id,
+            depth,
+            parent_pubkey,
+            child_pubkey,
+            max_spend,
+            epoch_start,
+            epoch_end,
+            allowed_recipients,
+            allowed_assets,
+            parent_sig,
+        })
+    }
+
+    /// Issue and WOTS+-sign a strictly attenuated sub-delegation certificate using a raw leaf index
+    /// (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn issue_signed(
         parent_tree: &OtsMerkleTree,
@@ -2832,7 +3406,50 @@ impl SwarmSpendRequest {
         h.finalize()
     }
 
-    /// Sign a bounded spend request using the delegated agent's WOTS+ Merkle tree.
+    /// Production constructor signing a bounded spend request using a WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        agent_tree: &OtsMerkleTree,
+        agent_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        cap_id: [u8; 32],
+        asset_id: [u8; 32],
+        recipient: VernamAddress,
+        amount: u64,
+        epoch: u64,
+        nonce: u64,
+    ) -> Result<Self, VmError> {
+        if amount == 0 {
+            return Err(VmError::CapTreeError("spend amount must be > 0".into()));
+        }
+        let digest = Self::canonical_body(
+            chain_id, &cap_id, &asset_id, recipient, amount, epoch, nonce,
+        );
+        let spender_sig = agent_tree.sign_with_verified_leaf(
+            agent_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            cap_id,
+            asset_id,
+            recipient,
+            amount,
+            epoch,
+            nonce,
+            spender_pubkey: agent_tree.public_key(),
+            spender_sig,
+        })
+    }
+
+    /// Sign a bounded spend request using a raw WOTS+ leaf index
+    /// (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         agent_tree: &OtsMerkleTree,
@@ -2873,12 +3490,98 @@ impl SwarmSpendRequest {
     }
 }
 
+/// WOTS+-signed revocation request authorized by either the root owner (`root_owner_pubkey`) or
+/// any strict ancestor's `delegate_pubkey` (`HIGH-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapTreeRevokeRequest {
+    pub chain_id: u64,
+    pub cap_id: [u8; 32],
+    pub nonce: u64,
+    pub revoker_pubkey: OtsPublicKey,
+    pub revoker_sig: OtsSignature,
+}
+
+impl CapTreeRevokeRequest {
+    /// Canonical domain-separated SHA3-256 digest signed by the root owner or strict ancestor.
+    pub fn canonical_body(
+        chain_id: u64,
+        cap_id: &[u8; 32],
+        nonce: u64,
+        revoker_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(VM_CAP_REVOKE_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(cap_id);
+        h.update(&nonce.to_le_bytes());
+        h.update(&revoker_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor signing a revocation using a WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`HIGH-05`, `MED-03`).
+    pub fn sign_with_verified_leaf(
+        revoker_tree: &OtsMerkleTree,
+        revoker_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        cap_id: [u8; 32],
+        nonce: u64,
+    ) -> Result<Self, VmError> {
+        let revoker_pubkey = revoker_tree.public_key();
+        let digest = Self::canonical_body(chain_id, &cap_id, nonce, &revoker_pubkey);
+        let revoker_sig = revoker_tree.sign_with_verified_leaf(
+            revoker_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            cap_id,
+            nonce,
+            revoker_pubkey,
+            revoker_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    pub fn sign(
+        revoker_tree: &OtsMerkleTree,
+        revoker_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        cap_id: [u8; 32],
+        nonce: u64,
+    ) -> Result<Self, VmError> {
+        let revoker_pubkey = revoker_tree.public_key();
+        let digest = Self::canonical_body(chain_id, &cap_id, nonce, &revoker_pubkey);
+        let revoker_sig = revoker_tree.sign_leaf_raw(
+            revoker_seed,
+            leaf_index,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            cap_id,
+            nonce,
+            revoker_pubkey,
+            revoker_sig,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CapTreeNode {
     cap_id: [u8; 32],
     root_cap_id: [u8; 32],
     parent_cap_id: Option<[u8; 32]>,
     depth: u8,
+    root_owner_pubkey: OtsPublicKey,
     delegate_pubkey: OtsPublicKey,
     max_spend: u64,
     spent: u64,
@@ -2907,13 +3610,15 @@ pub struct SwarmSpendReceipt {
 
 /// Multi-level attenuating capability tree (`Human Cold Root -> Orchestrator -> Sub-Agent -> Tool Call`)
 /// enforcing strict monotonic attenuation at every hop, cycle prevention, depth limit `<= 8`,
-/// WOTS+ anti-replay, and global root-budget conservation across the entire swarm.
+/// WOTS+ anti-replay, authenticated revocation (`HIGH-05`), consensus epoch enforcement
+/// (`HIGH-06`), and global root-budget conservation across the entire swarm.
 #[derive(Debug, Clone)]
 pub struct AttenuatingCapTree {
     chain_id: u64,
     nodes: BTreeMap<[u8; 32], CapTreeNode>,
     revoked: BTreeSet<[u8; 32]>,
     spent_leaves: SpentLeafRegistry,
+    last_observed_epoch: u64,
 }
 
 impl AttenuatingCapTree {
@@ -2923,6 +3628,7 @@ impl AttenuatingCapTree {
             nodes: BTreeMap::new(),
             revoked: BTreeSet::new(),
             spent_leaves: SpentLeafRegistry::default(),
+            last_observed_epoch: 0,
         }
     }
 
@@ -2948,6 +3654,7 @@ impl AttenuatingCapTree {
                 root_cap_id: id,
                 parent_cap_id: None,
                 depth: 0,
+                root_owner_pubkey: grant.root_owner_pubkey,
                 delegate_pubkey: grant.delegate_pubkey,
                 max_spend: grant.max_spend,
                 spent: 0,
@@ -3057,6 +3764,7 @@ impl AttenuatingCapTree {
         }
 
         // Anti-replay for parent's WOTS+ leaf.
+        let parent_root_owner = parent.root_owner_pubkey;
         let parent_addr = cert.parent_pubkey.address();
         self.spent_leaves
             .check_unspent(parent_addr, cert.parent_sig.leaf_index, digest)?;
@@ -3071,6 +3779,7 @@ impl AttenuatingCapTree {
                 root_cap_id: cert.root_cap_id,
                 parent_cap_id: Some(cert.parent_cap_id),
                 depth: cert.depth,
+                root_owner_pubkey: parent_root_owner,
                 delegate_pubkey: cert.child_pubkey,
                 max_spend: cert.max_spend,
                 spent: 0,
@@ -3083,27 +3792,87 @@ impl AttenuatingCapTree {
         Ok(id)
     }
 
-    /// Revoke any node in the tree, immediately blocking spends and further sub-delegations
-    /// for that node and its entire descendant subtree.
-    pub fn revoke_node(&mut self, cap_id: [u8; 32]) -> Result<(), VmError> {
-        if !self.nodes.contains_key(&cap_id) {
-            return Err(VmError::CapTreeError("capability node not found".into()));
+    /// Revoke a node in the tree via a WOTS+-signed [`CapTreeRevokeRequest`] authenticated by
+    /// either the root grant's `root_owner_pubkey` or any strict ancestor's `delegate_pubkey`,
+    /// tracked in `spent_leaves` (`HIGH-05`).
+    pub fn revoke_node(&mut self, req: &CapTreeRevokeRequest) -> Result<(), VmError> {
+        if req.chain_id != self.chain_id {
+            return Err(VmError::CapTreeError("revoke chain_id mismatch".into()));
         }
-        self.revoked.insert(cap_id);
+        let chain = self.collect_ancestor_chain(req.cap_id)?;
+        let target = &self.nodes[&req.cap_id];
+
+        // Caller MUST be either `root_owner_pubkey` or a strict ancestor's `delegate_pubkey`
+        // (`chain[1..]`, excluding `target` itself so leaves/siblings cannot revoke peers or roots).
+        let is_root_owner = ct_eq_32(&target.root_owner_pubkey.root, &req.revoker_pubkey.root)
+            && ct_eq_32(
+                &target.root_owner_pubkey.pub_seed,
+                &req.revoker_pubkey.pub_seed,
+            );
+        let is_strict_ancestor = chain.iter().skip(1).any(|anc_id| {
+            let anc = &self.nodes[anc_id];
+            ct_eq_32(&anc.delegate_pubkey.root, &req.revoker_pubkey.root)
+                && ct_eq_32(&anc.delegate_pubkey.pub_seed, &req.revoker_pubkey.pub_seed)
+        });
+        if !is_root_owner && !is_strict_ancestor {
+            return Err(VmError::CapTreeError(
+                "unauthorized revocation: signer must be root_owner_pubkey or a strict ancestor delegate".into(),
+            ));
+        }
+
+        let digest = CapTreeRevokeRequest::canonical_body(
+            req.chain_id,
+            &req.cap_id,
+            req.nonce,
+            &req.revoker_pubkey,
+        );
+        verify_ots_signature(
+            &req.revoker_pubkey,
+            TxDomain::KeyRotate,
+            self.chain_id,
+            &digest,
+            &req.revoker_sig,
+        )?;
+        let revoker_addr = req.revoker_pubkey.address();
+        self.spent_leaves
+            .check_unspent(revoker_addr, req.revoker_sig.leaf_index, digest)?;
+        self.spent_leaves
+            .mark_spent(revoker_addr, req.revoker_sig.leaf_index, digest)?;
+
+        self.revoked.insert(req.cap_id);
         Ok(())
     }
 
-    /// Authorize and record a WOTS+-signed spend against `req.cap_id`.
+    /// Authorize and record a WOTS+-signed spend against `req.cap_id` at consensus
+    /// `current_epoch` (`HIGH-06`).
     ///
     /// Walks the ENTIRE chain from leaf to root before mutating any state:
+    /// - Rejects if `current_epoch < last_observed_epoch` or `req.epoch != current_epoch`
     /// - Rejects if any ancestor is revoked
-    /// - Rejects if epoch, recipient, or asset violates any node on the chain
+    /// - Rejects if `current_epoch`, recipient, or asset violates any node on the chain
     /// - Rejects if `ancestor.spent + amount > ancestor.max_spend` for ANY ancestor (including root!)
     /// - Atomically increments `spent` on the leaf and every ancestor up to the root so the
     ///   entire swarm can NEVER spend 1 vern above the human cold-signed root cap.
-    pub fn authorize_spend(&mut self, req: &SwarmSpendRequest) -> Result<SwarmSpendReceipt, VmError> {
+    pub fn authorize_spend(
+        &mut self,
+        req: &SwarmSpendRequest,
+        current_epoch: u64,
+    ) -> Result<SwarmSpendReceipt, VmError> {
         if req.chain_id != self.chain_id {
             return Err(VmError::CapTreeError("spend chain_id mismatch".into()));
+        }
+        // HIGH-06: Enforce monotonic consensus epoch and exact match with `req.epoch`.
+        if current_epoch < self.last_observed_epoch {
+            return Err(VmError::CapTreeError(format!(
+                "consensus epoch regression: {current_epoch} < {}",
+                self.last_observed_epoch
+            )));
+        }
+        if req.epoch != current_epoch {
+            return Err(VmError::CapTreeError(format!(
+                "spend request epoch {} does not match consensus current_epoch {current_epoch}",
+                req.epoch
+            )));
         }
         if req.amount == 0 {
             return Err(VmError::CapTreeError("spend amount must be > 0".into()));
@@ -3128,10 +3897,10 @@ impl AttenuatingCapTree {
                 ));
             }
             let node = &self.nodes[&node_id];
-            if req.epoch < node.epoch_start || req.epoch > node.epoch_end {
+            if current_epoch < node.epoch_start || current_epoch > node.epoch_end {
                 return Err(VmError::CapTreeError(format!(
-                    "spend epoch {} outside capability window {}..={}",
-                    req.epoch, node.epoch_start, node.epoch_end
+                    "spend epoch {current_epoch} outside capability window {}..={}",
+                    node.epoch_start, node.epoch_end
                 )));
             }
             if !node.allowed_recipients.contains(&req.recipient) {
@@ -3188,6 +3957,7 @@ impl AttenuatingCapTree {
                     .ok_or(VmError::ArithmeticOverflow("cap_tree_commit"))?;
             }
         }
+        self.last_observed_epoch = current_epoch;
 
         let root_id = *chain
             .last()
@@ -3244,7 +4014,7 @@ fn hash_domain(domain: &[u8], body: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::ots_sig::MIN_TREE_HEIGHT;
@@ -3539,6 +4309,7 @@ mod tests {
         let (_, _, creator) = make_keypair(0x11);
         let (seq_seed, seq_tree, seq_addr) = make_keypair(0x22);
         let (_, _, challenger) = make_keypair(0x33);
+        let (user_seed, user_tree, _) = make_keypair(0x44);
 
         // Deploy a custom deterministic counter + escrow VM script into VmSubnetEngine.
         let mut engine = VmSubnetEngine::new("vernam-vm-v1", 100_000).expect("engine");
@@ -3554,6 +4325,8 @@ mod tests {
             "#,
             )
             .expect("fast deploy");
+        // MED-07: Freeze ProgramRegistry at genesis before deriving manifest deterministic_hash.
+        engine.freeze_registry();
 
         // Build an L2OptimisticRollup manifest bound to VmSubnetEngine.
         let mut manifest =
@@ -3575,14 +4348,19 @@ mod tests {
             OptimisticSubnetRollup::from_manifest(&manifest, &genesis_state, 1_000_000)
                 .expect("rollup");
 
-        let block_payload = VmBlockPayload {
-            program_id: prog_id,
-            sender_id: 42,
-            timestamp_secs: 1_000,
-            gas_limit: 5_000,
-            args: vec![250],
-            capabilities: vec![],
-        }
+        let block_payload = VmBlockPayload::sign(
+            &user_tree,
+            &user_seed,
+            0,
+            1,
+            0,
+            prog_id,
+            1_000,
+            5_000,
+            vec![250],
+            vec![],
+        )
+        .expect("sign payload")
         .to_canonical_bytes()
         .expect("encode payload");
 
@@ -3612,12 +4390,15 @@ mod tests {
             1,
             genesis_root,
             fake_root,
+            honest.receipts_root,
             payload_hash,
             1_000,
             600,
         )
         .expect("sign lying anchor");
-        rollup.submit_anchor(lying_anchor.clone()).expect("submit anchor");
+        rollup
+            .submit_anchor(lying_anchor.clone(), 1_000)
+            .expect("submit anchor");
 
         // 1-of-N challenger submits OptimisticStfFraudProof; L1 re-executes VmSubnetEngine
         // and slashes 100% of the lying sequencer's bond!
@@ -3833,7 +4614,7 @@ mod tests {
                 i as u64 + 1,
             )
             .unwrap();
-            let rcpt = tree.authorize_spend(&req).expect("within root budget");
+            let rcpt = tree.authorize_spend(&req, 25).expect("within root budget");
             assert_eq!(rcpt.root_remaining, 1_000 - ((i as u64 + 1) * 250));
         }
 
@@ -3854,7 +4635,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            tree.authorize_spend(&over_root_req).is_err(),
+            tree.authorize_spend(&over_root_req, 25).is_err(),
             "entire swarm MUST never spend 1 vern above human root cap"
         );
         assert_eq!(tree.node_budget(&root_id), Some((1_000, 1_000)));
@@ -3976,14 +4757,20 @@ mod tests {
             VmKvStore::from_canonical_bytes(&kv_bytes),
             Err(VmError::TrailingBytes { remaining: 1 })
         ));
-        let payload = VmBlockPayload {
-            program_id: [0x11u8; 32],
-            sender_id: 7,
-            timestamp_secs: 42,
-            gas_limit: 500,
-            args: vec![1, 2],
-            capabilities: vec![],
-        };
+        let (u_seed, u_tree, _) = make_keypair(0xD1);
+        let payload = VmBlockPayload::sign(
+            &u_tree,
+            &u_seed,
+            0,
+            1,
+            0,
+            [0x11u8; 32],
+            42,
+            500,
+            vec![1, 2],
+            vec![],
+        )
+        .unwrap();
         let mut pl_bytes = payload.to_canonical_bytes().unwrap();
         assert_eq!(VmBlockPayload::from_canonical_bytes(&pl_bytes).unwrap(), payload);
         pl_bytes.push(0x01);
@@ -4141,10 +4928,20 @@ mod tests {
             1,
         )
         .unwrap();
-        tree.authorize_spend(&ok_spend).expect("depth 8 spend works");
+        tree.authorize_spend(&ok_spend, 50)
+            .expect("depth 8 spend works");
 
-        // Revoking depth-1 ancestor immediately blocks depth-8 descendant!
-        tree.revoke_node(depth1_id).unwrap();
+        // Revoking depth-1 ancestor (signed by human root owner, HIGH-05) immediately blocks depth-8 descendant!
+        let revoke_req = CapTreeRevokeRequest::sign(
+            &human_tree,
+            &human_seed,
+            1,
+            chain_id,
+            depth1_id,
+            1,
+        )
+        .unwrap();
+        tree.revoke_node(&revoke_req).unwrap();
         let blocked_spend = SwarmSpendRequest::sign(
             &parent_tree,
             &parent_seed,
@@ -4158,6 +4955,306 @@ mod tests {
             2,
         )
         .unwrap();
-        assert!(tree.authorize_spend(&blocked_spend).is_err());
+        assert!(tree.authorize_spend(&blocked_spend, 50).is_err());
+    }
+
+    #[test]
+    fn test_high05_high06_authenticated_revocation_and_consensus_epoch_enforcement() {
+        let chain_id = 1u64;
+        let (human_seed, human_tree, _) = make_keypair(0xE1);
+        let (orch_seed, orch_tree, _) = make_keypair(0xE2);
+        let (leaf_seed, leaf_tree, _) = make_keypair(0xE3);
+        let (stranger_seed, stranger_tree, _) = make_keypair(0xE4);
+        let (_, _, rec) = make_keypair(0xE5);
+        let asset = [0u8; 32];
+
+        let mut tree = AttenuatingCapTree::new(chain_id);
+        let root_grant = RootCapGrant::issue_signed(
+            &human_tree,
+            &human_seed,
+            0,
+            orch_tree.public_key(),
+            chain_id,
+            1_000,
+            10,
+            20,
+            vec![rec],
+            vec![asset],
+        )
+        .unwrap();
+        let root_id = tree.register_root_grant(root_grant).unwrap();
+
+        let sub_cert = SubDelegationCert::issue_signed(
+            &orch_tree,
+            &orch_seed,
+            0,
+            leaf_tree.public_key(),
+            chain_id,
+            root_id,
+            root_id,
+            1,
+            500,
+            10,
+            20,
+            vec![rec],
+            vec![asset],
+        )
+        .unwrap();
+        let sub_id = tree.register_sub_delegation(sub_cert).unwrap();
+
+        // HIGH-05: Unprivileged stranger CANNOT revoke root_id or sub_id
+        let stranger_rev =
+            CapTreeRevokeRequest::sign(&stranger_tree, &stranger_seed, 0, chain_id, root_id, 1)
+                .unwrap();
+        assert!(tree.revoke_node(&stranger_rev).is_err());
+
+        // HIGH-05: Leaf delegate CANNOT revoke root_id or its own node
+        let leaf_rev_root =
+            CapTreeRevokeRequest::sign(&leaf_tree, &leaf_seed, 0, chain_id, root_id, 1).unwrap();
+        assert!(tree.revoke_node(&leaf_rev_root).is_err());
+        let leaf_rev_self =
+            CapTreeRevokeRequest::sign(&leaf_tree, &leaf_seed, 1, chain_id, sub_id, 2).unwrap();
+        assert!(tree.revoke_node(&leaf_rev_self).is_err());
+
+        // HIGH-06: Expired capability at consensus epoch 21 CANNOT bypass expiry by setting req.epoch=10
+        let spoof_req = SwarmSpendRequest::sign(
+            &leaf_tree,
+            &leaf_seed,
+            2,
+            chain_id,
+            sub_id,
+            asset,
+            rec,
+            50,
+            10, // spoofed in-window epoch
+            1,
+        )
+        .unwrap();
+        assert!(tree.authorize_spend(&spoof_req, 21).is_err());
+
+        // Valid spend at consensus epoch 15 succeeds, then consensus regression (14 < 15) fails
+        let ok_req = SwarmSpendRequest::sign(
+            &leaf_tree,
+            &leaf_seed,
+            3,
+            chain_id,
+            sub_id,
+            asset,
+            rec,
+            50,
+            15,
+            2,
+        )
+        .unwrap();
+        tree.authorize_spend(&ok_req, 15).unwrap();
+        let reg_req = SwarmSpendRequest::sign(
+            &leaf_tree,
+            &leaf_seed,
+            4,
+            chain_id,
+            sub_id,
+            asset,
+            rec,
+            50,
+            14,
+            3,
+        )
+        .unwrap();
+        assert!(tree.authorize_spend(&reg_req, 14).is_err());
+
+        // HIGH-05: Strict ancestor (orchestrator) CAN revoke sub_id, and replay of same revoke fails
+        let orch_rev =
+            CapTreeRevokeRequest::sign(&orch_tree, &orch_seed, 1, chain_id, sub_id, 1).unwrap();
+        tree.revoke_node(&orch_rev).unwrap();
+        assert!(tree.revoke_node(&orch_rev).is_err());
+    }
+
+    #[test]
+    fn test_high07_med05_med06_kv_overlay_scaling_scratchpad_abort_clean_and_compiler_bounds() {
+        // MED-06: Oversized source (> 256 KiB) and excessive labels (> MAX_VM_LABELS) rejected fast
+        let huge_source = "HALT\n".repeat((MAX_VM_SOURCE_BYTES / 5) + 10);
+        assert!(compile_vernam_script(&huge_source).is_err());
+        let mut many_labels = String::new();
+        for i in 0..=(MAX_VM_LABELS + 1) {
+            many_labels.push_str(&format!("L{i}:\n"));
+        }
+        many_labels.push_str("HALT\n");
+        assert!(compile_vernam_script(&many_labels).is_err());
+
+        // MED-05: Aborted execute_with_scratch MUST leave scratchpad completely clean
+        let abort_prog = compile_vernam_script(
+            r#"
+            LOAD_CONST r0, 42
+            LOAD_CONST r1, 100
+            KV_PUT 7, r1
+            EMIT_TRANSFER 0, r0, r1
+            EMIT_EVENT 9, r1
+            LOAD_CONST r2, 0
+            ASSERT r2
+            HALT
+        "#,
+        )
+        .unwrap();
+        let mut kv = VmKvStore::new();
+        let mut scratch = VmScratchpad::new();
+        let ctx = VmExecutionContext {
+            sender_id: 1,
+            timestamp_secs: 100,
+            block_height: 1,
+            gas_limit: 500,
+            args: vec![],
+            capabilities: vec![VmAssetCapability {
+                asset_id: [1u8; 32],
+                max_amount: 500,
+                allowed_recipients: vec![42],
+                allow_any_recipient: false,
+            }],
+        };
+        assert!(VernamCustomVm::execute_with_scratch(&abort_prog, &ctx, &mut kv, &mut scratch).is_err());
+        assert!(scratch.transfers().is_empty());
+        assert!(scratch.events().is_empty());
+        assert!(scratch.remaining_caps().is_empty());
+        assert_eq!(scratch.regs()[0], 0);
+        assert!(kv.get(7).is_none());
+
+        // HIGH-07: Write 2,000 keys (spilling well past VM_KV_SMALL_CAP into BTreeMap) then
+        // execute 10,000 KV_GET lookups on missing keys -> must complete in milliseconds, not seconds!
+        let dos_prog = compile_vernam_script(
+            r#"
+            LOAD_CONST r0, 0
+            LOAD_CONST r1, 2000
+            LOAD_CONST r2, 1
+        fill:
+            KV_PUT_REG r0, r0
+            ADD r0, r0, r2
+            CMP_LT r3, r0, r1
+            JUMP_IF_NONZERO r3, fill
+            LOAD_CONST r4, 0
+            LOAD_CONST r5, 10000
+            LOAD_CONST r6, 999999
+        probe:
+            KV_GET_REG r7, r6
+            ADD r4, r4, r2
+            CMP_LT r3, r4, r5
+            JUMP_IF_NONZERO r3, probe
+            KV_GET r0, 1999
+            HALT
+        "#,
+        )
+        .unwrap();
+        let mut dos_kv = VmKvStore::new();
+        let dos_ctx = VmExecutionContext {
+            sender_id: 1,
+            timestamp_secs: 1,
+            block_height: 1,
+            gas_limit: 2_000_000,
+            args: vec![],
+            capabilities: vec![],
+        };
+        let t0 = Instant::now();
+        let res = VernamCustomVm::execute(&dos_prog, &dos_ctx, &mut dos_kv).expect("O(log N) exec");
+        assert_eq!(res.return_value, 1_999);
+        assert_eq!(dos_kv.len(), 2_000);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "KV overlay lookup regressed to quadratic: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_med07_frozen_registry_authenticated_payload_and_transfer_settlement() {
+        let (sender_seed, sender_tree, _) = make_keypair(0xF1);
+        let sender_id = vm_sender_id_from_pubkey(&sender_tree.public_key());
+        let recip_id = 777u128;
+        let asset_id = [0x33u8; 32];
+
+        let mut engine = VmSubnetEngine::new("med07-vm", 50_000).unwrap();
+        let prog_id = engine
+            .deploy_program_fast(
+                r#"
+                LOAD_ARG r0, 0
+                LOAD_ARG r1, 1
+                EMIT_TRANSFER 0, r0, r1
+                MOV r0, r1
+                HALT
+            "#,
+            )
+            .unwrap();
+
+        let subnet_id = crate::sovereign_subnet::SubnetId::from_bytes([0x12; 32]);
+        let mut kv = VmKvStore::new();
+        kv.put(vm_balance_key(&asset_id, sender_id), 1_000).unwrap();
+        let prev_state = kv.to_canonical_bytes();
+        let prev_root = compute_stf_state_root(subnet_id, 0, &prev_state);
+
+        let payload = VmBlockPayload::sign(
+            &sender_tree,
+            &sender_seed,
+            0,
+            1,
+            0,
+            prog_id,
+            1_000,
+            10_000,
+            vec![recip_id, 400],
+            vec![VmAssetCapability {
+                asset_id,
+                max_amount: 500,
+                allowed_recipients: vec![recip_id],
+                allow_any_recipient: false,
+            }],
+        )
+        .unwrap();
+        let payload_bytes = payload.to_canonical_bytes().unwrap();
+
+        // 1. Unfrozen engine MUST refuse execute_step (MED-07)
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id,
+                block_height: 1,
+                prev_state_root: prev_root,
+                prev_state: prev_state.clone(),
+                payload: payload_bytes.clone(),
+            })
+            .is_err());
+
+        // 2. Freeze registry -> post-freeze deployment MUST fail
+        engine.freeze_registry();
+        assert_eq!(engine.deploy_program_fast("HALT"), Err(VmError::RegistryFrozen));
+
+        // 3. Tampered payload signature MUST be rejected
+        let mut tampered = payload.clone();
+        tampered.args[1] = 450;
+        let tampered_bytes = tampered.to_canonical_bytes().unwrap();
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id,
+                block_height: 1,
+                prev_state_root: prev_root,
+                prev_state: prev_state.clone(),
+                payload: tampered_bytes,
+            })
+            .is_err());
+
+        // 4. Valid authenticated payload settles VmTransfer directly into KV balances!
+        let out = engine
+            .execute_step(&StfInput {
+                subnet_id,
+                block_height: 1,
+                prev_state_root: prev_root,
+                prev_state,
+                payload: payload_bytes,
+            })
+            .expect("settled transfer step");
+        let settled_kv = VmKvStore::from_canonical_bytes(&out.new_state).unwrap();
+        assert_eq!(
+            settled_kv.get_or_zero(vm_balance_key(&asset_id, sender_id)),
+            600
+        );
+        assert_eq!(
+            settled_kv.get_or_zero(vm_balance_key(&asset_id, recip_id)),
+            400
+        );
     }
 }

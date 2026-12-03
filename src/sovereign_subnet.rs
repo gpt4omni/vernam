@@ -20,9 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+#[cfg(not(feature = "mainnet"))]
 use std::io::{Read, Write};
+#[cfg(not(feature = "mainnet"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(feature = "mainnet"))]
 use std::process::{Command, Stdio};
+#[cfg(not(feature = "mainnet"))]
+use std::sync::mpsc;
+#[cfg(not(feature = "mainnet"))]
 use std::thread;
+#[cfg(not(feature = "mainnet"))]
 use std::time::{Duration, Instant};
 
 use crate::address::VernamAddress;
@@ -32,9 +40,11 @@ use crate::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
     TxDomain, verify_ots_signature,
 };
+#[cfg(not(feature = "mainnet"))]
+use crate::sovereign_assets::{decode_hex, encode_hex};
 use crate::sovereign_assets::{
-    AssetId, ByteReader, MAX_BURN_BPS, SovereignAssetError, decode_hex, decode_hex_32, encode_hex,
-    encode_hex_32, is_safe_ascii_name, tiny_json, write_len_prefixed_str,
+    AssetId, ByteReader, MAX_BURN_BPS, SovereignAssetError, decode_hex_32, encode_hex_32,
+    is_safe_ascii_name, tiny_json, write_len_prefixed_str,
 };
 
 /// Canonical version byte for [`VernamSubnetManifest`].
@@ -72,6 +82,9 @@ const SUBNET_MANIFEST_HASH_DOMAIN_V1: &[u8] = b"VRNM-SUBNET-MANIFEST-V1";
 
 /// Domain tag for deterministic [`SubnetTurnstileVault`] exit IDs.
 const TURNSTILE_EXIT_ID_DOMAIN_V1: &[u8] = b"VRNM-TURNSTILE-EXIT-V1";
+
+/// Domain tag for WOTS+-signed L2 turnstile withdrawal proofs (`MED-04`).
+const TURNSTILE_EXIT_PROOF_DOMAIN_V1: &[u8] = b"VRNM-TURNSTILE-EXIT-PROOF-V1";
 
 /// Domain tag for STF state-root commitments.
 const STF_STATE_ROOT_DOMAIN_V1: &[u8] = b"VRNM-STF-STATE-V1";
@@ -1707,6 +1720,184 @@ pub struct TurnstileClaimReceipt {
     pub amount: u64,
 }
 
+/// WOTS+-authenticated L2 withdrawal proof required to queue a turnstile exit (`MED-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedTurnstileExitProof {
+    pub chain_id: u64,
+    pub subnet_id: SubnetId,
+    pub asset_id: AssetId,
+    pub recipient: VernamAddress,
+    pub amount: u64,
+    pub nullifier: [u8; 32],
+    pub l2_state_root: [u8; 32],
+    pub authorizer_pubkey: OtsPublicKey,
+    pub authorizer_sig: OtsSignature,
+}
+
+impl SignedTurnstileExitProof {
+    /// Canonical domain-separated SHA3-256 signing digest binding all withdrawal proof fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        subnet_id: SubnetId,
+        asset_id: AssetId,
+        recipient: VernamAddress,
+        amount: u64,
+        nullifier: &[u8; 32],
+        l2_state_root: &[u8; 32],
+        authorizer_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(TURNSTILE_EXIT_PROOF_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(subnet_id.as_bytes());
+        h.update(asset_id.as_bytes());
+        h.update(recipient.as_bytes());
+        h.update(&amount.to_le_bytes());
+        h.update(nullifier);
+        h.update(l2_state_root);
+        h.update(&authorizer_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a durably WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        subnet_id: SubnetId,
+        asset_id: AssetId,
+        recipient: VernamAddress,
+        amount: u64,
+        nullifier: [u8; 32],
+        l2_state_root: [u8; 32],
+    ) -> Result<Self, SovereignSubnetError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            subnet_id,
+            asset_id,
+            recipient,
+            amount,
+            &nullifier,
+            &l2_state_root,
+            &authorizer_pubkey,
+        );
+        let authorizer_sig = authorizer_tree.sign_with_verified_leaf(
+            authorizer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            subnet_id,
+            asset_id,
+            recipient,
+            amount,
+            nullifier,
+            l2_state_root,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        subnet_id: SubnetId,
+        asset_id: AssetId,
+        recipient: VernamAddress,
+        amount: u64,
+        nullifier: [u8; 32],
+        l2_state_root: [u8; 32],
+    ) -> Result<Self, SovereignSubnetError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            subnet_id,
+            asset_id,
+            recipient,
+            amount,
+            &nullifier,
+            &l2_state_root,
+            &authorizer_pubkey,
+        );
+        let authorizer_sig = authorizer_tree.sign_leaf_raw(
+            authorizer_seed,
+            leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            subnet_id,
+            asset_id,
+            recipient,
+            amount,
+            nullifier,
+            l2_state_root,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+
+    /// Verify chain_id, authorized signer address, and WOTS+ signature, returning the digest.
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+        expected_authorizer: VernamAddress,
+    ) -> Result<[u8; 32], SovereignSubnetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignSubnetError::InvalidSignature(format!(
+                "exit proof chain_id mismatch: expected {expected_chain_id}, got {}",
+                self.chain_id
+            )));
+        }
+        let signer_addr = self.authorizer_pubkey.address();
+        if !ct_eq_32(signer_addr.as_bytes(), expected_authorizer.as_bytes()) {
+            return Err(SovereignSubnetError::InvalidSignature(
+                "exit proof signer does not match registered subnet exit authorizer".into(),
+            ));
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            self.subnet_id,
+            self.asset_id,
+            self.recipient,
+            self.amount,
+            &self.nullifier,
+            &self.l2_state_root,
+            &self.authorizer_pubkey,
+        );
+        verify_ots_signature(
+            &self.authorizer_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.authorizer_sig,
+        )?;
+        Ok(digest)
+    }
+}
+
+/// Registered per-subnet configuration pinned inside [`SubnetTurnstileVault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubnetTurnstileConfig {
+    chain_id: u64,
+    exit_authorizer: VernamAddress,
+    maturity_secs: u64,
+}
+
 /// L1 turnstile escrow vault guaranteeing hard blast-radius containment for every subnet:
 ///
 /// For EVERY `(SubnetId, AssetId)`, the vault strictly maintains:
@@ -1715,11 +1906,13 @@ pub struct TurnstileClaimReceipt {
 /// `VRNM` or any `VernamAsset` beyond what users explicitly deposited into that subnet's turnstile.
 #[derive(Debug, Clone, Default)]
 pub struct SubnetTurnstileVault {
-    subnet_maturity_secs: BTreeMap<SubnetId, u64>,
+    subnet_configs: BTreeMap<SubnetId, SubnetTurnstileConfig>,
     buckets: BTreeMap<(SubnetId, AssetId), TurnstileBucket>,
     pending_exits: BTreeMap<[u8; 32], PendingTurnstileExit>,
     spent_nullifiers: BTreeSet<(SubnetId, [u8; 32])>,
+    spent_leaves: SpentLeafRegistry,
     frozen_subnets: BTreeSet<SubnetId>,
+    last_l1_time_secs: u64,
 }
 
 impl SubnetTurnstileVault {
@@ -1727,21 +1920,40 @@ impl SubnetTurnstileVault {
         Self::default()
     }
 
-    /// Register a subnet and pin its `T_maturity` exit delay.
+    /// Register a subnet and pin its `chain_id`, `exit_authorizer`, and `T_maturity` exit delay.
     pub fn register_subnet(
         &mut self,
         subnet_id: SubnetId,
+        chain_id: u64,
+        exit_authorizer: VernamAddress,
         maturity_secs: u64,
     ) -> Result<(), SovereignSubnetError> {
+        if chain_id == 0 {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "turnstile chain_id must be > 0".into(),
+            ));
+        }
+        if exit_authorizer == VernamAddress::ZERO {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "turnstile exit_authorizer cannot be zero address".into(),
+            ));
+        }
         if maturity_secs > MAX_WINDOW_SECS {
             return Err(SovereignSubnetError::InvalidManifest(format!(
                 "turnstile maturity_secs {maturity_secs} exceeds max {MAX_WINDOW_SECS}"
             )));
         }
-        if self.subnet_maturity_secs.contains_key(&subnet_id) {
+        if self.subnet_configs.contains_key(&subnet_id) {
             return Err(SovereignSubnetError::SubnetAlreadyRegistered(subnet_id));
         }
-        self.subnet_maturity_secs.insert(subnet_id, maturity_secs);
+        self.subnet_configs.insert(
+            subnet_id,
+            SubnetTurnstileConfig {
+                chain_id,
+                exit_authorizer,
+                maturity_secs,
+            },
+        );
         Ok(())
     }
 
@@ -1751,19 +1963,27 @@ impl SubnetTurnstileVault {
         manifest: &VernamSubnetManifest,
     ) -> Result<SubnetId, SovereignSubnetError> {
         let id = manifest.derive_subnet_id()?;
-        self.register_subnet(id, manifest.exit_maturity_secs)?;
+        let exit_authorizer = match manifest.consensus {
+            ConsensusProfile::L2OptimisticRollup { sequencer, .. } => sequencer,
+            _ => manifest.creator,
+        };
+        self.register_subnet(id, manifest.chain_id, exit_authorizer, manifest.exit_maturity_secs)?;
         Ok(id)
     }
 
     /// Deposit `amount` of `asset_id` into `subnet_id`'s L1 turnstile bucket.
+    /// Rejects deposits into fraud-frozen subnets so user funds cannot be trapped (`MED-04`).
     pub fn deposit(
         &mut self,
         subnet_id: SubnetId,
         asset_id: AssetId,
         amount: u64,
     ) -> Result<TurnstileBucket, SovereignSubnetError> {
-        if !self.subnet_maturity_secs.contains_key(&subnet_id) {
+        if !self.subnet_configs.contains_key(&subnet_id) {
             return Err(SovereignSubnetError::SubnetNotRegistered(subnet_id));
+        }
+        if self.frozen_subnets.contains(&subnet_id) {
+            return Err(SovereignSubnetError::ExitFrozenByFraud([0u8; 32]));
         }
         if amount == 0 {
             return Err(SovereignSubnetError::InvalidAmount(
@@ -1778,31 +1998,51 @@ impl SubnetTurnstileVault {
         Ok(*bucket)
     }
 
-    /// Queue a withdrawal from `subnet_id` subject to:
-    /// 1. Hard gross `Delta_out` blast-radius containment (`withdrawn + pending + amount <= deposited`).
-    /// 2. Nullifier replay protection (`(subnet_id, nullifier)` permanently unique).
-    /// 3. `T_maturity` challenge delay (`mature_at_secs = now_secs + maturity_secs`).
+    /// Queue a withdrawal from `subnet_id` backed by a verified [`SignedTurnstileExitProof`]
+    /// subject to:
+    /// 1. WOTS+ L2 withdrawal proof authentication + anti-replay spent-leaf tracking (`MED-04`).
+    /// 2. Monotonic L1 timestamp progression (`now_secs >= last_l1_time_secs`, `MED-04`).
+    /// 3. Hard gross `Delta_out` blast-radius containment (`withdrawn + pending + amount <= deposited`).
+    /// 4. Nullifier replay protection (`(subnet_id, nullifier)` permanently unique).
+    /// 5. `T_maturity` challenge delay (`mature_at_secs = now_secs + maturity_secs`).
     pub fn request_exit(
         &mut self,
-        subnet_id: SubnetId,
-        asset_id: AssetId,
-        recipient: VernamAddress,
-        amount: u64,
-        nullifier: [u8; 32],
+        proof: &SignedTurnstileExitProof,
         now_secs: u64,
     ) -> Result<PendingTurnstileExit, SovereignSubnetError> {
-        let maturity_secs = *self
-            .subnet_maturity_secs
+        let subnet_id = proof.subnet_id;
+        let asset_id = proof.asset_id;
+        let recipient = proof.recipient;
+        let amount = proof.amount;
+        let nullifier = proof.nullifier;
+
+        let cfg = *self
+            .subnet_configs
             .get(&subnet_id)
             .ok_or(SovereignSubnetError::SubnetNotRegistered(subnet_id))?;
         if self.frozen_subnets.contains(&subnet_id) {
             return Err(SovereignSubnetError::ExitFrozenByFraud([0u8; 32]));
+        }
+        if now_secs < self.last_l1_time_secs {
+            return Err(SovereignSubnetError::ContainmentViolation(format!(
+                "L1 clock regression: now_secs {now_secs} < last_l1_time_secs {}",
+                self.last_l1_time_secs
+            )));
         }
         if amount == 0 {
             return Err(SovereignSubnetError::InvalidAmount(
                 "turnstile exit amount must be > 0",
             ));
         }
+        let proof_digest = proof.verify(cfg.chain_id, cfg.exit_authorizer)?;
+        self.spent_leaves
+            .check_unspent(
+                cfg.exit_authorizer,
+                proof.authorizer_sig.leaf_index,
+                proof_digest,
+            )
+            .map_err(|e| SovereignSubnetError::ReplayDetected(e.to_string()))?;
+
         if self.spent_nullifiers.contains(&(subnet_id, nullifier)) {
             return Err(SovereignSubnetError::NullifierAlreadySpent {
                 subnet_id,
@@ -1830,7 +2070,7 @@ impl SubnetTurnstileVault {
                 "pending_exits_total",
             ))?;
         let mature_at_secs = now_secs
-            .checked_add(maturity_secs)
+            .checked_add(cfg.maturity_secs)
             .ok_or(SovereignSubnetError::ArithmeticOverflow("mature_at_secs"))?;
 
         let mut h = Sha3_256::new();
@@ -1855,12 +2095,20 @@ impl SubnetTurnstileVault {
             claimed: false,
             frozen_by_fraud: false,
         };
+        self.spent_leaves
+            .mark_spent(
+                cfg.exit_authorizer,
+                proof.authorizer_sig.leaf_index,
+                proof_digest,
+            )
+            .map_err(|e| SovereignSubnetError::ReplayDetected(e.to_string()))?;
         self.spent_nullifiers.insert((subnet_id, nullifier));
         self.buckets
             .entry((subnet_id, asset_id))
             .or_default()
             .pending_exits_total = next_pending;
         self.pending_exits.insert(exit_id, exit);
+        self.last_l1_time_secs = now_secs;
         Ok(exit)
     }
 
@@ -1870,6 +2118,12 @@ impl SubnetTurnstileVault {
         exit_id: [u8; 32],
         now_secs: u64,
     ) -> Result<TurnstileClaimReceipt, SovereignSubnetError> {
+        if now_secs < self.last_l1_time_secs {
+            return Err(SovereignSubnetError::ContainmentViolation(format!(
+                "L1 clock regression: now_secs {now_secs} < last_l1_time_secs {}",
+                self.last_l1_time_secs
+            )));
+        }
         let exit = self
             .pending_exits
             .get(&exit_id)
@@ -1916,6 +2170,7 @@ impl SubnetTurnstileVault {
         if let Some(e) = self.pending_exits.get_mut(&exit_id) {
             e.claimed = true;
         }
+        self.last_l1_time_secs = now_secs;
         Ok(TurnstileClaimReceipt {
             exit_id,
             subnet_id: exit.subnet_id,
@@ -2110,45 +2365,182 @@ where
     }
 }
 
-/// Sandboxed external subprocess STF adapter speaking line-delimited JSON over `stdin`/`stdout`
-/// with cleared environment, strict input/output byte caps, and wall-clock timeout killing.
+/// Compute the SHA3-256 digest of a regular executable file on disk (`CRIT-12`).
+///
+/// Rejects relative paths, `".."` traversal segments, and non-regular files.
+#[cfg(not(feature = "mainnet"))]
+pub fn compute_binary_sha3_256(path: &Path) -> Result<([u8; 32], PathBuf), SovereignSubnetError> {
+    if !path.is_absolute() {
+        return Err(SovereignSubnetError::InvalidManifest(
+            "SubprocessStfAdapter program path must be absolute".into(),
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "SubprocessStfAdapter program path cannot contain '..' traversal".into(),
+            ));
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        SovereignSubnetError::StfExecutionFailed(format!("failed to canonicalize STF binary: {e}"))
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        SovereignSubnetError::StfExecutionFailed(format!("failed to stat STF binary: {e}"))
+    })?;
+    if !meta.is_file() {
+        return Err(SovereignSubnetError::StfExecutionFailed(
+            "SubprocessStfAdapter target must be a regular file".into(),
+        ));
+    }
+    let mut file = std::fs::File::open(&canonical).map_err(|e| {
+        SovereignSubnetError::StfExecutionFailed(format!("failed to open STF binary: {e}"))
+    })?;
+    let mut hasher = Sha3_256::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            SovereignSubnetError::StfExecutionFailed(format!("failed to hash STF binary: {e}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((hasher.finalize(), canonical))
+}
+
+/// Best-effort safe-Rust descendant process-tree termination on Linux (`CRIT-12`).
+///
+/// Walks `/proc/<pid>/status` to find all descendant PIDs of `root_pid` (leaves first) and
+/// terminates them alongside `child.kill()` so spawned grandchildren cannot linger or hold
+/// stdout pipe descriptors open after a timeout.
+#[cfg(not(feature = "mainnet"))]
+fn kill_descendant_tree_best_effort(root_pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent_to_children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = s.parse::<u32>() else {
+                    continue;
+                };
+                let status_path = entry.path().join("status");
+                let Ok(status_txt) = std::fs::read_to_string(status_path) else {
+                    continue;
+                };
+                for line in status_txt.lines() {
+                    if let Some(rest) = line.strip_prefix("PPid:") {
+                        if let Ok(ppid) = rest.trim().parse::<u32>() {
+                            parent_to_children.entry(ppid).or_default().push(pid);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let mut stack = vec![root_pid];
+        let mut descendants = Vec::new();
+        while let Some(cur) = stack.pop() {
+            if let Some(children) = parent_to_children.get(&cur) {
+                for &ch in children {
+                    descendants.push(ch);
+                    stack.push(ch);
+                }
+            }
+        }
+        // Kill deepest grandchildren first so parents cannot respawn or orphan them.
+        descendants.reverse();
+        if !descendants.is_empty() {
+            let kill_bin = if Path::new("/bin/kill").is_file() {
+                Some("/bin/kill")
+            } else if Path::new("/usr/bin/kill").is_file() {
+                Some("/usr/bin/kill")
+            } else {
+                None
+            };
+            if let Some(kb) = kill_bin {
+                let mut cmd = Command::new(kb);
+                cmd.arg("-9")
+                    .env_clear()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                for pid in descendants {
+                    cmd.arg(pid.to_string());
+                }
+                let _ = cmd.status();
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root_pid;
+    }
+}
+
+/// Dev/test external subprocess STF adapter speaking line-delimited JSON over `stdin`/`stdout`
+/// with verified `stf_binary_sha3_256` binary digest check, cleared environment, threaded
+/// non-blocking `stdin` write + bounded `stdout` read under a single wall-clock deadline, and
+/// descendant process-tree kill on timeout (`CRIT-12`).
+///
+/// # Mainnet Security Policy (`CRIT-12`)
+/// This adapter is compiled out under `--features mainnet` (`#[cfg(not(feature = "mainnet"))]`).
+/// Host subprocesses run under the validator OS user without kernel namespaces, seccomp-bpf, or
+/// Landlock confinement; production mainnet validators MUST execute deterministic STF logic
+/// inside the zero-reentrancy in-process `VernamCustomVm` / `VmSubnetEngine` or an externally
+/// provisioned OS-sandboxed container/microVM jail.
 ///
 /// Wire protocol:
 /// - Host writes one JSON line to child `stdin`:
 ///   `{"subnet_id":"<hex64>","block_height":<u64>,"prev_state_root":"<hex64>","prev_state_hex":"<hex>","payload_hex":"<hex>"}\n`
 /// - Child writes one JSON line to `stdout`:
 ///   `{"new_state_hex":"<hex>","receipts_root":"<hex64>"}\n`
+#[cfg(not(feature = "mainnet"))]
 #[derive(Debug, Clone)]
 pub struct SubprocessStfAdapter {
     adapter_id: String,
-    program: String,
+    program: PathBuf,
     args: Vec<String>,
+    stf_binary_sha3_256: [u8; 32],
     deterministic_hash: [u8; 32],
     max_step_ms: u32,
     max_payload_bytes: u32,
     max_output_bytes: usize,
 }
 
+#[cfg(not(feature = "mainnet"))]
 impl SubprocessStfAdapter {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         adapter_id: impl Into<String>,
         program: impl Into<String>,
         args: Vec<String>,
+        stf_binary_sha3_256: [u8; 32],
         deterministic_hash: [u8; 32],
         max_step_ms: u32,
         max_payload_bytes: u32,
         max_output_bytes: usize,
     ) -> Result<Self, SovereignSubnetError> {
         let adapter_id = adapter_id.into();
-        let program = program.into();
+        let program_str = program.into();
         if !is_safe_ascii_name(&adapter_id, 1, MAX_ADAPTER_ID_LEN) {
             return Err(SovereignSubnetError::InvalidManifest(
                 "SubprocessStfAdapter adapter_id invalid".into(),
             ));
         }
-        if program.is_empty() {
+        if program_str.is_empty() {
             return Err(SovereignSubnetError::InvalidManifest(
                 "SubprocessStfAdapter program path cannot be empty".into(),
+            ));
+        }
+        if ct_eq_32(&stf_binary_sha3_256, &[0u8; 32]) {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "SubprocessStfAdapter stf_binary_sha3_256 cannot be zero".into(),
             ));
         }
         if max_step_ms == 0 || max_step_ms > MAX_STF_STEP_MS {
@@ -2171,10 +2563,18 @@ impl SubprocessStfAdapter {
                 "SubprocessStfAdapter deterministic_hash cannot be zero".into(),
             ));
         }
+        let (actual_digest, canonical_program) =
+            compute_binary_sha3_256(Path::new(&program_str))?;
+        if !ct_eq_32(&actual_digest, &stf_binary_sha3_256) {
+            return Err(SovereignSubnetError::StfExecutionFailed(
+                "STF binary SHA3-256 digest mismatch".into(),
+            ));
+        }
         Ok(Self {
             adapter_id,
-            program,
+            program: canonical_program,
             args,
+            stf_binary_sha3_256,
             deterministic_hash,
             max_step_ms,
             max_payload_bytes,
@@ -2193,6 +2593,7 @@ impl SubprocessStfAdapter {
     }
 }
 
+#[cfg(not(feature = "mainnet"))]
 impl CustomStateMachine for SubprocessStfAdapter {
     fn adapter_id(&self) -> &str {
         &self.adapter_id
@@ -2217,16 +2618,29 @@ impl CustomStateMachine for SubprocessStfAdapter {
             });
         }
 
-        let req_line = format!(
+        // CRIT-12: Re-verify the executable's SHA3-256 digest immediately before spawning.
+        let (actual_digest, canonical_program) = compute_binary_sha3_256(&self.program)?;
+        if !ct_eq_32(&actual_digest, &self.stf_binary_sha3_256) {
+            return Err(SovereignSubnetError::StfExecutionFailed(
+                "STF binary SHA3-256 digest mismatch before execution".into(),
+            ));
+        }
+
+        let req_bytes = format!(
             "{{\"subnet_id\":\"{}\",\"block_height\":{},\"prev_state_root\":\"{}\",\"prev_state_hex\":\"{}\",\"payload_hex\":\"{}\"}}\n",
             input.subnet_id.to_hex(),
             input.block_height,
             encode_hex_32(&input.prev_state_root),
             encode_hex(&input.prev_state),
             encode_hex(&input.payload),
-        );
+        )
+        .into_bytes();
 
-        let mut cmd = Command::new(&self.program);
+        // Start wall-clock deadline BEFORE spawning or writing stdin so large (>64 KiB)
+        // payloads can NEVER deadlock if the child ignores stdin.
+        let deadline = Instant::now() + Duration::from_millis(u64::from(self.max_step_ms));
+
+        let mut cmd = Command::new(&canonical_program);
         cmd.args(&self.args)
             .env_clear()
             .stdin(Stdio::piped())
@@ -2236,8 +2650,10 @@ impl CustomStateMachine for SubprocessStfAdapter {
         let mut child = cmd
             .spawn()
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(format!("spawn failed: {e}")))?;
+        let child_pid = child.id();
 
         let Some(mut stdin) = child.stdin.take() else {
+            kill_descendant_tree_best_effort(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             return Err(SovereignSubnetError::StfExecutionFailed(
@@ -2245,6 +2661,8 @@ impl CustomStateMachine for SubprocessStfAdapter {
             ));
         };
         let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            kill_descendant_tree_best_effort(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             return Err(SovereignSubnetError::StfExecutionFailed(
@@ -2252,31 +2670,35 @@ impl CustomStateMachine for SubprocessStfAdapter {
             ));
         };
 
-        // Read bounded stdout on a dedicated thread so a flooding child cannot OOM or deadlock.
+        // Read bounded stdout on a dedicated thread reporting over a channel so a lingering
+        // grandchild holding stdout open can NEVER deadlock the validator thread on timeout.
         let cap_plus_one = self
             .max_output_bytes
             .checked_add(1)
             .ok_or(SovereignSubnetError::ArithmeticOverflow("max_output_bytes"))?;
-        let reader_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let (out_tx, out_rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+        let _reader_handle = thread::spawn(move || {
             let mut buf = Vec::new();
             let mut limited = stdout.take(cap_plus_one as u64);
-            limited.read_to_end(&mut buf)?;
-            Ok(buf)
+            let res = limited.read_to_end(&mut buf).map(|_| buf);
+            let _ = out_tx.send(res);
         });
 
-        // Write input line and close stdin (ignore BrokenPipe if child exited early).
-        let _ = stdin.write_all(req_line.as_bytes());
-        drop(stdin);
+        // Write stdin asynchronously on a dedicated thread so a non-reading child cannot
+        // deadlock pipe writes exceeding the 64 KiB OS pipe buffer.
+        let _writer_handle = thread::spawn(move || {
+            let _ = stdin.write_all(&req_bytes);
+            drop(stdin);
+        });
 
-        let deadline = Instant::now() + Duration::from_millis(u64::from(self.max_step_ms));
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        kill_descendant_tree_best_effort(child_pid);
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = reader_handle.join();
                         return Err(SovereignSubnetError::StfTimeout {
                             max_step_ms: self.max_step_ms,
                         });
@@ -2284,9 +2706,9 @@ impl CustomStateMachine for SubprocessStfAdapter {
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => {
+                    kill_descendant_tree_best_effort(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader_handle.join();
                     return Err(SovereignSubnetError::StfExecutionFailed(format!(
                         "try_wait failed: {e}"
                     )));
@@ -2294,10 +2716,28 @@ impl CustomStateMachine for SubprocessStfAdapter {
             }
         };
 
-        let raw_stdout = reader_handle
-            .join()
-            .map_err(|_| SovereignSubnetError::StfExecutionFailed("stdout reader panicked".into()))?
-            .map_err(|e| SovereignSubnetError::StfExecutionFailed(format!("stdout read: {e}")))?;
+        // Bounded wait for stdout EOF (guards against an exited parent leaving a grandchild
+        // holding stdout open).
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let raw_stdout = match out_rx.recv_timeout(remaining) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                return Err(SovereignSubnetError::StfExecutionFailed(format!(
+                    "stdout read: {e}"
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_descendant_tree_best_effort(child_pid);
+                return Err(SovereignSubnetError::StfTimeout {
+                    max_step_ms: self.max_step_ms,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "stdout reader terminated unexpectedly".into(),
+                ));
+            }
+        };
 
         if raw_stdout.len() > self.max_output_bytes {
             return Err(SovereignSubnetError::StfOutputTooLarge {
@@ -2351,7 +2791,7 @@ impl CustomStateMachine for SubprocessStfAdapter {
 // L1 State-Root Anchoring & 1-of-N Optimistic Fraud Proof Slashing
 // ============================================================================
 
-/// WOTS+-signed L1 state-root anchor posted by an optimistic subnet sequencer.
+/// WOTS+-signed L1 state-root and receipts-root anchor posted by an optimistic subnet sequencer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubnetStateAnchor {
     pub chain_id: u64,
@@ -2360,6 +2800,7 @@ pub struct SubnetStateAnchor {
     pub block_height: u64,
     pub prev_state_root: [u8; 32],
     pub claimed_new_state_root: [u8; 32],
+    pub claimed_receipts_root: [u8; 32],
     pub payload_hash: [u8; 32],
     pub submitted_at_secs: u64,
     pub challenge_deadline_secs: u64,
@@ -2377,6 +2818,7 @@ impl SubnetStateAnchor {
         block_height: u64,
         prev_state_root: &[u8; 32],
         claimed_new_state_root: &[u8; 32],
+        claimed_receipts_root: &[u8; 32],
         payload_hash: &[u8; 32],
         submitted_at_secs: u64,
         challenge_deadline_secs: u64,
@@ -2389,24 +2831,27 @@ impl SubnetStateAnchor {
         h.update(&block_height.to_le_bytes());
         h.update(prev_state_root);
         h.update(claimed_new_state_root);
+        h.update(claimed_receipts_root);
         h.update(payload_hash);
         h.update(&submitted_at_secs.to_le_bytes());
         h.update(&challenge_deadline_secs.to_le_bytes());
         h.finalize()
     }
 
-    /// Sign a state-root anchor using the sequencer's WOTS+ Merkle tree.
+    /// Production constructor signing a state-root anchor using a WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
-    pub fn sign(
+    pub fn sign_with_verified_leaf(
         sequencer_tree: &OtsMerkleTree,
         sequencer_seed: &OtsSecretSeed,
-        leaf_index: u32,
+        leaf: vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         subnet_id: SubnetId,
         crypto_suite: CryptoSuiteId,
         block_height: u64,
         prev_state_root: [u8; 32],
         claimed_new_state_root: [u8; 32],
+        claimed_receipts_root: [u8; 32],
         payload_hash: [u8; 32],
         submitted_at_secs: u64,
         challenge_window_secs: u64,
@@ -2423,6 +2868,66 @@ impl SubnetStateAnchor {
             block_height,
             &prev_state_root,
             &claimed_new_state_root,
+            &claimed_receipts_root,
+            &payload_hash,
+            submitted_at_secs,
+            challenge_deadline_secs,
+        );
+        let sequencer_sig = sequencer_tree.sign_with_verified_leaf(
+            sequencer_seed,
+            leaf,
+            TxDomain::ValidatorConsensus,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            subnet_id,
+            crypto_suite,
+            block_height,
+            prev_state_root,
+            claimed_new_state_root,
+            claimed_receipts_root,
+            payload_hash,
+            submitted_at_secs,
+            challenge_deadline_secs,
+            sequencer_pubkey: sequencer_tree.public_key(),
+            sequencer_sig,
+        })
+    }
+
+    /// Sign a state-root anchor using a raw WOTS+ Merkle tree leaf index
+    /// (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        sequencer_tree: &OtsMerkleTree,
+        sequencer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        subnet_id: SubnetId,
+        crypto_suite: CryptoSuiteId,
+        block_height: u64,
+        prev_state_root: [u8; 32],
+        claimed_new_state_root: [u8; 32],
+        claimed_receipts_root: [u8; 32],
+        payload_hash: [u8; 32],
+        submitted_at_secs: u64,
+        challenge_window_secs: u64,
+    ) -> Result<Self, SovereignSubnetError> {
+        let challenge_deadline_secs = submitted_at_secs
+            .checked_add(challenge_window_secs)
+            .ok_or(SovereignSubnetError::ArithmeticOverflow(
+                "challenge_deadline_secs",
+            ))?;
+        let digest = Self::canonical_signing_digest(
+            chain_id,
+            subnet_id,
+            crypto_suite,
+            block_height,
+            &prev_state_root,
+            &claimed_new_state_root,
+            &claimed_receipts_root,
             &payload_hash,
             submitted_at_secs,
             challenge_deadline_secs,
@@ -2441,6 +2946,7 @@ impl SubnetStateAnchor {
             block_height,
             prev_state_root,
             claimed_new_state_root,
+            claimed_receipts_root,
             payload_hash,
             submitted_at_secs,
             challenge_deadline_secs,
@@ -2464,6 +2970,7 @@ impl SubnetStateAnchor {
             self.block_height,
             &self.prev_state_root,
             &self.claimed_new_state_root,
+            &self.claimed_receipts_root,
             &self.payload_hash,
             self.submitted_at_secs,
             self.challenge_deadline_secs,
@@ -2497,6 +3004,8 @@ pub struct FraudSlashReceipt {
     pub challenger: VernamAddress,
     pub claimed_root: [u8; 32],
     pub honest_root: [u8; 32],
+    pub claimed_receipts_root: [u8; 32],
+    pub honest_receipts_root: [u8; 32],
     pub total_slashed: u64,
     pub challenger_reward: u64,
     pub burned_bond: u64,
@@ -2511,16 +3020,25 @@ pub struct OptimisticSubnetRollup {
     crypto_suite: CryptoSuiteId,
     sequencer: VernamAddress,
     challenge_window_secs: u64,
+    expected_adapter_id: String,
+    expected_deterministic_hash: [u8; 32],
     sequencer_bond: u64,
+    halted: bool,
+    last_l1_time_secs: u64,
     latest_height: u64,
     latest_state_root: [u8; 32],
     anchors: BTreeMap<u64, SubnetStateAnchor>,
     slashed_heights: BTreeSet<u64>,
+    slashed_anchors: BTreeSet<[u8; 32]>,
     spent_leaves: SpentLeafRegistry,
 }
 
 impl OptimisticSubnetRollup {
     /// Initialize an L1 optimistic anchor controller from a validated [`VernamSubnetManifest`].
+    ///
+    /// Pins the manifest's `ExecutionEngine::CustomStfAdapter` (`adapter_id` and
+    /// `deterministic_hash`) so fraud proofs can only execute against the exact authorized STF
+    /// (`HIGH-04`).
     pub fn from_manifest(
         manifest: &VernamSubnetManifest,
         genesis_state: &[u8],
@@ -2538,6 +3056,18 @@ impl OptimisticSubnetRollup {
                 ));
             }
         };
+        let (expected_adapter_id, expected_deterministic_hash) = match &manifest.execution {
+            ExecutionEngine::CustomStfAdapter {
+                adapter_id,
+                deterministic_hash,
+                ..
+            } => (adapter_id.clone(), *deterministic_hash),
+            _ => {
+                return Err(SovereignSubnetError::InvalidManifest(
+                    "OptimisticSubnetRollup requires ExecutionEngine::CustomStfAdapter".into(),
+                ));
+            }
+        };
         if initial_sequencer_bond == 0 {
             return Err(SovereignSubnetError::InvalidAmount(
                 "initial_sequencer_bond must be > 0",
@@ -2551,11 +3081,16 @@ impl OptimisticSubnetRollup {
             crypto_suite: manifest.crypto_suite,
             sequencer,
             challenge_window_secs,
+            expected_adapter_id,
+            expected_deterministic_hash,
             sequencer_bond: initial_sequencer_bond,
+            halted: false,
+            last_l1_time_secs: 0,
             latest_height: 0,
             latest_state_root: genesis_root,
             anchors: BTreeMap::new(),
             slashed_heights: BTreeSet::new(),
+            slashed_anchors: BTreeSet::new(),
             spent_leaves: SpentLeafRegistry::default(),
         })
     }
@@ -2571,6 +3106,11 @@ impl OptimisticSubnetRollup {
     }
 
     #[inline]
+    pub const fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    #[inline]
     pub const fn latest_height(&self) -> u64 {
         self.latest_height
     }
@@ -2580,8 +3120,22 @@ impl OptimisticSubnetRollup {
         self.latest_state_root
     }
 
-    /// Submit and authenticate a new sequential L1 state-root anchor.
-    pub fn submit_anchor(&mut self, anchor: SubnetStateAnchor) -> Result<(), SovereignSubnetError> {
+    /// Submit and authenticate a new sequential L1 state-root anchor against L1 consensus time
+    /// `now_secs` (`CRIT-10`, `CRIT-11`).
+    pub fn submit_anchor(
+        &mut self,
+        anchor: SubnetStateAnchor,
+        now_secs: u64,
+    ) -> Result<(), SovereignSubnetError> {
+        // CRIT-10: Forbid zero-bond continuation or re-anchoring after slashing halt.
+        if self.halted || self.sequencer_bond == 0 {
+            return Err(SovereignSubnetError::InvalidAnchor(
+                "rollup is halted with zero sequencer bond; anchor submission forbidden".into(),
+            ));
+        }
+        if self.slashed_heights.contains(&anchor.block_height) {
+            return Err(SovereignSubnetError::AlreadySlashed(anchor.block_height));
+        }
         if !anchor.subnet_id.ct_eq(&self.subnet_id) {
             return Err(SovereignSubnetError::InvalidAnchor(
                 "anchor subnet_id mismatch".into(),
@@ -2591,6 +3145,19 @@ impl OptimisticSubnetRollup {
             return Err(SovereignSubnetError::InvalidAnchor(
                 "anchor crypto_suite mismatch".into(),
             ));
+        }
+        // CRIT-11: Enforce monotonic L1 time and exact match with L1 verifier-observed `now_secs`.
+        if now_secs < self.last_l1_time_secs {
+            return Err(SovereignSubnetError::InvalidAnchor(format!(
+                "L1 clock regression: now_secs {now_secs} < last_l1_time_secs {}",
+                self.last_l1_time_secs
+            )));
+        }
+        if anchor.submitted_at_secs != now_secs {
+            return Err(SovereignSubnetError::InvalidAnchor(format!(
+                "anchor submitted_at_secs {} does not match L1 now_secs {now_secs}",
+                anchor.submitted_at_secs
+            )));
         }
         let expected_height = self
             .latest_height
@@ -2607,8 +3174,7 @@ impl OptimisticSubnetRollup {
                 "anchor prev_state_root does not chain to latest_state_root".into(),
             ));
         }
-        let expected_deadline = anchor
-            .submitted_at_secs
+        let expected_deadline = now_secs
             .checked_add(self.challenge_window_secs)
             .ok_or(SovereignSubnetError::ArithmeticOverflow("anchor_deadline"))?;
         if anchor.challenge_deadline_secs != expected_deadline {
@@ -2623,6 +3189,9 @@ impl OptimisticSubnetRollup {
             ));
         }
         let digest = anchor.verify_signature(self.chain_id)?;
+        if self.slashed_anchors.contains(&digest) {
+            return Err(SovereignSubnetError::AlreadySlashed(anchor.block_height));
+        }
         self.spent_leaves
             .check_unspent(signer_addr, anchor.sequencer_sig.leaf_index, digest)
             .map_err(|e| SovereignSubnetError::ReplayDetected(e.to_string()))?;
@@ -2632,16 +3201,20 @@ impl OptimisticSubnetRollup {
 
         self.latest_height = anchor.block_height;
         self.latest_state_root = anchor.claimed_new_state_root;
+        self.last_l1_time_secs = now_secs;
         self.anchors.insert(anchor.block_height, anchor);
         Ok(())
     }
 
     /// Verify a 1-of-N [`OptimisticStfFraudProof`] by deterministically re-executing `stf`.
     ///
-    /// If the sequencer's claimed state root disagrees with the deterministic re-execution root:
-    /// - Slashes 100% of `sequencer_bond` (50% reward to challenger, 50% burned, checked math),
-    /// - Rolls back `latest_height` / `latest_state_root` to the pre-fraud anchor, and
-    /// - If `turnstile` is supplied, immediately freezes pending unmatured exits for this subnet!
+    /// Enforces:
+    /// - Exact STF identity match against the manifest-pinned `(adapter_id, deterministic_hash)`
+    ///   (`HIGH-04`).
+    /// - Both `claimed_new_state_root` and `claimed_receipts_root` verification (`HIGH-04`).
+    /// - Full suffix pruning (`anchors.split_off(&height)`) + rollup halt on slash so child
+    ///   anchors can NEVER un-revert a slashed height and zero-bond continuation is impossible
+    ///   (`CRIT-10`).
     pub fn verify_and_slash_fraud_proof(
         &mut self,
         proof: &OptimisticStfFraudProof,
@@ -2649,24 +3222,48 @@ impl OptimisticSubnetRollup {
         now_secs: u64,
         turnstile: Option<&mut SubnetTurnstileVault>,
     ) -> Result<FraudSlashReceipt, SovereignSubnetError> {
+        // HIGH-04: Pin STF identity to the manifest's execution engine.
+        if stf.adapter_id() != self.expected_adapter_id
+            || !ct_eq_32(&stf.deterministic_hash(), &self.expected_deterministic_hash)
+        {
+            return Err(SovereignSubnetError::InvalidAnchor(
+                "STF adapter_id or deterministic_hash does not match manifest execution engine"
+                    .into(),
+            ));
+        }
+        if now_secs < self.last_l1_time_secs {
+            return Err(SovereignSubnetError::InvalidAnchor(format!(
+                "L1 clock regression: now_secs {now_secs} < last_l1_time_secs {}",
+                self.last_l1_time_secs
+            )));
+        }
+
         let height = proof.anchor.block_height;
-        if self.slashed_heights.contains(&height) {
+        let proof_digest = proof.anchor.verify_signature(self.chain_id)?;
+        if self.slashed_anchors.contains(&proof_digest) || self.slashed_heights.contains(&height) {
             return Err(SovereignSubnetError::AlreadySlashed(height));
         }
         let recorded = self
             .anchors
             .get(&height)
-            .ok_or_else(|| SovereignSubnetError::InvalidAnchor(format!("no anchor at height {height}")))?;
+            .ok_or_else(|| {
+                SovereignSubnetError::InvalidAnchor(format!("no anchor at height {height}"))
+            })?
+            .clone();
 
         // Constant-time verification that proof anchor matches the recorded L1 anchor.
         let recorded_digest = recorded.verify_signature(self.chain_id)?;
-        let proof_digest = proof.anchor.verify_signature(self.chain_id)?;
         if !ct_eq_32(&recorded_digest, &proof_digest) {
             return Err(SovereignSubnetError::InvalidAnchor(
                 "fraud proof anchor does not match recorded L1 anchor".into(),
             ));
         }
 
+        if now_secs < recorded.submitted_at_secs {
+            return Err(SovereignSubnetError::InvalidAnchor(
+                "challenge timestamp precedes anchor submission timestamp".into(),
+            ));
+        }
         if now_secs > recorded.challenge_deadline_secs {
             return Err(SovereignSubnetError::ChallengeWindowExpired {
                 now_secs,
@@ -2703,21 +3300,27 @@ impl OptimisticSubnetRollup {
             payload: proof.payload.clone(),
         })?;
 
-        if ct_eq_32(&honest_out.new_state_root, &recorded.claimed_new_state_root) {
+        let state_matches = ct_eq_32(&honest_out.new_state_root, &recorded.claimed_new_state_root);
+        let receipts_matches = ct_eq_32(&honest_out.receipts_root, &recorded.claimed_receipts_root);
+        if state_matches && receipts_matches {
             return Err(SovereignSubnetError::FraudProofStateIsHonest);
         }
 
-        // Fraud proven! Slash sequencer bond, revert state root, and freeze turnstile exits.
+        // Fraud proven! Prune the entire fraudulent suffix (>= height), slash sequencer bond,
+        // halt further anchor submission, revert state root, and freeze turnstile exits.
         let total_slashed = self.sequencer_bond;
         let challenger_reward = total_slashed / 2;
         let burned_bond = total_slashed
             .checked_sub(challenger_reward)
             .ok_or(SovereignSubnetError::ArithmeticOverflow("burned_bond"))?;
+        let _pruned_suffix = self.anchors.split_off(&height);
         self.sequencer_bond = 0;
+        self.halted = true;
         self.slashed_heights.insert(height);
+        self.slashed_anchors.insert(recorded_digest);
         self.latest_height = prev_height;
         self.latest_state_root = recorded.prev_state_root;
-        let claimed_root = recorded.claimed_new_state_root;
+        self.last_l1_time_secs = now_secs;
 
         let frozen_exits = match turnstile {
             Some(vault) => vault.freeze_subnet_exits(self.subnet_id),
@@ -2729,8 +3332,10 @@ impl OptimisticSubnetRollup {
             block_height: height,
             slashed_sequencer: self.sequencer,
             challenger: proof.challenger,
-            claimed_root,
+            claimed_root: recorded.claimed_new_state_root,
             honest_root: honest_out.new_state_root,
+            claimed_receipts_root: recorded.claimed_receipts_root,
+            honest_receipts_root: honest_out.receipts_root,
             total_slashed,
             challenger_reward,
             burned_bond,
@@ -2853,7 +3458,7 @@ mod tests {
 
     #[test]
     fn test_turnstile_vault_blocks_over_withdrawal_and_enforces_maturity_and_nullifiers() {
-        let (_s1, _t1, creator) = make_keypair(22);
+        let (creator_seed, creator_tree, creator) = make_keypair(22);
         let (_s2, _t2, alice) = make_keypair(23);
         let (_s3, _t3, attacker) = make_keypair(24);
 
@@ -2869,9 +3474,26 @@ mod tests {
         vault.deposit(subnet_id, AssetId::VRNM, 10_000).unwrap();
         vault.deposit(subnet_id, custom_asset, 5_000).unwrap();
 
+        let sign_exit = |leaf: u32, asset: AssetId, recip: VernamAddress, amt: u64, nul: [u8; 32]| {
+            SignedTurnstileExitProof::sign(
+                &creator_tree,
+                &creator_seed,
+                leaf,
+                700,
+                subnet_id,
+                asset,
+                recip,
+                amt,
+                nul,
+                [0xAA; 32],
+            )
+            .unwrap()
+        };
+
         // Compromised subnet tries to mint/withdraw 10_001 VRNM (> 10_000 deposited) -> BLOCKED!
+        let over_proof = sign_exit(0, AssetId::VRNM, attacker, 10_001, [0x01; 32]);
         assert!(matches!(
-            vault.request_exit(subnet_id, AssetId::VRNM, attacker, 10_001, [0x01; 32], 1_000),
+            vault.request_exit(&over_proof, 1_000),
             Err(SovereignSubnetError::TurnstileOverWithdrawal {
                 requested: 10_001,
                 available: 10_000,
@@ -2880,20 +3502,21 @@ mod tests {
         ));
 
         // Legitimate exit of 6_000 VRNM queued at t=1_000 (matures at t=4_600)
-        let exit1 = vault
-            .request_exit(subnet_id, AssetId::VRNM, alice, 6_000, [0x11; 32], 1_000)
-            .expect("queue exit1");
+        let ok_proof = sign_exit(1, AssetId::VRNM, alice, 6_000, [0x11; 32]);
+        let exit1 = vault.request_exit(&ok_proof, 1_000).expect("queue exit1");
         assert_eq!(exit1.mature_at_secs, 4_600);
 
         // Nullifier replay MUST be rejected!
+        let replay_nul = sign_exit(2, AssetId::VRNM, attacker, 1, [0x11; 32]);
         assert!(matches!(
-            vault.request_exit(subnet_id, AssetId::VRNM, attacker, 1, [0x11; 32], 1_001),
+            vault.request_exit(&replay_nul, 1_001),
             Err(SovereignSubnetError::NullifierAlreadySpent { .. })
         ));
 
         // Second exit attempting 4_001 VRNM (6_000 pending + 4_001 = 10_001 > 10_000) -> BLOCKED!
+        let over_proof2 = sign_exit(3, AssetId::VRNM, attacker, 4_001, [0x12; 32]);
         assert!(matches!(
-            vault.request_exit(subnet_id, AssetId::VRNM, attacker, 4_001, [0x12; 32], 1_002),
+            vault.request_exit(&over_proof2, 1_002),
             Err(SovereignSubnetError::TurnstileOverWithdrawal {
                 requested: 4_001,
                 available: 4_000,
@@ -2902,8 +3525,9 @@ mod tests {
         ));
 
         // Cross-asset isolation: custom_asset still has full 5_000 available, cannot withdraw 5_001
+        let over_custom = sign_exit(4, custom_asset, attacker, 5_001, [0x13; 32]);
         assert!(matches!(
-            vault.request_exit(subnet_id, custom_asset, attacker, 5_001, [0x13; 32], 1_003),
+            vault.request_exit(&over_custom, 1_003),
             Err(SovereignSubnetError::TurnstileOverWithdrawal {
                 requested: 5_001,
                 available: 5_000,
@@ -2997,8 +3621,10 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "mainnet"))]
     #[test]
     fn test_subprocess_stf_adapter_deterministic_execution() {
+        let (sh_digest, _) = compute_binary_sha3_256(Path::new("/bin/sh")).expect("hash /bin/sh");
         // Pure POSIX shell builtins (works under strict `env_clear()`): reads JSON stdin line
         // and emits deterministic line-delimited JSON response.
         let script = r#"IFS= read -r line; printf '{"new_state_hex":"0001020304050607","receipts_root":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'"#;
@@ -3006,6 +3632,7 @@ mod tests {
             "sh-deterministic-v1",
             "/bin/sh",
             vec!["-c".to_owned(), script.to_owned()],
+            sh_digest,
             [0xAA; 32],
             2_000,
             4_096,
@@ -3034,8 +3661,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "mainnet"))]
     #[test]
     fn test_subprocess_stf_adapter_rejects_timeout_and_oversize_input_and_output() {
+        let (sh_digest, _) = compute_binary_sha3_256(Path::new("/bin/sh")).expect("hash /bin/sh");
         let subnet_id = SubnetId::from_bytes([0x99; 32]);
         let base_input = StfInput {
             subnet_id,
@@ -3050,6 +3679,7 @@ mod tests {
             "sh-hang",
             "/bin/sh",
             vec!["-c".to_owned(), "while :; do :; done".to_owned()],
+            sh_digest,
             [0xBB; 32],
             80, // 80ms strict timeout
             1_024,
@@ -3070,6 +3700,7 @@ mod tests {
             "sh-flood",
             "/bin/sh",
             vec!["-c".to_owned(), flood_script.to_owned()],
+            sh_digest,
             [0xCC; 32],
             2_000,
             1_024,
@@ -3160,12 +3791,13 @@ mod tests {
             1,
             rollup.latest_state_root(),
             out1.new_state_root,
+            out1.receipts_root,
             compute_stf_payload_hash(subnet_id, &payload1),
             10_000,
             600,
         )
         .unwrap();
-        rollup.submit_anchor(anchor1.clone()).unwrap();
+        rollup.submit_anchor(anchor1.clone(), 10_000).unwrap();
 
         let false_proof = OptimisticStfFraudProof {
             anchor: anchor1,
@@ -3192,16 +3824,28 @@ mod tests {
             2,
             rollup.latest_state_root(),
             forged_root,
+            [0x12; 32],
             compute_stf_payload_hash(subnet_id, &payload2),
             10_200,
             600,
         )
         .unwrap();
-        rollup.submit_anchor(anchor2.clone()).unwrap();
+        rollup.submit_anchor(anchor2.clone(), 10_200).unwrap();
 
-        let pending_exit = vault
-            .request_exit(subnet_id, AssetId::VRNM, user, 15_000, [0xEE; 32], 10_205)
-            .unwrap();
+        let exit_proof = SignedTurnstileExitProof::sign(
+            &seq_tree,
+            &seq_seed,
+            2,
+            4242,
+            subnet_id,
+            AssetId::VRNM,
+            user,
+            15_000,
+            [0xEE; 32],
+            forged_root,
+        )
+        .unwrap();
+        let pending_exit = vault.request_exit(&exit_proof, 10_205).unwrap();
 
         // 1-of-N challenger submits OptimisticStfFraudProof within challenge window
         let fraud_proof = OptimisticStfFraudProof {
@@ -3223,6 +3867,7 @@ mod tests {
         assert_eq!(slash.burned_bond, 25_000);
         assert_eq!(slash.frozen_exits, 1);
         assert_eq!(rollup.sequencer_bond(), 0);
+        assert!(rollup.is_halted());
         assert_eq!(rollup.latest_height(), 1);
         assert_eq!(rollup.latest_state_root(), out1.new_state_root);
 
@@ -3231,19 +3876,27 @@ mod tests {
             vault.claim_mature_exit(pending_exit.exit_id, 20_000),
             Err(SovereignSubnetError::ExitFrozenByFraud(_))
         ));
+        // MED-04: Deposits into a frozen subnet are also blocked!
+        assert!(matches!(
+            vault.deposit(subnet_id, AssetId::VRNM, 100),
+            Err(SovereignSubnetError::ExitFrozenByFraud(_))
+        ));
         vault.verify_containment_invariant().unwrap();
     }
 
+    #[cfg(not(feature = "mainnet"))]
     #[test]
     fn test_optimistic_fraud_proof_with_subprocess_adapter_and_expired_window_rejection() {
         let (seq_seed, seq_tree, sequencer) = make_keypair(33);
         let (_ch_seed, _ch_tree, challenger) = make_keypair(34);
+        let (sh_digest, _) = compute_binary_sha3_256(Path::new("/bin/sh")).expect("hash /bin/sh");
 
         let script = r#"IFS= read -r line; printf '{"new_state_hex":"cafebabe","receipts_root":"2222222222222222222222222222222222222222222222222222222222222222"}\n'"#;
         let sub_stf = SubprocessStfAdapter::new(
             "sh-rollup-v1",
             "/bin/sh",
             vec!["-c".to_owned(), script.to_owned()],
+            sh_digest,
             [0x55; 32],
             2_000,
             4_096,
@@ -3277,12 +3930,13 @@ mod tests {
             1,
             rollup.latest_state_root(),
             [0xFA; 32],
+            [0x22; 32],
             compute_stf_payload_hash(subnet_id, &payload),
             1_000,
             300,
         )
         .unwrap();
-        rollup.submit_anchor(bad_anchor.clone()).unwrap();
+        rollup.submit_anchor(bad_anchor.clone(), 1_000).unwrap();
 
         // 1. Expired challenge window (1_301 > 1_300) MUST be rejected
         let proof = OptimisticStfFraudProof {
@@ -3325,7 +3979,7 @@ mod tests {
 
     #[test]
     fn test_multi_subnet_turnstile_isolation_and_manifest_bounds() {
-        let (_s1, _t1, creator) = make_keypair(35);
+        let (creator_seed, creator_tree, creator) = make_keypair(35);
         let (_s2, _t2, user) = make_keypair(36);
 
         // L2OptimisticRollup with exit_maturity_secs < challenge_window_secs MUST fail validation
@@ -3360,8 +4014,21 @@ mod tests {
         vault.deposit(sid_b, AssetId::VRNM, 100).unwrap();
 
         // Compromised SubnetB cannot touch SubnetA's 50_000 VRNM
+        let bad_b = SignedTurnstileExitProof::sign(
+            &creator_tree,
+            &creator_seed,
+            0,
+            202,
+            sid_b,
+            AssetId::VRNM,
+            user,
+            101,
+            [0x01; 32],
+            [0x11; 32],
+        )
+        .unwrap();
         assert!(matches!(
-            vault.request_exit(sid_b, AssetId::VRNM, user, 101, [0x01; 32], 500),
+            vault.request_exit(&bad_b, 500),
             Err(SovereignSubnetError::TurnstileOverWithdrawal {
                 requested: 101,
                 available: 100,
@@ -3369,13 +4036,356 @@ mod tests {
             })
         ));
         // SubnetA still has its full 50_000 intact
+        let ok_a = SignedTurnstileExitProof::sign(
+            &creator_tree,
+            &creator_seed,
+            1,
+            201,
+            sid_a,
+            AssetId::VRNM,
+            user,
+            50_000,
+            [0x01; 32],
+            [0x22; 32],
+        )
+        .unwrap();
         let ex_a = vault
-            .request_exit(sid_a, AssetId::VRNM, user, 50_000, [0x01; 32], 500)
+            .request_exit(&ok_a, 500)
             .expect("SubnetA can exit its own deposit with independent nullifier namespace");
         let rec_a = vault
             .claim_mature_exit(ex_a.exit_id, 500 + m_a.exit_maturity_secs)
             .unwrap();
         assert_eq!(rec_a.amount, 50_000);
         vault.verify_containment_invariant().unwrap();
+    }
+
+    #[test]
+    fn test_crit10_crit11_high04_suffix_prune_no_zero_bond_time_and_receipts_binding() {
+        let (seq_seed, seq_tree, sequencer) = make_keypair(40);
+        let (_ch_seed, _ch_tree, challenger) = make_keypair(41);
+
+        let stf = ClosureStfAdapter::new(
+            "pinned-stf-v1",
+            [0x71; 32],
+            1_024,
+            |inp: &StfInput| -> Result<(Vec<u8>, [u8; 32]), SovereignSubnetError> {
+                let mut next = inp.prev_state.clone();
+                next.extend_from_slice(&inp.payload);
+                let mut h = Sha3_256::new();
+                h.update(b"PINNED_REC");
+                h.update(&next);
+                Ok((next, h.finalize()))
+            },
+        )
+        .unwrap();
+        let wrong_stf = ClosureStfAdapter::new(
+            "other-stf-v1",
+            [0x72; 32],
+            1_024,
+            |_inp: &StfInput| Ok((vec![0xFF], [0xFF; 32])),
+        )
+        .unwrap();
+
+        let manifest = SubnetPreset::AiAgentSwarm
+            .build_manifest("HardenedRollup", 8888, sequencer, 1)
+            .with_consensus(ConsensusProfile::L2OptimisticRollup {
+                challenge_window_secs: 600,
+                sequencer,
+            })
+            .with_execution(ExecutionEngine::CustomStfAdapter {
+                adapter_id: stf.adapter_id().to_owned(),
+                max_step_ms: 500,
+                max_payload_bytes: 1_024,
+                deterministic_hash: stf.deterministic_hash(),
+            })
+            .with_exit_maturity_secs(600);
+
+        let genesis = b"g0".to_vec();
+        let mut rollup =
+            OptimisticSubnetRollup::from_manifest(&manifest, &genesis, 20_000).unwrap();
+        let sid = rollup.subnet_id();
+
+        // CRIT-11: Backdated submitted_at_secs=0 when L1 now_secs=10_000 MUST be rejected!
+        let p1 = b"a".to_vec();
+        let out1 = stf
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 1,
+                prev_state_root: rollup.latest_state_root(),
+                prev_state: genesis.clone(),
+                payload: p1.clone(),
+            })
+            .unwrap();
+        let backdated_anchor = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            0,
+            8888,
+            sid,
+            manifest.crypto_suite,
+            1,
+            rollup.latest_state_root(),
+            out1.new_state_root,
+            out1.receipts_root,
+            compute_stf_payload_hash(sid, &p1),
+            0, // attacker backdated timestamp!
+            600,
+        )
+        .unwrap();
+        assert!(matches!(
+            rollup.submit_anchor(backdated_anchor, 10_000),
+            Err(SovereignSubnetError::InvalidAnchor(_))
+        ));
+
+        // Submit fraudulent H=1 (honest state root, FORGED receipts_root -> HIGH-04!)
+        // and child H=2 building on H=1 to verify suffix pruning (CRIT-10!).
+        let forged_receipts = [0xEE; 32];
+        let a1 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            1,
+            8888,
+            sid,
+            manifest.crypto_suite,
+            1,
+            rollup.latest_state_root(),
+            out1.new_state_root,
+            forged_receipts,
+            compute_stf_payload_hash(sid, &p1),
+            10_000,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(a1.clone(), 10_000).unwrap();
+
+        let p2 = b"b".to_vec();
+        let a2 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            2,
+            8888,
+            sid,
+            manifest.crypto_suite,
+            2,
+            rollup.latest_state_root(),
+            [0xBB; 32],
+            [0xCC; 32],
+            compute_stf_payload_hash(sid, &p2),
+            10_050,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(a2.clone(), 10_050).unwrap();
+
+        let fp1 = OptimisticStfFraudProof {
+            anchor: a1,
+            prev_state: genesis.clone(),
+            payload: p1.clone(),
+            challenger,
+        };
+        // HIGH-04: Unpinned wrong_stf MUST be rejected!
+        assert!(matches!(
+            rollup.verify_and_slash_fraud_proof(&fp1, &wrong_stf, 10_100, None),
+            Err(SovereignSubnetError::InvalidAnchor(_))
+        ));
+
+        // HIGH-04: Fraudulent receipts_root with honest state_root MUST slash!
+        let slash = rollup
+            .verify_and_slash_fraud_proof(&fp1, &stf, 10_100, None)
+            .expect("forged receipts_root must slash");
+        assert_eq!(slash.claimed_receipts_root, forged_receipts);
+        assert_eq!(slash.honest_receipts_root, out1.receipts_root);
+        assert_eq!(rollup.latest_height(), 0);
+        assert!(rollup.is_halted());
+
+        // CRIT-10: Stale child anchor H=2 was pruned and CANNOT be challenged to un-revert H=1!
+        let fp2 = OptimisticStfFraudProof {
+            anchor: a2,
+            prev_state: out1.new_state.clone(),
+            payload: p2,
+            challenger,
+        };
+        assert!(matches!(
+            rollup.verify_and_slash_fraud_proof(&fp2, &stf, 10_110, None),
+            Err(SovereignSubnetError::InvalidAnchor(_))
+        ));
+        assert_eq!(rollup.latest_height(), 0);
+
+        // CRIT-10: Zero-bond / post-slash re-anchoring at H=1 MUST be rejected!
+        let second_a1 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            3,
+            8888,
+            sid,
+            manifest.crypto_suite,
+            1,
+            rollup.latest_state_root(),
+            [0xDD; 32],
+            [0xDD; 32],
+            compute_stf_payload_hash(sid, &p1),
+            10_120,
+            600,
+        )
+        .unwrap();
+        assert!(rollup.submit_anchor(second_a1, 10_120).is_err());
+    }
+
+    #[cfg(not(feature = "mainnet"))]
+    #[test]
+    fn test_crit12_subprocess_digest_check_large_stdin_and_grandchild_no_deadlock() {
+        let (sh_digest, _) = compute_binary_sha3_256(Path::new("/bin/sh")).expect("hash /bin/sh");
+        let subnet_id = SubnetId::from_bytes([0x9A; 32]);
+
+        // 1. Wrong binary digest MUST fail immediately
+        let mut wrong_digest = sh_digest;
+        wrong_digest[0] ^= 0xFF;
+        assert!(SubprocessStfAdapter::new(
+            "bad-digest",
+            "/bin/sh",
+            vec!["-c".to_owned(), "exit 0".to_owned()],
+            wrong_digest,
+            [0x11; 32],
+            200,
+            1_024,
+            1_024,
+        )
+        .is_err());
+
+        // 2. Relative / traversal path MUST be rejected
+        assert!(SubprocessStfAdapter::new(
+            "rel-path",
+            "../bin/sh",
+            vec![],
+            sh_digest,
+            [0x11; 32],
+            200,
+            1_024,
+            1_024,
+        )
+        .is_err());
+
+        // 3. Stdin > 64 KiB pipe buffer with child ignoring stdin MUST timeout cleanly (ZERO deadlock!)
+        let large_stdin_adapter = SubprocessStfAdapter::new(
+            "large-stdin-hang",
+            "/bin/sh",
+            vec!["-c".to_owned(), "while :; do :; done".to_owned()],
+            sh_digest,
+            [0x22; 32],
+            120,
+            200_000,
+            4_096,
+        )
+        .unwrap();
+        let big_payload = vec![0x5A; 100_000]; // hex-encodes to > 200 KiB JSON (> 64 KiB pipe buffer!)
+        let big_input = StfInput {
+            subnet_id,
+            block_height: 1,
+            prev_state_root: compute_stf_state_root(subnet_id, 0, b"init"),
+            prev_state: b"init".to_vec(),
+            payload: big_payload,
+        };
+        let t0 = Instant::now();
+        assert!(matches!(
+            large_stdin_adapter.execute_step(&big_input),
+            Err(SovereignSubnetError::StfTimeout { max_step_ms: 120 })
+        ));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 4. Grandchild holding stdout open MUST NOT deadlock on timeout!
+        let grandchild_adapter = SubprocessStfAdapter::new(
+            "grandchild-fd-leak",
+            "/bin/sh",
+            vec![
+                "-c".to_owned(),
+                "(while :; do :; done) & while :; do :; done".to_owned(),
+            ],
+            sh_digest,
+            [0x33; 32],
+            120,
+            1_024,
+            1_024,
+        )
+        .unwrap();
+        let small_input = StfInput {
+            subnet_id,
+            block_height: 1,
+            prev_state_root: compute_stf_state_root(subnet_id, 0, b"init"),
+            prev_state: b"init".to_vec(),
+            payload: b"tx".to_vec(),
+        };
+        let t1 = Instant::now();
+        assert!(matches!(
+            grandchild_adapter.execute_step(&small_input),
+            Err(SovereignSubnetError::StfTimeout { max_step_ms: 120 })
+        ));
+        assert!(t1.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_med04_unauthenticated_exit_and_clock_regression_rejected() {
+        let (creator_seed, creator_tree, creator) = make_keypair(42);
+        let (atk_seed, atk_tree, attacker) = make_keypair(43);
+
+        let manifest = SubnetPreset::MinimalCash
+            .build_manifest("AuthExit", 909, creator, 1)
+            .with_exit_maturity_secs(300);
+        let mut vault = SubnetTurnstileVault::new();
+        let sid = vault.register_manifest(&manifest).unwrap();
+        vault.deposit(sid, AssetId::VRNM, 5_000).unwrap();
+
+        // Attacker-signed exit proof MUST be rejected
+        let forged = SignedTurnstileExitProof::sign(
+            &atk_tree,
+            &atk_seed,
+            0,
+            909,
+            sid,
+            AssetId::VRNM,
+            attacker,
+            1_000,
+            [0x77; 32],
+            [0x11; 32],
+        )
+        .unwrap();
+        assert!(matches!(
+            vault.request_exit(&forged, 1_000),
+            Err(SovereignSubnetError::InvalidSignature(_))
+        ));
+
+        // Valid exit advances vault monotonic clock to 1_000
+        let ok = SignedTurnstileExitProof::sign(
+            &creator_tree,
+            &creator_seed,
+            0,
+            909,
+            sid,
+            AssetId::VRNM,
+            creator,
+            1_000,
+            [0x78; 32],
+            [0x11; 32],
+        )
+        .unwrap();
+        vault.request_exit(&ok, 1_000).unwrap();
+
+        // Backdated now_secs=500 (< 1_000) MUST be rejected
+        let backdated = SignedTurnstileExitProof::sign(
+            &creator_tree,
+            &creator_seed,
+            1,
+            909,
+            sid,
+            AssetId::VRNM,
+            creator,
+            1_000,
+            [0x79; 32],
+            [0x11; 32],
+        )
+        .unwrap();
+        assert!(matches!(
+            vault.request_exit(&backdated, 500),
+            Err(SovereignSubnetError::ContainmentViolation(_))
+        ));
     }
 }
