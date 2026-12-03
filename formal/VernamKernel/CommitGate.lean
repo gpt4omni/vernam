@@ -417,6 +417,7 @@ structure KernelStateHeader where
   popUsedReceipts : List Nat
   slashedValidators : List Nat
   unbondedValidators : List Nat
+  spentShieldNullifiers : List Nat
   ckptDirtyPending : Bool
   deriving Repr, DecidableEq
 
@@ -439,6 +440,7 @@ def KernelStateHeader.genesis (chainId shardId : Nat) (p : BftParams) : KernelSt
     popUsedReceipts := []
     slashedValidators := []
     unbondedValidators := []
+    spentShieldNullifiers := []
     ckptDirtyPending := false }
 
 /-- ALL 10 atomic `KernelCommitGate` invariants (Blueprint v3 Section 4.2). -/
@@ -475,13 +477,20 @@ def qcMatchesHeader (st : KernelStateHeader) (qc : VerifiedQuorumCert) (expected
   qc.voteCount ≥ st.bftParams.threshold &&
   qc.voteCount ≤ st.bftParams.committeeSize
 
-/-- Executable `KernelCommitGate` actions covering all 10 invariants. -/
+/-- Executable `KernelCommitGate` actions covering all 10 invariants, wave-gated pool
+    creation (`MED-02`), and anti-replay shielded deposits/withdrawals (`CRIT-01`). -/
 inductive CommitAction where
   | normalExpressCommit (leaf feeAmount : Nat) (qc : VerifiedQuorumCert)
       (proposedHeaderHash commitNonce : Nat)
   | commitCheckpointMst
   | slashThenUnbondBlock (toSlash : List Nat) (toUnbond : List Nat)
       (slashAmt unbondAmt : Nat)
+  | openShieldedPool (supplyCap : Nat) (qc : VerifiedQuorumCert)
+      (proposedHeaderHash commitNonce : Nat)
+  | shieldDeposit (poolIdx amount feeAmount otsLeaf : Nat) (qc : VerifiedQuorumCert)
+      (proposedHeaderHash commitNonce : Nat)
+  | shieldWithdraw (poolIdx amount feeAmount otsLeaf withdrawNullifier : Nat)
+      (qc : VerifiedQuorumCert) (proposedHeaderHash commitNonce : Nat)
   | triggerTurnstileSolvencyAnomaly (poolIdx : Nat)
   | spdzF1AbortRotate (poolIdx : Nat)
   | emergencySafetyFreeze (qc : VerifiedQuorumCert) (proposedHeaderHash : Nat)
@@ -553,19 +562,76 @@ def stepCommitGate (st : KernelStateHeader) (act : CommitAction) : Option Kernel
               slashedValidators := allSlashed
               unbondedValidators := safeUnbond ++ st.unbondedValidators
               ckptDirtyPending := true }
+  | .openShieldedPool supplyCap qc proposedHash commitNonce =>
+    if st.freezeState ≠ .active then none
+    else if commitNonce ≤ st.lastCommitNonce then none
+    else if !qcMatchesHeader st qc proposedHash then none
+    else
+      match stepLedger st.ledger (.openActivePool supplyCap) with
+      | none => none
+      | some ledger' =>
+        some { st with
+          height := st.height + 1
+          ledger := ledger'
+          mstRootSum := ledger'.expressBalancesSum
+          lastCommitNonce := commitNonce }
+  | .shieldDeposit poolIdx amount feeAmount otsLeaf qc proposedHash commitNonce =>
+    if st.freezeState ≠ .active then none
+    else if commitNonce ≤ st.lastCommitNonce then none
+    else if !qcMatchesHeader st qc proposedHash then none
+    else
+      match st.otsWindow.consumeLeaf otsLeaf with
+      | none => none
+      | some w' =>
+        match stepLedger st.ledger (.shieldDeposit poolIdx amount feeAmount) with
+        | none => none
+        | some ledger' =>
+          some { st with
+            height := st.height + 1
+            ledger := ledger'
+            mstRootSum := ledger'.expressBalancesSum
+            otsWindow := w'
+            otsSpentHistory := otsLeaf :: st.otsSpentHistory
+            lastCommitNonce := commitNonce
+            ckptDirtyPending := true }
+  | .shieldWithdraw poolIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHash commitNonce =>
+    if st.freezeState ≠ .active then none
+    else if commitNonce ≤ st.lastCommitNonce then none
+    else if !qcMatchesHeader st qc proposedHash then none
+    else if st.spentShieldNullifiers.contains withdrawNullifier then none
+    else
+      match st.otsWindow.consumeLeaf otsLeaf with
+      | none => none
+      | some w' =>
+        match stepLedger st.ledger (.shieldWithdrawActive poolIdx amount feeAmount) with
+        | none => none
+        | some ledger' =>
+          some { st with
+            height := st.height + 1
+            ledger := ledger'
+            mstRootSum := ledger'.expressBalancesSum
+            otsWindow := w'
+            otsSpentHistory := otsLeaf :: st.otsSpentHistory
+            lastCommitNonce := commitNonce
+            spentShieldNullifiers := withdrawNullifier :: st.spentShieldNullifiers
+            ckptDirtyPending := true }
   | .triggerTurnstileSolvencyAnomaly poolIdx =>
-    match stepLedger st.ledger (.migrateToDrainOnly poolIdx) with
-    | none => none
-    | some ledger' =>
-      some { st with
-        ledger := ledger'
-        mstRootSum := ledger'.expressBalancesSum }
+    if st.freezeState ≠ .active then none
+    else
+      match stepLedger st.ledger (.migrateToDrainOnly poolIdx) with
+      | none => none
+      | some ledger' =>
+        some { st with
+          ledger := ledger'
+          mstRootSum := ledger'.expressBalancesSum }
   | .spdzF1AbortRotate poolIdx =>
-    -- f = 1 SPDZ abort slashes cheater & rotates spdz_epoch on SAME pool; NEVER freezes L1!
-    match stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
-    | none => none
-    | some ledger' =>
-      some { st with ledger := ledger' }
+    if st.freezeState ≠ .active then none
+    else
+      -- f = 1 SPDZ abort slashes cheater & rotates spdz_epoch on SAME pool; NEVER freezes L1!
+      match stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
+      | none => none
+      | some ledger' =>
+        some { st with ledger := ledger' }
   | .emergencySafetyFreeze qc proposedHash =>
     -- CRIT-03: qc.digest() == proposedHeaderHash verified FIRST! Unbound QC NEVER freezes!
     if !qcMatchesHeader st qc proposedHash then none
@@ -632,6 +698,44 @@ private theorem stepLedger_rotate_epoch (l l' : LedgerState) (idx : Nat)
   cases hg : l.activePools[idx]? with
   | none => rw [hg] at h; cases h
   | some _ => rw [hg] at h; injection h with hE; subst hE; exact ⟨rfl, rfl⟩
+
+private theorem stepLedger_openPool_epoch (l l' : LedgerState) (cap : Nat)
+    (h : stepLedger l (.openActivePool cap) = some l') : l'.epoch = l.epoch := by
+  simp only [stepLedger] at h; split at h
+  · cases h
+  · injection h with hE; subst hE; rfl
+
+private theorem stepLedger_shieldDep_epoch (l l' : LedgerState) (idx amt fee : Nat)
+    (h : stepLedger l (.shieldDeposit idx amt fee) = some l') : l'.epoch = l.epoch := by
+  simp only [stepLedger] at h
+  cases hg : l.activePools[idx]? with
+  | none => rw [hg] at h; cases h
+  | some p =>
+    rw [hg] at h; dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · injection h with hE; subst hE; rfl
+
+private theorem stepLedger_shieldWd_epoch (l l' : LedgerState) (idx amt fee : Nat)
+    (h : stepLedger l (.shieldWithdrawActive idx amt fee) = some l') : l'.epoch = l.epoch := by
+  simp only [stepLedger] at h
+  cases hg : l.activePools[idx]? with
+  | none => rw [hg] at h; cases h
+  | some p =>
+    rw [hg] at h; dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+        · split at h
+          · cases h
+          · injection h with hE; subst hE; rfl
 
 private theorem stepLedger_advance_epoch (l l' : LedgerState)
     (h : stepLedger l .advanceEpoch = some l') : l'.epoch = l.epoch + 1 := by
@@ -719,28 +823,95 @@ theorem commit_gate_preserves_all_invariants (st st' : KernelStateHeader) (act :
                   exact hno_retro hany
                 · exact hsu v hv_old h_in_old
             · intro d hd; exact (hl2.1.2.2.2.2 d hd).1
+  | openShieldedPool supplyCap qc proposedHash commitNonce =>
+    simp only [stepCommitGate] at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · cases hl : stepLedger st.ledger (.openActivePool supplyCap) with
+          | none => rw [hl] at hstep; cases hstep
+          | some ledger' =>
+            rw [hl] at hstep
+            injection hstep with hE; subst hE
+            have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+            have hep' := (stepLedger_openPool_epoch st.ledger ledger' supplyCap hl).trans hep
+            refine ⟨hled', rfl, hep', hbft, hlock, hots, hphase, hsu, by dsimp only; omega, hwin, ?_⟩
+            intro d hd; exact (hled'.2.2.2.2 d hd).1
+  | shieldDeposit poolIdx amount feeAmount otsLeaf qc proposedHash commitNonce =>
+    simp only [stepCommitGate] at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · cases hc : st.otsWindow.consumeLeaf otsLeaf with
+          | none => rw [hc] at hstep; cases hstep
+          | some w' =>
+            rw [hc] at hstep
+            cases hl : stepLedger st.ledger (.shieldDeposit poolIdx amount feeAmount) with
+            | none => rw [hl] at hstep; cases hstep
+            | some ledger' =>
+              rw [hl] at hstep
+              injection hstep with hE; subst hE
+              have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+              have hots' := (ots_sliding_window_sound.2.1 st.otsWindow w' st.otsSpentHistory otsLeaf hots hc).2
+              have hep' := (stepLedger_shieldDep_epoch st.ledger ledger' poolIdx amount feeAmount hl).trans hep
+              refine ⟨hled', rfl, hep', hbft, hlock, hots', hphase, hsu, by dsimp only; omega, hots'.1, ?_⟩
+              intro d hd; exact (hled'.2.2.2.2 d hd).1
+  | shieldWithdraw poolIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHash commitNonce =>
+    simp only [stepCommitGate] at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
+          · cases hstep
+          · cases hc : st.otsWindow.consumeLeaf otsLeaf with
+            | none => rw [hc] at hstep; cases hstep
+            | some w' =>
+              rw [hc] at hstep
+              cases hl : stepLedger st.ledger (.shieldWithdrawActive poolIdx amount feeAmount) with
+              | none => rw [hl] at hstep; cases hstep
+              | some ledger' =>
+                rw [hl] at hstep
+                injection hstep with hE; subst hE
+                have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+                have hots' := (ots_sliding_window_sound.2.1 st.otsWindow w' st.otsSpentHistory otsLeaf hots hc).2
+                have hep' := (stepLedger_shieldWd_epoch st.ledger ledger' poolIdx amount feeAmount hl).trans hep
+                refine ⟨hled', rfl, hep', hbft, hlock, hots', hphase, hsu, by dsimp only; omega, hots'.1, ?_⟩
+                intro d hd; exact (hled'.2.2.2.2 d hd).1
   | triggerTurnstileSolvencyAnomaly poolIdx =>
     simp only [stepCommitGate] at hstep
-    cases hl : stepLedger st.ledger (.migrateToDrainOnly poolIdx) with
-    | none => rw [hl] at hstep; cases hstep
-    | some ledger' =>
-      rw [hl] at hstep
-      injection hstep with hE; subst hE
-      have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
-      have hep' := (stepLedger_migrate_epoch st.ledger ledger' poolIdx hl).trans hep
-      refine ⟨hled', rfl, hep', hbft, hlock, hots, hphase, hsu, hht, hwin, ?_⟩
-      intro d hd; exact (hled'.2.2.2.2 d hd).1
+    split at hstep
+    · cases hstep
+    · cases hl : stepLedger st.ledger (.migrateToDrainOnly poolIdx) with
+      | none => rw [hl] at hstep; cases hstep
+      | some ledger' =>
+        rw [hl] at hstep
+        injection hstep with hE; subst hE
+        have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+        have hep' := (stepLedger_migrate_epoch st.ledger ledger' poolIdx hl).trans hep
+        refine ⟨hled', rfl, hep', hbft, hlock, hots, hphase, hsu, hht, hwin, ?_⟩
+        intro d hd; exact (hled'.2.2.2.2 d hd).1
   | spdzF1AbortRotate poolIdx =>
     simp only [stepCommitGate] at hstep
-    cases hl : stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
-    | none => rw [hl] at hstep; cases hstep
-    | some ledger' =>
-      rw [hl] at hstep
-      injection hstep with hE; subst hE
-      have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
-      have hrot := stepLedger_rotate_epoch st.ledger ledger' poolIdx hl
-      refine ⟨hled', hmst.trans hrot.2.symm, hrot.1.trans hep, hbft, hlock, hots, hphase, hsu, hht, hwin, ?_⟩
-      intro d hd; exact (hled'.2.2.2.2 d hd).1
+    split at hstep
+    · cases hstep
+    · cases hl : stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
+      | none => rw [hl] at hstep; cases hstep
+      | some ledger' =>
+        rw [hl] at hstep
+        injection hstep with hE; subst hE
+        have hled' := stepLedger_preserves_invariant st.ledger ledger' _ hled hl
+        have hrot := stepLedger_rotate_epoch st.ledger ledger' poolIdx hl
+        refine ⟨hled', hmst.trans hrot.2.symm, hrot.1.trans hep, hbft, hlock, hots, hphase, hsu, hht, hwin, ?_⟩
+        intro d hd; exact (hled'.2.2.2.2 d hd).1
   | emergencySafetyFreeze qc proposedHash =>
     simp only [stepCommitGate] at hstep
     split at hstep
@@ -798,8 +969,9 @@ theorem commit_preserves_all_10_invariants (st st' : KernelStateHeader) (act : C
 -- ============================================================================
 
 /-- Theorem (`frozen_state_rejects_normal_commits`):
-    When `st.freezeState = .frozen d`, EVERY normal Express commit, checkpoint commit,
-    slash/unbond block, epoch transition, and PoP submission is strictly rejected (`none`). -/
+    When `st.freezeState = .frozen d`, EVERY non-freeze action (Express commit, checkpoint,
+    slash/unbond, pool open, shielded deposit/withdraw, anomaly migration, f=1 rotation,
+    epoch transitions, and PoP submission) is strictly rejected (`none`) (`MED-03`). -/
 theorem frozen_state_rejects_normal_commits (st : KernelStateHeader) (d : Nat)
     (hfrozen : st.freezeState = .frozen d) :
     (∀ leaf fee qc hash nonce,
@@ -807,13 +979,19 @@ theorem frozen_state_rejects_normal_commits (st : KernelStateHeader) (d : Nat)
     (stepCommitGate st .commitCheckpointMst = none) ∧
     (stepCommitGate st .beginEpochResharing = none) ∧
     (stepCommitGate st .finalizeEpochBarrier = none) ∧
-    (∀ ch bh rid, stepCommitGate st (.submitPopReceipt ch bh rid) = none) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    (∀ ch bh rid, stepCommitGate st (.submitPopReceipt ch bh rid) = none) ∧
+    (∀ cap qc hash nonce, stepCommitGate st (.openShieldedPool cap qc hash nonce) = none) ∧
+    (∀ pid, stepCommitGate st (.triggerTurnstileSolvencyAnomaly pid) = none) ∧
+    (∀ pid, stepCommitGate st (.spdzF1AbortRotate pid) = none) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro leaf fee qc hash nonce; simp [stepCommitGate, hfrozen]
   · simp [stepCommitGate, hfrozen]
   · simp [stepCommitGate, hfrozen]
   · simp [stepCommitGate, hfrozen]
   · intro ch bh rid; simp [stepCommitGate, hfrozen]
+  · intro cap qc hash nonce; simp [stepCommitGate, hfrozen]
+  · intro pid; simp [stepCommitGate, hfrozen]
+  · intro pid; simp [stepCommitGate, hfrozen]
 
 /-- Theorem (`freeze_monotonicity`):
     Once `st.freezeState = .frozen d`, no `CommitAction` can ever transition `freezeState`
@@ -825,19 +1003,14 @@ theorem freeze_monotonicity (st st' : KernelStateHeader) (act : CommitAction) (d
   | normalExpressCommit _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
   | commitCheckpointMst => simp [stepCommitGate, hfrozen] at hstep
   | slashThenUnbondBlock _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
+  | openShieldedPool _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
+  | shieldDeposit _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
+  | shieldWithdraw _ _ _ _ _ _ _ _ => simp [stepCommitGate, hfrozen] at hstep
+  | triggerTurnstileSolvencyAnomaly _ => simp [stepCommitGate, hfrozen] at hstep
+  | spdzF1AbortRotate _ => simp [stepCommitGate, hfrozen] at hstep
   | beginEpochResharing => simp [stepCommitGate, hfrozen] at hstep
   | finalizeEpochBarrier => simp [stepCommitGate, hfrozen] at hstep
   | submitPopReceipt _ _ _ => simp [stepCommitGate, hfrozen] at hstep
-  | triggerTurnstileSolvencyAnomaly poolIdx =>
-    simp only [stepCommitGate] at hstep
-    cases hl : stepLedger st.ledger (.migrateToDrainOnly poolIdx) with
-    | none => rw [hl] at hstep; cases hstep
-    | some _ => rw [hl] at hstep; injection hstep with hE; subst hE; exact ⟨d, hfrozen⟩
-  | spdzF1AbortRotate poolIdx =>
-    simp only [stepCommitGate] at hstep
-    cases hl : stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
-    | none => rw [hl] at hstep; cases hstep
-    | some _ => rw [hl] at hstep; injection hstep with hE; subst hE; exact ⟨d, hfrozen⟩
   | emergencySafetyFreeze qc proposedHash =>
     simp only [stepCommitGate] at hstep
     split at hstep
@@ -881,10 +1054,59 @@ theorem f1_taint_never_freezes_l1 (st st' : KernelStateHeader) (poolIdx : Nat)
     (hact : st.freezeState = .active)
     (hstep : stepCommitGate st (.spdzF1AbortRotate poolIdx) = some st') :
     st'.freezeState = .active := by
-  simp only [stepCommitGate] at hstep
+  simp only [stepCommitGate, hact] at hstep
   cases hl : stepLedger st.ledger (.rotateSpdzEpochOnF1Abort poolIdx) with
   | none => rw [hl] at hstep; cases hstep
-  | some _ => rw [hl] at hstep; injection hstep with hE; subst hE; exact hact
+  | some _ => rw [hl] at hstep; injection hstep with hE; subst hE; rfl
+
+/-- Theorem (`shield_withdraw_nullifier_no_replay`, `CRIT-01` formal closure):
+    Once a `withdrawNullifier` is recorded in `st.spentShieldNullifiers`, ANY subsequent
+    `shieldWithdraw` reusing that nullifier is strictly rejected (`none`)! -/
+theorem shield_withdraw_nullifier_no_replay (st : KernelStateHeader)
+    (poolIdx amount feeAmount otsLeaf withdrawNullifier : Nat)
+    (qc : VerifiedQuorumCert) (proposedHeaderHash commitNonce : Nat)
+    (hspent : withdrawNullifier ∈ st.spentShieldNullifiers) :
+    stepCommitGate st
+      (.shieldWithdraw poolIdx amount feeAmount otsLeaf withdrawNullifier qc proposedHeaderHash commitNonce) =
+      none := by
+  have hcont : st.spentShieldNullifiers.contains withdrawNullifier = true :=
+    List.contains_iff_mem.mpr hspent
+  simp only [stepCommitGate, hcont, ↓reduceIte]
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · rfl
+
+/-- Fixed-depth sparse Merkle Sum Tree root folding function (`CRIT-03`), matching
+    `IncrementalMerkleSumTree::root()` in `vernam-kernel/src/shard_ledger.rs`:
+    given an internal-node combiner `H(leftHash, leftSum, rightHash, rightSum)`,
+    precomputed empty subtree hashes `emptyHash : Nat -> Nat` (with sum `0`),
+    a populated lower subtree `(subHash, subSum)` at height `curDepth`, and target
+    fixed depth `fixedDepth >= curDepth`, fold `(fixedDepth - curDepth)` empty right
+    siblings onto `(subHash, subSum)`. -/
+def foldSparseMstRoot (combine : Nat → Nat → Nat → Nat → Nat) (emptyHash : Nat → Nat)
+    (subHash subSum curDepth : Nat) : Nat → Nat
+  | 0 => subHash
+  | rem + 1 =>
+    let nextHash := combine subHash subSum (emptyHash curDepth) 0
+    foldSparseMstRoot combine emptyHash nextHash subSum (curDepth + 1) rem
+
+/-- Theorem (`capacity_independent_mst_root`, `CRIT-03` formal closure):
+    Doubling the physical buffer capacity of `IncrementalMerkleSumTree` from `2^h` to
+    `2^(h + 1)` with an empty right half (`(emptyHash h, 0)`) produces the EXACT SAME
+    canonical fixed-depth sparse Merkle root! -/
+theorem capacity_independent_mst_root
+    (combine : Nat → Nat → Nat → Nat → Nat) (emptyHash : Nat → Nat)
+    (oldHash oldSum h fixedDepth : Nat) (hlt : h < fixedDepth) :
+    let doubledHash := combine oldHash oldSum (emptyHash h) 0
+    foldSparseMstRoot combine emptyHash doubledHash oldSum (h + 1) (fixedDepth - (h + 1)) =
+      foldSparseMstRoot combine emptyHash oldHash oldSum h (fixedDepth - h) := by
+  have hsub : fixedDepth - h = (fixedDepth - (h + 1)) + 1 := by omega
+  rw [hsub]
+  rfl
 
 /-- Theorem (`slash_before_unbond_sound` / `slash_strictly_precedes_unbond`):
     In any `slashThenUnbondBlock` transition, NO validator in `toSlash` (or previously slashed)
@@ -978,6 +1200,7 @@ structure DurableBootRecord where
   popUsedReceipts : List Nat
   slashedValidators : List Nat
   unbondedValidators : List Nat
+  spentShieldNullifiers : List Nat
   deriving Repr, DecidableEq
 
 private def encodeBool (b : Bool) : Nat := if b then 1 else 0
@@ -1167,7 +1390,8 @@ def encodeBootRecord (r : DurableBootRecord) : List Nat :=
   encodeDrainingPools r.drainingPools ++
   encodeNatList r.popUsedReceipts ++
   encodeNatList r.slashedValidators ++
-  encodeNatList r.unbondedValidators
+  encodeNatList r.unbondedValidators ++
+  encodeNatList r.spentShieldNullifiers
 
 /-- Strict canonical decoder for [`DurableBootRecord`] that rejects truncated,
     malformed, or trailing-byte streams (`rest ≠ []`). -/
@@ -1201,41 +1425,45 @@ def decodeBootRecord (bytes : List Nat) : Option DurableBootRecord :=
                     | none => none
                     | some (slashed, r10) =>
                       match decodeNatList r10 with
-                      | some (unbonded, []) =>
-                        some {
-                          chainId := chainId
-                          shardId := shardId
-                          height := height
-                          epoch := epoch
-                          view := view
-                          epochPhase := epPhase
-                          freezeState := frz
-                          supply := {
-                            totalMinted := tMint
-                            circulatingSupply := circ
-                            totalBurned := tBurn
-                            totalBonded := tBond
-                            liquidSupply := liq
-                            lastMintedEpoch := lastMintEp
+                      | none => none
+                      | some (unbonded, r11) =>
+                        match decodeNatList r11 with
+                        | some (spentNulls, []) =>
+                          some {
+                            chainId := chainId
+                            shardId := shardId
+                            height := height
+                            epoch := epoch
+                            view := view
+                            epochPhase := epPhase
+                            freezeState := frz
+                            supply := {
+                              totalMinted := tMint
+                              circulatingSupply := circ
+                              totalBurned := tBurn
+                              totalBonded := tBond
+                              liquidSupply := liq
+                              lastMintedEpoch := lastMintEp
+                            }
+                            expressBalancesSum := exprSum
+                            shieldedTotalLocked := shLocked
+                            activePools := actPools
+                            drainingPools := drPools
+                            nextPoolId := nextPid
+                            mstRootSum := mstSum
+                            bftParams := {
+                              committeeSize := nComm
+                              maxFaults := fMax
+                              threshold := tThr
+                            }
+                            otsWindow := { hwm := oHwm, window := oWin }
+                            lastCommitNonce := commitNonce
+                            popUsedReceipts := popRecs
+                            slashedValidators := slashed
+                            unbondedValidators := unbonded
+                            spentShieldNullifiers := spentNulls
                           }
-                          expressBalancesSum := exprSum
-                          shieldedTotalLocked := shLocked
-                          activePools := actPools
-                          drainingPools := drPools
-                          nextPoolId := nextPid
-                          mstRootSum := mstSum
-                          bftParams := {
-                            committeeSize := nComm
-                            maxFaults := fMax
-                            threshold := tThr
-                          }
-                          otsWindow := { hwm := oHwm, window := oWin }
-                          lastCommitNonce := commitNonce
-                          popUsedReceipts := popRecs
-                          slashedValidators := slashed
-                          unbondedValidators := unbonded
-                        }
-                      | _ => none
+                        | _ => none
             | _ => none
         | _ => none
   | _ => none
@@ -1245,7 +1473,7 @@ private theorem decodeBootRecord_encodeBootRecord_tail (r : DurableBootRecord) (
       if extra.isEmpty then some r else none := by
   cases r with
   | mk chainId shardId height epoch view epPhase frz sup exprSum shLocked actPools drPools
-       nextPid mstSum bftP otsW commitNonce popRecs slashed unbonded =>
+       nextPid mstSum bftP otsW commitNonce popRecs slashed unbonded spentNulls =>
     cases sup with
     | mk tMint circ tBurn tBond liq lastMintEp =>
       cases bftP with
@@ -1259,6 +1487,7 @@ private theorem decodeBootRecord_encodeBootRecord_tail (r : DurableBootRecord) (
               decodeEpochPhase, decodeFreezeState, decodeOptNat] <;>
             (rw [decodeActivePools_encode]; dsimp only;
              rw [decodeDrainingPools_encode]; dsimp only;
+             rw [decodeNatList_encodeNatList]; dsimp only;
              rw [decodeNatList_encodeNatList]; dsimp only;
              rw [decodeNatList_encodeNatList]; dsimp only;
              rw [decodeNatList_encodeNatList];
@@ -1356,6 +1585,7 @@ def restoreVerifiedBootState (raw : List Nat) (expectedChainId minSeq : Nat)
         popUsedReceipts := r.popUsedReceipts
         slashedValidators := r.slashedValidators
         unbondedValidators := r.unbondedValidators
+        spentShieldNullifiers := r.spentShieldNullifiers
         ckptDirtyPending := false
       }
 

@@ -215,6 +215,7 @@ def genRandomnessVectors (count seed : Nat) : List String × Nat :=
       n10 := 1000, w10 := 850, n11 := 1000, w11 := 850 }
   let mkChsh (c : ChshCounts) (mNum mDen : Nat) (s0 s1 s2 : Nat) : String :=
     let cert := verifyChshRational c mNum mDen
+    let millibits := verifyChshMillibits c mNum mDen
     let comb := combineSourcesModP [s0, s1, s2]
     let ip := innerProductModP [s0, s1] [s1, s2]
     "{" ++
@@ -224,6 +225,7 @@ def genRandomnessVectors (count seed : Nat) : List String × Nat :=
       "\"n11\":" ++ toString c.n11 ++ ",\"w11\":" ++ toString c.w11 ++ "," ++
       "\"margin_num\":" ++ toString mNum ++ ",\"margin_den\":" ++ toString mDen ++ "," ++
       "\"certified_excess\":" ++ jsonNatStr cert ++ "," ++
+      "\"certified_millibits\":" ++ toString millibits ++ "," ++
       "\"combined_sources\":" ++ jsonNatStr comb ++ "," ++
       "\"inner_product\":" ++ jsonNatStr ip ++
     "}"

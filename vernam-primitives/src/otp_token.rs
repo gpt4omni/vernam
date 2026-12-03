@@ -231,19 +231,37 @@ impl<const W: usize> OneTimePadWindow<W> {
         assert!(W > 0 && W % 8 == 0, "W must be a non-zero multiple of 8");
 
     /// Construct a new batch-linear window from `W` canonical `(r_i, s_i)` pad pairs.
-    pub fn from_raw_pairs(mut pairs: [[u128; 2]; W]) -> Result<Self, OtpTokenError> {
+    ///
+    /// Guarantees via a local `Drop` guard that ALL `W` raw input pairs are volatile-zeroed
+    /// with `scrub_fence()` on every exit path, including early `NonCanonicalPad` errors (`LOW-02`).
+    pub fn from_raw_pairs(pairs: [[u128; 2]; W]) -> Result<Self, OtpTokenError> {
         let () = Self::_ASSERT_SIMD_MULTIPLE;
+
+        struct RawPairsScrubGuard<const N: usize> {
+            raw: [[u128; 2]; N],
+        }
+        impl<const N: usize> Drop for RawPairsScrubGuard<N> {
+            fn drop(&mut self) {
+                let mut idx = 0usize;
+                while idx < N {
+                    vernam_mem::volatile_zero_u128_unscoped(&mut self.raw[idx][0]);
+                    vernam_mem::volatile_zero_u128_unscoped(&mut self.raw[idx][1]);
+                    idx += 1;
+                }
+                scrub_fence();
+            }
+        }
+
+        let guard = RawPairsScrubGuard { raw: pairs };
         let mut buf: [[SecretField; 2]; W] = [const { [SecretField::ZERO, SecretField::ZERO] }; W];
         let mut i = 0usize;
         while i < W {
-            let a = SecretField::new(pairs[i][0]).map_err(OtpTokenError::NonCanonicalPad)?;
-            let b = SecretField::new(pairs[i][1]).map_err(OtpTokenError::NonCanonicalPad)?;
+            let a = SecretField::new(guard.raw[i][0]).map_err(OtpTokenError::NonCanonicalPad)?;
+            let b = SecretField::new(guard.raw[i][1]).map_err(OtpTokenError::NonCanonicalPad)?;
             buf[i] = [a, b];
-            vernam_mem::volatile_zero_u128_unscoped(&mut pairs[i][0]);
-            vernam_mem::volatile_zero_u128_unscoped(&mut pairs[i][1]);
             i += 1;
         }
-        scrub_fence();
+        drop(guard);
         Ok(Self { buf, cursor: 0 })
     }
 
@@ -400,5 +418,13 @@ mod tests {
         // Over-request fails without advancing cursor.
         assert_eq!(win.consume_batch_8x(2, |_| ()), Err(OtpTokenError::Exhausted));
         assert_eq!(win.remaining(), 8);
+
+        // LOW-02: NonCanonicalPad error returns cleanly and triggers drop-guard scrub of all pairs.
+        let mut bad_raw = [[42u128; 2]; 8];
+        bad_raw[2][0] = crate::field::PRIME_P;
+        assert!(matches!(
+            OneTimePadWindow::<8>::from_raw_pairs(bad_raw),
+            Err(OtpTokenError::NonCanonicalPad(_))
+        ));
     }
 }

@@ -274,6 +274,36 @@ fn test_ring0_and_ring2_negative_compile_suite() {
             "#,
             &["E0521", "E0597", "lifetime", "escaped"],
         ),
+        (
+            "12_clone_epoch_share_token_forbidden",
+            r#"
+            use vernam_primitives::spdz::EpochShareToken;
+            pub fn bad<'a>(tok: &EpochShareToken<'a>) -> EpochShareToken<'a> {
+                tok.clone()
+            }
+            "#,
+            &["E0599", "no method named `clone`", "mismatched types"],
+        ),
+        (
+            "13_unauthenticated_spdz_value_share_opening_forbidden",
+            r#"
+            use vernam_primitives::spdz::SpdzWireShare;
+            pub fn bad(s: &SpdzWireShare) {
+                let _ = s.value_share_for_opening();
+            }
+            "#,
+            &["E0061", "argument", "takes 1"],
+        ),
+        (
+            "14_standalone_open_shielded_pool_bypass_removed",
+            r#"
+            use vernam_persist::DurableKernel;
+            pub fn bad(dk: &mut DurableKernel) {
+                let _ = dk.open_shielded_pool(1000);
+            }
+            "#,
+            &["E0599", "no method named `open_shielded_pool`"],
+        ),
     ];
 
     for &(name, code, expected_any) in cases {

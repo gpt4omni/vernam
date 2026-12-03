@@ -582,9 +582,33 @@ mod tests {
     use crate::domains::{DomainTag, ReplayContext};
     use crate::field::SecretField;
     use crate::proof_tokens::{
-        QuorumVoteInput, compute_committee_root, compute_qc_vote_tag,
+        PqSignerKey, QuorumVoteInput, compute_committee_root,
     };
     use crate::spdz::{EpochTaintLatch, SpdzKernelError, verify_mac_residuals_with_token};
+
+    fn make_sorted_committee(seeds: [[u8; 32]; 4]) -> ([PqSignerKey; 4], [[u8; 32]; 4], [u8; 32]) {
+        let mut signers = [
+            PqSignerKey::from_seed(seeds[0], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[1], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[2], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[3], 3).unwrap(),
+        ];
+        for i in 1..4 {
+            let mut j = i;
+            while j > 0 && signers[j].public_key() < signers[j - 1].public_key() {
+                signers.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        let pubkeys = [
+            signers[0].public_key(),
+            signers[1].public_key(),
+            signers[2].public_key(),
+            signers[3].public_key(),
+        ];
+        let comm_root = compute_committee_root(&pubkeys);
+        (signers, pubkeys, comm_root)
+    }
 
     #[test]
     fn test_turnstile_velocity_cap_and_verified_anomaly_migration() {
@@ -613,8 +637,8 @@ mod tests {
 
         // Objective anomaly requires full-committee VerifiedMacReceipt + quorum-signed audit QC!
         let params = compute_bft_params(4).unwrap();
-        let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-        let comm_root = compute_committee_root(&keys);
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
         let latch = EpochTaintLatch::new(0, 1);
         let delta = PublicField::from_u64(1);
 
@@ -638,19 +662,25 @@ mod tests {
                 let votes = [
                     QuorumVoteInput {
                         validator_id: 0,
-                        tag: compute_qc_vote_tag(&keys[0], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[0]
+                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
-                        tag: compute_qc_vote_tag(&keys[1], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[1]
+                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
-                        tag: compute_qc_vote_tag(&keys[2], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[2]
+                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                 ];
                 let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
-                    ctx, 5, 0, transcript, comm_root, params, &keys, &votes,
+                    ctx, 5, 0, transcript, comm_root, params, &pubkeys, &votes,
                 )
                 .unwrap();
                 let res = TurnstileSolvencyAnomaly::from_verified_audit(
@@ -691,19 +721,25 @@ mod tests {
                 let votes = [
                     QuorumVoteInput {
                         validator_id: 0,
-                        tag: compute_qc_vote_tag(&keys[0], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[0]
+                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
-                        tag: compute_qc_vote_tag(&keys[1], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[1]
+                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
-                        tag: compute_qc_vote_tag(&keys[2], &ctx, 5, 0, &transcript, &comm_root),
+                        signature: signers[2]
+                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .unwrap(),
                     },
                 ];
                 let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
-                    ctx, 5, 0, transcript, comm_root, params, &keys, &votes,
+                    ctx, 5, 0, transcript, comm_root, params, &pubkeys, &votes,
                 )
                 .unwrap();
                 let a = TurnstileSolvencyAnomaly::from_verified_audit(

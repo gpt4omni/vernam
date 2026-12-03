@@ -1,10 +1,10 @@
 //! End-to-end integration tests for `vernam-persist::DurableKernel`, multi-wave commits,
-//! authenticated `ExpressTx` / `CreateAndFundAccount` / `ShieldDepositTx` /
-//! `AuthenticatedShieldWithdraw`, quorum-authenticated SPDZ sum audit migration, 2-phase
-//! epoch barrier, reboot recovery with persisted `TurnstileRegistry` + `pop_replay_nonces`
-//! (`CRIT-02`), exclusive lockfile + fail-closed missing WAL/manifest (`HIGH-01`),
-//! freeze-I/O fail-closed latch (`LOW-05`), manifest tamper rejection, and `BootStatusAck`
-//! committee-root + 2-Sybil defense (`CRIT-03`).
+//! asymmetric post-quantum authenticated `ExpressTx` / `CreateAndFundAccount` /
+//! `ShieldDepositTx` / `AuthenticatedShieldWithdraw`, wave-gated `open_pools` (`MED-02`),
+//! shielded deposit/withdrawal replay rejection across reboots (`CRIT-01`), quorum-authenticated
+//! SPDZ sum audit migration, 2-phase epoch barrier, lagging reboot catch-up without deadlock
+//! (`HIGH-01`, `HIGH-05`), crash-safe OS `try_lock()` (`HIGH-02`), and freeze-I/O fail-closed
+//! latch (`LOW-05`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,9 +19,8 @@ use vernam_primitives::domains::{DomainTag, ReplayContext};
 use vernam_primitives::field::{PublicField, SecretField};
 use vernam_primitives::proof_tokens::{
     BootQuorumMode, BootStatusAck, CanonicalAuthPayload, PhaseHeaderFinality, PhasePrepare,
-    PhaseShieldWithdraw, PhaseTurnstileAudit, QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert,
-    compute_boot_ack_tag, compute_committee_root, compute_keyed_auth_tag, compute_qc_vote_tag,
-    derive_signer_addr,
+    PhaseShieldWithdraw, PhaseTurnstileAudit, PqSignerKey, QuorumVoteInput, VerifiedAuth,
+    VerifiedQuorumCert, compute_committee_root,
 };
 use vernam_primitives::spdz::{EpochTaintLatch, SpdzKernelError, verify_mac_residuals_with_token};
 use vernam_primitives::supply::VERN_PER_VRNM;
@@ -36,6 +35,31 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
+fn make_sorted_committee(seeds: [[u8; 32]; 4]) -> ([PqSignerKey; 4], [[u8; 32]; 4], [u8; 32]) {
+    let mut signers = [
+        PqSignerKey::from_seed(seeds[0], 5).unwrap(),
+        PqSignerKey::from_seed(seeds[1], 5).unwrap(),
+        PqSignerKey::from_seed(seeds[2], 5).unwrap(),
+        PqSignerKey::from_seed(seeds[3], 5).unwrap(),
+    ];
+    for i in 1..4 {
+        let mut j = i;
+        while j > 0 && signers[j].public_key() < signers[j - 1].public_key() {
+            signers.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    let pubkeys = [
+        signers[0].public_key(),
+        signers[1].public_key(),
+        signers[2].public_key(),
+        signers[3].public_key(),
+    ];
+    let comm_root = compute_committee_root(&pubkeys);
+    (signers, pubkeys, comm_root)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sign_header_qc(
     chain_id: u64,
     epoch: u64,
@@ -43,28 +67,39 @@ fn sign_header_qc(
     view: u64,
     digest: [u8; 32],
     comm_root: [u8; 32],
-    keys: &[[u8; 32]; 4],
+    signers: &[PqSignerKey; 4],
+    pubkeys: &[[u8; 32]; 4],
+    leaf: u64,
 ) -> VerifiedQuorumCert<PhaseHeaderFinality> {
     let params = compute_bft_params(4).unwrap();
     let ctx = ReplayContext::new(chain_id, 0, epoch, 0, DomainTag::BftHeaderFinality);
     let votes = [
         QuorumVoteInput {
             validator_id: 0,
-            tag: compute_qc_vote_tag(&keys[0], &ctx, height, view, &digest, &comm_root),
+            signature: signers[0]
+                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 1,
-            tag: compute_qc_vote_tag(&keys[1], &ctx, height, view, &digest, &comm_root),
+            signature: signers[1]
+                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 2,
-            tag: compute_qc_vote_tag(&keys[2], &ctx, height, view, &digest, &comm_root),
+            signature: signers[2]
+                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .unwrap(),
         },
     ];
-    VerifiedQuorumCert::verify_and_mint(ctx, height, view, digest, comm_root, params, keys, &votes)
-        .unwrap()
+    VerifiedQuorumCert::verify_and_mint(
+        ctx, height, view, digest, comm_root, params, pubkeys, &votes,
+    )
+    .unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_withdraw_qc(
     chain_id: u64,
     epoch: u64,
@@ -73,22 +108,30 @@ fn sign_withdraw_qc(
     view: u64,
     payload_digest: [u8; 32],
     comm_root: [u8; 32],
-    keys: &[[u8; 32]; 4],
+    signers: &[PqSignerKey; 4],
+    pubkeys: &[[u8; 32]; 4],
+    leaf: u64,
 ) -> VerifiedQuorumCert<PhaseShieldWithdraw> {
     let params = compute_bft_params(4).unwrap();
     let ctx = ReplayContext::new(chain_id, 0, epoch, pool_id.0, DomainTag::ShieldWithdrawAuth);
     let votes = [
         QuorumVoteInput {
             validator_id: 0,
-            tag: compute_qc_vote_tag(&keys[0], &ctx, height, view, &payload_digest, &comm_root),
+            signature: signers[0]
+                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 1,
-            tag: compute_qc_vote_tag(&keys[1], &ctx, height, view, &payload_digest, &comm_root),
+            signature: signers[1]
+                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 2,
-            tag: compute_qc_vote_tag(&keys[2], &ctx, height, view, &payload_digest, &comm_root),
+            signature: signers[2]
+                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .unwrap(),
         },
     ];
     VerifiedQuorumCert::verify_and_mint(
@@ -98,7 +141,7 @@ fn sign_withdraw_qc(
         payload_digest,
         comm_root,
         params,
-        keys,
+        pubkeys,
         &votes,
     )
     .unwrap()
@@ -108,35 +151,37 @@ fn sign_auth<T: CanonicalAuthPayload>(
     payload: T,
     ctx: ReplayContext,
     expected_domain: DomainTag,
-    signer_key: &[u8; 32],
+    signer: &PqSignerKey,
     ots_leaf: u64,
 ) -> VerifiedAuth<T> {
-    let addr = derive_signer_addr(signer_key);
+    let addr = signer.signer_addr();
+    let pubkey = signer.public_key();
     let dig = payload.canonical_payload_digest();
-    let tag = compute_keyed_auth_tag(signer_key, &addr, ots_leaf, &ctx, &dig);
-    VerifiedAuth::verify_and_mint(payload, ctx, expected_domain, addr, signer_key, ots_leaf, &tag)
+    let sig = signer.sign_auth(ots_leaf, &ctx, &dig).unwrap();
+    VerifiedAuth::verify_and_mint(payload, ctx, expected_domain, addr, &pubkey, ots_leaf, &sig)
         .unwrap()
 }
 
 #[test]
 fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_protection() {
     let dir = temp_dir("lifecycle");
-    let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-    let comm_root = compute_committee_root(&keys);
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
     let seed = [0x22u8; 32];
 
-    let alice_key = [0xA1u8; 32];
-    let bob_key = [0xB2u8; 32];
-    let charlie_key = [0xC3u8; 32];
-    let alice_addr = derive_signer_addr(&alice_key);
-    let bob_addr = derive_signer_addr(&bob_key);
-    let charlie_addr = derive_signer_addr(&charlie_key);
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+    let charlie = PqSignerKey::from_seed([0xC3u8; 32], 4).unwrap();
+    let alice_addr = alice.signer_addr();
+    let bob_addr = bob.signer_addr();
+    let charlie_addr = charlie.signer_addr();
 
     let pop_nonce_wave1 = [0x77u8; 32];
     let committed_h2_mst: [u8; 32];
     let committed_h2_sum: u64;
     let committed_h2_draining_root: [u8; 32];
-    let pid: ShieldedPoolId;
+    let committed_h2_hash: [u8; 32];
+    let pid = ShieldedPoolId(1);
 
     {
         let mut dk = DurableKernel::open_or_genesis(
@@ -148,11 +193,12 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             &[(alice_addr, 100 * VERN_PER_VRNM), (bob_addr, 50 * VERN_PER_VRNM)],
         )
         .unwrap();
-        pid = dk.open_shielded_pool(1_000 * VERN_PER_VRNM).unwrap();
+        assert_eq!(dk.next_pool_id(), 1);
         dk.try_reserve_for_wave(4, 16).unwrap();
 
-        // Wave 1: Authenticated Express transfer + CreateAndFundAccount (Charlie) +
-        // Authenticated Shielded Deposit + PoP submission + BeginResharingDrain.
+        // Wave 1: Wave-gated open_pools (MED-02) + Authenticated Express transfer +
+        // CreateAndFundAccount (Charlie) + Authenticated Shielded Deposit (with ots_leaf=0) +
+        // PoP submission + BeginResharingDrain.
         let express = [sign_auth(
             ExpressTx {
                 sender_id: AccountId(0),
@@ -163,7 +209,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             },
             ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
             DomainTag::ExpressTxAuth,
-            &alice_key,
+            &alice,
             0,
         )];
         let create_charlie = [sign_auth(
@@ -176,7 +222,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             },
             ReplayContext::new(1, 0, 0, 0, DomainTag::CreateAndFundAccountAuth),
             DomainTag::CreateAndFundAccountAuth,
-            &alice_key,
+            &alice,
             1,
         )];
         let deposits = [sign_auth(
@@ -184,13 +230,15 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
                 pool_id: pid,
                 sender_id: AccountId(1),
                 amount: 20 * VERN_PER_VRNM,
+                ots_leaf: 0,
             },
             ReplayContext::new(1, 0, 0, pid.0, DomainTag::ShieldDepositAuth),
             DomainTag::ShieldDepositAuth,
-            &bob_key,
+            &bob,
             0,
         )];
-        let f1_rotations = [pid]; // f=1 SPDZ abort rotates spdz_epoch 0 -> 1 without freezing!
+        let open_caps = [1_000 * VERN_PER_VRNM];
+        let f1_rotations = [pid];
 
         let mut p1 = WaveProposal {
             proposed_header_hash: [0u8; 32],
@@ -206,6 +254,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             express_txs: &express,
             create_and_fund_txs: &create_charlie,
             fee_recipient: AccountId(1),
+            open_pools: &open_caps,
             shield_deposits: &deposits,
             shield_withdrawals: &[],
             spdz_solvency_anomalies: &[],
@@ -224,36 +273,21 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         let prep_votes = [
             QuorumVoteInput {
                 validator_id: 0,
-                tag: compute_qc_vote_tag(
-                    &keys[0],
-                    &prep_ctx,
-                    1,
-                    0,
-                    &p1.proposed_header_hash,
-                    &comm_root,
-                ),
+                signature: signers[0]
+                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
-                tag: compute_qc_vote_tag(
-                    &keys[1],
-                    &prep_ctx,
-                    1,
-                    0,
-                    &p1.proposed_header_hash,
-                    &comm_root,
-                ),
+                signature: signers[1]
+                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
-                tag: compute_qc_vote_tag(
-                    &keys[2],
-                    &prep_ctx,
-                    1,
-                    0,
-                    &p1.proposed_header_hash,
-                    &comm_root,
-                ),
+                signature: signers[2]
+                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .unwrap(),
             },
         ];
         let prep_qc = VerifiedQuorumCert::<PhasePrepare>::verify_and_mint(
@@ -263,14 +297,24 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             p1.proposed_header_hash,
             comm_root,
             params,
-            &keys,
+            &pubkeys,
             &prep_votes,
         )
         .unwrap();
         dk.record_prepare_qc(&prep_qc).unwrap();
         assert!(dk.lock_state().has_lock);
 
-        let qc1 = sign_header_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &keys);
+        let qc1 = sign_header_qc(
+            1,
+            0,
+            1,
+            0,
+            p1.proposed_header_hash,
+            comm_root,
+            &signers,
+            &pubkeys,
+            1,
+        );
         let h1 = dk.commit_wave(&p1, &qc1).unwrap();
         assert_eq!(h1.height(), 1);
         assert_eq!(h1.shielded_total_locked(), 20 * VERN_PER_VRNM);
@@ -289,7 +333,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
 
         // Wave 2: Slash BEFORE Unbond + quorum-authenticated SPDZ sum-audit anomaly migration
         // + FinalizeEpochRotation (epoch 0 -> 1).
-        let latch = EpochTaintLatch::new(0, 1); // spdz_epoch == 1 after Wave 1 rotation!
+        let latch = EpochTaintLatch::new(0, 1);
         let residuals = [
             SecretField::ZERO,
             SecretField::ZERO,
@@ -316,19 +360,25 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
                 let avotes = [
                     QuorumVoteInput {
                         validator_id: 0,
-                        tag: compute_qc_vote_tag(&keys[0], &actx, 2, 1, &transcript, &comm_root),
+                        signature: signers[0]
+                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
-                        tag: compute_qc_vote_tag(&keys[1], &actx, 2, 1, &transcript, &comm_root),
+                        signature: signers[1]
+                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
-                        tag: compute_qc_vote_tag(&keys[2], &actx, 2, 1, &transcript, &comm_root),
+                        signature: signers[2]
+                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .unwrap(),
                     },
                 ];
                 let audit_qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
-                    actx, 2, 1, transcript, comm_root, params, &keys, &avotes,
+                    actx, 2, 1, transcript, comm_root, params, &pubkeys, &avotes,
                 )
                 .unwrap();
                 let a = TurnstileSolvencyAnomaly::from_verified_audit(
@@ -354,6 +404,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             express_txs: &[],
             create_and_fund_txs: &[],
             fee_recipient: AccountId(1),
+            open_pools: &[],
             shield_deposits: &[],
             shield_withdrawals: &[],
             spdz_solvency_anomalies: &anomalies,
@@ -365,7 +416,17 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         };
         let cand2 = dk.preview_candidate_header(&p2).unwrap();
         p2.proposed_header_hash = cand2.compute_header_hash();
-        let qc2 = sign_header_qc(1, 0, 2, 1, p2.proposed_header_hash, comm_root, &keys);
+        let qc2 = sign_header_qc(
+            1,
+            0,
+            2,
+            1,
+            p2.proposed_header_hash,
+            comm_root,
+            &signers,
+            &pubkeys,
+            3,
+        );
         let h2 = *dk.commit_wave(&p2, &qc2).unwrap();
         assert_eq!(h2.height(), 2);
         assert_eq!(h2.epoch(), 1);
@@ -377,15 +438,16 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         committed_h2_mst = h2.mst_root();
         committed_h2_sum = h2.express_balances_sum();
         committed_h2_draining_root = h2.draining_pools_root();
+        committed_h2_hash = h2.compute_header_hash();
     }
 
-    // Reboot from disk (`CRIT-02`):
-    // 1. Must restore TurnstileRegistry (20 VRNM locked in draining pool 1) and pop_replay_nonces.
-    // 2. Must enter BootSyncOnly, reject wrong-nonce Sybil ack, and accept >= 2f+1 acks.
-    // 3. Wave 3 AFTER reboot: withdraw 12 VRNM from the restored draining pool back to Bob
-    //    (proving zero shielded fund loss and zero ConservationMismatch L1 freeze!).
-    // 4. Wave 4 AFTER reboot: attempt to replay pop_nonce_wave1 -> MUST be rejected!
+    // Reboot from disk:
+    // 1. Restore TurnstileRegistry (20 VRNM locked in draining pool 1) and pop_replay_nonces.
+    // 2. Reject wrong-nonce AND wrong-shard BootStatusAck (`HIGH-05`), accept >= 2f+1 matching tip hash.
+    // 3. Wave 3 AFTER reboot: withdraw 12 VRNM from restored draining pool to Bob with ots_leaf=1 + nullifier.
+    // 4. Verify replaying the withdrawal nullifier OR pop_nonce_wave1 fails!
     let boot_nonce = [0xEEu8; 32];
+    let wd_nullifier = [0x44u8; 32];
     {
         let mut dk_reboot =
             DurableKernel::open_or_genesis(&dir, 1, comm_root, seed, boot_nonce, &[]).unwrap();
@@ -393,8 +455,14 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         assert_eq!(dk_reboot.header().epoch(), 1);
         assert_eq!(dk_reboot.header().mst_root(), committed_h2_mst);
         assert_eq!(dk_reboot.header().express_balances_sum(), committed_h2_sum);
-        assert_eq!(dk_reboot.header().shielded_total_locked(), 20 * VERN_PER_VRNM);
-        assert_eq!(dk_reboot.header().draining_pools_root(), committed_h2_draining_root);
+        assert_eq!(
+            dk_reboot.header().shielded_total_locked(),
+            20 * VERN_PER_VRNM
+        );
+        assert_eq!(
+            dk_reboot.header().draining_pools_root(),
+            committed_h2_draining_root
+        );
         assert_eq!(dk_reboot.draining_pool_count(), 1);
         assert!(dk_reboot.has_pop_nonce(&pop_nonce_wave1));
         assert!(!dk_reboot.boot_sync_gate().is_active());
@@ -402,23 +470,26 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         let params = compute_bft_params(4).unwrap();
         let boot_ctx = ReplayContext::new(1, 0, 1, 0, DomainTag::BootStatusAck);
         let stale_nonce = [0x01u8; 32];
+        let sybil_sig = signers[0]
+            .sign_boot_ack(
+                4,
+                &boot_ctx,
+                0,
+                &stale_nonce,
+                2,
+                &committed_h2_hash,
+                &comm_root,
+            )
+            .unwrap();
         let sybil_ack = BootStatusAck::verify_and_mint(
             0,
             boot_ctx,
             stale_nonce,
             2,
-            [0u8; 32],
+            committed_h2_hash,
             comm_root,
-            &keys,
-            &compute_boot_ack_tag(
-                &keys[0],
-                &boot_ctx,
-                0,
-                &stale_nonce,
-                2,
-                &[0u8; 32],
-                &comm_root,
-            ),
+            &pubkeys,
+            &sybil_sig,
         )
         .unwrap();
         assert!(
@@ -429,23 +500,26 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
 
         let acks: Vec<BootStatusAck> = (0..3u64)
             .map(|vid| {
+                let sig = signers[vid as usize]
+                    .sign_boot_ack(
+                        5,
+                        &boot_ctx,
+                        vid,
+                        &boot_nonce,
+                        2,
+                        &committed_h2_hash,
+                        &comm_root,
+                    )
+                    .unwrap();
                 BootStatusAck::verify_and_mint(
                     vid,
                     boot_ctx,
                     boot_nonce,
                     2,
-                    [0u8; 32],
+                    committed_h2_hash,
                     comm_root,
-                    &keys,
-                    &compute_boot_ack_tag(
-                        &keys[vid as usize],
-                        &boot_ctx,
-                        vid,
-                        &boot_nonce,
-                        2,
-                        &[0u8; 32],
-                        &comm_root,
-                    ),
+                    &pubkeys,
+                    &sig,
                 )
                 .unwrap()
             })
@@ -455,19 +529,22 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             .unwrap();
         assert!(dk_reboot.boot_sync_gate().is_active());
 
-        // CRIT-02 regression: Commit Wave 3 withdrawing 12 VRNM from restored draining pool!
+        // Wave 3: Withdraw 12 VRNM from restored draining pool to Bob using ots_leaf = 1
+        // (Bob already spent ots_leaf = 0 on Wave 1 deposit!) + unique withdraw_nullifier.
         let bob_before = dk_reboot.balance_of(AccountId(1)).unwrap();
         let wd_req = ShieldWithdrawTx {
             pool_id: pid,
             recipient_id: AccountId(1),
             amount: 12 * VERN_PER_VRNM,
+            ots_leaf: 1,
+            withdraw_nullifier: wd_nullifier,
         };
         let wd_auth = sign_auth(
             wd_req,
             ReplayContext::new(1, 0, 1, pid.0, DomainTag::ShieldWithdrawAuth),
             DomainTag::ShieldWithdrawAuth,
-            &bob_key,
-            0,
+            &bob,
+            1,
         );
         let wd_qc = sign_withdraw_qc(
             1,
@@ -477,7 +554,9 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             0,
             wd_auth.payload_digest(),
             comm_root,
-            &keys,
+            &signers,
+            &pubkeys,
+            6,
         );
         let withdrawals = [AuthenticatedShieldWithdraw {
             auth: wd_auth,
@@ -497,6 +576,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             express_txs: &[],
             create_and_fund_txs: &[],
             fee_recipient: AccountId(1),
+            open_pools: &[],
             shield_deposits: &[],
             shield_withdrawals: &withdrawals,
             spdz_solvency_anomalies: &[],
@@ -508,17 +588,28 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         };
         let cand3 = dk_reboot.preview_candidate_header(&p3).unwrap();
         p3.proposed_header_hash = cand3.compute_header_hash();
-        let qc3 = sign_header_qc(1, 1, 3, 0, p3.proposed_header_hash, comm_root, &keys);
+        let qc3 = sign_header_qc(
+            1,
+            1,
+            3,
+            0,
+            p3.proposed_header_hash,
+            comm_root,
+            &signers,
+            &pubkeys,
+            7,
+        );
         let h3 = dk_reboot.commit_wave(&p3, &qc3).unwrap();
         assert_eq!(h3.height(), 3);
         assert_eq!(h3.shielded_total_locked(), 8 * VERN_PER_VRNM);
         assert_eq!(h3.freeze_state(), SafetyFreezeState::Active);
+        assert!(dk_reboot.has_spent_shield_nullifier(&wd_nullifier));
         assert_eq!(
             dk_reboot.balance_of(AccountId(1)),
             Some(bob_before + 12 * VERN_PER_VRNM)
         );
 
-        // CRIT-02 regression: Replaying pop_nonce_wave1 across reboot MUST fail!
+        // Replaying pop_nonce_wave1 across reboot MUST fail!
         let p4_replay = WaveProposal {
             proposed_header_hash: [0xDDu8; 32],
             new_height: 4,
@@ -533,6 +624,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             express_txs: &[],
             create_and_fund_txs: &[],
             fee_recipient: AccountId(1),
+            open_pools: &[],
             shield_deposits: &[],
             shield_withdrawals: &[],
             spdz_solvency_anomalies: &[],
@@ -543,7 +635,17 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             epoch_barrier: None,
         };
         assert!(dk_reboot.preview_candidate_header(&p4_replay).is_err());
-        let qc4_replay = sign_header_qc(1, 1, 4, 0, [0xDDu8; 32], comm_root, &keys);
+        let qc4_replay = sign_header_qc(
+            1,
+            1,
+            4,
+            0,
+            [0xDDu8; 32],
+            comm_root,
+            &signers,
+            &pubkeys,
+            8,
+        );
         assert!(matches!(
             dk_reboot.commit_wave(&p4_replay, &qc4_replay),
             Err(PersistError::QuorumSignedInvalidState { reason_code: 103 })
@@ -564,14 +666,202 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
 }
 
 #[test]
+fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_deadlock() {
+    let dir_leader = temp_dir("high01_leader");
+    let dir_lag = temp_dir("high01_lagging");
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]]);
+    let seed = [0x91u8; 32];
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+    let genesis_accts = [(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)];
+
+    // Both nodes start from identical genesis and commit Wave 1.
+    let mut leader =
+        DurableKernel::open_or_genesis(&dir_leader, 1, comm_root, seed, [0u8; 32], &genesis_accts)
+            .unwrap();
+    let mut lagging =
+        DurableKernel::open_or_genesis(&dir_lag, 1, comm_root, seed, [0u8; 32], &genesis_accts)
+            .unwrap();
+
+    let mk_tx = |leaf: u64, amt: u64| {
+        sign_auth(
+            ExpressTx {
+                sender_id: AccountId(0),
+                recipient_id: AccountId(1),
+                amount: amt,
+                fee: 10,
+                ots_leaf: leaf,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
+            DomainTag::ExpressTxAuth,
+            &alice,
+            leaf,
+        )
+    };
+
+    let tx1 = [mk_tx(0, 100)];
+    let mut p1 = WaveProposal {
+        proposed_header_hash: [0u8; 32],
+        new_height: 1,
+        new_view: 0,
+        slash_bond_amount: 0,
+        slashed_validators: &[],
+        unbond_amount: 0,
+        unbond_recipient: None,
+        bond_amount: 0,
+        bond_sender: None,
+        mint_epoch: None,
+        express_txs: &tx1,
+        create_and_fund_txs: &[],
+        fee_recipient: AccountId(1),
+        open_pools: &[],
+        shield_deposits: &[],
+        shield_withdrawals: &[],
+        spdz_solvency_anomalies: &[],
+        spdz_f1_rotations: &[],
+        pop_submission: None,
+        circuit_ops: None,
+        commit_checkpoint_mst: true,
+        epoch_barrier: None,
+    };
+    p1.proposed_header_hash = leader
+        .preview_candidate_header(&p1)
+        .unwrap()
+        .compute_header_hash();
+    let qc1 = sign_header_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+    leader.commit_wave(&p1, &qc1).unwrap();
+    lagging.commit_wave(&p1, &qc1).unwrap();
+
+    // Lagging node shuts down at height 1 while the network commits Wave 2 and Wave 3!
+    drop(lagging);
+
+    let tx2 = [mk_tx(1, 200)];
+    let mut p2 = WaveProposal {
+        proposed_header_hash: [0u8; 32],
+        new_height: 2,
+        new_view: 0,
+        slash_bond_amount: 0,
+        slashed_validators: &[],
+        unbond_amount: 0,
+        unbond_recipient: None,
+        bond_amount: 0,
+        bond_sender: None,
+        mint_epoch: None,
+        express_txs: &tx2,
+        create_and_fund_txs: &[],
+        fee_recipient: AccountId(1),
+        open_pools: &[],
+        shield_deposits: &[],
+        shield_withdrawals: &[],
+        spdz_solvency_anomalies: &[],
+        spdz_f1_rotations: &[],
+        pop_submission: None,
+        circuit_ops: None,
+        commit_checkpoint_mst: true,
+        epoch_barrier: None,
+    };
+    p2.proposed_header_hash = leader
+        .preview_candidate_header(&p2)
+        .unwrap()
+        .compute_header_hash();
+    let qc2 = sign_header_qc(1, 0, 2, 0, p2.proposed_header_hash, comm_root, &signers, &pubkeys, 1);
+    leader.commit_wave(&p2, &qc2).unwrap();
+
+    let tx3 = [mk_tx(2, 300)];
+    let mut p3 = WaveProposal {
+        proposed_header_hash: [0u8; 32],
+        new_height: 3,
+        new_view: 0,
+        slash_bond_amount: 0,
+        slashed_validators: &[],
+        unbond_amount: 0,
+        unbond_recipient: None,
+        bond_amount: 0,
+        bond_sender: None,
+        mint_epoch: None,
+        express_txs: &tx3,
+        create_and_fund_txs: &[],
+        fee_recipient: AccountId(1),
+        open_pools: &[],
+        shield_deposits: &[],
+        shield_withdrawals: &[],
+        spdz_solvency_anomalies: &[],
+        spdz_f1_rotations: &[],
+        pop_submission: None,
+        circuit_ops: None,
+        commit_checkpoint_mst: true,
+        epoch_barrier: None,
+    };
+    p3.proposed_header_hash = leader
+        .preview_candidate_header(&p3)
+        .unwrap()
+        .compute_header_hash();
+    let qc3 = sign_header_qc(1, 0, 3, 0, p3.proposed_header_hash, comm_root, &signers, &pubkeys, 2);
+    let h3_hash = leader.commit_wave(&p3, &qc3).unwrap().compute_header_hash();
+
+    // Lagging node reboots at height 1 -> enters BootSyncOnly!
+    let boot_nonce = [0xBCu8; 32];
+    let mut rejoined = DurableKernel::open_existing(&dir_lag, 1, seed, boot_nonce).unwrap();
+    assert_eq!(rejoined.header().height(), 1);
+    assert!(!rejoined.boot_sync_gate().is_active());
+
+    // Peers report tip height 3 with h3_hash -> complete_boot_sync returns BootSyncRequired
+    // AND anchors observed_peer_tip = Some((3, h3_hash))!
+    let params = compute_bft_params(4).unwrap();
+    let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
+    let acks: Vec<BootStatusAck> = (0..2u64)
+        .map(|vid| {
+            let sig = signers[vid as usize]
+                .sign_boot_ack(3, &boot_ctx, vid, &boot_nonce, 3, &h3_hash, &comm_root)
+                .unwrap();
+            BootStatusAck::verify_and_mint(
+                vid, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        rejoined.complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp),
+        Err(PersistError::BootSyncRequired)
+    ));
+    assert_eq!(rejoined.boot_sync_gate().observed_peer_tip(), Some((3, h3_hash)));
+
+    // Local proposing/voting/normal commit MUST stay blocked during BootSyncOnly!
+    assert!(matches!(
+        rejoined.preview_candidate_header(&p2),
+        Err(PersistError::BootSyncRequired)
+    ));
+    assert!(matches!(
+        rejoined.commit_wave(&p2, &qc2),
+        Err(PersistError::BootSyncRequired)
+    ));
+
+    // Apply historical QC-verified catch-up waves 2 and 3!
+    let r2 = rejoined.commit_catchup_wave(&p2, &qc2).unwrap();
+    assert_eq!(r2.height(), 2);
+    assert!(!rejoined.boot_sync_gate().is_active());
+
+    let r3 = rejoined.commit_catchup_wave(&p3, &qc3).unwrap();
+    assert_eq!(r3.height(), 3);
+    assert_eq!(r3.compute_header_hash(), h3_hash);
+    // Automatically transitioned out of BootSyncOnly -> Active once height == 3 & hash matched!
+    assert!(rejoined.boot_sync_gate().is_active());
+    assert_eq!(rejoined.balance_of(AccountId(1)), leader.balance_of(AccountId(1)));
+
+    drop(rejoined);
+    drop(leader);
+    let _ = fs::remove_dir_all(&dir_leader);
+    let _ = fs::remove_dir_all(&dir_lag);
+}
+
+#[test]
 fn test_ots_wal_and_durable_kernel_locking_and_missing_file_fail_closed() {
-    let dir = temp_dir("high01_locks");
-    let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-    let comm_root = compute_committee_root(&keys);
+    let dir = temp_dir("high02_locks");
+    let (_, _, comm_root) =
+        make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
     let seed = [0x66u8; 32];
 
-    // 1. OtsWalStore: concurrent open fails with LockContention; deleting nest_ots_wal.bin
-    //    while nest_ots_hwm.bin remains fails closed with MissingWalOrManifest!
     {
         let mut wal = OtsWalStore::open(&dir, 1, seed).unwrap();
         assert!(matches!(
@@ -587,9 +877,7 @@ fn test_ots_wal_and_durable_kernel_locking_and_missing_file_fail_closed() {
         Err(PersistError::MissingWalOrManifest)
     ));
 
-    // 2. DurableKernel: deleting MANIFEST.current while MANIFEST.anchor/state files exist
-    //    fails closed with MissingWalOrManifest instead of resetting to genesis!
-    let kdir = temp_dir("high01_kernel");
+    let kdir = temp_dir("high02_kernel");
     {
         let dk = DurableKernel::open_or_genesis(&kdir, 1, comm_root, seed, [0u8; 32], &[]).unwrap();
         assert!(matches!(
@@ -614,20 +902,19 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp_dir("low05_freeze_io");
-    let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-    let comm_root = compute_committee_root(&keys);
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
     let seed = [0x88u8; 32];
 
     let mut dk =
         DurableKernel::open_or_genesis(&dir, 1, comm_root, seed, [0u8; 32], &[([1u8; 32], 10_000)])
             .unwrap();
 
-    // Make storage directory read-only so persisting StagedFreezeCommit fails with Io error!
     let orig_perms = fs::metadata(&dir).unwrap().permissions();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
 
     let bad_digest = [0x42u8; 32];
-    let qc = sign_header_qc(1, 0, 1, 0, bad_digest, comm_root, &keys);
+    let qc = sign_header_qc(1, 0, 1, 0, bad_digest, comm_root, &signers, &pubkeys, 0);
     let prop = WaveProposal {
         proposed_header_hash: bad_digest,
         new_height: 1,
@@ -642,6 +929,7 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
         express_txs: &[],
         create_and_fund_txs: &[],
         fee_recipient: AccountId(0),
+        open_pools: &[],
         shield_deposits: &[],
         shield_withdrawals: &[],
         spdz_solvency_anomalies: &[],
@@ -653,16 +941,15 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
     };
     assert!(matches!(dk.commit_wave(&prop, &qc), Err(PersistError::Io(_))));
 
-    // Restore permissions so cleanup works, and verify subsequent commit_wave returns
-    // KernelFrozen (NOT StageAlreadyInFlight)!
     fs::set_permissions(&dir, orig_perms).unwrap();
     assert!(matches!(
         dk.header().freeze_state(),
         SafetyFreezeState::Frozen { .. }
     ));
+    // Handle is both frozen AND io_halted after freeze-manifest I/O failure.
     assert!(matches!(
         dk.commit_wave(&prop, &qc),
-        Err(PersistError::KernelFrozen(_))
+        Err(PersistError::IoHaltedRequiresReload | PersistError::KernelFrozen(_))
     ));
 
     drop(dk);

@@ -378,6 +378,10 @@ impl TurnstileRegistry {
     pub fn draining_pool_count(&self) -> usize {
         self.draining_map.len()
     }
+
+    pub const fn next_pool_id(&self) -> u64 {
+        self.next_pool_id
+    }
 }
 
 impl Default for TurnstileRegistry {
@@ -393,19 +397,43 @@ mod tests {
     use vernam_primitives::domains::{DomainTag, ReplayContext};
     use vernam_primitives::field::{PublicField, SecretField};
     use vernam_primitives::proof_tokens::{
-        PhaseTurnstileAudit, QuorumVoteInput, VerifiedQuorumCert, compute_committee_root,
-        compute_qc_vote_tag,
+        PhaseTurnstileAudit, PqSignerKey, QuorumVoteInput, VerifiedQuorumCert,
+        compute_committee_root,
     };
     use vernam_primitives::spdz::{EpochTaintLatch, SpdzKernelError, verify_mac_residuals_with_token};
     use vernam_primitives::turnstile::compute_turnstile_audit_transcript_digest;
+
+    fn make_sorted_committee(seeds: [[u8; 32]; 4]) -> ([PqSignerKey; 4], [[u8; 32]; 4], [u8; 32]) {
+        let mut signers = [
+            PqSignerKey::from_seed(seeds[0], 4).unwrap(),
+            PqSignerKey::from_seed(seeds[1], 4).unwrap(),
+            PqSignerKey::from_seed(seeds[2], 4).unwrap(),
+            PqSignerKey::from_seed(seeds[3], 4).unwrap(),
+        ];
+        for i in 1..4 {
+            let mut j = i;
+            while j > 0 && signers[j].public_key() < signers[j - 1].public_key() {
+                signers.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        let pubkeys = [
+            signers[0].public_key(),
+            signers[1].public_key(),
+            signers[2].public_key(),
+            signers[3].public_key(),
+        ];
+        let comm_root = compute_committee_root(&pubkeys);
+        (signers, pubkeys, comm_root)
+    }
 
     #[test]
     fn test_unbounded_draining_migration_prevents_dust_wedging_and_roundtrips() {
         let mut reg = TurnstileRegistry::new();
         let latch = EpochTaintLatch::new(0, 0);
         let params = compute_bft_params(4).unwrap();
-        let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-        let comm_root = compute_committee_root(&keys);
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
         let residuals = [
             SecretField::ZERO,
             SecretField::ZERO,
@@ -437,19 +465,25 @@ mod tests {
                     let votes = [
                         QuorumVoteInput {
                             validator_id: 0,
-                            tag: compute_qc_vote_tag(&keys[0], &ctx, i, 0, &transcript, &comm_root),
+                            signature: signers[0]
+                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .unwrap(),
                         },
                         QuorumVoteInput {
                             validator_id: 1,
-                            tag: compute_qc_vote_tag(&keys[1], &ctx, i, 0, &transcript, &comm_root),
+                            signature: signers[1]
+                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .unwrap(),
                         },
                         QuorumVoteInput {
                             validator_id: 2,
-                            tag: compute_qc_vote_tag(&keys[2], &ctx, i, 0, &transcript, &comm_root),
+                            signature: signers[2]
+                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .unwrap(),
                         },
                     ];
                     let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
-                        ctx, i, 0, transcript, comm_root, params, &keys, &votes,
+                        ctx, i, 0, transcript, comm_root, params, &pubkeys, &votes,
                     )
                     .unwrap();
                     let a = TurnstileSolvencyAnomaly::from_verified_audit(

@@ -186,26 +186,51 @@ pub fn compute_mst_internal_hash(
     h.finalize()
 }
 
+/// Canonical fixed depth of the sparse [`IncrementalMerkleSumTree`] covering all
+/// `2^32` `AccountId(u32)` slots (`CRIT-03`).
+///
+/// Guarantees `IncrementalMerkleSumTree::root()` is 100% invariant to physical buffer
+/// `capacity` growth (`try_reserve`, rolled-back `CreateAndFundAccount`, or reboot).
+pub const MST_FIXED_DEPTH: usize = 32;
+
+/// Precompute the canonical empty-subtree hashes for levels `0..=MST_FIXED_DEPTH` (`sum = 0`).
+pub fn compute_mst_empty_hashes() -> [[u8; 32]; MST_FIXED_DEPTH + 1] {
+    let mut table = [[0u8; 32]; MST_FIXED_DEPTH + 1];
+    table[0] = empty_mst_leaf_hash();
+    let mut d = 1usize;
+    while d <= MST_FIXED_DEPTH {
+        table[d] = compute_mst_internal_hash(&table[d - 1], 0, &table[d - 1], 0);
+        d += 1;
+    }
+    table
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MstNode {
     hash: [u8; 32],
     sum: u64,
 }
 
-/// `O(k log N)` SHA3-256 Incremental Merkle Sum Tree (`mst.root_sum() == express_balances_sum`).
+/// `O(k log N)` SHA3-256 Incremental Merkle Sum Tree (`mst.root_sum() == express_balances_sum`)
+/// with canonical capacity-independent fixed depth `MST_FIXED_DEPTH = 32` (`CRIT-03`).
 #[derive(Debug, Clone)]
 pub struct IncrementalMerkleSumTree {
-    capacity: usize, // Always a power of two >= 1
+    capacity: usize, // Always a power of two >= 1 and <= 2^MST_FIXED_DEPTH
     nodes: Vec<MstNode>,
+    empty_hashes: [[u8; 32]; MST_FIXED_DEPTH + 1],
 }
 
 impl IncrementalMerkleSumTree {
-    /// Create a fresh empty MST with power-of-two capacity `>= min_capacity`.
+    /// Create a fresh empty MST with power-of-two physical capacity `>= min_capacity`.
     pub fn with_capacity(min_capacity: usize) -> Result<Self, LedgerError> {
         let cap = min_capacity.max(1).next_power_of_two();
+        if (cap.trailing_zeros() as usize) > MST_FIXED_DEPTH {
+            return Err(LedgerError::CapacityExhausted);
+        }
         let total = cap.checked_mul(2).ok_or(LedgerError::CapacityExhausted)?;
+        let empty_hashes = compute_mst_empty_hashes();
         let empty_leaf = MstNode {
-            hash: empty_mst_leaf_hash(),
+            hash: empty_hashes[0],
             sum: 0,
         };
         let mut nodes = Vec::new();
@@ -216,20 +241,25 @@ impl IncrementalMerkleSumTree {
         let mut tree = Self {
             capacity: cap,
             nodes,
+            empty_hashes,
         };
         tree.rebuild_internal_nodes()?;
         Ok(tree)
     }
 
-    /// Grow the tree to hold at least `min_capacity` leaves without losing existing leaves.
+    /// Grow the tree to hold at least `min_capacity` leaves without losing existing leaves
+    /// or changing `self.root()` (`CRIT-03`).
     pub fn ensure_capacity(&mut self, min_capacity: usize) -> Result<(), LedgerError> {
         if min_capacity <= self.capacity {
             return Ok(());
         }
         let new_cap = min_capacity.next_power_of_two();
+        if (new_cap.trailing_zeros() as usize) > MST_FIXED_DEPTH {
+            return Err(LedgerError::CapacityExhausted);
+        }
         let new_total = new_cap.checked_mul(2).ok_or(LedgerError::CapacityExhausted)?;
         let empty_leaf = MstNode {
-            hash: empty_mst_leaf_hash(),
+            hash: self.empty_hashes[0],
             sum: 0,
         };
         let mut new_nodes = Vec::new();
@@ -295,9 +325,19 @@ impl IncrementalMerkleSumTree {
         self.capacity
     }
 
-    #[inline(always)]
+    /// Canonical capacity-independent fixed-depth (`MST_FIXED_DEPTH = 32`) sparse Merkle Sum
+    /// Tree root (`CRIT-03`). Folds the populated lower subtree of height `log2(capacity)`
+    /// against precomputed empty-subtree hashes up to level 32 with ZERO heap allocations.
+    #[inline]
     pub fn root(&self) -> [u8; 32] {
-        self.nodes[1].hash
+        let mut level = self.capacity.trailing_zeros() as usize;
+        let mut acc = self.nodes[1].hash;
+        let sum = self.nodes[1].sum;
+        while level < MST_FIXED_DEPTH {
+            acc = compute_mst_internal_hash(&acc, sum, &self.empty_hashes[level], 0);
+            level += 1;
+        }
+        acc
     }
 
     #[inline(always)]
@@ -458,14 +498,19 @@ impl SealedShardLedger {
         }
 
         // Worst-case 2 slot mutations per tx + 1 fee recipient + 1 sum entry + margin.
+        // HIGH-04: Account for existing `undo_journal.len()` when checking remaining capacity!
         let need_undo = max_wave_txs
             .checked_mul(3)
             .and_then(|v| v.checked_add(16))
             .ok_or(LedgerError::CapacityExhausted)?;
-        if need_undo > self.undo_journal.capacity() {
-            let add_undo = need_undo - self.undo_journal.len();
+        let required_total = self
+            .undo_journal
+            .len()
+            .checked_add(need_undo)
+            .ok_or(LedgerError::CapacityExhausted)?;
+        if required_total > self.undo_journal.capacity() {
             self.undo_journal
-                .try_reserve(add_undo)
+                .try_reserve(need_undo)
                 .map_err(|_| LedgerError::CapacityExhausted)?;
         }
         self.mst.ensure_capacity(target_accts)?;
@@ -621,6 +666,99 @@ impl SealedShardLedger {
         self.undo_journal.push(UndoEntry::ExpressSum { prev_sum });
 
         self.slots[idx].balance = new_bal;
+        self.express_balances_sum = new_sum;
+        self.mark_wave_dirty(idx);
+        self.mark_ckpt_dirty(idx);
+        Ok(())
+    }
+
+    /// Atomically burn `ots_leaf` in `id`'s OTS sliding window AND debit `amount` from
+    /// `id` (used for authenticated shielded deposits, preventing deposit replay) (`CRIT-01`).
+    pub(crate) fn debit_existing_with_ots_staged(
+        &mut self,
+        id: AccountId,
+        amount: u64,
+        ots_leaf: u64,
+    ) -> Result<(), LedgerError> {
+        let idx = id.0 as usize;
+        if idx >= self.active_accounts {
+            return Err(LedgerError::InvalidAccountId);
+        }
+        if self.undo_journal.len() + 2 > self.undo_journal.capacity() {
+            return Err(LedgerError::CapacityExhausted);
+        }
+        let prev_bal = self.slots[idx].balance;
+        let new_bal = prev_bal
+            .checked_sub(amount)
+            .ok_or(LedgerError::InsufficientBalance)?;
+        let prev_sum = self.express_balances_sum;
+        let new_sum = prev_sum
+            .checked_sub(amount)
+            .ok_or(LedgerError::BalanceOverflow)?;
+        let prev_hwm = self.slots[idx].ots_hwm;
+        let prev_win = self.ots_window_64[idx];
+        let mut next_hwm = prev_hwm;
+        let mut next_win = prev_win;
+        check_and_mark_ots_leaf(&mut next_hwm, &mut next_win, ots_leaf)?;
+
+        self.undo_journal.push(UndoEntry::SlotMut {
+            slot_idx: idx,
+            prev_balance: prev_bal,
+            prev_ots_hwm: prev_hwm,
+            prev_ots_window: prev_win,
+        });
+        self.undo_journal.push(UndoEntry::ExpressSum { prev_sum });
+
+        self.slots[idx].balance = new_bal;
+        self.slots[idx].ots_hwm = next_hwm;
+        self.ots_window_64[idx] = next_win;
+        self.express_balances_sum = new_sum;
+        self.mark_wave_dirty(idx);
+        self.mark_ckpt_dirty(idx);
+        Ok(())
+    }
+
+    /// Atomically burn `ots_leaf` in `id`'s OTS sliding window AND credit `amount` to
+    /// `id` (used for authenticated shielded withdrawals, preventing withdrawal replay)
+    /// (`CRIT-01`).
+    pub(crate) fn credit_existing_with_ots_staged(
+        &mut self,
+        id: AccountId,
+        amount: u64,
+        ots_leaf: u64,
+    ) -> Result<(), LedgerError> {
+        let idx = id.0 as usize;
+        if idx >= self.active_accounts {
+            return Err(LedgerError::InvalidAccountId);
+        }
+        if self.undo_journal.len() + 2 > self.undo_journal.capacity() {
+            return Err(LedgerError::CapacityExhausted);
+        }
+        let prev_bal = self.slots[idx].balance;
+        let new_bal = prev_bal
+            .checked_add(amount)
+            .ok_or(LedgerError::BalanceOverflow)?;
+        let prev_sum = self.express_balances_sum;
+        let new_sum = prev_sum
+            .checked_add(amount)
+            .ok_or(LedgerError::BalanceOverflow)?;
+        let prev_hwm = self.slots[idx].ots_hwm;
+        let prev_win = self.ots_window_64[idx];
+        let mut next_hwm = prev_hwm;
+        let mut next_win = prev_win;
+        check_and_mark_ots_leaf(&mut next_hwm, &mut next_win, ots_leaf)?;
+
+        self.undo_journal.push(UndoEntry::SlotMut {
+            slot_idx: idx,
+            prev_balance: prev_bal,
+            prev_ots_hwm: prev_hwm,
+            prev_ots_window: prev_win,
+        });
+        self.undo_journal.push(UndoEntry::ExpressSum { prev_sum });
+
+        self.slots[idx].balance = new_bal;
+        self.slots[idx].ots_hwm = next_hwm;
+        self.ots_window_64[idx] = next_win;
         self.express_balances_sum = new_sum;
         self.mark_wave_dirty(idx);
         self.mark_ckpt_dirty(idx);
@@ -1210,7 +1348,64 @@ mod tests {
             }
             level = next;
         }
-        (level[0].hash, level[0].sum)
+        // Fold up to canonical fixed depth MST_FIXED_DEPTH = 32 (CRIT-03).
+        let empty_hashes = compute_mst_empty_hashes();
+        let mut h = cap.trailing_zeros() as usize;
+        let mut acc = level[0].hash;
+        let sum = level[0].sum;
+        while h < MST_FIXED_DEPTH {
+            acc = compute_mst_internal_hash(&acc, sum, &empty_hashes[h], 0);
+            h += 1;
+        }
+        (acc, sum)
+    }
+
+    #[test]
+    fn test_mst_root_is_capacity_independent_across_reserve_rollback_and_reboot() {
+        // CRIT-03: 15 accounts fit in cap=16. Growing cap -> 32 -> 256 via try_reserve or
+        // rolled-back CreateAndFundAccount MUST yield bit-exact identical mst_root() as a
+        // freshly rebooted ledger!
+        let mut ledger = SealedShardLedger::new(16).unwrap();
+        for i in 0..15u8 {
+            let mut addr = [0u8; 32];
+            addr[0] = i + 1;
+            ledger.register_account(addr, 10_000 + (i as u64) * 100).unwrap();
+        }
+        let (root_cap16, sum_cap16) = ledger.commit_checkpoint_mst().unwrap();
+        assert_eq!(ledger.mst.capacity(), 16);
+
+        // Node A calls try_reserve pushing physical capacity from 16 -> 128!
+        ledger.try_reserve(100, 32).unwrap();
+        assert!(ledger.mst.capacity() >= 128);
+        assert_eq!(ledger.mst_root(), root_cap16);
+        assert_eq!(ledger.mst_root_sum(), sum_cap16);
+
+        // Rolled-back CreateAndFundAccount that grows capacity further MUST preserve mst_root()!
+        ledger.begin_staged_wave();
+        let _ = ledger
+            .apply_create_and_fund_account(
+                &CreateAndFundAccount {
+                    sender_id: AccountId(0),
+                    recipient_addr: [0xEEu8; 32],
+                    amount: 2_000,
+                    fee: 50,
+                    ots_leaf: 0,
+                },
+                AccountId(1),
+            )
+            .unwrap();
+        let _ = ledger.commit_checkpoint_mst().unwrap();
+        ledger.rollback_wave_infallible();
+        let (root_after_rb, sum_after_rb) = ledger.commit_checkpoint_mst().unwrap();
+        assert_eq!(root_after_rb, root_cap16);
+        assert_eq!(sum_after_rb, sum_cap16);
+
+        // Node B reboots from snapshot bytes with initial capacity 16 -> bit-exact same root!
+        let snap = ledger.encode_dirty_snapshot_bytes();
+        let rebooted = SealedShardLedger::from_verified_snapshot_bytes(&snap).unwrap();
+        assert_eq!(rebooted.mst.capacity(), 16);
+        assert_eq!(rebooted.mst_root(), root_cap16);
+        assert_eq!(rebooted.mst_root_sum(), sum_cap16);
     }
 
     #[test]

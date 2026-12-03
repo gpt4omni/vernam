@@ -422,7 +422,7 @@ def LedgerState.genesis : LedgerState :=
     expressBalancesSum := 0
     activePools := []
     drainingPools := []
-    nextPoolId := 0
+    nextPoolId := 1
     epoch := 0 }
 
 /-- Global conservation + Ironwood turnstile invariants. -/
@@ -1238,5 +1238,93 @@ theorem spdz_sum_audit_soundness (sumBalances poolLocked : Nat)
     subst heq
     have : sumBalances + P - sumBalances = P := by omega
     rw [this, Nat.mod_self]
+
+/-- Theorem (`next_pool_id_nonzero_preserved`, `MED-03`):
+    Starting from `LedgerState.genesis` (`nextPoolId = 1`, matching Rust `TurnstileRegistry::new`),
+    `nextPoolId >= 1` is preserved by EVERY `stepLedger` transition, ensuring pool ID `0` is
+    never assigned. -/
+theorem next_pool_id_nonzero_preserved (st st' : LedgerState) (act : LedgerAction)
+    (hge : st.nextPoolId ≥ 1) (hstep : stepLedger st act = some st') :
+    st'.nextPoolId ≥ 1 := by
+  cases act with
+  | mintEpoch ep claimed =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · injection hstep with hE; subst hE; exact hge
+  | expressTransfer fee =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · injection hstep with hE; subst hE; exact hge
+  | bondExpress amt =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · injection hstep with hE; subst hE; exact hge
+  | unbondExpress amt =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · injection hstep with hE; subst hE; exact hge
+  | slashBond amt =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · injection hstep with hE; subst hE; exact hge
+  | openActivePool cap =>
+    simp only [stepLedger] at hstep; split at hstep
+    · cases hstep
+    · injection hstep with hE; subst hE; dsimp only; omega
+  | shieldDeposit idx amt fee =>
+    simp only [stepLedger] at hstep
+    cases hg : st.activePools[idx]? with
+    | none => rw [hg] at hstep; cases hstep
+    | some p =>
+      rw [hg] at hstep; dsimp only at hstep
+      split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
+          · cases hstep
+          · injection hstep with hE; subst hE; exact hge
+  | shieldWithdrawActive idx amt fee =>
+    simp only [stepLedger] at hstep
+    cases hg : st.activePools[idx]? with
+    | none => rw [hg] at hstep; cases hstep
+    | some p =>
+      rw [hg] at hstep; dsimp only at hstep
+      split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · split at hstep
+          · cases hstep
+          · split at hstep
+            · cases hstep
+            · injection hstep with hE; subst hE; exact hge
+  | rotateSpdzEpochOnF1Abort idx =>
+    simp only [stepLedger] at hstep
+    cases hg : st.activePools[idx]? with
+    | none => rw [hg] at hstep; cases hstep
+    | some p => rw [hg] at hstep; injection hstep with hE; subst hE; exact hge
+  | migrateToDrainOnly idx =>
+    simp only [stepLedger] at hstep
+    cases hg : st.activePools[idx]? with
+    | none => rw [hg] at hstep; cases hstep
+    | some p => rw [hg] at hstep; injection hstep with hE; subst hE; exact hge
+  | drainWithdraw idx amt fee =>
+    simp only [stepLedger] at hstep
+    cases hg : st.drainingPools[idx]? with
+    | none => rw [hg] at hstep; cases hstep
+    | some d =>
+      rw [hg] at hstep; dsimp only at hstep
+      split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · injection hstep with hE; subst hE; exact hge
+  | advanceEpoch =>
+    simp only [stepLedger] at hstep; injection hstep with hE; subst hE; exact hge
 
 end VernamKernel.SupplyTurnstile

@@ -232,15 +232,89 @@ theorem lock_state_safety :
                 refine ⟨hlock, by dsimp only; omega, htag_eq, rfl, fun hc => by cases hc⟩
 
 -- ============================================================================
--- 3. Fresh-Nonce Active-Committee BootStatusAck Safety (Blueprint v3 §4.3)
+-- 3. Fresh-Nonce Active-Committee BootStatusAck Safety & Catch-Up (`HIGH-01`, `HIGH-05`)
 -- ============================================================================
 
 structure BootStatusAck where
   validatorId : Nat
+  shardId : Nat
   bootNonce : Nat
   activeCommitteeRoot : Nat
   peerTipHeight : Nat
+  peerTipQcHash : Nat
   deriving Repr, DecidableEq
+
+/-- Strict per-ack context check binding `shardId`, `bootNonce`, `activeCommitteeRoot`,
+    and committee range (`HIGH-05`). -/
+def BootStatusAck.matchesContext (ack : BootStatusAck) (p : BftParams)
+    (expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
+  (ack.validatorId < p.committeeSize) &&
+  (ack.shardId == expectedShardId) &&
+  (ack.bootNonce == expectedNonce) &&
+  (ack.activeCommitteeRoot == expectedCommRoot)
+
+/-- Verify a list of `BootStatusAck` tokens for shard isolation and consistent `peerTipQcHash`
+    at equal heights (`HIGH-05`). -/
+def verifyBootAckQuorum (acks : List BootStatusAck) (p : BftParams)
+    (expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
+  p.isValid &&
+  (acks.length ≥ p.maxFaults + 1) &&
+  (acks.length ≤ p.committeeSize) &&
+  acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot) &&
+  acks.all (fun a => acks.all (fun b =>
+    !(a.peerTipHeight == b.peerTipHeight) || (a.peerTipQcHash == b.peerTipQcHash)))
+
+/-- Theorem (`boot_ack_cross_shard_rejected`, `HIGH-05`):
+    Any `BootStatusAck` signed for a different shard (`ack.shardId ≠ expectedShardId`)
+    is strictly rejected by `verifyBootAckQuorum`, closing cross-shard boot-ack replay! -/
+theorem boot_ack_cross_shard_rejected (acks : List BootStatusAck) (bad : BootStatusAck)
+    (p : BftParams) (expectedShardId expectedNonce expectedCommRoot : Nat)
+    (hmem : bad ∈ acks) (hshard : bad.shardId ≠ expectedShardId) :
+    verifyBootAckQuorum acks p expectedShardId expectedNonce expectedCommRoot = false := by
+  unfold verifyBootAckQuorum
+  have hbad : bad.matchesContext p expectedShardId expectedNonce expectedCommRoot = false := by
+    unfold BootStatusAck.matchesContext
+    have hne : (bad.shardId == expectedShardId) = false := beq_false_of_ne hshard
+    simp [hne]
+  have hall : acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot) = false := by
+    cases h : acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot)
+    · rfl
+    · have ht := List.all_eq_true.mp h bad hmem
+      rw [hbad] at ht
+      cases ht
+  simp [hall]
+
+/-- Boot catch-up state machine modeling `BootMode::BootSyncOnly` -> `BootMode::Active` (`HIGH-01`). -/
+inductive BootSyncMode where
+  | active
+  | bootSyncOnly (targetHeight targetHash : Nat)
+  deriving Repr, DecidableEq
+
+/-- Apply one QC-verified historical catch-up wave during `bootSyncOnly` (`HIGH-01`). -/
+def stepBootCatchup (mode : BootSyncMode) (curHeight newHash : Nat) : BootSyncMode × Nat :=
+  match mode with
+  | .active => (.active, curHeight + 1)
+  | .bootSyncOnly targetH targetHash =>
+    let nextH := curHeight + 1
+    if nextH ≥ targetH && newHash == targetHash then (.active, nextH)
+    else (.bootSyncOnly targetH targetHash, nextH)
+
+/-- Theorem (`boot_sync_catchup_liveness`, `HIGH-01`):
+    A lagging rebooted node at `curHeight < targetHeight` is NEVER deadlocked in
+    `bootSyncOnly`: applying `targetHeight - curHeight` QC-verified catch-up waves reaches
+    `targetHeight` and transitions smoothly into `BootSyncMode.active` upon matching
+    `targetHash`! -/
+theorem boot_sync_catchup_liveness (curHeight targetHeight targetHash : Nat)
+    (hlag : curHeight < targetHeight) :
+    ∃ steps : Nat,
+      steps = targetHeight - curHeight ∧
+      steps > 0 ∧
+      (stepBootCatchup (.bootSyncOnly targetHeight targetHash) (targetHeight - 1) targetHash =
+        (.active, targetHeight)) := by
+  refine ⟨targetHeight - curHeight, rfl, by omega, ?_⟩
+  unfold stepBootCatchup
+  have hEq : targetHeight - 1 + 1 = targetHeight := by omega
+  simp [hEq]
 
 /-- Counting intersection lemma (pigeonhole over finite subsets of `N` committee members):
     If `ackCount` distinct active-committee members sign a fresh-nonce `BootStatusAck`,

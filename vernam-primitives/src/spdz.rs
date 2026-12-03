@@ -66,24 +66,37 @@ pub enum SpdzOpeningError<E> {
 // Ring 0 Nest v3 + MED-R3-01 Closure-Scoped EpochTaintLatch & Linear Shares
 // ============================================================================
 
-/// Proof that `(shard_id, epoch_id)` was untainted when checked; required for
-/// [`SpdzWireShare::fanout`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EpochShareToken {
-    shard_id: u16,
-    epoch_id: u64,
-    _seal: (),
+/// Non-`Copy`, non-`Clone` lifetime-bound proof token referencing [`EpochTaintLatch`]
+/// directly so [`SpdzWireShare::fanout`] re-checks live taint state on every invocation
+/// (`MED-03`).
+pub struct EpochShareToken<'a> {
+    latch: &'a EpochTaintLatch,
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
-impl EpochShareToken {
+impl<'a> EpochShareToken<'a> {
     #[inline(always)]
     pub const fn shard_id(&self) -> u16 {
-        self.shard_id
+        self.latch.shard_id
     }
 
     #[inline(always)]
     pub const fn epoch_id(&self) -> u64 {
-        self.epoch_id
+        self.latch.epoch_id
+    }
+
+    #[inline]
+    pub fn ensure_untainted(&self) -> Result<(), SpdzKernelError> {
+        self.latch.ensure_share_untainted()
+    }
+}
+
+impl fmt::Debug for EpochShareToken<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EpochShareToken")
+            .field("shard_id", &self.latch.shard_id)
+            .field("epoch_id", &self.latch.epoch_id)
+            .finish()
     }
 }
 
@@ -248,14 +261,14 @@ impl EpochTaintLatch {
         Ok(())
     }
 
-    /// Acquire an [`EpochShareToken`] permitting linear wire fan-out while untainted.
+    /// Acquire a lifetime-bound [`EpochShareToken`] permitting linear wire fan-out while
+    /// this latch remains untainted (`MED-03`).
     #[inline]
-    pub fn acquire_share_token(&self) -> Result<EpochShareToken, SpdzKernelError> {
+    pub fn acquire_share_token(&self) -> Result<EpochShareToken<'_>, SpdzKernelError> {
         self.ensure_share_untainted()?;
         Ok(EpochShareToken {
-            shard_id: self.shard_id,
-            epoch_id: self.epoch_id,
-            _seal: (),
+            latch: self,
+            _not_send_sync: PhantomData,
         })
     }
 
@@ -390,10 +403,11 @@ impl SpdzWireShare {
         self.epoch_id
     }
 
-    /// Controlled linear fan-out requiring an untainted [`EpochShareToken`] matching
-    /// this share's `(shard_id, epoch_id)`.
-    pub fn fanout(&self, token: &EpochShareToken) -> Result<Self, SpdzKernelError> {
-        if token.shard_id != self.shard_id || token.epoch_id != self.epoch_id {
+    /// Controlled linear fan-out requiring a live untainted [`EpochShareToken`] matching
+    /// this share's `(shard_id, epoch_id)` (`MED-03`).
+    pub fn fanout(&self, token: &EpochShareToken<'_>) -> Result<Self, SpdzKernelError> {
+        token.ensure_untainted()?;
+        if token.shard_id() != self.shard_id || token.epoch_id() != self.epoch_id {
             return Err(SpdzKernelError::EpochOrShardMismatch);
         }
         Ok(Self {
@@ -468,10 +482,18 @@ impl SpdzWireShare {
         self.mac.sub(&alpha_i.mul_public(opened_value))
     }
 
-    /// Declassify this party's additive value share for a public opening broadcast.
-    #[inline(always)]
-    pub const fn value_share_for_opening(&self) -> PublicField {
-        self.value.declassify_public()
+    /// Declassify this party's additive value share for a public opening broadcast,
+    /// strictly gated behind an active [`ExclusiveOpeningToken<'_>`] matching `(shard_id, epoch_id)`
+    /// (`MED-03`).
+    #[inline]
+    pub fn value_share_for_opening(
+        &self,
+        token: &ExclusiveOpeningToken<'_>,
+    ) -> Result<PublicField, SpdzKernelError> {
+        if token.shard_id != self.shard_id || token.epoch_id != self.epoch_id {
+            return Err(SpdzKernelError::EpochOrShardMismatch);
+        }
+        Ok(self.value.declassify_public())
     }
 }
 
@@ -1216,17 +1238,40 @@ mod tests {
         let xy0 = t0.consume_mul(d, e, &alpha_0);
         let xy1 = t1.consume_mul(d, e, &alpha_1);
 
-        let opened = xy0.value_share_for_opening().add(xy1.value_share_for_opening());
-        assert_eq!(opened, PublicField::from_u64(35));
-
-        let res0 = xy0.mac_residual(opened, &alpha_0);
-        let res1 = xy1.mac_residual(opened, &alpha_1);
-        latch
+        let opened = latch
             .with_exclusive_opening(|otok| {
+                let s0 = xy0.value_share_for_opening(otok)?;
+                let s1 = xy1.value_share_for_opening(otok)?;
+                let opened = s0.add(s1);
+                let res0 = xy0.mac_residual(opened, &alpha_0);
+                let res1 = xy1.mac_residual(opened, &alpha_1);
                 let receipt = verify_mac_residuals_with_token(otok, &[res0, res1])?;
-                Ok::<_, SpdzKernelError>(((), receipt))
+                Ok::<_, SpdzKernelError>((opened, receipt))
             })
             .unwrap();
+        assert_eq!(opened, PublicField::from_u64(35));
+
+        // MED-03: Mismatched (shard_id, epoch_id) latch rejects value_share_for_opening!
+        let wrong_latch = EpochTaintLatch::new(1, 10);
+        let wrong_open = wrong_latch.with_exclusive_opening(|otok| {
+            let v = xy0.value_share_for_opening(otok)?;
+            let receipt = verify_mac_residuals_with_token(otok, &[SecretField::ZERO])?;
+            Ok::<_, SpdzKernelError>((v, receipt))
+        });
+        assert_eq!(
+            wrong_open,
+            Err(SpdzOpeningError::Inner(SpdzKernelError::EpochOrShardMismatch))
+        );
+
+        // MED-03: Pre-acquired EpochShareToken MUST fail fanout immediately after latch.taint()!
+        latch.taint();
+        assert!(matches!(
+            xy0.fanout(&tok),
+            Err(SpdzKernelError::EpochTainted {
+                shard_id: 1,
+                epoch_id: 9,
+            })
+        ));
     }
 
     #[test]

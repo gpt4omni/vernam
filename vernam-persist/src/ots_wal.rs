@@ -1,10 +1,11 @@
 //! Fsync-gated monotonic One-Time Signature (OTS) WAL store and crate-sealed
-//! [`OneTimeOtsLeaf`] (`CRIT-R2-01`, `HIGH-01`, `#![forbid(unsafe_code)]`).
+//! [`OneTimeOtsLeaf`] (`CRIT-R2-01`, `HIGH-01`, `HIGH-02`, `HIGH-03`, `#![forbid(unsafe_code)]`).
 //!
 //! Uses distinct filenames (`nest_ots_wal.bin` + companion MAC-authenticated HWM anchor
-//! `nest_ots_hwm.bin` + exclusive lockfile `.nest_ots_wal.lock`) so it NEVER collides with
-//! legacy `ots_state.wal`, prevents concurrent multi-handle leaf reuse, and fails closed
-//! if either WAL or HWM anchor is deleted.
+//! `nest_ots_hwm.bin` + crash-safe OS `try_lock()` `.nest_ots_wal.lock`) so it NEVER collides
+//! with legacy `ots_state.wal`, prevents concurrent multi-handle leaf reuse, fails closed if
+//! either WAL or HWM anchor is deleted, and NEVER reuses a one-time CW-MAC key or burned leaf
+//! index after a post-rename I/O failure (`HIGH-03`).
 
 use std::fmt;
 use std::fs::{self, File};
@@ -171,27 +172,30 @@ fn has_ots_tmp_residue(dir: &Path) -> Result<bool, PersistError> {
 }
 
 /// Durable, exclusively locked, MAC-authenticated monotonic OTS burn WAL (`nest_ots_wal.bin` +
-/// companion HWM anchor `nest_ots_hwm.bin`) (`HIGH-01`).
+/// companion HWM anchor `nest_ots_hwm.bin`) (`HIGH-01`, `HIGH-02`, `HIGH-03`).
 ///
 /// Guarantees a leaf index is durably `fsync`ed + atomically renamed + directory-synced
 /// BEFORE a [`OneTimeOtsLeaf`] can ever exist in memory, forbids concurrent handles via
-/// exclusive lockfile `.nest_ots_wal.lock`, and fails closed if either WAL or HWM is missing.
+/// crash-safe OS `try_lock()`, fails closed if either WAL or HWM is missing, and latches
+/// `io_halted = true` on any post-MAC/post-rename I/O failure so one-time CW-MAC keys and
+/// burned leaf indices are NEVER reused (`HIGH-03`).
 pub struct OtsWalStore {
     dir: PathBuf,
     chain_id: u64,
     key_seed: [u8; 32],
     next_leaf_index: u64,
+    io_halted: bool,
     _lock_guard: DirLockGuard,
 }
 
 impl OtsWalStore {
     /// Open an existing `nest_ots_wal.bin` + `nest_ots_hwm.bin` pair (verifying rotating
     /// CW-MACs and monotonicity) or initialize a brand-new genesis store at leaf 0.
-    ///
-    /// Fails closed with [`PersistError::MissingWalOrManifest`] if one companion file or
-    /// temporary residue exists while the other is missing, and fails closed with
-    /// [`PersistError::LockContention`] if another handle holds `.nest_ots_wal.lock`.
-    pub fn open(dir: impl AsRef<Path>, chain_id: u64, key_seed: [u8; 32]) -> Result<Self, PersistError> {
+    pub fn open(
+        dir: impl AsRef<Path>,
+        chain_id: u64,
+        key_seed: [u8; 32],
+    ) -> Result<Self, PersistError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let lock_guard = DirLockGuard::acquire(&dir, NEST_OTS_LOCK_FILE)?;
@@ -205,15 +209,25 @@ impl OtsWalStore {
             if has_ots_tmp_residue(&dir)? {
                 return Err(PersistError::MissingWalOrManifest);
             }
-            // Initialize both WAL and companion HWM anchor at leaf 0 atomically so
-            // subsequent deletion of nest_ots_wal.bin is ALWAYS detected fail-closed!
-            Self::write_and_verify_wal_record(&dir, chain_id, &key_seed, 0, [0u8; 32], 0)?;
+            let mut mac_started = false;
+            let mut renamed = false;
+            Self::write_and_verify_wal_record(
+                &dir,
+                chain_id,
+                &key_seed,
+                0,
+                [0u8; 32],
+                0,
+                &mut mac_started,
+                &mut renamed,
+            )?;
             Self::write_and_verify_hwm_record(&dir, chain_id, &key_seed, 0)?;
             return Ok(Self {
                 dir,
                 chain_id,
                 key_seed,
                 next_leaf_index: 0,
+                io_halted: false,
                 _lock_guard: lock_guard,
             });
         }
@@ -275,6 +289,7 @@ impl OtsWalStore {
             chain_id,
             key_seed,
             next_leaf_index: wal_next,
+            io_halted: false,
             _lock_guard: lock_guard,
         })
     }
@@ -330,6 +345,7 @@ impl OtsWalStore {
         Ok(hwm_next)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_and_verify_wal_record(
         dir: &Path,
         chain_id: u64,
@@ -337,6 +353,8 @@ impl OtsWalStore {
         next_leaf: u64,
         msg_digest: [u8; 32],
         tier: u8,
+        mac_started: &mut bool,
+        renamed: &mut bool,
     ) -> Result<(), PersistError> {
         let mut body = [0u8; 49];
         body[..8].copy_from_slice(&OTS_WAL_MAGIC);
@@ -344,6 +362,8 @@ impl OtsWalStore {
         body[16..48].copy_from_slice(&msg_digest);
         body[48] = tier;
 
+        // HIGH-03: Mark boundary BEFORE deriving the one-time CW-MAC key for `next_leaf`.
+        *mac_started = true;
         let key = derive_ots_wal_cw_key(
             key_seed,
             next_leaf,
@@ -367,6 +387,8 @@ impl OtsWalStore {
             f.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
+        // HIGH-03: POSIX rename succeeded; `next_leaf` is committed on disk!
+        *renamed = true;
         File::open(dir)?.sync_all()?;
 
         let read_back = fs::read(&final_path)?;
@@ -422,33 +444,71 @@ impl OtsWalStore {
 
     /// Monotonically burn the next OTS leaf index to disk (`tmp -> sync_all -> rename ->
     /// dir sync_all -> HWM anchor -> read-back verify`) and ONLY THEN mint [`OneTimeOtsLeaf`].
+    ///
+    /// On ANY error after one-time CW-MAC derivation or WAL `rename` (`HIGH-03`), NEVER rolls
+    /// back `next_leaf_index` or permits reusing `next_leaf`'s CW-MAC key: immediately advances
+    /// `next_leaf_index` if `rename` succeeded and latches `io_halted = true` requiring reload
+    /// from disk.
     pub fn burn_leaf_and_fsync(
         &mut self,
         msg_digest: [u8; 32],
         tier: u8,
     ) -> Result<OneTimeOtsLeaf, PersistError> {
+        if self.io_halted {
+            return Err(PersistError::IoHaltedRequiresReload);
+        }
         let burned_leaf = self.next_leaf_index;
         let next_leaf = burned_leaf
             .checked_add(1)
             .ok_or(PersistError::SequenceOverflow)?;
 
-        Self::write_and_verify_wal_record(
+        let mut mac_started = false;
+        let mut wal_renamed = false;
+        if let Err(err) = Self::write_and_verify_wal_record(
             &self.dir,
             self.chain_id,
             &self.key_seed,
             next_leaf,
             msg_digest,
             tier,
-        )?;
-        Self::write_and_verify_hwm_record(&self.dir, self.chain_id, &self.key_seed, next_leaf)?;
+            &mut mac_started,
+            &mut wal_renamed,
+        ) {
+            if wal_renamed {
+                self.next_leaf_index = next_leaf;
+            }
+            if mac_started || wal_renamed {
+                self.io_halted = true;
+            }
+            return Err(err);
+        }
 
+        // HIGH-03: WAL rename already succeeded on disk; advance in-memory `next_leaf_index`
+        // BEFORE attempting companion HWM anchor update so neither `burned_leaf` nor
+        // `next_leaf`'s one-time CW-MAC key can ever be reused!
         self.next_leaf_index = next_leaf;
-        Ok(OneTimeOtsLeaf::mint_after_fsync(burned_leaf, msg_digest, tier))
+        if let Err(err) =
+            Self::write_and_verify_hwm_record(&self.dir, self.chain_id, &self.key_seed, next_leaf)
+        {
+            self.io_halted = true;
+            return Err(err);
+        }
+
+        Ok(OneTimeOtsLeaf::mint_after_fsync(
+            burned_leaf,
+            msg_digest,
+            tier,
+        ))
     }
 
     #[inline(always)]
     pub const fn next_leaf_index(&self) -> u64 {
         self.next_leaf_index
+    }
+
+    #[inline(always)]
+    pub const fn is_io_halted(&self) -> bool {
+        self.io_halted
     }
 }
 

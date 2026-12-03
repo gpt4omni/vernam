@@ -20,6 +20,15 @@ pub const BILINEAR_TOEPLITZ_V_LEN: usize = BILINEAR_TOEPLITZ_D + BILINEAR_TOEPLI
 /// Bounded retry count on transient NIST SP 800-90B health-check alerts (`HIGH-04`).
 pub const MAX_ENTROPY_RETRIES: u8 = 3;
 
+/// Conservative integer linear lower-bound tangent slope (`360` millibits per unit of
+/// `|S| - threshold`), strictly below the exact convex Pironio-Acin derivative at `S = 2`:
+/// `H'_min(2) = 1 / (4 ln 2) ~= 360.674` millibits (`MED-01`).
+pub const CHSH_CONSERVATIVE_SLOPE_MILLIBITS: u128 = 360;
+
+/// Minimum finite-size trial count required per Bell/CHSH setting (`4 * 100 = 400` trials total)
+/// so degenerate single-trial transcripts cannot certify randomness (`MED-01`).
+pub const CHSH_MIN_TRIALS_PER_SETTING: u64 = 100;
+
 /// Errors returned by certified randomness and extractor primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RandomnessError {
@@ -103,7 +112,7 @@ const fn add_rat_i128(n1: i128, d1: i128, n2: i128, d2: i128) -> Result<(i128, i
 }
 
 const fn setting_corr_rat(c: ChshSettingCounts) -> Result<(i128, i128), RandomnessError> {
-    if c.trials == 0 || c.equal_outcomes > c.trials {
+    if c.trials < CHSH_MIN_TRIALS_PER_SETTING || c.equal_outcomes > c.trials {
         return Err(RandomnessError::InvalidChshCounts);
     }
     // E_xy = (2 * eq - n) / n
@@ -117,11 +126,14 @@ const fn setting_corr_rat(c: ChshSettingCounts) -> Result<(i128, i128), Randomne
 ///
 /// Computes exact `S = E_00 + E_01 + E_10 - E_11` as a reduced rational `s_abs_num / s_den`,
 /// checks:
-/// 1. `|S| > threshold_num / threshold_den` (with `threshold >= 2/1` classical bound), via
-///    cross-multiplication `s_abs_num * threshold_den > threshold_num * s_den`.
-/// 2. Tsirelson physical bound `S^2 <= 8` (`s_abs_num^2 <= 8 * s_den^2`).
-/// 3. Derives a conservative integer min-entropy lower bound in milli-bits per trial from
-///    the Pironio-Acin linear lower bound above the classical ceiling `2`.
+/// 1. Finite-size minimum trials per setting (`trials >= CHSH_MIN_TRIALS_PER_SETTING`).
+/// 2. `|S| > threshold_num / threshold_den` (with `threshold >= 2/1` classical bound + statistical
+///    confidence margin), via cross-multiplication `s_abs_num * threshold_den > threshold_num * s_den`.
+/// 3. Tsirelson physical bound `|S|^2 <= 8` (`s_abs_num^2 <= 8 * s_den^2`).
+/// 4. Derives a sound integer min-entropy lower bound in milli-bits per trial using the
+///    conservative tangent slope `360 < 1 / (4 ln 2) ~= 360.674` millibits per unit of
+///    `(|S| - threshold) <= (|S| - 2)`, strictly below the convex Pironio-Acin curve
+///    `H_min(S) = 1 - log2(1 + sqrt(2 - S^2 / 4))` everywhere on `(2, 2*sqrt(2)]` (`MED-01`).
 pub const fn verify_chsh_rational(
     transcript: &ChshTranscript,
     threshold_num: u128,
@@ -205,21 +217,29 @@ pub const fn verify_chsh_rational(
         return Err(RandomnessError::ArithmeticOverflow);
     };
 
-    // Conservative integer lower bound:
-    // For S in (2, 2*sqrt(2)], min-entropy h_min(S) >= 1000 * (|S| - 2) / 1 = 1000 * (s_abs_num - 2*s_den) / s_den
-    // scaled conservatively by 1/2 (guaranteed strictly below the exact concave Pironio-Acin curve!).
-    let Some(two_s_den) = s_den.checked_mul(2) else {
+    // MED-01: Sound convex Pironio-Acin lower bound using excess strictly above the
+    // statistical confidence threshold `threshold = threshold_num / threshold_den >= 2`:
+    //   excess = |S| - threshold = (lhs - rhs) / (s_den * threshold_den) <= |S| - 2
+    //   H_min(|S|) >= H'_min(2) * (|S| - 2) ~= 360.674 * (|S| - 2) >= 360 * excess (millibits).
+    // Aligned bit-for-bit with `CertifiedRandomness.lean::verifyChshMillibits`.
+    let excess_above_threshold_num = lhs - rhs;
+    let Some(excess_den) = s_den.checked_mul(threshold_den) else {
         return Err(RandomnessError::ArithmeticOverflow);
     };
-    let Some(excess_num) = s_abs_num.checked_sub(two_s_den) else {
-        return Err(RandomnessError::ChshViolationBelowThreshold);
-    };
-    let millibits = match excess_num.checked_mul(500) {
+    let g_ex = gcd_u128(excess_above_threshold_num, excess_den);
+    let ex_num_red = excess_above_threshold_num / g_ex;
+    let ex_den_red = excess_den / g_ex;
+    let millibits = match ex_num_red.checked_mul(CHSH_CONSERVATIVE_SLOPE_MILLIBITS) {
         Some(v) => {
-            let mb = v / s_den;
-            if mb > 1_000 { 1_000u32 } else { mb as u32 }
+            let mb = v / ex_den_red;
+            if mb > 298 { 298u32 } else { mb as u32 }
         }
-        None => 500u32,
+        None => {
+            // Safe downward-rounded fallback when reduced denominator is huge.
+            let step = ex_den_red / CHSH_CONSERVATIVE_SLOPE_MILLIBITS + 1;
+            let mb = ex_num_red / step;
+            if mb > 298 { 298u32 } else { mb as u32 }
+        }
     };
 
     Ok(VerifiedChshReceipt {
@@ -439,7 +459,52 @@ mod tests {
         assert_eq!(receipt.s_abs_num, 14);
         assert_eq!(receipt.s_den, 5);
         assert_eq!(receipt.total_trials, 4000);
-        assert!(receipt.certified_millibits_per_trial >= 350);
+        // MED-01: slope 360 * (2.8 - 2.1) = 360 * 0.7 = 252 millibits (< exact Pironio-Acin!).
+        assert_eq!(receipt.certified_millibits_per_trial, 252);
+
+        // MED-01: Verify strict Pironio-Acin lower bound across (2, 2.432) where old slope 500
+        // overestimated true min-entropy (H_min(2.10) ~= 38.477 mb, H_min(2.20) ~= 82.515 mb):
+        // S = 2.10 (E00=E01=E10=0.525, E11=-0.525) with threshold 2/1 -> 360 * 0.10 = 36 <= 38.477!
+        let s_210 = ChshTranscript {
+            s00: ChshSettingCounts { trials: 400, equal_outcomes: 305 }, // E = 210/400 = 0.525
+            s01: ChshSettingCounts { trials: 400, equal_outcomes: 305 },
+            s10: ChshSettingCounts { trials: 400, equal_outcomes: 305 },
+            s11: ChshSettingCounts { trials: 400, equal_outcomes: 95 },  // E = -0.525
+        };
+        let r210 = verify_chsh_rational(&s_210, 2, 1).unwrap();
+        assert_eq!(r210.certified_millibits_per_trial, 36);
+
+        // S = 2.20 (E00=E01=E10=0.55, E11=-0.55) with threshold 2/1 -> 360 * 0.20 = 72 <= 82.515!
+        let s_220 = ChshTranscript {
+            s00: ChshSettingCounts { trials: 200, equal_outcomes: 155 }, // E = 0.55
+            s01: ChshSettingCounts { trials: 200, equal_outcomes: 155 },
+            s10: ChshSettingCounts { trials: 200, equal_outcomes: 155 },
+            s11: ChshSettingCounts { trials: 200, equal_outcomes: 45 },  // E = -0.55
+        };
+        let r220 = verify_chsh_rational(&s_220, 2, 1).unwrap();
+        assert_eq!(r220.certified_millibits_per_trial, 72);
+
+        // Negative violation S = -2.8 yields identical |S| = 2.8 receipt!
+        let neg_good = ChshTranscript {
+            s00: ChshSettingCounts { trials: 1000, equal_outcomes: 150 },
+            s01: ChshSettingCounts { trials: 1000, equal_outcomes: 150 },
+            s10: ChshSettingCounts { trials: 1000, equal_outcomes: 150 },
+            s11: ChshSettingCounts { trials: 1000, equal_outcomes: 850 },
+        };
+        let neg_receipt = verify_chsh_rational(&neg_good, 21, 10).unwrap();
+        assert_eq!(neg_receipt, receipt);
+
+        // MED-01: Below finite-size minimum trials per setting (< 100) MUST fail InvalidChshCounts!
+        let too_small = ChshTranscript {
+            s00: ChshSettingCounts { trials: 10, equal_outcomes: 9 },
+            s01: ChshSettingCounts { trials: 10, equal_outcomes: 9 },
+            s10: ChshSettingCounts { trials: 10, equal_outcomes: 9 },
+            s11: ChshSettingCounts { trials: 10, equal_outcomes: 1 },
+        };
+        assert_eq!(
+            verify_chsh_rational(&too_small, 2, 1),
+            Err(RandomnessError::InvalidChshCounts)
+        );
 
         // Classical ceiling S = 2.0 MUST fail strict violation > 2.0.
         let classical = ChshTranscript {

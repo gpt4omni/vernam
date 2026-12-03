@@ -1,12 +1,21 @@
-//! Sealed proof-carrying authentication, quorum-certificate, and boot-status tokens
-//! (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! Sealed asymmetric post-quantum proof-carrying authentication, quorum-certificate, and
+//! boot-status tokens (`#![no_std]`, `#![forbid(unsafe_code)]`, ZERO heap allocations).
 //!
-//! All constructors verify cryptographic binding to [`ReplayContext`], canonical sorted
-//! committee Merkle roots (`compute_committee_root`), signer addresses, OTS leaves,
-//! canonical payload digests, and BFT quorum invariants; private fields prevent outer
-//! code from forging any token (`rustc E0451/E0603`).
+//! Security model (`CRIT-04`, `HIGH-05`):
+//! - Genuine asymmetric hash-based signatures (SHA3-256 WOTS+ `w = 16`, `67` chains +
+//!   domain-separated Merkle authentication tree up to depth `MAX_OTS_MERKLE_DEPTH = 16`).
+//! - Private signing keys ([`PqSignerKey`]) are opaque, `!Copy`, `!Clone`, and volatile-zeroized
+//!   on `Drop`; they are NEVER passed to any verifier.
+//! - All verifiers ([`VerifiedAuth::verify_and_mint`], [`VerifiedAuthBatch::verify_and_mint`],
+//!   [`VerifiedQuorumCert::verify_and_mint`], [`BootStatusAck::verify_and_mint`],
+//!   [`BootStatusAck::verify_and_mint_with_proof`]) accept ONLY 32-byte public commitment roots
+//!   and [`PqSignature`] values, so no verifier or single compromised validator holding
+//!   `committee_pubkeys` can ever forge another validator's vote or any user's transaction.
 
+use core::fmt;
 use core::marker::PhantomData;
+
+use vernam_mem::volatile_zero_bytes;
 
 use crate::bft_sm::{BftParams, BftSmError};
 use crate::domains::{DomainTag, ReplayContext};
@@ -18,20 +27,32 @@ pub const MAX_COMMITTEE_MERKLE: usize = 64;
 /// Maximum sibling depth for [`CommitteeMerkleProof`] (`log2(MAX_COMMITTEE_MERKLE)`).
 pub const MAX_COMMITTEE_MERKLE_DEPTH: usize = 6;
 
-/// Errors produced when verifying and minting proof-carrying tokens.
+/// WOTS+ (`w = 16`, `n = 32`) total hash chains: `64` message nibbles + `3` checksum nibbles.
+pub const WOTS_CHAINS: usize = 67;
+
+/// WOTS+ Winternitz parameter `w = 16` (`15` maximum hash steps per chain).
+pub const WOTS_MAX_STEP: u8 = 15;
+
+/// Maximum Merkle tree height supported by [`PqSignerKey`] / [`PqSignature`] (`2^16 = 65,536` leaves).
+pub const MAX_OTS_MERKLE_DEPTH: usize = 16;
+
+/// Default Merkle tree height (`2^4 = 16` leaves) for fast zero-alloc OTS key generation.
+pub const DEFAULT_OTS_TREE_HEIGHT: u8 = 4;
+
+/// Errors produced when signing, verifying, and minting proof-carrying tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofTokenError {
     /// Provided `ReplayContext` domain did not match the token's required `DomainTag`.
     InvalidDomain,
-    /// Authentication tag or digest failed constant-time verification.
+    /// Asymmetric WOTS+ Merkle signature failed constant-time verification.
     AuthenticationFailed,
     /// BFT committee parameters failed validation.
     InvalidCommittee(BftSmError),
-    /// Committee key list was empty, unsorted, or contained duplicate pubkeys.
+    /// Committee public key list was empty, unsorted, or contained duplicate pubkeys.
     CommitteeNotCanonical,
-    /// Provided committee keys or Merkle proof did not match `committee_root`.
+    /// Provided committee public keys or Merkle proof did not match `committee_root`.
     CommitteeRootMismatch,
-    /// Claimed `signer_addr` did not match `derive_signer_addr(signer_key)`.
+    /// Claimed `signer_addr` did not match `derive_signer_addr(signer_pubkey)`.
     SignerAddressMismatch,
     /// Signer count did not satisfy the required threshold (`>= t`, `>= f+1`, or `>= 2f+1`).
     QuorumNotMet,
@@ -39,11 +60,449 @@ pub enum ProofTokenError {
     DuplicateSigner,
     /// Validator ID exceeded committee bounds (`>= committee_size`).
     InvalidValidatorId,
-    /// One or more boot acks carried a mismatched `boot_nonce`, `committee_root`, or `chain_id`.
+    /// One or more boot acks carried a mismatched `chain_id`, `shard_id`, `boot_nonce`,
+    /// `committee_root`, or conflicting `peer_tip_qc_hash` (`HIGH-05`).
     BootAckMismatch,
     /// Batch exceeded maximum static verification capacity or was empty.
     InvalidBatch,
+    /// OTS Merkle tree height exceeded `MAX_OTS_MERKLE_DEPTH`.
+    InvalidTreeHeight,
+    /// OTS leaf index exceeded `2^tree_height` or did not match signature leaf index.
+    LeafIndexOutOfRange,
 }
+
+// ============================================================================
+// Asymmetric Post-Quantum SHA3-256 WOTS+ Merkle Signatures (`CRIT-04`)
+// ============================================================================
+
+fn wots_nibbles(msg_digest: &[u8; 32]) -> [u8; WOTS_CHAINS] {
+    let mut nibbles = [0u8; WOTS_CHAINS];
+    let mut csum: u16 = 0;
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = (msg_digest[i] >> 4) & 0x0F;
+        let lo = msg_digest[i] & 0x0F;
+        nibbles[2 * i] = hi;
+        nibbles[2 * i + 1] = lo;
+        csum += (WOTS_MAX_STEP as u16) - (hi as u16);
+        csum += (WOTS_MAX_STEP as u16) - (lo as u16);
+        i += 1;
+    }
+    nibbles[64] = ((csum >> 8) & 0x0F) as u8;
+    nibbles[65] = ((csum >> 4) & 0x0F) as u8;
+    nibbles[66] = (csum & 0x0F) as u8;
+    nibbles
+}
+
+fn derive_pk_salt(seed: &[u8; 32], tree_height: u8) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-PQ-SALT-V1");
+    h.update(seed);
+    h.update(&[tree_height]);
+    h.finalize()
+}
+
+fn derive_wots_sk_elem(seed: &[u8; 32], leaf_index: u64, chain_idx: u8) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-WOTS-SK-V1");
+    h.update(seed);
+    h.update(&leaf_index.to_le_bytes());
+    h.update(&[chain_idx]);
+    h.finalize()
+}
+
+fn wots_chain_step(
+    pk_salt: &[u8; 32],
+    leaf_index: u64,
+    chain_idx: u8,
+    step_idx: u8,
+    val: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-WOTS-F-V1");
+    h.update(pk_salt);
+    h.update(&leaf_index.to_le_bytes());
+    h.update(&[chain_idx, step_idx]);
+    h.update(val);
+    h.finalize()
+}
+
+fn wots_chain_advance(
+    pk_salt: &[u8; 32],
+    leaf_index: u64,
+    chain_idx: u8,
+    start_step: u8,
+    end_step: u8,
+    mut elem: [u8; 32],
+) -> [u8; 32] {
+    let mut s = start_step;
+    while s < end_step {
+        elem = wots_chain_step(pk_salt, leaf_index, chain_idx, s, &elem);
+        s += 1;
+    }
+    elem
+}
+
+fn compute_wots_leaf_hash_from_tips(
+    pk_salt: &[u8; 32],
+    tree_height: u8,
+    leaf_index: u64,
+    tips: &[[u8; 32]; WOTS_CHAINS],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-WOTS-LEAF-V1");
+    h.update(pk_salt);
+    h.update(&[tree_height]);
+    h.update(&leaf_index.to_le_bytes());
+    let mut c = 0usize;
+    while c < WOTS_CHAINS {
+        h.update(&tips[c]);
+        c += 1;
+    }
+    h.finalize()
+}
+
+fn compute_wots_leaf_hash(
+    seed: &[u8; 32],
+    pk_salt: &[u8; 32],
+    tree_height: u8,
+    leaf_index: u64,
+) -> [u8; 32] {
+    let mut tips = [[0u8; 32]; WOTS_CHAINS];
+    let mut c = 0usize;
+    while c < WOTS_CHAINS {
+        let mut sk = derive_wots_sk_elem(seed, leaf_index, c as u8);
+        tips[c] = wots_chain_advance(pk_salt, leaf_index, c as u8, 0, WOTS_MAX_STEP, sk);
+        volatile_zero_bytes(&mut sk);
+        c += 1;
+    }
+    compute_wots_leaf_hash_from_tips(pk_salt, tree_height, leaf_index, &tips)
+}
+
+fn ots_merkle_node_hash(
+    pk_salt: &[u8; 32],
+    level: u8,
+    parent_idx: u64,
+    left: &[u8; 32],
+    right: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-OTS-NODE-V1");
+    h.update(pk_salt);
+    h.update(&[level]);
+    h.update(&parent_idx.to_le_bytes());
+    h.update(left);
+    h.update(right);
+    h.finalize()
+}
+
+fn compute_pq_public_key_root(
+    tree_height: u8,
+    pk_salt: &[u8; 32],
+    merkle_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-PQ-PK-V1");
+    h.update(&[tree_height]);
+    h.update(pk_salt);
+    h.update(merkle_root);
+    h.finalize()
+}
+
+/// Iterative zero-alloc Treehash computing the Merkle root and optional authentication path
+/// for `target_leaf` using strictly `O(tree_height)` stack memory.
+fn treehash_root_and_path(
+    seed: &[u8; 32],
+    pk_salt: &[u8; 32],
+    tree_height: u8,
+    target_leaf: Option<u64>,
+) -> ([u8; 32], [[u8; 32]; MAX_OTS_MERKLE_DEPTH]) {
+    let total_leaves = 1u64 << tree_height;
+    let mut stack_hash = [[0u8; 32]; MAX_OTS_MERKLE_DEPTH + 1];
+    let mut stack_level = [0u8; MAX_OTS_MERKLE_DEPTH + 1];
+    let mut stack_idx = [0u64; MAX_OTS_MERKLE_DEPTH + 1];
+    let mut sp = 0usize;
+    let mut auth_path = [[0u8; 32]; MAX_OTS_MERKLE_DEPTH];
+
+    let mut leaf = 0u64;
+    while leaf < total_leaves {
+        let mut cur_hash = compute_wots_leaf_hash(seed, pk_salt, tree_height, leaf);
+        let mut cur_level = 0u8;
+        let mut cur_idx = leaf;
+
+        if let Some(t) = target_leaf {
+            if tree_height > 0 && cur_idx == (t ^ 1) {
+                auth_path[0] = cur_hash;
+            }
+        }
+
+        while sp > 0 && stack_level[sp - 1] == cur_level {
+            sp -= 1;
+            let left_hash = stack_hash[sp];
+            let left_idx = stack_idx[sp];
+            let parent_idx = left_idx >> 1;
+            cur_hash = ots_merkle_node_hash(pk_salt, cur_level, parent_idx, &left_hash, &cur_hash);
+            cur_level += 1;
+            cur_idx = parent_idx;
+
+            if let Some(t) = target_leaf {
+                if cur_level < tree_height {
+                    let target_at_level = t >> cur_level;
+                    if cur_idx == (target_at_level ^ 1) {
+                        auth_path[cur_level as usize] = cur_hash;
+                    }
+                }
+            }
+        }
+
+        stack_hash[sp] = cur_hash;
+        stack_level[sp] = cur_level;
+        stack_idx[sp] = cur_idx;
+        sp += 1;
+        leaf += 1;
+    }
+
+    (stack_hash[0], auth_path)
+}
+
+/// Asymmetric post-quantum WOTS+ Merkle signature (`w = 16`, `67` SHA3-256 chains + Merkle
+/// inclusion path up to `MAX_OTS_MERKLE_DEPTH = 16`) (`CRIT-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqSignature {
+    pub leaf_index: u64,
+    pub tree_height: u8,
+    pub pk_salt: [u8; 32],
+    pub wots_chains: [[u8; 32]; WOTS_CHAINS],
+    pub auth_path: [[u8; 32]; MAX_OTS_MERKLE_DEPTH],
+}
+
+/// Verify an asymmetric [`PqSignature`] over `msg_digest` against a 32-byte public key root
+/// `expected_pubkey` in constant time (`CRIT-04`).
+///
+/// Requires ZERO private signing material!
+pub fn verify_pq_signature(
+    expected_pubkey: &[u8; 32],
+    msg_digest: &[u8; 32],
+    sig: &PqSignature,
+) -> Result<(), ProofTokenError> {
+    if (sig.tree_height as usize) > MAX_OTS_MERKLE_DEPTH {
+        return Err(ProofTokenError::InvalidTreeHeight);
+    }
+    let max_leaves = 1u64 << sig.tree_height;
+    if sig.leaf_index >= max_leaves {
+        return Err(ProofTokenError::LeafIndexOutOfRange);
+    }
+
+    let nibbles = wots_nibbles(msg_digest);
+    let mut tips = [[0u8; 32]; WOTS_CHAINS];
+    let mut c = 0usize;
+    while c < WOTS_CHAINS {
+        tips[c] = wots_chain_advance(
+            &sig.pk_salt,
+            sig.leaf_index,
+            c as u8,
+            nibbles[c],
+            WOTS_MAX_STEP,
+            sig.wots_chains[c],
+        );
+        c += 1;
+    }
+
+    let mut acc = compute_wots_leaf_hash_from_tips(
+        &sig.pk_salt,
+        sig.tree_height,
+        sig.leaf_index,
+        &tips,
+    );
+    let mut cur_idx = sig.leaf_index;
+    let mut level = 0u8;
+    while level < sig.tree_height {
+        let sib = &sig.auth_path[level as usize];
+        let parent_idx = cur_idx >> 1;
+        acc = if (cur_idx & 1) == 0 {
+            ots_merkle_node_hash(&sig.pk_salt, level, parent_idx, &acc, sib)
+        } else {
+            ots_merkle_node_hash(&sig.pk_salt, level, parent_idx, sib, &acc)
+        };
+        cur_idx = parent_idx;
+        level += 1;
+    }
+
+    let computed_pk = compute_pq_public_key_root(sig.tree_height, &sig.pk_salt, &acc);
+    if !ct_eq_32(&computed_pk, expected_pubkey) {
+        return Err(ProofTokenError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
+/// Private post-quantum WOTS+ Merkle signing key (`!Copy`, `!Clone`, volatile-zeroized on `Drop`).
+///
+/// Used ONLY by signers (validators / account holders) to produce [`PqSignature`] values.
+/// Verifiers receive ONLY the 32-byte `public_key()` root (`CRIT-04`).
+pub struct PqSignerKey {
+    seed: [u8; 32],
+    tree_height: u8,
+    pk_salt: [u8; 32],
+    public_key: [u8; 32],
+}
+
+impl PqSignerKey {
+    /// Derive a post-quantum WOTS+ Merkle keypair from a private 32-byte `seed` and
+    /// `tree_height` (`0..=MAX_OTS_MERKLE_DEPTH`).
+    pub fn from_seed(seed: [u8; 32], tree_height: u8) -> Result<Self, ProofTokenError> {
+        if (tree_height as usize) > MAX_OTS_MERKLE_DEPTH {
+            return Err(ProofTokenError::InvalidTreeHeight);
+        }
+        let pk_salt = derive_pk_salt(&seed, tree_height);
+        let (merkle_root, _) = treehash_root_and_path(&seed, &pk_salt, tree_height, None);
+        let public_key = compute_pq_public_key_root(tree_height, &pk_salt, &merkle_root);
+        Ok(Self {
+            seed,
+            tree_height,
+            pk_salt,
+            public_key,
+        })
+    }
+
+    /// Derive a keypair using the default tree height (`DEFAULT_OTS_TREE_HEIGHT = 4`, 16 leaves).
+    pub fn from_seed_default(seed: [u8; 32]) -> Result<Self, ProofTokenError> {
+        Self::from_seed(seed, DEFAULT_OTS_TREE_HEIGHT)
+    }
+
+    /// Public 32-byte SHA3-256 Merkle root safe to publish to all verifiers and committees.
+    #[inline(always)]
+    pub const fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+
+    /// Canonical 32-byte account signer address derived from `self.public_key()`.
+    #[inline]
+    pub fn signer_addr(&self) -> [u8; 32] {
+        derive_signer_addr(&self.public_key)
+    }
+
+    #[inline(always)]
+    pub const fn tree_height(&self) -> u8 {
+        self.tree_height
+    }
+
+    #[inline(always)]
+    pub const fn max_leaves(&self) -> u64 {
+        1u64 << self.tree_height
+    }
+
+    /// Produce an asymmetric [`PqSignature`] over `msg_digest` using one-time leaf `leaf_index`.
+    pub fn sign_digest(
+        &self,
+        leaf_index: u64,
+        msg_digest: &[u8; 32],
+    ) -> Result<PqSignature, ProofTokenError> {
+        if leaf_index >= self.max_leaves() {
+            return Err(ProofTokenError::LeafIndexOutOfRange);
+        }
+        let nibbles = wots_nibbles(msg_digest);
+        let mut wots_chains = [[0u8; 32]; WOTS_CHAINS];
+        let mut c = 0usize;
+        while c < WOTS_CHAINS {
+            let mut sk = derive_wots_sk_elem(&self.seed, leaf_index, c as u8);
+            wots_chains[c] =
+                wots_chain_advance(&self.pk_salt, leaf_index, c as u8, 0, nibbles[c], sk);
+            volatile_zero_bytes(&mut sk);
+            c += 1;
+        }
+        let (_, auth_path) =
+            treehash_root_and_path(&self.seed, &self.pk_salt, self.tree_height, Some(leaf_index));
+        Ok(PqSignature {
+            leaf_index,
+            tree_height: self.tree_height,
+            pk_salt: self.pk_salt,
+            wots_chains,
+            auth_path,
+        })
+    }
+
+    /// Sign a transaction authentication payload for [`VerifiedAuth::verify_and_mint`].
+    pub fn sign_auth(
+        &self,
+        ots_leaf: u64,
+        ctx: &ReplayContext,
+        payload_digest: &[u8; 32],
+    ) -> Result<PqSignature, ProofTokenError> {
+        let signer_addr = self.signer_addr();
+        let msg = compute_auth_message_digest(&signer_addr, ots_leaf, ctx, payload_digest);
+        self.sign_digest(ots_leaf, &msg)
+    }
+
+    /// Sign a batch commitment for [`VerifiedAuthBatch::verify_and_mint`].
+    pub fn sign_auth_batch(
+        &self,
+        leaf_index: u64,
+        ctx: &ReplayContext,
+        tx_count: usize,
+        tx_root: &[u8; 32],
+    ) -> Result<PqSignature, ProofTokenError> {
+        let signer_addr = self.signer_addr();
+        let msg = compute_auth_batch_digest(&signer_addr, leaf_index, ctx, tx_count, tx_root);
+        self.sign_digest(leaf_index, &msg)
+    }
+
+    /// Sign a BFT quorum vote for [`VerifiedQuorumCert::verify_and_mint`].
+    pub fn sign_qc_vote(
+        &self,
+        leaf_index: u64,
+        ctx: &ReplayContext,
+        height: u64,
+        view: u64,
+        digest: &[u8; 32],
+        committee_root: &[u8; 32],
+    ) -> Result<PqSignature, ProofTokenError> {
+        let msg = compute_qc_vote_digest(ctx, height, view, digest, committee_root);
+        self.sign_digest(leaf_index, &msg)
+    }
+
+    /// Sign a fresh-nonce `BootStatusAck` for [`BootStatusAck::verify_and_mint`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_boot_ack(
+        &self,
+        leaf_index: u64,
+        ctx: &ReplayContext,
+        validator_id: u64,
+        boot_nonce: &[u8; 32],
+        peer_tip_height: u64,
+        peer_tip_qc_hash: &[u8; 32],
+        committee_root: &[u8; 32],
+    ) -> Result<PqSignature, ProofTokenError> {
+        let msg = compute_boot_ack_digest(
+            ctx,
+            validator_id,
+            boot_nonce,
+            peer_tip_height,
+            peer_tip_qc_hash,
+            committee_root,
+        );
+        self.sign_digest(leaf_index, &msg)
+    }
+}
+
+impl Drop for PqSignerKey {
+    fn drop(&mut self) {
+        volatile_zero_bytes(&mut self.seed);
+    }
+}
+
+impl fmt::Debug for PqSignerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqSignerKey")
+            .field("tree_height", &self.tree_height)
+            .field("public_key", &self.public_key)
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+// ============================================================================
+// Sealed QC Phases & Canonical Auth Payloads
+// ============================================================================
 
 mod sealed {
     pub trait QcPhaseSealed {
@@ -94,7 +553,7 @@ impl QcPhase for PhaseTurnstileAudit {}
 /// Trait implemented by payloads that can be cryptographically bound inside [`VerifiedAuth<T>`].
 ///
 /// Guarantees that `VerifiedAuth<T>::verify_and_mint` derives `payload_digest` directly from
-/// `payload` itself, preventing mismatched `payload` vs `payload_bytes` substitution (`CRIT-03`).
+/// `payload` itself, preventing mismatched `payload` vs `payload_bytes` substitution.
 pub trait CanonicalAuthPayload {
     /// Deterministic SHA3-256 digest of the canonical encoding of `self`.
     fn canonical_payload_digest(&self) -> [u8; 32];
@@ -119,11 +578,12 @@ impl CanonicalAuthPayload for &[u8] {
     }
 }
 
-/// Derive the canonical 32-byte signer address cryptographically bound to `signer_key`.
-pub fn derive_signer_addr(signer_key: &[u8; 32]) -> [u8; 32] {
+/// Derive the canonical 32-byte signer address cryptographically bound to a 32-byte public key
+/// (`signer_pubkey = PqSignerKey::public_key()`). NEVER pass private signing secrets!
+pub fn derive_signer_addr(signer_pubkey: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(b"VRNM-SIGNER-ADDR-V1");
-    h.update(signer_key);
+    h.update(signer_pubkey);
     h.finalize()
 }
 
@@ -138,15 +598,15 @@ fn key_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
     false
 }
 
-/// Validate that `committee_keys` is non-empty, strictly sorted in ascending lexicographical
+/// Validate that `committee_pubkeys` is non-empty, strictly sorted in ascending lexicographical
 /// order, and contains zero duplicate validator pubkeys.
-pub fn validate_canonical_committee(committee_keys: &[[u8; 32]]) -> Result<(), ProofTokenError> {
-    if committee_keys.is_empty() {
+pub fn validate_canonical_committee(committee_pubkeys: &[[u8; 32]]) -> Result<(), ProofTokenError> {
+    if committee_pubkeys.is_empty() {
         return Err(ProofTokenError::CommitteeNotCanonical);
     }
     let mut i = 1usize;
-    while i < committee_keys.len() {
-        if !key_lt(&committee_keys[i - 1], &committee_keys[i]) {
+    while i < committee_pubkeys.len() {
+        if !key_lt(&committee_pubkeys[i - 1], &committee_pubkeys[i]) {
             return Err(ProofTokenError::CommitteeNotCanonical);
         }
         i += 1;
@@ -154,13 +614,13 @@ pub fn validate_canonical_committee(committee_keys: &[[u8; 32]]) -> Result<(), P
     Ok(())
 }
 
-fn committee_leaf_hash(committee_size: usize, validator_id: u64, key: &[u8; 32]) -> [u8; 32] {
+fn committee_leaf_hash(committee_size: usize, validator_id: u64, pubkey: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(&[0x00]);
     h.update(b"VRNM-COMM-LEAF-V1");
     h.update(&(committee_size as u64).to_le_bytes());
     h.update(&validator_id.to_le_bytes());
-    h.update(key);
+    h.update(pubkey);
     h.finalize()
 }
 
@@ -173,13 +633,13 @@ fn committee_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     h.finalize()
 }
 
-/// Compute the canonical SHA3-256 Merkle root over the sorted committee pubkeys (`CRIT-03`).
+/// Compute the canonical SHA3-256 Merkle root over the sorted committee public keys (`CRIT-04`).
 ///
-/// For `1 <= committee_keys.len() <= MAX_COMMITTEE_MERKLE` (64), sorts a stack copy in
+/// For `1 <= committee_pubkeys.len() <= MAX_COMMITTEE_MERKLE` (64), sorts a stack copy in
 /// ascending lexicographical order and folds a domain-separated binary SHA3-256 Merkle tree
 /// binding `(committee_size, validator_id, pubkey)` at every leaf.
-pub fn compute_committee_root(committee_keys: &[[u8; 32]]) -> [u8; 32] {
-    let n = committee_keys.len();
+pub fn compute_committee_root(committee_pubkeys: &[[u8; 32]]) -> [u8; 32] {
+    let n = committee_pubkeys.len();
     if n == 0 {
         return sha3_256(b"VRNM-COMMITTEE-EMPTY-V1");
     }
@@ -187,10 +647,9 @@ pub fn compute_committee_root(committee_keys: &[[u8; 32]]) -> [u8; 32] {
         let mut sorted = [[0u8; 32]; MAX_COMMITTEE_MERKLE];
         let mut i = 0usize;
         while i < n {
-            sorted[i] = committee_keys[i];
+            sorted[i] = committee_pubkeys[i];
             i += 1;
         }
-        // Insertion sort into canonical ascending order (stack-only, zero alloc).
         let mut a = 1usize;
         while a < n {
             let cur = sorted[a];
@@ -228,7 +687,7 @@ pub fn compute_committee_root(committee_keys: &[[u8; 32]]) -> [u8; 32] {
         h.update(&(n as u64).to_le_bytes());
         let mut idx = 0usize;
         while idx < n {
-            let leaf = committee_leaf_hash(n, idx as u64, &committee_keys[idx]);
+            let leaf = committee_leaf_hash(n, idx as u64, &committee_pubkeys[idx]);
             h.update(&leaf);
             idx += 1;
         }
@@ -236,21 +695,21 @@ pub fn compute_committee_root(committee_keys: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
-/// Compact stack-only Merkle inclusion proof binding a single `(validator_id, validator_key)`
-/// to `committee_root` (`CRIT-03`).
+/// Compact stack-only Merkle inclusion proof binding a single `(validator_id, validator_pubkey)`
+/// to `committee_root`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitteeMerkleProof {
     pub siblings: [[u8; 32]; MAX_COMMITTEE_MERKLE_DEPTH],
     pub depth: usize,
 }
 
-/// Build a [`CommitteeMerkleProof`] for `validator_id` from canonical sorted `committee_keys`.
+/// Build a [`CommitteeMerkleProof`] for `validator_id` from canonical sorted `committee_pubkeys`.
 pub fn build_committee_merkle_proof(
-    committee_keys: &[[u8; 32]],
+    committee_pubkeys: &[[u8; 32]],
     validator_id: u64,
 ) -> Result<CommitteeMerkleProof, ProofTokenError> {
-    validate_canonical_committee(committee_keys)?;
-    let n = committee_keys.len();
+    validate_canonical_committee(committee_pubkeys)?;
+    let n = committee_pubkeys.len();
     let vid = validator_id as usize;
     if n > MAX_COMMITTEE_MERKLE || vid >= n {
         return Err(ProofTokenError::InvalidValidatorId);
@@ -258,7 +717,7 @@ pub fn build_committee_merkle_proof(
     let mut level = [[0u8; 32]; MAX_COMMITTEE_MERKLE];
     let mut i = 0usize;
     while i < n {
-        level[i] = committee_leaf_hash(n, i as u64, &committee_keys[i]);
+        level[i] = committee_leaf_hash(n, i as u64, &committee_pubkeys[i]);
         i += 1;
     }
     let mut siblings = [[0u8; 32]; MAX_COMMITTEE_MERKLE_DEPTH];
@@ -293,11 +752,11 @@ pub fn build_committee_merkle_proof(
     Ok(CommitteeMerkleProof { siblings, depth })
 }
 
-/// Verify a [`CommitteeMerkleProof`] binding `(validator_id, validator_key, committee_size)`
+/// Verify a [`CommitteeMerkleProof`] binding `(validator_id, validator_pubkey, committee_size)`
 /// against `expected_committee_root`.
 pub fn verify_committee_merkle_proof(
     validator_id: u64,
-    validator_key: &[u8; 32],
+    validator_pubkey: &[u8; 32],
     committee_size: usize,
     proof: &CommitteeMerkleProof,
     expected_committee_root: &[u8; 32],
@@ -318,7 +777,7 @@ pub fn verify_committee_merkle_proof(
     if proof.depth != expected_depth {
         return Err(ProofTokenError::CommitteeRootMismatch);
     }
-    let mut acc = committee_leaf_hash(committee_size, validator_id, validator_key);
+    let mut acc = committee_leaf_hash(committee_size, validator_id, validator_pubkey);
     let mut cur_idx = vid;
     let mut d = 0usize;
     while d < proof.depth {
@@ -337,18 +796,20 @@ pub fn verify_committee_merkle_proof(
     Ok(())
 }
 
-/// Compute the canonical keyed SHA3-256 authenticator tag cryptographically binding
-/// `(signer_key, signer_addr, ots_leaf, ctx, payload_digest)` (`CRIT-03`).
-pub fn compute_keyed_auth_tag(
-    signer_key: &[u8; 32],
+// ============================================================================
+// Canonical Public Message Digests (Signed Asymmetrically via PqSignerKey)
+// ============================================================================
+
+/// Compute the canonical SHA3-256 message digest signed by a user's [`PqSignerKey`] for
+/// [`VerifiedAuth<T>`] (`CRIT-04`).
+pub fn compute_auth_message_digest(
     signer_addr: &[u8; 32],
     ots_leaf: u64,
     ctx: &ReplayContext,
     payload_digest: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-AUTH-V2");
-    h.update(signer_key);
+    h.update(b"VRNM-PQ-AUTH-MSG-V1");
     h.update(signer_addr);
     h.update(&ots_leaf.to_le_bytes());
     h.update(&ctx.to_canonical_bytes());
@@ -356,10 +817,27 @@ pub fn compute_keyed_auth_tag(
     h.finalize()
 }
 
-/// Compute the canonical per-validator BFT vote tag over
-/// `(validator_key, ctx, height, view, digest, committee_root)`.
-pub fn compute_qc_vote_tag(
-    validator_key: &[u8; 32],
+/// Compute the canonical SHA3-256 message digest signed for [`VerifiedAuthBatch`].
+pub fn compute_auth_batch_digest(
+    batch_signer_addr: &[u8; 32],
+    leaf_index: u64,
+    ctx: &ReplayContext,
+    tx_count: usize,
+    tx_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-PQ-AUTH-BATCH-MSG-V1");
+    h.update(batch_signer_addr);
+    h.update(&leaf_index.to_le_bytes());
+    h.update(&ctx.to_canonical_bytes());
+    h.update(&(tx_count as u64).to_le_bytes());
+    h.update(tx_root);
+    h.finalize()
+}
+
+/// Compute the canonical SHA3-256 BFT vote message digest signed by each committee validator
+/// (`CRIT-04`).
+pub fn compute_qc_vote_digest(
     ctx: &ReplayContext,
     height: u64,
     view: u64,
@@ -367,8 +845,7 @@ pub fn compute_qc_vote_tag(
     committee_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-QC-VOTE-V1");
-    h.update(validator_key);
+    h.update(b"VRNM-PQ-QC-VOTE-MSG-V1");
     h.update(&ctx.to_canonical_bytes());
     h.update(&height.to_le_bytes());
     h.update(&view.to_le_bytes());
@@ -377,9 +854,9 @@ pub fn compute_qc_vote_tag(
     h.finalize()
 }
 
-/// Compute the canonical per-validator `BootStatusAck` authentication tag.
-pub fn compute_boot_ack_tag(
-    validator_key: &[u8; 32],
+/// Compute the canonical SHA3-256 `BootStatusAck` message digest signed by a committee validator
+/// (`CRIT-04`, `HIGH-05`).
+pub fn compute_boot_ack_digest(
     ctx: &ReplayContext,
     validator_id: u64,
     boot_nonce: &[u8; 32],
@@ -388,8 +865,7 @@ pub fn compute_boot_ack_tag(
     committee_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-BOOT-ACK-V1");
-    h.update(validator_key);
+    h.update(b"VRNM-PQ-BOOT-ACK-MSG-V1");
     h.update(&ctx.to_canonical_bytes());
     h.update(&validator_id.to_le_bytes());
     h.update(boot_nonce);
@@ -399,11 +875,16 @@ pub fn compute_boot_ack_tag(
     h.finalize()
 }
 
+// ============================================================================
+// Sealed Proof-Carrying Tokens
+// ============================================================================
+
 /// Sealed proof-carrying authentication token wrapping a verified payload `T`.
 ///
 /// Private fields make it impossible for outer crates to construct `VerifiedAuth<T>`
-/// without passing constant-time authentication bound to `(signer_addr, ots_leaf,
-/// ReplayContext, payload.canonical_payload_digest())` (`CRIT-03`).
+/// without passing asymmetric WOTS+ Merkle signature verification bound to
+/// `(signer_pubkey, signer_addr, ots_leaf, ReplayContext, payload.canonical_payload_digest())`
+/// (`CRIT-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAuth<T> {
     payload: T,
@@ -415,38 +896,39 @@ pub struct VerifiedAuth<T> {
 }
 
 impl<T: CanonicalAuthPayload> VerifiedAuth<T> {
-    /// Verify `claimed_tag` against `(signer_key, signer_addr, ots_leaf, context,
-    /// payload.canonical_payload_digest())` in constant time and mint a sealed
-    /// [`VerifiedAuth<T>`] (`CRIT-03`).
+    /// Verify asymmetric [`PqSignature`] against `(signer_pubkey, signer_addr, ots_leaf,
+    /// context, payload.canonical_payload_digest())` and mint a sealed [`VerifiedAuth<T>`]
+    /// (`CRIT-04`).
     pub fn verify_and_mint(
         payload: T,
         context: ReplayContext,
         expected_domain: DomainTag,
         signer_addr: [u8; 32],
-        signer_key: &[u8; 32],
+        signer_pubkey: &[u8; 32],
         ots_leaf: u64,
-        claimed_tag: &[u8; 32],
+        signature: &PqSignature,
     ) -> Result<Self, ProofTokenError> {
         if context.domain != expected_domain {
             return Err(ProofTokenError::InvalidDomain);
         }
-        let derived_addr = derive_signer_addr(signer_key);
+        if signature.leaf_index != ots_leaf {
+            return Err(ProofTokenError::LeafIndexOutOfRange);
+        }
+        let derived_addr = derive_signer_addr(signer_pubkey);
         if !ct_eq_32(&derived_addr, &signer_addr) {
             return Err(ProofTokenError::SignerAddressMismatch);
         }
         let payload_digest = payload.canonical_payload_digest();
-        let expected =
-            compute_keyed_auth_tag(signer_key, &signer_addr, ots_leaf, &context, &payload_digest);
-        if !ct_eq_32(&expected, claimed_tag) {
-            return Err(ProofTokenError::AuthenticationFailed);
-        }
+        let auth_digest =
+            compute_auth_message_digest(&signer_addr, ots_leaf, &context, &payload_digest);
+        verify_pq_signature(signer_pubkey, &auth_digest, signature)?;
         Ok(Self {
             payload,
             context,
             signer_addr,
             ots_leaf,
             payload_digest,
-            auth_digest: expected,
+            auth_digest,
         })
     }
 }
@@ -499,29 +981,27 @@ pub struct VerifiedAuthBatch {
 }
 
 impl VerifiedAuthBatch {
-    /// Verify a batch authenticator over `(context, tx_count, tx_root)` and mint a sealed
-    /// [`VerifiedAuthBatch`].
+    /// Verify an asymmetric [`PqSignature`] over `(context, tx_count, tx_root)` against
+    /// `batch_pubkey` and mint a sealed [`VerifiedAuthBatch`] (`CRIT-04`).
     pub fn verify_and_mint(
         context: ReplayContext,
         tx_count: usize,
         tx_root: [u8; 32],
-        batch_key: &[u8; 32],
-        claimed_tag: &[u8; 32],
+        batch_pubkey: &[u8; 32],
+        signature: &PqSignature,
     ) -> Result<Self, ProofTokenError> {
         if context.domain != DomainTag::ExpressTxAuth {
             return Err(ProofTokenError::InvalidDomain);
         }
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM-AUTH-BATCH-V1");
-        h.update(&(tx_count as u64).to_le_bytes());
-        h.update(&tx_root);
-        let batch_digest = h.finalize();
-        let batch_signer_addr = derive_signer_addr(batch_key);
-        let expected =
-            compute_keyed_auth_tag(batch_key, &batch_signer_addr, 0, &context, &batch_digest);
-        if !ct_eq_32(&expected, claimed_tag) {
-            return Err(ProofTokenError::AuthenticationFailed);
-        }
+        let batch_signer_addr = derive_signer_addr(batch_pubkey);
+        let msg = compute_auth_batch_digest(
+            &batch_signer_addr,
+            signature.leaf_index,
+            &context,
+            tx_count,
+            &tx_root,
+        );
+        verify_pq_signature(batch_pubkey, &msg, signature)?;
         Ok(Self {
             context,
             tx_count,
@@ -551,19 +1031,20 @@ impl VerifiedAuthBatch {
     }
 }
 
-/// A single validator's signed vote entry passed to [`VerifiedQuorumCert::verify_and_mint`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A single validator's asymmetrically signed vote entry passed to
+/// [`VerifiedQuorumCert::verify_and_mint`] (`CRIT-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuorumVoteInput {
     pub validator_id: u64,
-    pub tag: [u8; 32],
+    pub signature: PqSignature,
 }
 
 /// Sealed phase-typed Quorum Certificate (`PhasePrepare`, `PhaseCommit`,
 /// `PhaseHeaderFinality`, `PhaseShieldWithdraw`, or `PhaseTurnstileAudit`).
 ///
 /// Private fields prevent outer code from forging a QC without presenting `>= params.threshold`
-/// distinct valid committee votes from canonical sorted `committee_keys` whose Merkle root
-/// matches `committee_root` (`CRIT-03`).
+/// distinct valid asymmetric committee signatures against canonical sorted `committee_pubkeys`
+/// whose Merkle root matches `committee_root` (`CRIT-04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedQuorumCert<P: QcPhase> {
     context: ReplayContext,
@@ -577,10 +1058,10 @@ pub struct VerifiedQuorumCert<P: QcPhase> {
 }
 
 impl<P: QcPhase> VerifiedQuorumCert<P> {
-    /// Verify `committee_keys` against `committee_root`, then verify `votes` against
-    /// `committee_keys` and BFT safety `params`, minting a sealed `VerifiedQuorumCert<P>`
-    /// iff `votes.len() >= params.threshold` with strictly distinct in-range validator IDs
-    /// and valid constant-time vote authenticators (`CRIT-03`).
+    /// Verify `committee_pubkeys` against `committee_root`, then verify each asymmetric
+    /// [`PqSignature`] in `votes` against `committee_pubkeys[vid]` and BFT safety `params`,
+    /// minting a sealed `VerifiedQuorumCert<P>` iff `votes.len() >= params.threshold` with
+    /// strictly distinct in-range validator IDs (`CRIT-04`).
     pub fn verify_and_mint(
         context: ReplayContext,
         height: u64,
@@ -588,19 +1069,19 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
         digest: [u8; 32],
         committee_root: [u8; 32],
         params: BftParams,
-        committee_keys: &[[u8; 32]],
+        committee_pubkeys: &[[u8; 32]],
         votes: &[QuorumVoteInput],
     ) -> Result<Self, ProofTokenError> {
         if context.domain != P::EXPECTED_DOMAIN {
             return Err(ProofTokenError::InvalidDomain);
         }
-        if !params.is_valid() || committee_keys.len() != params.committee_size {
+        if !params.is_valid() || committee_pubkeys.len() != params.committee_size {
             return Err(ProofTokenError::InvalidCommittee(
                 BftSmError::InvalidCommitteeSize,
             ));
         }
-        validate_canonical_committee(committee_keys)?;
-        let computed_root = compute_committee_root(committee_keys);
+        validate_canonical_committee(committee_pubkeys)?;
+        let computed_root = compute_committee_root(committee_pubkeys);
         if !ct_eq_32(&computed_root, &committee_root) {
             return Err(ProofTokenError::CommitteeRootMismatch);
         }
@@ -608,10 +1089,11 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
             return Err(ProofTokenError::QuorumNotMet);
         }
 
+        let vote_msg = compute_qc_vote_digest(&context, height, view, &digest, &committee_root);
         let mut i = 0usize;
         while i < votes.len() {
             let vid = votes[i].validator_id as usize;
-            if vid >= committee_keys.len() {
+            if vid >= committee_pubkeys.len() {
                 return Err(ProofTokenError::InvalidValidatorId);
             }
             let mut j = 0usize;
@@ -621,17 +1103,7 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
                 }
                 j += 1;
             }
-            let expected = compute_qc_vote_tag(
-                &committee_keys[vid],
-                &context,
-                height,
-                view,
-                &digest,
-                &committee_root,
-            );
-            if !ct_eq_32(&expected, &votes[i].tag) {
-                return Err(ProofTokenError::AuthenticationFailed);
-            }
+            verify_pq_signature(&committee_pubkeys[vid], &vote_msg, &votes[i].signature)?;
             i += 1;
         }
 
@@ -683,12 +1155,8 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
     }
 }
 
-/// Sealed fresh-nonce `BootStatusAck` signed by an active committee validator (`CRIT-R2-04`,
-/// `CRIT-03`).
-///
-/// Bound strictly to `DomainTag::BootStatusAck`, local `active_committee_root` (verified
-/// against canonical sorted `committee_keys` or a [`CommitteeMerkleProof`]), and the booting
-/// node's fresh `boot_nonce` (defeating 2-Sybil stale historical QC replay and key-root forgery).
+/// Sealed fresh-nonce `BootStatusAck` asymmetrically signed by an active committee validator
+/// (`CRIT-R2-04`, `CRIT-04`, `HIGH-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootStatusAck {
     validator_id: u64,
@@ -700,9 +1168,8 @@ pub struct BootStatusAck {
 }
 
 impl BootStatusAck {
-    /// Verify an active-committee validator's fresh-nonce `BootStatusAck` against the full
-    /// canonical sorted `committee_keys` (cryptographically verified against `committee_root`)
-    /// and mint the sealed token (`CRIT-03`).
+    /// Verify an active-committee validator's fresh-nonce `BootStatusAck` against canonical
+    /// sorted `committee_pubkeys` and its asymmetric [`PqSignature`] (`CRIT-04`).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_mint(
         validator_id: u64,
@@ -711,23 +1178,22 @@ impl BootStatusAck {
         peer_tip_height: u64,
         peer_tip_qc_hash: [u8; 32],
         committee_root: [u8; 32],
-        committee_keys: &[[u8; 32]],
-        claimed_tag: &[u8; 32],
+        committee_pubkeys: &[[u8; 32]],
+        signature: &PqSignature,
     ) -> Result<Self, ProofTokenError> {
         if context.domain != DomainTag::BootStatusAck {
             return Err(ProofTokenError::InvalidDomain);
         }
-        validate_canonical_committee(committee_keys)?;
+        validate_canonical_committee(committee_pubkeys)?;
         let vid = validator_id as usize;
-        if vid >= committee_keys.len() {
+        if vid >= committee_pubkeys.len() {
             return Err(ProofTokenError::InvalidValidatorId);
         }
-        let computed_root = compute_committee_root(committee_keys);
+        let computed_root = compute_committee_root(committee_pubkeys);
         if !ct_eq_32(&computed_root, &committee_root) {
             return Err(ProofTokenError::CommitteeRootMismatch);
         }
-        let expected = compute_boot_ack_tag(
-            &committee_keys[vid],
+        let ack_msg = compute_boot_ack_digest(
             &context,
             validator_id,
             &boot_nonce,
@@ -735,9 +1201,7 @@ impl BootStatusAck {
             &peer_tip_qc_hash,
             &committee_root,
         );
-        if !ct_eq_32(&expected, claimed_tag) {
-            return Err(ProofTokenError::AuthenticationFailed);
-        }
+        verify_pq_signature(&committee_pubkeys[vid], &ack_msg, signature)?;
         Ok(Self {
             validator_id,
             context,
@@ -749,8 +1213,8 @@ impl BootStatusAck {
     }
 
     /// Verify an active-committee validator's fresh-nonce `BootStatusAck` using a compact
-    /// [`CommitteeMerkleProof`] authenticating `(validator_id, validator_key)` against
-    /// `committee_root` (`CRIT-03`).
+    /// [`CommitteeMerkleProof`] authenticating `(validator_id, validator_pubkey)` against
+    /// `committee_root` and verifying its asymmetric [`PqSignature`] (`CRIT-04`).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_mint_with_proof(
         validator_id: u64,
@@ -760,22 +1224,21 @@ impl BootStatusAck {
         peer_tip_qc_hash: [u8; 32],
         committee_root: [u8; 32],
         committee_size: usize,
-        validator_key: &[u8; 32],
+        validator_pubkey: &[u8; 32],
         proof: &CommitteeMerkleProof,
-        claimed_tag: &[u8; 32],
+        signature: &PqSignature,
     ) -> Result<Self, ProofTokenError> {
         if context.domain != DomainTag::BootStatusAck {
             return Err(ProofTokenError::InvalidDomain);
         }
         verify_committee_merkle_proof(
             validator_id,
-            validator_key,
+            validator_pubkey,
             committee_size,
             proof,
             &committee_root,
         )?;
-        let expected = compute_boot_ack_tag(
-            validator_key,
+        let ack_msg = compute_boot_ack_digest(
             &context,
             validator_id,
             &boot_nonce,
@@ -783,9 +1246,7 @@ impl BootStatusAck {
             &peer_tip_qc_hash,
             &committee_root,
         );
-        if !ct_eq_32(&expected, claimed_tag) {
-            return Err(ProofTokenError::AuthenticationFailed);
-        }
+        verify_pq_signature(validator_pubkey, &ack_msg, signature)?;
         Ok(Self {
             validator_id,
             context,
@@ -838,16 +1299,26 @@ pub enum BootQuorumMode {
     CoordinatedTotalRestart,
 }
 
+/// Verified peer tip `(peer_tip_height, peer_tip_qc_hash)` returned by [`verify_boot_ack_quorum`]
+/// (`HIGH-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedBootTip {
+    pub peer_tip_height: u64,
+    pub peer_tip_qc_hash: [u8; 32],
+}
+
 /// Verify a set of sealed [`BootStatusAck`] tokens against `(params, expected_chain_id,
-/// expected_boot_nonce, expected_committee_root)` and return the maximum reported tip height.
+/// expected_shard_id, expected_boot_nonce, expected_committee_root)`, enforcing strict
+/// cross-shard isolation and consistent `peer_tip_qc_hash` at equal heights (`HIGH-05`).
 pub fn verify_boot_ack_quorum(
     acks: &[BootStatusAck],
     params: BftParams,
     mode: BootQuorumMode,
     expected_chain_id: u64,
+    expected_shard_id: u16,
     expected_boot_nonce: &[u8; 32],
     expected_committee_root: &[u8; 32],
-) -> Result<u64, ProofTokenError> {
+) -> Result<VerifiedBootTip, ProofTokenError> {
     if !params.is_valid() {
         return Err(ProofTokenError::InvalidCommittee(
             BftSmError::InvalidCommitteeSize,
@@ -862,6 +1333,8 @@ pub fn verify_boot_ack_quorum(
     }
 
     let mut max_tip = 0u64;
+    let mut max_tip_qc_hash = [0u8; 32];
+    let mut have_tip = false;
     let mut i = 0usize;
     while i < acks.len() {
         let ack = &acks[i];
@@ -869,6 +1342,7 @@ pub fn verify_boot_ack_quorum(
             return Err(ProofTokenError::InvalidValidatorId);
         }
         if ack.context.chain_id != expected_chain_id
+            || ack.context.shard_id != expected_shard_id
             || ack.context.domain != DomainTag::BootStatusAck
             || !ct_eq_32(&ack.boot_nonce, expected_boot_nonce)
             || !ct_eq_32(&ack.committee_root, expected_committee_root)
@@ -880,14 +1354,25 @@ pub fn verify_boot_ack_quorum(
             if acks[j].validator_id == ack.validator_id {
                 return Err(ProofTokenError::DuplicateSigner);
             }
+            // Enforce consistent peer_tip_qc_hash across all acks reporting the same height.
+            if acks[j].peer_tip_height == ack.peer_tip_height
+                && !ct_eq_32(&acks[j].peer_tip_qc_hash, &ack.peer_tip_qc_hash)
+            {
+                return Err(ProofTokenError::BootAckMismatch);
+            }
             j += 1;
         }
-        if ack.peer_tip_height > max_tip {
+        if !have_tip || ack.peer_tip_height > max_tip {
             max_tip = ack.peer_tip_height;
+            max_tip_qc_hash = ack.peer_tip_qc_hash;
+            have_tip = true;
         }
         i += 1;
     }
-    Ok(max_tip)
+    Ok(VerifiedBootTip {
+        peer_tip_height: max_tip,
+        peer_tip_qc_hash: max_tip_qc_hash,
+    })
 }
 
 #[cfg(test)]
@@ -895,51 +1380,128 @@ mod tests {
     use super::*;
     use crate::bft_sm::compute_bft_params;
 
+    fn make_sorted_committee(seeds: [[u8; 32]; 4]) -> ([PqSignerKey; 4], [[u8; 32]; 4], [u8; 32]) {
+        let mut signers = [
+            PqSignerKey::from_seed(seeds[0], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[1], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[2], 3).unwrap(),
+            PqSignerKey::from_seed(seeds[3], 3).unwrap(),
+        ];
+        // Insertion-sort signers by ascending public_key so committee_pubkeys is strictly canonical!
+        for i in 1..4 {
+            let mut j = i;
+            while j > 0 && key_lt(&signers[j].public_key(), &signers[j - 1].public_key()) {
+                signers.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        let pubkeys = [
+            signers[0].public_key(),
+            signers[1].public_key(),
+            signers[2].public_key(),
+            signers[3].public_key(),
+        ];
+        let comm_root = compute_committee_root(&pubkeys);
+        (signers, pubkeys, comm_root)
+    }
+
     #[test]
-    fn test_qc_and_boot_ack_quorum_verification_and_root_binding() {
+    fn test_asymmetric_qc_and_boot_ack_quorum_verification_and_cross_shard_rejection() {
         let params = compute_bft_params(4).unwrap(); // N=4, f=1, t=3
-        let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
-        let comm_root = compute_committee_root(&keys);
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
         let ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BftHeaderFinality);
         let digest = [0xABu8; 32];
 
         let votes = [
             QuorumVoteInput {
                 validator_id: 0,
-                tag: compute_qc_vote_tag(&keys[0], &ctx, 1, 0, &digest, &comm_root),
+                signature: signers[0]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
-                tag: compute_qc_vote_tag(&keys[1], &ctx, 1, 0, &digest, &comm_root),
+                signature: signers[1]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
-                tag: compute_qc_vote_tag(&keys[2], &ctx, 1, 0, &digest, &comm_root),
+                signature: signers[2]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
         ];
 
         let qc = VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
-            ctx, 1, 0, digest, comm_root, params, &keys, &votes,
+            ctx, 1, 0, digest, comm_root, params, &pubkeys, &votes,
         )
         .unwrap();
         assert_eq!(qc.digest(), digest);
         assert_eq!(qc.signer_count(), 3);
         assert_eq!(qc.bft_params(), params);
 
-        // CRIT-03: Forged attacker keys against target committee_root MUST be rejected!
-        let attacker_keys = [[0x10u8; 32], [0x20u8; 32], [0x30u8; 32], [0x40u8; 32]];
-        let attacker_votes = [
+        // CRIT-04: Compromised validator 0 holding ALL `pubkeys` + valid signatures on `digest`
+        // CANNOT forge a vote for validator 1 on a different `forged_digest`, nor swap signatures!
+        let forged_digest = [0xCDu8; 32];
+        assert_eq!(
+            VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
+                ctx,
+                1,
+                0,
+                forged_digest,
+                comm_root,
+                params,
+                &pubkeys,
+                &votes,
+            ),
+            Err(ProofTokenError::AuthenticationFailed)
+        );
+        // Substituting validator 0's signature under validator 1's ID MUST fail!
+        let swapped_votes = [
+            votes[0].clone(),
+            QuorumVoteInput {
+                validator_id: 1,
+                signature: votes[0].signature.clone(),
+            },
+            votes[2].clone(),
+        ];
+        assert_eq!(
+            VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
+                ctx,
+                1,
+                0,
+                digest,
+                comm_root,
+                params,
+                &pubkeys,
+                &swapped_votes,
+            ),
+            Err(ProofTokenError::AuthenticationFailed)
+        );
+
+        // Forged attacker committee against target committee_root MUST be rejected!
+        let (att_signers, att_pubkeys, _) =
+            make_sorted_committee([[0x10u8; 32], [0x20u8; 32], [0x30u8; 32], [0x40u8; 32]]);
+        let att_votes = [
             QuorumVoteInput {
                 validator_id: 0,
-                tag: compute_qc_vote_tag(&attacker_keys[0], &ctx, 1, 0, &digest, &comm_root),
+                signature: att_signers[0]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
-                tag: compute_qc_vote_tag(&attacker_keys[1], &ctx, 1, 0, &digest, &comm_root),
+                signature: att_signers[1]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
-                tag: compute_qc_vote_tag(&attacker_keys[2], &ctx, 1, 0, &digest, &comm_root),
+                signature: att_signers[2]
+                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .unwrap(),
             },
         ];
         assert_eq!(
@@ -950,81 +1512,59 @@ mod tests {
                 digest,
                 comm_root,
                 params,
-                &attacker_keys,
-                &attacker_votes,
+                &att_pubkeys,
+                &att_votes,
             ),
             Err(ProofTokenError::CommitteeRootMismatch)
         );
 
         // Duplicate signer rejected!
-        let dup_votes = [votes[0], votes[0], votes[2]];
+        let dup_votes = [votes[0].clone(), votes[0].clone(), votes[2].clone()];
         assert_eq!(
             VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
-                ctx, 1, 0, digest, comm_root, params, &keys, &dup_votes
+                ctx, 1, 0, digest, comm_root, params, &pubkeys, &dup_votes
             ),
             Err(ProofTokenError::DuplicateSigner)
         );
 
-        // BootStatusAck >= f+1 (2 of 4) active catch-up & >= 2f+1 (3 of 4) total restart.
+        // BootStatusAck >= f+1 (2 of 4) & >= 2f+1 (3 of 4) + HIGH-05 shard & tip_qc_hash binding!
         let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
         let nonce = [0x77u8; 32];
-        // Forged BootStatusAck with attacker keys against target comm_root MUST fail!
-        assert_eq!(
-            BootStatusAck::verify_and_mint(
-                0,
-                boot_ctx,
-                nonce,
-                10,
-                digest,
-                comm_root,
-                &attacker_keys,
-                &compute_boot_ack_tag(
-                    &attacker_keys[0],
-                    &boot_ctx,
-                    0,
-                    &nonce,
-                    10,
-                    &digest,
-                    &comm_root,
-                ),
-            ),
-            Err(ProofTokenError::CommitteeRootMismatch)
-        );
+        let hash_10 = [0x10u8; 32];
+        let hash_12 = [0x12u8; 32];
+        let hash_12_conflict = [0x99u8; 32];
 
+        let sig_a0 = signers[0]
+            .sign_boot_ack(1, &boot_ctx, 0, &nonce, 10, &hash_10, &comm_root)
+            .unwrap();
         let a0 = BootStatusAck::verify_and_mint(
-            0,
-            boot_ctx,
-            nonce,
-            10,
-            digest,
-            comm_root,
-            &keys,
-            &compute_boot_ack_tag(&keys[0], &boot_ctx, 0, &nonce, 10, &digest, &comm_root),
+            0, boot_ctx, nonce, 10, hash_10, comm_root, &pubkeys, &sig_a0,
         )
         .unwrap();
-        let proof1 = build_committee_merkle_proof(&keys, 1).unwrap();
+
+        let proof1 = build_committee_merkle_proof(&pubkeys, 1).unwrap();
+        let sig_a1 = signers[1]
+            .sign_boot_ack(1, &boot_ctx, 1, &nonce, 12, &hash_12, &comm_root)
+            .unwrap();
         let a1 = BootStatusAck::verify_and_mint_with_proof(
             1,
             boot_ctx,
             nonce,
             12,
-            digest,
+            hash_12,
             comm_root,
-            keys.len(),
-            &keys[1],
+            pubkeys.len(),
+            &pubkeys[1],
             &proof1,
-            &compute_boot_ack_tag(&keys[1], &boot_ctx, 1, &nonce, 12, &digest, &comm_root),
+            &sig_a1,
         )
         .unwrap();
+
+        let sig_a2 = signers[2]
+            .sign_boot_ack(1, &boot_ctx, 2, &nonce, 12, &hash_12, &comm_root)
+            .unwrap();
         let a2 = BootStatusAck::verify_and_mint(
-            2,
-            boot_ctx,
-            nonce,
-            12,
-            digest,
-            comm_root,
-            &keys,
-            &compute_boot_ack_tag(&keys[2], &boot_ctx, 2, &nonce, 12, &digest, &comm_root),
+            2, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a2,
         )
         .unwrap();
 
@@ -1034,17 +1574,63 @@ mod tests {
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
+                0,
                 &nonce,
                 &comm_root
             ),
-            Ok(12)
+            Ok(VerifiedBootTip {
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
+            })
         );
+        // HIGH-05: Cross-shard replay (acks signed for shard 0 verified against shard 1) MUST fail!
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a0, a1],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                1,
+                &nonce,
+                &comm_root
+            ),
+            Err(ProofTokenError::BootAckMismatch)
+        );
+        // HIGH-05: Conflicting peer_tip_qc_hash at equal height 12 MUST fail BootAckMismatch!
+        let sig_a2_conflict = signers[2]
+            .sign_boot_ack(2, &boot_ctx, 2, &nonce, 12, &hash_12_conflict, &comm_root)
+            .unwrap();
+        let a2_conflict = BootStatusAck::verify_and_mint(
+            2,
+            boot_ctx,
+            nonce,
+            12,
+            hash_12_conflict,
+            comm_root,
+            &pubkeys,
+            &sig_a2_conflict,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a1, a2_conflict],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Err(ProofTokenError::BootAckMismatch)
+        );
+
         assert_eq!(
             verify_boot_ack_quorum(
                 &[a0, a1],
                 params,
                 BootQuorumMode::CoordinatedTotalRestart,
                 1,
+                0,
                 &nonce,
                 &comm_root
             ),
@@ -1056,48 +1642,53 @@ mod tests {
                 params,
                 BootQuorumMode::CoordinatedTotalRestart,
                 1,
+                0,
                 &nonce,
                 &comm_root
             ),
-            Ok(12)
+            Ok(VerifiedBootTip {
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
+            })
         );
     }
 
     #[test]
-    fn test_verified_auth_binds_signer_addr_ots_leaf_context_and_payload() {
-        let key = [0x42u8; 32];
-        let addr = derive_signer_addr(&key);
+    fn test_asymmetric_verified_auth_binds_pubkey_addr_ots_leaf_context_and_payload() {
+        let signer = PqSignerKey::from_seed([0x42u8; 32], 4).unwrap();
+        let pubkey = signer.public_key();
+        let addr = signer.signer_addr();
         let ctx = ReplayContext::new(1, 2, 5, 0, DomainTag::ExpressTxAuth);
         let payload = [0x99u8; 32];
         let pdig = payload.canonical_payload_digest();
-        let tag = compute_keyed_auth_tag(&key, &addr, 7, &ctx, &pdig);
+        let sig = signer.sign_auth(7, &ctx, &pdig).unwrap();
 
         let auth = VerifiedAuth::verify_and_mint(
             payload,
             ctx,
             DomainTag::ExpressTxAuth,
             addr,
-            &key,
+            &pubkey,
             7,
-            &tag,
+            &sig,
         )
         .unwrap();
         assert_eq!(auth.signer_addr(), addr);
         assert_eq!(auth.ots_leaf(), 7);
         assert_eq!(auth.payload_digest(), pdig);
 
-        // Wrong ots_leaf MUST fail authentication!
+        // Wrong ots_leaf MUST fail LeafIndexOutOfRange!
         assert_eq!(
             VerifiedAuth::verify_and_mint(
                 payload,
                 ctx,
                 DomainTag::ExpressTxAuth,
                 addr,
-                &key,
+                &pubkey,
                 8,
-                &tag,
+                &sig,
             ),
-            Err(ProofTokenError::AuthenticationFailed)
+            Err(ProofTokenError::LeafIndexOutOfRange)
         );
 
         // Wrong signer_addr MUST fail SignerAddressMismatch!
@@ -1107,14 +1698,14 @@ mod tests {
                 ctx,
                 DomainTag::ExpressTxAuth,
                 [0x00u8; 32],
-                &key,
+                &pubkey,
                 7,
-                &tag,
+                &sig,
             ),
             Err(ProofTokenError::SignerAddressMismatch)
         );
 
-        // Mutated payload MUST fail authentication!
+        // Mutated payload MUST fail asymmetric WOTS+ verification!
         let mut bad_payload = payload;
         bad_payload[0] ^= 1;
         assert_eq!(
@@ -1123,11 +1714,34 @@ mod tests {
                 ctx,
                 DomainTag::ExpressTxAuth,
                 addr,
-                &key,
+                &pubkey,
                 7,
-                &tag,
+                &sig,
             ),
             Err(ProofTokenError::AuthenticationFailed)
         );
+
+        // Bit-flip in WOTS chain element MUST fail verification!
+        let mut bad_sig = sig.clone();
+        bad_sig.wots_chains[0][0] ^= 0x80;
+        assert_eq!(
+            VerifiedAuth::verify_and_mint(
+                payload,
+                ctx,
+                DomainTag::ExpressTxAuth,
+                addr,
+                &pubkey,
+                7,
+                &bad_sig,
+            ),
+            Err(ProofTokenError::AuthenticationFailed)
+        );
+
+        // VerifiedAuthBatch asymmetric verification roundtrip!
+        let batch_sig = signer.sign_auth_batch(3, &ctx, 10, &[0x55u8; 32]).unwrap();
+        let batch =
+            VerifiedAuthBatch::verify_and_mint(ctx, 10, [0x55u8; 32], &pubkey, &batch_sig).unwrap();
+        assert_eq!(batch.tx_count(), 10);
+        assert_eq!(batch.batch_signer_addr(), addr);
     }
 }

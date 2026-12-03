@@ -44,6 +44,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.SupplyTurnstile.global_supply_conservation
 #print axioms VernamKernel.SupplyTurnstile.drain_only_zero_escape_inflation
 #print axioms VernamKernel.SupplyTurnstile.spdz_sum_audit_soundness
+#print axioms VernamKernel.SupplyTurnstile.next_pool_id_nonzero_preserved
 
 -- SpdzMac + C-01 RLC + AtomicU8 EpochTaintLatch
 #print axioms VernamKernel.SpdzMac.it_mac_unique_alpha_solution
@@ -56,23 +57,27 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.SpdzMac.exclusive_opening_single_query_bound
 #print axioms VernamKernel.SpdzMac.atomic_u8_single_query_abort
 
--- BftBgw + LockState + BootStatusAck + PSS
+-- BftBgw + LockState + BootStatusAck + Catch-Up + PSS
 #print axioms VernamKernel.BftBgw.bft_quorum_intersection
 #print axioms VernamKernel.BftBgw.lock_state_safety
 #print axioms VernamKernel.BftBgw.boot_status_ack_honest_intersection
+#print axioms VernamKernel.BftBgw.boot_ack_cross_shard_rejected
+#print axioms VernamKernel.BftBgw.boot_sync_catchup_liveness
 #print axioms VernamKernel.BftBgw.pss_refresh_preserves_secret
 #print axioms VernamKernel.BftBgw.bgw_unique_decoding_and_pss
 
--- CertifiedRandomness + Rational CHSH + 1-of-M + Chor-Goldreich
+-- CertifiedRandomness + Rational CHSH (Slope 360) + 1-of-M + Multi-Output Chor-Goldreich
 #print axioms VernamKernel.CertifiedRandomness.chsh_classical_bound_rejected
 #print axioms VernamKernel.CertifiedRandomness.chsh_tsirelson_bound_rejected
 #print axioms VernamKernel.CertifiedRandomness.chsh_superclassical_positive_min_entropy
+#print axioms VernamKernel.CertifiedRandomness.chsh_convex_tangent_slope_sound
 #print axioms VernamKernel.CertifiedRandomness.chsh_rational_min_entropy_bound
 #print axioms VernamKernel.CertifiedRandomness.multi_source_one_honest_uniform_survival
 #print axioms VernamKernel.CertifiedRandomness.multisource_1_of_m_uniform_survival
 #print axioms VernamKernel.CertifiedRandomness.chor_goldreich_bilinear_toeplitz_soundness
+#print axioms VernamKernel.CertifiedRandomness.chor_goldreich_bilinear_toeplitz_multi_output_sound
 
--- CommitGate + 0-Safe OTS Sliding Window + All 10 Invariants
+-- CommitGate + 0-Safe OTS Sliding Window + All 10 Invariants + Anti-Replay + Sparse MST
 #print axioms VernamKernel.CommitGate.ots_sliding_window_sound
 #print axioms VernamKernel.CommitGate.commit_gate_preserves_all_invariants
 #print axioms VernamKernel.CommitGate.commit_preserves_all_10_invariants
@@ -81,6 +86,8 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.unbound_qc_never_freezes
 #print axioms VernamKernel.CommitGate.qc_digest_binding_before_freeze
 #print axioms VernamKernel.CommitGate.f1_taint_never_freezes_l1
+#print axioms VernamKernel.CommitGate.shield_withdraw_nullifier_no_replay
+#print axioms VernamKernel.CommitGate.capacity_independent_mst_root
 #print axioms VernamKernel.CommitGate.slash_before_unbond_sound
 #print axioms VernamKernel.CommitGate.slash_strictly_precedes_unbond
 #print axioms VernamKernel.CommitGate.epoch_barrier_atomicity

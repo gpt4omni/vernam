@@ -658,7 +658,19 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
     // Objective TurnstileSolvencyAnomaly requires full-committee VerifiedMacReceipt,
     // quorum-signed PhaseTurnstileAudit QC, and non-zero delta (CRIT-03).
     let params = bft_sm::compute_bft_params(4).expect("bft params");
-    let comm_keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+    let mut signers = [
+        proof_tokens::PqSignerKey::from_seed([1u8; 32], 4).expect("signer 0"),
+        proof_tokens::PqSignerKey::from_seed([2u8; 32], 4).expect("signer 1"),
+        proof_tokens::PqSignerKey::from_seed([3u8; 32], 4).expect("signer 2"),
+        proof_tokens::PqSignerKey::from_seed([4u8; 32], 4).expect("signer 3"),
+    ];
+    signers.sort_by_key(|s| s.public_key());
+    let comm_keys = [
+        signers[0].public_key(),
+        signers[1].public_key(),
+        signers[2].public_key(),
+        signers[3].public_key(),
+    ];
     let comm_root = proof_tokens::compute_committee_root(&comm_keys);
     let residuals = [
         field::SecretField::ZERO,
@@ -692,36 +704,21 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
             let votes = [
                 proof_tokens::QuorumVoteInput {
                     validator_id: 0,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[0],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[0]
+                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 0"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 1,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[1],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[1]
+                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 1"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 2,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[2],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[2]
+                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 2"),
                 },
             ];
             let audit_qc = proof_tokens::VerifiedQuorumCert::<proof_tokens::PhaseTurnstileAudit>::verify_and_mint(
@@ -769,36 +766,21 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
             let votes = [
                 proof_tokens::QuorumVoteInput {
                     validator_id: 0,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[0],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[0]
+                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 0"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 1,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[1],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[1]
+                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 1"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 2,
-                    tag: proof_tokens::compute_qc_vote_tag(
-                        &comm_keys[2],
-                        &ctx,
-                        42,
-                        0,
-                        &transcript,
-                        &comm_root,
-                    ),
+                    signature: signers[2]
+                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .expect("vote 2"),
                 },
             ];
             let audit_qc = proof_tokens::VerifiedQuorumCert::<proof_tokens::PhaseTurnstileAudit>::verify_and_mint(
@@ -898,13 +880,13 @@ fn verify_spdz_mac_vectors(vectors: &[JsonVal]) -> usize {
         ))
     );
     assert!(latch.is_tainted());
-    assert_eq!(
+    assert!(matches!(
         latch.acquire_share_token(),
         Err(spdz::SpdzKernelError::EpochTainted {
             shard_id: 3,
             epoch_id: 9,
         })
-    );
+    ));
     let post_taint: Result<(), spdz::SpdzOpeningError<spdz::SpdzKernelError>> =
         latch.with_exclusive_opening(|tok| {
             let receipt = spdz::verify_mac_residuals_with_token(tok, &[field::SecretField::ZERO])?;
@@ -1053,6 +1035,7 @@ fn verify_certified_randomness_vectors(vectors: &[JsonVal]) -> (usize, usize) {
         let margin_num = v.get("margin_num").as_u128();
         let margin_den = v.get("margin_den").as_u128();
         let exp_excess = v.get("certified_excess").as_u128();
+        let exp_millibits = v.get("certified_millibits").as_u64() as u32;
         let combined_sources = v.get("combined_sources").as_u128();
         let inner_product = v.get("inner_product").as_u128();
 
@@ -1140,7 +1123,12 @@ fn verify_certified_randomness_vectors(vectors: &[JsonVal]) -> (usize, usize) {
                 idx
             );
             assert_eq!(receipt.total_trials, n00 + n01 + n10 + n11);
-            assert!(receipt.certified_millibits_per_trial > 0);
+            assert_eq!(
+                receipt.certified_millibits_per_trial, exp_millibits,
+                "certified_randomness[{}] millibits mismatch between Lean and Rust (MED-01 slope 360)",
+                idx
+            );
+            assert!(receipt.certified_millibits_per_trial <= 298);
         }
     }
 
