@@ -64,6 +64,8 @@ pub mod qkd;
 pub mod rpc_gateway;
 pub mod safety_finality;
 pub mod simd_field;
+pub mod sovereign_assets;
+pub mod sovereign_subnet;
 pub mod spdz_mpc;
 pub mod spdz_simd_batch;
 pub mod state_validity;
