@@ -58,9 +58,10 @@ use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
 #[cfg(not(feature = "mainnet"))]
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt,
-    PeerReceiptKey, PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopProof,
-    PopReplayRegistry, QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root,
-    sha3_page_digest, sha3_triple_digest, verify_pop_difficulty,
+    PeerReceiptKey, PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopError, PopProof,
+    PopReplayRegistry, PopTransportProvenance, PopVerificationReceipt, QkdTelemetry,
+    compute_beaver_sha3_root, compute_pages_sha3_root, sha3_page_digest, sha3_triple_digest,
+    verify_pop_difficulty,
 };
 #[cfg(not(feature = "mainnet"))]
 use crate::privacy_mpc::{
@@ -1410,7 +1411,20 @@ impl crate::safety_finality::TxAuthVerifier for KeyedBftSettlementAuth {
     }
 }
 
-/// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`, `M-17`, `H-13`).
+/// H-22: Staged verified HTTP PoP submission held until epoch quorum so batch directed-Sattolo
+/// collision attribution executes before mutating `pop_replay_registry` or `tokenomics`.
+#[cfg(not(feature = "mainnet"))]
+#[derive(Clone)]
+struct StagedHttpPopSubmission {
+    validator_id: u64,
+    epoch: u64,
+    commitment: PopCommitment,
+    proof: PopProof,
+    peer_receipt: BilateralDeliveryReceipt,
+    verified_receipt: PopVerificationReceipt,
+}
+
+/// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`, `M-16`, `M-17`, `H-13`).
 #[cfg(not(feature = "mainnet"))]
 struct TestnetRollbackCheckpoint {
     snapshot: PersistedChainSnapshot,
@@ -1421,9 +1435,11 @@ struct TestnetRollbackCheckpoint {
         BTreeMap<u64, (u64, u128, u128, u64, PopCommitment, PopChallenge, PeerReceiptKey)>,
     epoch_pop_verified_validators: BTreeSet<u64>,
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
+    staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission>,
     cosigned_pop_sessions: BTreeSet<(u64, u64)>,
     bft_spent_nullifiers: BTreeSet<Digest32>,
     bft_heights: Vec<u64>,
+    bft_treasury_balance: u64,
 }
 
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
@@ -1465,6 +1481,8 @@ pub struct TestnetState {
     epoch_pop_verified_validators: BTreeSet<u64>,
     /// Deferred Bech32m payout destinations recorded for verified PoP validators awaiting epoch quorum (`H-16`, `M-17`).
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
+    /// H-22: Staged verified HTTP PoP submissions awaiting epoch quorum for batch Sattolo attribution.
+    staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission>,
     /// Sessions `(validator_id, epoch)` that have already invoked devnet `/pop/cosign` once (`H-13`).
     cosigned_pop_sessions: BTreeSet<(u64, u64)>,
     /// Pre-provisioned single-use pairwise counterparty `PeerReceiptKey` queues keyed by
@@ -2040,7 +2058,7 @@ impl TestnetState {
 
         // CRIT-01 & CRIT-02: Never use hardcoded zero-entropy `b"TESTNETK"` seeds! Load or
         // atomically create a persistent OS-random `0600` keyfile inside `dir`.
-        let durable_kernel = match config.data_dir.as_ref() {
+        let mut durable_kernel = match config.data_dir.as_ref() {
             Some(dir) => Some(
                 crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(
                     dir,
@@ -2050,6 +2068,18 @@ impl TestnetState {
             ),
             None => None,
         };
+        // M-15: Propagate restored `aux.safety_frozen` onto Ring 2 `DurableKernel` on boot so
+        // cross-ring Emergency Safety Freeze durability is invariant across restarts!
+        if finality_guard.is_safety_frozen()
+            && let Some(ref mut dk) = durable_kernel
+            && !dk.is_frozen()
+        {
+            let reason = finality_guard
+                .freeze_status()
+                .reason
+                .unwrap_or_else(|| "M-15: restored TestnetState Emergency Safety Freeze".to_string());
+            dk.latch_safety_freeze(&reason)?;
+        }
 
         let bft_settlement_auth = KeyedBftSettlementAuth::new_random();
         for acct in 0..config.max_accounts {
@@ -2079,6 +2109,7 @@ impl TestnetState {
             current_epoch_beacon: restored_current_epoch_beacon,
             epoch_pop_verified_validators: restored_epoch_pop_verified,
             epoch_pop_payout_targets: restored_epoch_pop_payouts,
+            staged_epoch_pop_submissions: BTreeMap::new(),
             cosigned_pop_sessions: restored_cosigned_pop_sessions,
             registered_peer_receipt_keys: BTreeMap::new(),
             express_txs,
@@ -2424,6 +2455,13 @@ impl TestnetState {
         let snapshot = self.export_snapshot();
         let aux_bytes = self.encode_aux_state(0, snapshot.blocks_finalized, [0u8; 32]);
         let bft_heights = self.bft.validators.iter().map(|v| v.ledger.height).collect();
+        let bft_treasury_balance = self
+            .bft
+            .validators
+            .first()
+            .map_or(TREASURY_INITIAL_BALANCE, |v| {
+                v.ledger.balance_of(TREASURY_ACCOUNT_ID)
+            });
         Some(TestnetRollbackCheckpoint {
             snapshot,
             aux_bytes,
@@ -2432,18 +2470,25 @@ impl TestnetState {
             pending_pop_commits: self.pending_pop_commits.clone(),
             epoch_pop_verified_validators: self.epoch_pop_verified_validators.clone(),
             epoch_pop_payout_targets: self.epoch_pop_payout_targets.clone(),
+            staged_epoch_pop_submissions: self.staged_epoch_pop_submissions.clone(),
             cosigned_pop_sessions: self.cosigned_pop_sessions.clone(),
             bft_spent_nullifiers: self.bft_spent_nullifiers.clone(),
             bft_heights,
+            bft_treasury_balance,
         })
     }
 
     /// Atomically restore in-memory state from a pre-mutation checkpoint when `try_persist_snapshot`
-    /// fails (`H-15`), eliminating RAM/disk divergence.
+    /// fails (`H-15`, `M-16`), eliminating RAM/disk divergence AND reconstructing `BftCluster`
+    /// with fresh seal decks, clean `used_pages`, clean `used_nonces`, and clean `tip_tag`!
     fn restore_rollback_checkpoint(&mut self, cp: TestnetRollbackCheckpoint) {
         let snap = cp.snapshot;
-        // Restore BFT validator ledgers & heights.
+        // M-16: Reconstruct BftCluster from rolled-back balances & heights so consumed seal_deck
+        // keys, used_pages, used_nonces, and tip_tag NEVER brick height H+1 after a disk error!
         let mut rebuilt_balances = BTreeMap::new();
+        for acct in 0..self.config.max_accounts as u32 {
+            rebuilt_balances.insert(acct, 0u64);
+        }
         let mut rebuilt_nonces = BTreeMap::new();
         for acct in &snap.express_accounts {
             rebuilt_balances.insert(acct.account_id, acct.balance);
@@ -2451,10 +2496,27 @@ impl TestnetState {
                 rebuilt_nonces.insert(acct.account_id, acct.nonce);
             }
         }
-        for (idx, v) in self.bft.validators.iter_mut().enumerate() {
-            v.ledger.balances = rebuilt_balances.clone();
-            if let Some(&h) = cp.bft_heights.get(idx) {
-                v.ledger.height = h;
+        rebuilt_balances.insert(TREASURY_ACCOUNT_ID, cp.bft_treasury_balance);
+        if let Ok(bft_cfg) = BftConfig::new(DEFAULT_NUM_VALIDATORS, 1_000) {
+            let mut rebuilt_bft = BftCluster::new(
+                bft_cfg,
+                rebuilt_balances,
+                DEFAULT_BFT_SLOTS_PER_LINK,
+                DEFAULT_BFT_MAX_HEIGHTS,
+                DEFAULT_BFT_MAX_VIEWS,
+            );
+            for (idx, v) in rebuilt_bft.validators.iter_mut().enumerate() {
+                if let Some(&h) = cp.bft_heights.get(idx) {
+                    v.ledger.height = h;
+                }
+            }
+            self.bft = rebuilt_bft;
+        } else {
+            for (idx, v) in self.bft.validators.iter_mut().enumerate() {
+                v.ledger.balances = rebuilt_balances.clone();
+                if let Some(&h) = cp.bft_heights.get(idx) {
+                    v.ledger.height = h;
+                }
             }
         }
         self.sender_nonces = rebuilt_nonces;
@@ -2545,6 +2607,7 @@ impl TestnetState {
         self.pending_pop_commits = cp.pending_pop_commits;
         self.epoch_pop_verified_validators = cp.epoch_pop_verified_validators;
         self.epoch_pop_payout_targets = cp.epoch_pop_payout_targets;
+        self.staged_epoch_pop_submissions = cp.staged_epoch_pop_submissions;
         self.cosigned_pop_sessions = cp.cosigned_pop_sessions;
         self.bft_spent_nullifiers = cp.bft_spent_nullifiers;
     }
@@ -2603,6 +2666,67 @@ impl TestnetState {
             && let Err(e) = dk.commit_block_checkpoint_at_epoch(0, current_epoch, circulating_supply)
         {
             let msg = format!("DurableKernel commit_wave failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let save_snap_res = self
+            .store
+            .as_mut()
+            .expect("store checked above")
+            .save_snapshot(&snap);
+        if let Err(e) = save_snap_res {
+            let msg = format!("save_snapshot failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if let Some(ref mut store) = self.store
+            && let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes)
+        {
+            let msg = format!("save_aux_blob failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.last_persist_error = None;
+        Ok(())
+    }
+
+    /// M-15: Persist `chain.snap` + `aux_state.bin` (with `safety_frozen = true`) WITHOUT
+    /// committing a new `Active` Ring 2 wave, AND durably latch Emergency Safety Freeze onto
+    /// Ring 2 `DurableKernel` (`safety_freeze.latch` + `kernel_guard_anchor.bin`)!
+    pub fn try_persist_snapshot_with_freeze_latch(
+        &mut self,
+        freeze_reason: &str,
+    ) -> Result<(), String> {
+        if let Some(ref mut dk) = self.durable_kernel
+            && let Err(e) = dk.latch_safety_freeze(freeze_reason)
+        {
+            let msg = format!("M-15: DurableKernel latch_safety_freeze failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if self.store.is_none() {
+            return Ok(());
+        }
+        let snap = self.export_snapshot();
+        let next_epoch = match self
+            .store
+            .as_ref()
+            .expect("store checked above")
+            .next_snapshot_epoch()
+        {
+            Ok(ep) => ep,
+            Err(e) => {
+                let msg = format!("next_snapshot_epoch failed: {e}");
+                self.last_persist_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let bound_commit = compute_snapshot_aux_commitment(next_epoch, &snap);
+        let aux_bytes = self.encode_aux_state(next_epoch, snap.blocks_finalized, bound_commit);
+        if let Some(ref mut store) = self.store
+            && let Err(e) = store.save_aux_blob("aux_state.staged", &aux_bytes)
+        {
+            let msg = format!("save_aux_blob(staged) failed: {e}");
             self.last_persist_error = Some(msg.clone());
             return Err(msg);
         }
@@ -4426,6 +4550,64 @@ pub fn pop_http_submit_sign_bytes(
     submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
     submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
     sha3_256(&submit_preimage)
+}
+
+/// H-23: Canonical counterparty receipt + provenance signing bytes (`VRNM_POP_RECEIPT_V3`),
+/// matching [`crate::pop_mining::AuthenticatedPopSubmission::receipt_sign_bytes`] so
+/// `POST /pop/submit` cryptographically verifies counterparty attestation and attributes
+/// tampered `counterparty_mac` exclusively to the malicious counterparty (slashing them 50%
+/// instead of framing the honest provider!).
+#[cfg(not(feature = "mainnet"))]
+pub fn pop_http_receipt_sign_bytes(
+    peer_receipt: &BilateralDeliveryReceipt,
+    provenance: PopTransportProvenance,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(232);
+    out.extend_from_slice(b"VRNM_POP_RECEIPT_V3");
+    out.extend_from_slice(&peer_receipt.provider_id.to_le_bytes());
+    out.extend_from_slice(&peer_receipt.counterparty_id.to_le_bytes());
+    out.extend_from_slice(&peer_receipt.epoch.to_le_bytes());
+    out.extend_from_slice(&(peer_receipt.pad_pages_delivered as u64).to_le_bytes());
+    out.extend_from_slice(&(peer_receipt.beaver_triples_delivered as u64).to_le_bytes());
+    out.extend_from_slice(&peer_receipt.pages_commitment_root);
+    out.extend_from_slice(&peer_receipt.beaver_commitment_root);
+    out.extend_from_slice(&peer_receipt.observed_qkd.qber.to_bits().to_le_bytes());
+    out.extend_from_slice(
+        &peer_receipt
+            .observed_qkd
+            .decoy_yield_ratio
+            .to_bits()
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(
+        &peer_receipt
+            .observed_qkd
+            .single_photon_yield_lower_bound
+            .to_bits()
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&peer_receipt.counterparty_mac);
+    let prov_tag: u8 = match provenance {
+        PopTransportProvenance::Tier1EtsiQkd => 1,
+        PopTransportProvenance::Tier2MultiPath => 2,
+        PopTransportProvenance::Tier3Bsm => 3,
+        PopTransportProvenance::Tier4CourierVault => 4,
+        PopTransportProvenance::SimulatedDevnet => 0,
+    };
+    out.push(prov_tag);
+    out
+}
+
+#[cfg(not(feature = "mainnet"))]
+fn parse_pop_provenance_str(raw: &str) -> Result<PopTransportProvenance, &'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tier1_etsi_qkd" | "tier1" => Ok(PopTransportProvenance::Tier1EtsiQkd),
+        "tier2_multi_path" | "tier2" => Ok(PopTransportProvenance::Tier2MultiPath),
+        "tier3_bsm" | "tier3" => Ok(PopTransportProvenance::Tier3Bsm),
+        "tier4_courier_vault" | "tier4" => Ok(PopTransportProvenance::Tier4CourierVault),
+        "simulated_devnet" | "devnet" => Ok(PopTransportProvenance::SimulatedDevnet),
+        _ => Err("unknown 'provenance' tier (expected tier1_etsi_qkd|tier2_multi_path|tier3_bsm|tier4_courier_vault|simulated_devnet)"),
+    }
 }
 
 /// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, preferring the
@@ -7163,6 +7345,15 @@ impl TestnetServer {
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
                 let diff_nonce_opt = parse_json_u64(&req.body, "difficulty_nonce");
+                let raw_provenance_opt = parse_json_str(&req.body, "provenance");
+                let provenance = match raw_provenance_opt.as_deref() {
+                    Some(p) => match parse_pop_provenance_str(p) {
+                        Ok(tier) => Some(tier),
+                        Err(e) => return HttpResponse::err_json(400, "Bad Request", e),
+                    },
+                    None => None,
+                };
+                let counterparty_sig_hex_opt = parse_json_str(&req.body, "counterparty_sig_hex");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 // M-20 & HIGH-09: Block PoP settlement while FinalityGuard OR DurableKernel is frozen!
@@ -7191,65 +7382,142 @@ impl TestnetServer {
                     .map(|v| v as usize)
                     .unwrap_or(committed_triples);
 
+                // M-16: Capture rollback checkpoint STRICTLY BEFORE mutating
+                // `used_pop_submit_digests` or removing `pending_pop_commits`!
+                let rollback_cp = guard.capture_rollback_checkpoint();
+
                 // C-02, H-29 & C-13: ALWAYS cryptographically authenticate /pop/submit against
                 // `validator_auth_registry` (strict fail-closed; zero unauthenticated bypass!).
-                {
-                    let submit_msg = pop_http_submit_sign_bytes(
-                        validator_id,
-                        epoch,
-                        pad_pages_mined,
-                        beaver_triples_mined,
-                        audited_pad_index_u64,
-                        audited_triple_index_u64,
-                        &raw_samples,
-                        sacrificed_a,
-                        sacrificed_b,
-                        sacrificed_c,
-                        &page_digests,
-                        &batch_commitment,
-                        &sample_commitment_tag,
-                        &challenged_slots_tag,
-                        qber_bits,
-                        sifted_bits_u64,
-                        decoy_ratio_bits,
-                        y1_bits,
-                        counterparty_id,
-                        &pages_commitment_root,
-                        &beaver_commitment_root,
-                        &counterparty_mac,
-                        blocks_finalized,
-                        pss_refreshes_completed,
-                        &raw_payout_str,
-                        diff_nonce_opt,
+                let submit_msg = pop_http_submit_sign_bytes(
+                    validator_id,
+                    epoch,
+                    pad_pages_mined,
+                    beaver_triples_mined,
+                    audited_pad_index_u64,
+                    audited_triple_index_u64,
+                    &raw_samples,
+                    sacrificed_a,
+                    sacrificed_b,
+                    sacrificed_c,
+                    &page_digests,
+                    &batch_commitment,
+                    &sample_commitment_tag,
+                    &challenged_slots_tag,
+                    qber_bits,
+                    sifted_bits_u64,
+                    decoy_ratio_bits,
+                    y1_bits,
+                    counterparty_id,
+                    &pages_commitment_root,
+                    &beaver_commitment_root,
+                    &counterparty_mac,
+                    blocks_finalized,
+                    pss_refreshes_completed,
+                    &raw_payout_str,
+                    diff_nonce_opt,
+                );
+                if guard.used_pop_submit_digests.contains(&submit_msg) {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "replayed /pop/submit signature rejected without slashing",
                     );
-                    if guard.used_pop_submit_digests.contains(&submit_msg) {
-                        return HttpResponse::err_json(
-                            401,
-                            "Unauthorized",
-                            "replayed /pop/submit signature rejected without slashing",
-                        );
-                    }
-                    let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
-                        .and_then(|s| decode_hex_bytes(&s))
-                        .is_some_and(|sig_bytes| {
-                            let sig = ValidatorVoteSig {
-                                validator_id,
-                                ots_sig_bytes: sig_bytes,
-                                uss_tag: None,
-                            };
-                            guard
-                                .validator_auth_registry
-                                .verify_validator_vote(validator_id, &submit_msg, &sig)
-                        });
-                    if !sig_ok {
-                        return HttpResponse::err_json(
-                            401,
-                            "Unauthorized",
-                            "missing or invalid validator signature ('validator_sig_hex') on /pop/submit (rejected without slashing)",
-                        );
-                    }
-                    guard.used_pop_submit_digests.insert(submit_msg);
                 }
+                let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
+                    .and_then(|s| decode_hex_bytes(&s))
+                    .is_some_and(|sig_bytes| {
+                        let sig = ValidatorVoteSig {
+                            validator_id,
+                            ots_sig_bytes: sig_bytes,
+                            uss_tag: None,
+                        };
+                        guard
+                            .validator_auth_registry
+                            .verify_validator_vote(validator_id, &submit_msg, &sig)
+                    });
+                if !sig_ok {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "missing or invalid validator signature ('validator_sig_hex') on /pop/submit (rejected without slashing)",
+                    );
+                }
+
+                // H-23: Verify counterparty_sig_hex and transport provenance BEFORE any slashable
+                // check! In hardened mode BOTH `counterparty_sig_hex` and non-simulated
+                // `provenance` are strictly mandatory; in devnet mode if `counterparty_sig_hex`
+                // is supplied it is verified against `validator_auth_registry`.
+                let effective_provenance = provenance.unwrap_or(PopTransportProvenance::SimulatedDevnet);
+                if guard.hardened_mode {
+                    if provenance.is_none() {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "H-23: hardened /pop/submit requires explicit non-simulated 'provenance' tier",
+                        );
+                    }
+                    if let Err(e) = effective_provenance.verify_mainnet_provenance(false) {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!("H-23: invalid transport provenance: {e}"),
+                        );
+                    }
+                }
+
+                let qkd_telemetry = QkdTelemetry {
+                    qber: f64::from_bits(qber_bits),
+                    sifted_bits: sifted_bits_u64 as usize,
+                    signal_yield: 0.40,
+                    decoy_yield: 0.16,
+                    vacuum_yield: 0.0,
+                    decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
+                    single_photon_yield_lower_bound: f64::from_bits(y1_bits),
+                };
+
+                let peer_receipt = BilateralDeliveryReceipt {
+                    provider_id: validator_id,
+                    counterparty_id,
+                    epoch,
+                    pad_pages_delivered: committed_pages,
+                    beaver_triples_delivered: committed_triples,
+                    pages_commitment_root,
+                    beaver_commitment_root,
+                    observed_qkd: qkd_telemetry,
+                    counterparty_mac,
+                };
+
+                let counterparty_sig_verified = if let Some(ref cp_sig_hex) = counterparty_sig_hex_opt {
+                    let ok = decode_hex_bytes(cp_sig_hex).is_some_and(|sig_bytes| {
+                        let sig = ValidatorVoteSig {
+                            validator_id: counterparty_id,
+                            ots_sig_bytes: sig_bytes,
+                            uss_tag: None,
+                        };
+                        let rcpt_msg = pop_http_receipt_sign_bytes(&peer_receipt, effective_provenance);
+                        guard
+                            .validator_auth_registry
+                            .verify_validator_vote(counterparty_id, &rcpt_msg, &sig)
+                    });
+                    if !ok {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "H-23: invalid counterparty signature ('counterparty_sig_hex') on /pop/submit (rejected without slashing)",
+                        );
+                    }
+                    true
+                } else if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "H-23: hardened /pop/submit requires counterparty signature ('counterparty_sig_hex') over receipt + provenance",
+                    );
+                } else {
+                    false
+                };
+
+                guard.used_pop_submit_digests.insert(submit_msg);
                 let Some((
                     session_epoch,
                     beacon_gamma,
@@ -7325,16 +7593,6 @@ impl TestnetServer {
                     .map(|(_, s)| s.clone())
                     .unwrap_or_default();
 
-                let qkd_telemetry = QkdTelemetry {
-                    qber: f64::from_bits(qber_bits),
-                    sifted_bits: sifted_bits_u64 as usize,
-                    signal_yield: 0.40,
-                    decoy_yield: 0.16,
-                    vacuum_yield: 0.0,
-                    decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
-                    single_photon_yield_lower_bound: f64::from_bits(y1_bits),
-                };
-
                 let proof = PopProof {
                     validator_id,
                     epoch,
@@ -7358,18 +7616,6 @@ impl TestnetServer {
                     pss_refreshes_completed,
                 };
 
-                let peer_receipt = BilateralDeliveryReceipt {
-                    provider_id: validator_id,
-                    counterparty_id,
-                    epoch,
-                    pad_pages_delivered: commitment.pad_pages_mined,
-                    beaver_triples_delivered: commitment.beaver_triples_mined,
-                    pages_commitment_root,
-                    beaver_commitment_root,
-                    observed_qkd: qkd_telemetry,
-                    counterparty_mac,
-                };
-
                 // C-12: Validate optional Bech32m payout address AND UNCONDITIONALLY verify LWMA-1
                 // difficulty_nonce on EVERY /pop/submit before settling epoch or updating difficulty
                 // (even when payout_address is omitted!).
@@ -7377,6 +7623,7 @@ impl TestnetServer {
                     None
                 } else {
                     let Ok((_net, addr)) = VernamAddress::from_bech32m(&raw_payout_str) else {
+                        guard.used_pop_submit_digests.remove(&submit_msg);
                         guard.pending_pop_commits.insert(
                             validator_id,
                             (
@@ -7401,6 +7648,7 @@ impl TestnetServer {
 
                 let required_diff = guard.difficulty_controller.current_difficulty();
                 let Some(diff_nonce) = diff_nonce_opt else {
+                    guard.used_pop_submit_digests.remove(&submit_msg);
                     guard.pending_pop_commits.insert(
                         validator_id,
                         (
@@ -7429,6 +7677,7 @@ impl TestnetServer {
                     diff_nonce,
                     required_diff,
                 ) {
+                    guard.used_pop_submit_digests.remove(&submit_msg);
                     guard.pending_pop_commits.insert(
                         validator_id,
                         (
@@ -7451,35 +7700,108 @@ impl TestnetServer {
                     );
                 }
 
-                let rollback_cp = guard.capture_rollback_checkpoint();
-                match PopAuditor::verify_beacon_bilateral_proof(
-                    &commitment,
-                    &challenge,
-                    &proof,
-                    Some(&peer_receipt),
-                    Some(&peer_key),
-                    &schedule,
-                    challenge_beacon_gamma,
-                    &mut guard.pop_replay_registry,
-                ) {
+                // H-23: CRIT-06 counterparty MAC sabotage attribution! Because `/pop/commit`
+                // redacts `peer_key`, an honest provider cannot verify `counterparty_mac`. If ALL
+                // provider-verifiable fields match while `!peer_receipt.verify_mac(&peer_key)`:
+                // - When `counterparty_sig_verified` is true -> return `CounterpartyReceiptMacFraud`
+                //   slashing the malicious `counterparty_id` 50% (NOT the honest provider!).
+                // - When `counterparty_sig_verified` is false (devnet unsigned receipt) -> NEVER
+                //   slash the honest provider; reject non-slashably with 400!
+                let provider_verifiable_ok = peer_receipt.provider_id == validator_id
+                    && peer_receipt.epoch == session_epoch
+                    && peer_receipt.pad_pages_delivered == commitment.pad_pages_mined
+                    && peer_receipt.beaver_triples_delivered == commitment.beaver_triples_mined
+                    && schedule.verify_assignment(validator_id, counterparty_id).is_ok()
+                    && ct_eq_32(
+                        &compute_pages_sha3_root(
+                            commitment.validator_id,
+                            session_epoch,
+                            &commitment.page_digests,
+                        ),
+                        &peer_receipt.pages_commitment_root,
+                    )
+                    && ct_eq_32(
+                        &compute_beaver_sha3_root(
+                            commitment.validator_id,
+                            session_epoch,
+                            &commitment.beaver_triple_digests,
+                        ),
+                        &peer_receipt.beaver_commitment_root,
+                    );
+                let verify_res: Result<PopVerificationReceipt, PopError> =
+                    if provider_verifiable_ok && !peer_receipt.verify_mac(&peer_key) {
+                        if counterparty_sig_verified {
+                            Err(PopError::CounterpartyReceiptMacFraud {
+                                provider_id: validator_id,
+                                counterparty_id,
+                            })
+                        } else {
+                            Err(PopError::UnauthenticatedSubmission(format!(
+                                "H-23: counterparty_mac invalid on provider-consistent receipt from counterparty V{counterparty_id}; supply counterparty_sig_hex to prove counterparty MAC sabotage without framing honest provider V{validator_id}"
+                            )))
+                        }
+                    } else {
+                        // H-22: Verify read-only against committed `pop_replay_registry` history so
+                        // prior-epoch replays are caught immediately while intra-epoch staging
+                        // NEVER mutates `pop_replay_registry` in greedy arrival order!
+                        PopAuditor::verify_beacon_bilateral_proof_read_only(
+                            &commitment,
+                            &challenge,
+                            &proof,
+                            Some(&peer_receipt),
+                            Some(&peer_key),
+                            &schedule,
+                            challenge_beacon_gamma,
+                            &guard.pop_replay_registry,
+                        )
+                    };
+
+                match verify_res {
                     Ok(mut receipt) => {
+                        // H-23: Scale pad/Beaver credit by transport provenance weight_bps when
+                        // explicit provenance was supplied (or in hardened mode).
+                        if let Some(prov) = provenance {
+                            let w_bps = prov.weight_bps();
+                            receipt.contribution.pad_pages_supplied = receipt
+                                .contribution
+                                .pad_pages_supplied
+                                .saturating_mul(w_bps as u64)
+                                / 10_000;
+                            receipt.contribution.beaver_triples_contributed = receipt
+                                .contribution
+                                .beaver_triples_contributed
+                                .saturating_mul(w_bps as u64)
+                                / 10_000;
+                            if w_bps > 0
+                                && (receipt.contribution.pad_pages_supplied == 0
+                                    || receipt.contribution.beaver_triples_contributed == 0)
+                            {
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    "H-23: provenance-weighted usable pad or Beaver contribution is zero",
+                                );
+                            }
+                        }
                         // H-41: Populate liveness strictly from server-verified epoch state.
                         receipt.contribution.blocks_finalized = guard.express_txs.max(1);
                         receipt.contribution.pss_refreshes_completed = 1;
-                        if let Err(tok_err) = guard
-                            .tokenomics
-                            .record_contribution(receipt.validator_id, receipt.contribution)
-                        {
-                            if let Some(cp) = rollback_cp {
-                                guard.restore_rollback_checkpoint(cp);
-                            }
-                            return HttpResponse::err_json(
-                                400,
-                                "Bad Request",
-                                &format!("tokenomics contribution error: {tok_err}"),
-                            );
-                        }
                         guard.last_qber = receipt.qkd_telemetry.qber;
+
+                        // H-22: Stage verified submission WITHOUT mutating `pop_replay_registry`
+                        // or `tokenomics` yet so intra-epoch collisions are resolved in batch via
+                        // directed Sattolo edge attribution (preventing f=1 arrival-order hijacking)!
+                        let staged = StagedHttpPopSubmission {
+                            validator_id: receipt.validator_id,
+                            epoch: session_epoch,
+                            commitment,
+                            proof,
+                            peer_receipt,
+                            verified_receipt: receipt.clone(),
+                        };
+                        guard
+                            .staged_epoch_pop_submissions
+                            .insert(receipt.validator_id, staged);
                         guard
                             .epoch_pop_verified_validators
                             .insert(receipt.validator_id);
@@ -7489,10 +7811,7 @@ impl TestnetServer {
                                 .insert(receipt.validator_id, (payout_str, payout_addr));
                         }
 
-                        // H-14, H-16 & M-18: Require BFT validator quorum over the ACTIVE committee's
-                        // consensus-eligible validators, and filter `verified_count` strictly to
-                        // active currently-eligible validators so jailed/offline/probation validators
-                        // can NEVER force epoch settlement!
+                        // H-14, H-16 & M-18: Compute BFT validator quorum over active eligible validators.
                         let eligible_set: BTreeSet<u64> = active_validators
                             .iter()
                             .copied()
@@ -7518,7 +7837,7 @@ impl TestnetServer {
                         if verified_count < required_quorum {
                             let tracked_pads = guard.pop_replay_registry.tracked_pad_fingerprints();
                             guard.push_event(format!(
-                                "POP SUBMIT RECORDED: V{} (counterparty V{}) epoch #{} ({}/{}) awaiting quorum | QBER={:.4}%",
+                                "POP SUBMIT STAGED: V{} (counterparty V{}) epoch #{} ({}/{}) awaiting quorum | QBER={:.4}%",
                                 receipt.validator_id,
                                 counterparty_id,
                                 session_epoch,
@@ -7553,6 +7872,233 @@ impl TestnetServer {
                             ));
                         }
 
+                        // H-22: Quorum reached! Run batch directed-Sattolo intra-epoch collision
+                        // attribution across ALL staged submissions BEFORE recording anything in
+                        // `pop_replay_registry` or `tokenomics`!
+                        let mut verified_page_owners: BTreeMap<[u8; 32], BTreeSet<u64>> =
+                            BTreeMap::new();
+                        let mut verified_beaver_owners: BTreeMap<[u8; 32], BTreeSet<u64>> =
+                            BTreeMap::new();
+                        let mut opened_page_owners: BTreeMap<[u8; 32], BTreeSet<u64>> =
+                            BTreeMap::new();
+                        let mut opened_beaver_owners: BTreeMap<[u8; 32], BTreeSet<u64>> =
+                            BTreeMap::new();
+                        for (&vid, staged_sub) in &guard.staged_epoch_pop_submissions {
+                            if staged_sub.epoch != session_epoch {
+                                continue;
+                            }
+                            for &d in &staged_sub.commitment.page_digests {
+                                verified_page_owners.entry(d).or_default().insert(vid);
+                            }
+                            for &d in &staged_sub.commitment.beaver_triple_digests {
+                                verified_beaver_owners.entry(d).or_default().insert(vid);
+                            }
+                            for (slot_idx, _) in &staged_sub.proof.audited_pad_samples {
+                                if let Some(&d) = staged_sub.commitment.page_digests.get(*slot_idx)
+                                {
+                                    opened_page_owners.entry(d).or_default().insert(vid);
+                                }
+                            }
+                            if let Some(&d) = staged_sub
+                                .commitment
+                                .beaver_triple_digests
+                                .get(staged_sub.proof.audited_triple_index)
+                            {
+                                opened_beaver_owners.entry(d).or_default().insert(vid);
+                            }
+                        }
+
+                        let mut intra_hijack_faults: BTreeMap<u64, u64> = BTreeMap::new();
+                        let mut intra_disputes: BTreeSet<u64> = BTreeSet::new();
+                        for (colliders, opened_opt) in verified_page_owners
+                            .iter()
+                            .map(|(d, c)| (c, opened_page_owners.get(d)))
+                            .chain(
+                                verified_beaver_owners
+                                    .iter()
+                                    .map(|(d, c)| (c, opened_beaver_owners.get(d))),
+                            )
+                        {
+                            if colliders.len() < 2 {
+                                continue;
+                            }
+                            let mut directed_edges: Vec<(u64, u64)> = Vec::new();
+                            let mut directed_receivers: BTreeSet<u64> = BTreeSet::new();
+                            for &a in colliders {
+                                if let Some(b) = schedule.expected_counterparty(a)
+                                    && colliders.contains(&b)
+                                    && schedule.expected_counterparty(b) != Some(a)
+                                {
+                                    directed_edges.push((a, b));
+                                    directed_receivers.insert(b);
+                                }
+                            }
+                            let mut directed_guilty: BTreeSet<u64> = BTreeSet::new();
+                            if !directed_edges.is_empty()
+                                && directed_receivers.len() < colliders.len()
+                            {
+                                for (a, b) in directed_edges {
+                                    intra_hijack_faults.entry(b).or_insert(a);
+                                    directed_guilty.insert(b);
+                                }
+                            }
+                            let remaining: Vec<u64> = colliders
+                                .iter()
+                                .copied()
+                                .filter(|v| !directed_guilty.contains(v))
+                                .collect();
+                            if remaining.len() >= 2 {
+                                let opened_rem: Vec<u64> = opened_opt
+                                    .map(|s| {
+                                        remaining
+                                            .iter()
+                                            .copied()
+                                            .filter(|v| s.contains(v))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if opened_rem.len() >= 2 {
+                                    for (idx, &v) in opened_rem.iter().enumerate() {
+                                        let other = opened_rem[(idx + 1) % opened_rem.len()];
+                                        intra_hijack_faults.entry(v).or_insert(other);
+                                    }
+                                    for &v in &remaining {
+                                        if !opened_rem.contains(&v) {
+                                            intra_disputes.insert(v);
+                                        }
+                                    }
+                                } else {
+                                    for &v in &remaining {
+                                        intra_disputes.insert(v);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Slash attributed hijackers 50% and strip hijackers & disputed entries.
+                        let mut triggering_slashed: Option<(u64, u64)> = None;
+                        for (&hijacker, &victim) in &intra_hijack_faults {
+                            guard.staged_epoch_pop_submissions.remove(&hijacker);
+                            guard.epoch_pop_verified_validators.remove(&hijacker);
+                            guard.epoch_pop_payout_targets.remove(&hijacker);
+                            if let Ok(sr) = guard
+                                .tokenomics
+                                .slash_validator(hijacker, SlashingOffense::InconsistentMpcShare)
+                            {
+                                guard.push_event(format!(
+                                    "POP HIJACK SLASH: V{hijacker} stole V{victim}'s pads in epoch #{session_epoch} | slashed={} vern",
+                                    sr.slashed_amount
+                                ));
+                                if hijacker == validator_id {
+                                    triggering_slashed =
+                                        Some((sr.slashed_amount, sr.remaining_bond));
+                                }
+                            }
+                        }
+                        for &disp_vid in &intra_disputes {
+                            guard.staged_epoch_pop_submissions.remove(&disp_vid);
+                            guard.epoch_pop_verified_validators.remove(&disp_vid);
+                            guard.epoch_pop_payout_targets.remove(&disp_vid);
+                        }
+
+                        // Recompute eligible honest quorum AFTER removing slashed hijackers!
+                        let remaining_eligible_set: BTreeSet<u64> = active_validators
+                            .iter()
+                            .copied()
+                            .filter(|&vid| {
+                                guard
+                                    .tokenomics
+                                    .vault(vid)
+                                    .is_some_and(|vlt| vlt.is_eligible_for_consensus())
+                            })
+                            .collect();
+                        let remaining_required_quorum = if remaining_eligible_set.len() >= 4 {
+                            (2 * remaining_eligible_set.len()) / 3 + 1
+                        } else {
+                            remaining_eligible_set.len().max(1)
+                        };
+                        let remaining_verified_count = guard
+                            .epoch_pop_verified_validators
+                            .iter()
+                            .filter(|vid| remaining_eligible_set.contains(vid))
+                            .count();
+
+                        if remaining_verified_count < remaining_required_quorum {
+                            if let Err(e) = guard.try_persist_snapshot() {
+                                if let Some(cp) = rollback_cp {
+                                    guard.restore_rollback_checkpoint(cp);
+                                }
+                                return HttpResponse::err_json(500, "Internal Server Error", &e);
+                            }
+                            if let Some((slashed_amt, rem_bond)) = triggering_slashed {
+                                return HttpResponse::json(
+                                    400,
+                                    "Bad Request",
+                                    format!(
+                                        "{{\"error\":\"H-22: intra-epoch pad hijacking detected via directed Sattolo attribution\",\"slashed\":true,\"slashed_amount_vern\":{slashed_amt},\"remaining_bond_vern\":{rem_bond},\"payout_vern\":0}}"
+                                    ),
+                                );
+                            }
+                            let tracked_pads = guard.pop_replay_registry.tracked_pad_fingerprints();
+                            return HttpResponse::ok_json(format!(
+                                "{{\"status\":\"pop_recorded_awaiting_quorum\",\"quorum_reached\":false,\"verified_validators\":{},\"required_quorum\":{},\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pss_epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"usable_pad_pages\":{},\"usable_beaver_triples\":{},\"monobit_z\":{:.4},\"runs_z\":{:.4},\"qber\":{:.6},\"anti_replay_tracked_pads\":{},\"subsidy_minted_vern\":0,\"payout_address\":null,\"payout_vern\":0,\"network_difficulty\":{},\"total_burned_vern\":{},\"circulating_supply_vern\":{}}}",
+                                remaining_verified_count,
+                                remaining_required_quorum,
+                                receipt.validator_id,
+                                counterparty_id,
+                                session_epoch,
+                                guard.shielded_ledger.epoch(),
+                                beacon_gamma,
+                                receipt.usable_pad_pages,
+                                receipt.usable_beaver_triples,
+                                receipt.entropy_stats.monobit_z_score,
+                                receipt.entropy_stats.runs_z_score,
+                                receipt.qkd_telemetry.qber,
+                                tracked_pads,
+                                guard.difficulty_controller.current_difficulty(),
+                                guard.tokenomics.total_burned(),
+                                guard.tokenomics.circulating_supply(),
+                            ));
+                        }
+
+                        // Batch-commit ALL honest staged submissions into `pop_replay_registry`
+                        // and `tokenomics` strictly BEFORE settling the epoch!
+                        let staged_batch =
+                            std::mem::take(&mut guard.staged_epoch_pop_submissions);
+                        for (_, staged_sub) in staged_batch {
+                            if staged_sub.epoch != session_epoch {
+                                continue;
+                            }
+                            if let Err(rep_err) = guard.pop_replay_registry.check_and_record(
+                                session_epoch,
+                                &staged_sub.commitment,
+                                &staged_sub.proof,
+                                &staged_sub.peer_receipt,
+                            ) {
+                                if let Some(cp) = rollback_cp {
+                                    guard.restore_rollback_checkpoint(cp);
+                                }
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    &format!("H-22: batch replay commit rejected: {rep_err}"),
+                                );
+                            }
+                            if let Err(tok_err) = guard.tokenomics.record_contribution(
+                                staged_sub.validator_id,
+                                staged_sub.verified_receipt.contribution,
+                            ) {
+                                if let Some(cp) = rollback_cp {
+                                    guard.restore_rollback_checkpoint(cp);
+                                }
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    &format!("tokenomics contribution error: {tok_err}"),
+                                );
+                            }
+                        }
+
                         // Quorum reached: capture pre-settlement reward balances for all deferred
                         // Bech32m payout targets so each validator withdraws ONLY this epoch's share!
                         let payout_targets = std::mem::take(&mut guard.epoch_pop_payout_targets);
@@ -7569,6 +8115,7 @@ impl TestnetServer {
                         let _ = guard.shielded_ledger.proactive_refresh_epoch();
                         guard.current_epoch_beacon = None;
                         guard.epoch_pop_verified_validators.clear();
+                        guard.staged_epoch_pop_submissions.clear();
                         guard
                             .pending_pop_commits
                             .retain(|_, (ep, _, _, _, _, _, _)| *ep > settlement.epoch);
@@ -7625,8 +8172,8 @@ impl TestnetServer {
                             receipt.validator_id,
                             counterparty_id,
                             settlement.epoch,
-                            verified_count,
-                            required_quorum,
+                            remaining_verified_count,
+                            remaining_required_quorum,
                             settlement.subsidy_minted,
                             triggering_payout_vern,
                             next_difficulty,
@@ -7642,8 +8189,8 @@ impl TestnetServer {
 
                         HttpResponse::ok_json(format!(
                             "{{\"status\":\"verified\",\"quorum_reached\":true,\"verified_validators\":{},\"required_quorum\":{},\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pss_epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"usable_pad_pages\":{},\"usable_beaver_triples\":{},\"monobit_z\":{:.4},\"runs_z\":{:.4},\"qber\":{:.6},\"anti_replay_tracked_pads\":{},\"subsidy_minted_vern\":{},\"payout_address\":{},\"payout_vern\":{},\"network_difficulty\":{},\"total_burned_vern\":{},\"circulating_supply_vern\":{}}}",
-                            verified_count,
-                            required_quorum,
+                            remaining_verified_count,
+                            remaining_required_quorum,
                             receipt.validator_id,
                             counterparty_id,
                             settlement.epoch,
@@ -9183,7 +9730,7 @@ impl TestnetServer {
                         validator_auth_registry,
                     )
                 };
-                match fg_action {
+                let triggered_freeze = match fg_action {
                     Err(e) => {
                         return HttpResponse::err_json(
                             400,
@@ -9199,8 +9746,9 @@ impl TestnetServer {
                             guard.persisted_equivocations.len(),
                         ));
                     }
-                    Ok(_) => {}
-                }
+                    Ok(crate::safety_finality::FraudAction::SlashAndSafetyFreeze { .. }) => true,
+                    Ok(_) => guard.finality_guard.is_safety_frozen(),
+                };
 
                 if guard.seen_fraud_proof_ids.len() >= 16_384 {
                     if let Some(&first) = guard.seen_fraud_proof_ids.iter().next() {
@@ -9227,7 +9775,24 @@ impl TestnetServer {
                 guard.push_event(format!(
                     "EQUIVOCATION PROVEN: V{validator_id} at height {height} | slashed={slash_amt} vern"
                 ));
-                if let Err(e) = guard.try_persist_snapshot() {
+                // M-15: When `SlashAndSafetyFreeze` triggers, propagate Emergency Safety Freeze
+                // to Ring 2 `DurableKernel` via `latch_safety_freeze` and persist snapshot/aux
+                // WITHOUT committing a new `Active` Ring 2 wave!
+                let persist_res = if triggered_freeze {
+                    let reason = guard
+                        .finality_guard
+                        .freeze_status()
+                        .reason
+                        .unwrap_or_else(|| {
+                            format!(
+                                "M-15: TestnetServer Emergency Safety Freeze on V{validator_id} equivocation at height {height}"
+                            )
+                        });
+                    guard.try_persist_snapshot_with_freeze_latch(&reason)
+                } else {
+                    guard.try_persist_snapshot()
+                };
+                if let Err(e) = persist_res {
                     if let Some(cp) = rollback_cp {
                         guard.restore_rollback_checkpoint(cp);
                     }
@@ -11539,7 +12104,13 @@ mod tests {
             .finality_guard
             .restore_safety_freeze(std::iter::empty(), None, false);
         assert!(recovered_mut.finality_guard.is_safety_frozen());
+        // M-15: Ring 2 DurableKernel must ALSO have persisted the freeze latch across restart!
+        assert!(
+            recovered_mut.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen()),
+            "M-15: Ring 2 DurableKernel must persist SafetyFreeze across restart"
+        );
         recovered_mut.finality_guard = FinalityGuard::new(4, DEFAULT_MAX_REORG_DEPTH).unwrap();
+        recovered_mut.durable_kernel = None;
         let state2 = Arc::new(Mutex::new(recovered_mut));
         let r_replay = TestnetServer::route_request(
             &state2,
@@ -13702,9 +14273,14 @@ mod tests {
                     st.faucet(1, 100, 0)
                         .expect("C-01: persisted mutation past height 32 must rotate bridge cleanly");
                 }
+                assert_eq!(
+                    st.durable_kernel().unwrap().bridge_generation(),
+                    0,
+                    "H-26: 35 persisted mutations must stay on generation 0 without destructive Ring 0 wipe"
+                );
                 assert!(
-                    st.durable_kernel().unwrap().bridge_generation() >= 1,
-                    "C-01: 35 persisted mutations must trigger bridge generation rotation"
+                    st.durable_kernel().unwrap().height() >= 35,
+                    "H-26: DurableKernel height must advance cleanly past 35"
                 );
                 bal_after_35 = st.bft.validators[0].ledger.balance_of(1);
 
@@ -13905,6 +14481,292 @@ mod tests {
                     "H-13: one-time PeerReceiptKey must be popped and burned on first /pop/commit"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_r14_h22_h23_m15_m16_testnet_server_regressions() {
+        use crate::pop_mining::{MinedPadBatch, PopMiner, grind_pop_difficulty_nonce};
+        use crate::safety_finality::{BlockHeader, EquivocationProof, VotePhase};
+
+        let k0 = devnet_genesis_validator_key(0);
+        let k1 = devnet_genesis_validator_key(1);
+        let k2 = devnet_genesis_validator_key(2);
+        let k3 = devnet_genesis_validator_key(3);
+        let keys = [&k0, &k1, &k2, &k3];
+
+        // 1. H-22: Single Byzantine validator (f=1) in V_honest -> V_evil -> V_other steals
+        //    honest provider's pages and submits `/pop/submit` FIRST! Batch directed-Sattolo
+        //    attribution MUST slash V_evil 50% and keep V_honest 100% UNSLASHED!
+        {
+            let st = TestnetState::new(TestnetConfig::default()).unwrap();
+            let req_bond = st.tokenomics.config().required_bond;
+            let state = Arc::new(Mutex::new(st));
+
+            // Honest V0 commits first to lock epoch 0 beacon and learn its assigned counterparty (V_evil).
+            let mut batch_honest = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
+            let commit_honest = PopMiner::commit_batch_for_epoch(&batch_honest, 0);
+            let r_c0 = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit_honest, keys[0])),
+            );
+            assert_eq!(r_c0.status_code, 200, "honest V0 commit failed: {}", r_c0.body);
+            let (ep0, _g0, v_evil, ch_honest, diff0) = parse_challenge_only(0, &r_c0.body);
+            let rcpt_honest = request_devnet_cosign(&state, 0, ep0, &batch_honest);
+
+            // Byzantine V_evil copies honest V0's raw pages and commits & submits FIRST!
+            let mut batch_evil = MinedPadBatch::from_raw_parts(
+                v_evil,
+                batch_honest.pad_pages.clone(),
+                PopMiner::mine_pad_batch(v_evil, 8, 8).unwrap().beaver_triples.clone(),
+                batch_honest.qkd_telemetry,
+            );
+            let commit_evil = PopMiner::commit_batch_for_epoch(&batch_evil, 0);
+            let r_ce = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/pop/commit",
+                    sign_pop_commit_body(&commit_evil, keys[v_evil as usize]),
+                ),
+            );
+            assert_eq!(r_ce.status_code, 200, "evil commit failed: {}", r_ce.body);
+            let (ep_e, _, v_third, ch_evil, diff_e) = parse_challenge_only(v_evil, &r_ce.body);
+            let rcpt_evil = request_devnet_cosign(&state, v_evil, ep_e, &batch_evil);
+            let proof_evil = PopMiner::answer_challenge(&mut batch_evil, &ch_evil).with_liveness(1, 1);
+            let (n_e, _) = grind_pop_difficulty_nonce(
+                ch_evil.challenge_r,
+                &commit_evil.batch_commitment,
+                "",
+                diff_e,
+                0,
+                100_000,
+            )
+            .unwrap();
+            // Byzantine V_evil submits FIRST!
+            let r_se = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/pop/submit",
+                    sign_pop_submit_body(&proof_evil, &rcpt_evil, "", Some(n_e), keys[v_evil as usize]),
+                ),
+            );
+            assert_eq!(r_se.status_code, 200, "evil staged submit failed: {}", r_se.body);
+
+            // Honest V0 submits SECOND -> MUST NOT be slashed!
+            let proof_honest =
+                PopMiner::answer_challenge(&mut batch_honest, &ch_honest).with_liveness(1, 1);
+            let (n_0, _) = grind_pop_difficulty_nonce(
+                ch_honest.challenge_r,
+                &commit_honest.batch_commitment,
+                "",
+                diff0,
+                0,
+                100_000,
+            )
+            .unwrap();
+            let r_s0 = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/pop/submit",
+                    sign_pop_submit_body(&proof_honest, &rcpt_honest, "", Some(n_0), keys[0]),
+                ),
+            );
+            assert_eq!(
+                r_s0.status_code, 200,
+                "H-22: honest V0 submitting after hijacker V_evil must be staged cleanly, got: {}",
+                r_s0.body
+            );
+            assert_eq!(
+                state.lock().unwrap().tokenomics.vault(0).unwrap().bond,
+                req_bond,
+                "H-22: honest V0 MUST keep 100% bond after submitting second"
+            );
+
+            // Honest third validator triggers 3-of-4 quorum batch resolution!
+            let mut batch_3 = PopMiner::mine_pad_batch(v_third, 8, 8).unwrap();
+            let commit_3 = PopMiner::commit_batch_for_epoch(&batch_3, 0);
+            let r_c3 = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/pop/commit",
+                    sign_pop_commit_body(&commit_3, keys[v_third as usize]),
+                ),
+            );
+            assert_eq!(r_c3.status_code, 200);
+            let (ep_3, _, _, ch_3, diff_3) = parse_challenge_only(v_third, &r_c3.body);
+            let rcpt_3 = request_devnet_cosign(&state, v_third, ep_3, &batch_3);
+            let proof_3 = PopMiner::answer_challenge(&mut batch_3, &ch_3).with_liveness(1, 1);
+            let (n_3, _) = grind_pop_difficulty_nonce(
+                ch_3.challenge_r,
+                &commit_3.batch_commitment,
+                "",
+                diff_3,
+                0,
+                100_000,
+            )
+            .unwrap();
+            let _r_s3 = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/pop/submit",
+                    sign_pop_submit_body(&proof_3, &rcpt_3, "", Some(n_3), keys[v_third as usize]),
+                ),
+            );
+
+            let g = state.lock().unwrap();
+            assert_eq!(
+                g.tokenomics.vault(0).unwrap().bond,
+                req_bond,
+                "H-22: honest V0 MUST suffer 0% slashing after batch Sattolo attribution"
+            );
+            assert_eq!(
+                g.tokenomics.vault(v_evil).unwrap().bond,
+                req_bond / 2,
+                "H-22: hijacker V_evil MUST be slashed 50% even though V_evil submitted first!"
+            );
+        }
+
+        // 2. H-23: Malicious counterparty corrupting `counterparty_mac` + signing
+        //    `counterparty_sig_hex` MUST slash malicious counterparty 50% and keep honest provider
+        //    100% UNSLASHED!
+        {
+            let st = TestnetState::new(TestnetConfig::default()).unwrap();
+            let req_bond = st.tokenomics.config().required_bond;
+            let state = Arc::new(Mutex::new(st));
+
+            let mut batch = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
+            let commit = PopMiner::commit_batch_for_epoch(&batch, 0);
+            let r_c = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit, keys[0])),
+            );
+            assert_eq!(r_c.status_code, 200);
+            let (ep, _, cp_id, ch, diff) = parse_challenge_only(0, &r_c.body);
+            let mut tampered_rcpt = request_devnet_cosign(&state, 0, ep, &batch);
+            tampered_rcpt.counterparty_mac[0] ^= 0xFF; // Malicious counterparty sabotages MAC!
+            let proof = PopMiner::answer_challenge(&mut batch, &ch).with_liveness(1, 1);
+            let (nonce, _) = grind_pop_difficulty_nonce(
+                ch.challenge_r,
+                &commit.batch_commitment,
+                "",
+                diff,
+                0,
+                100_000,
+            )
+            .unwrap();
+            let cp_msg =
+                pop_http_receipt_sign_bytes(&tampered_rcpt, PopTransportProvenance::Tier1EtsiQkd);
+            let cp_sig = keys[cp_id as usize].sign_message(&cp_msg);
+            let base_json = sign_pop_submit_body(&proof, &tampered_rcpt, "", Some(nonce), keys[0]);
+            let enriched_json = format!(
+                "{},\"provenance\":\"tier1_etsi_qkd\",\"counterparty_sig_hex\":\"{}\"}}",
+                &base_json[..base_json.len() - 1],
+                hex_encode(&cp_sig.ots_sig_bytes),
+            );
+            let r_s = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/pop/submit", enriched_json),
+            );
+            assert_eq!(r_s.status_code, 400, "sabotaged MAC must return 400: {}", r_s.body);
+            let g = state.lock().unwrap();
+            assert_eq!(
+                g.tokenomics.vault(0).unwrap().bond,
+                req_bond,
+                "H-23: honest provider V0 MUST suffer 0% slashing when counterparty sabotages MAC!"
+            );
+            assert_eq!(
+                g.tokenomics.vault(cp_id).unwrap().bond,
+                req_bond / 2,
+                "H-23: malicious counterparty MUST be slashed 50% via CounterpartyReceiptMacFraud!"
+            );
+        }
+
+        // 3. M-15 & M-16: `POST /fraud/submit` triggering `SlashAndSafetyFreeze` (> f=1) MUST
+        //    latch Ring 2 `DurableKernel::is_frozen() == true` across restart, AND
+        //    `restore_rollback_checkpoint` MUST reconstruct `BftCluster` cleanly without bricking H+1!
+        {
+            let dir_m15 = std::env::temp_dir().join(format!(
+                "vernam_r14_m15_m16_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir_m15);
+            let cfg = TestnetConfig {
+                data_dir: Some(dir_m15.clone()),
+                ..TestnetConfig::default()
+            };
+            let mut st = TestnetState::new(cfg.clone()).unwrap();
+            // M-16: Capture rollback checkpoint, mutate BFT cluster, restore rollback checkpoint,
+            // and verify a subsequent express transfer succeeds cleanly on the restored BftCluster!
+            st.faucet(0, 100_000, 0).unwrap();
+            let cp = st.capture_rollback_checkpoint().unwrap();
+            let _ = st.express_transfer(0, 1, 1_000).unwrap();
+            st.restore_rollback_checkpoint(cp);
+            assert!(
+                st.express_transfer(0, 1, 1_000).is_ok(),
+                "M-16: BftCluster after restore_rollback_checkpoint must finalize height H+1 cleanly"
+            );
+
+            // M-15: Submit 2 (> f=1) valid EquivocationProofs via `POST /fraud/submit`!
+            let state = Arc::new(Mutex::new(st));
+            for vid in [0u64, 1u64] {
+                let ha = BlockHeader {
+                    shard_id: 0,
+                    height: 10 + vid,
+                    epoch: 0,
+                    view: 1,
+                    proposer_id: vid,
+                    prev_header_hash: [0x11; 32],
+                    tx_root: [0x22; 32],
+                    state_root: [0xAA; 32],
+                    validator_set_root: [0x33; 32],
+                    nullifier_root: [0u8; 32],
+                    total_minted: 1_000_000,
+                    total_burned: 0,
+                    circulating_supply: 1_000_000,
+                    timestamp_secs: 1_700_000_000,
+                };
+                let mut hb = ha.clone();
+                hb.state_root = [0xBB; 32];
+                let ep = EquivocationProof {
+                    validator_id: vid,
+                    height: ha.height,
+                    view_a: 1,
+                    view_b: 1,
+                    phase: VotePhase::Commit,
+                    phase_b: Some(VotePhase::Commit),
+                    sig_a: keys[vid as usize].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                    sig_b: keys[vid as usize].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                    header_a: ha,
+                    header_b: hb,
+                };
+                let resp = TestnetServer::route_request(
+                    &state,
+                    &HttpRequest::post_json(
+                        "/fraud/submit",
+                        format!(
+                            "{{\"proof_hex\":\"{}\"}}",
+                            hex_encode(&ep.to_compact_bytes().unwrap())
+                        ),
+                    ),
+                );
+                assert_eq!(resp.status_code, 200, "fraud submit v{vid} failed: {}", resp.body);
+            }
+            {
+                let g = state.lock().unwrap();
+                assert!(g.finality_guard.is_safety_frozen());
+                assert!(
+                    g.durable_kernel.as_ref().unwrap().is_frozen(),
+                    "M-15: SlashAndSafetyFreeze MUST propagate Emergency Safety Freeze to Ring 2 DurableKernel!"
+                );
+            }
+            drop(state);
+            // Restart from disk: Ring 2 DurableKernel MUST STILL be frozen!
+            let st_reopen = TestnetState::new(cfg).unwrap();
+            assert!(
+                st_reopen.durable_kernel.as_ref().unwrap().is_frozen(),
+                "M-15: Ring 2 DurableKernel Emergency Safety Freeze MUST survive restart!"
+            );
+            let _ = std::fs::remove_dir_all(&dir_m15);
         }
     }
 }
