@@ -19,7 +19,7 @@
 //!    - [`ImplicitSeqBatchSoA`] (`auth_mode = 2`): `16 B/tx` SoA layout (`senders: [u32]`,
 //!      `recipients: [u32]`, `amounts: [u64]`) where verifiers supply `page_id = last_page + 1`
 //!      implicitly into `w1` so any replay, drop, or reorder immediately invalidates the batch tag!
-//! 3. **Mode A — Stride-8 Poly-CW Folded Batch Auth (Zero Degree Blowup, Pure-IT `P = NP`-Proof)**:
+//! 3. **Mode A - Stride-8 Poly-CW Folded Batch Auth (Zero Degree Blowup, Pure-IT `P = NP`-Proof)**:
 //!    - Each sender `u` and verifier `h` share scalar `r_{u,h} in F_p*` + strictly single-use burned
 //!      additive pad `s_{u,batch,h} in F_p` bound to `(shard_id, epoch, batch_seq, start_page)`.
 //!    - Stride-8 Horner evaluates 8 lanes simultaneously over `F_(2^127 - 1)`.
@@ -1624,6 +1624,11 @@ enum ParsedSessionTx {
     /// C-15: `UnsignedTx::shielded` hardcodes `amount == 0`, hiding the true blinded spend.
     /// Rejected fail-closed inside `SessionCapTracker` unless backed by an MPC spend-cap proof.
     UnprovedShieldedSpend,
+    /// HIGH-04: Non-Express lanes (`ItStreamChannel`, `AgentCapability`, `ShardTeleport`) use
+    /// lane-specific payloads rather than `CompactFastTx` / Express `UnsignedTx`. Exempted
+    /// non-slashably from Express payload parsing so third parties can NEVER falsely slash
+    /// honest spends on those lanes via `LaneMismatch` or `TxAmountMismatch`.
+    UnsupportedLanePayload { lane: SessionLane },
     FeeOverflow,
 }
 
@@ -1631,6 +1636,17 @@ fn parse_and_validate_session_tx(
     header: &SessionDelegationHeader,
     tx_bytes: &[u8],
 ) -> ParsedSessionTx {
+    // HIGH-04: Do not interpret `ItStreamChannel`, `AgentCapability`, or `ShardTeleport`
+    // payloads as Express `CompactFastTx` / `UnsignedTx` (which previously allowed any third
+    // party to mint false `LaneMismatch` / `TxAmountMismatch` slashing proofs from honest spends).
+    if matches!(
+        header.allowed_lane,
+        SessionLane::ItStreamChannel | SessionLane::AgentCapability | SessionLane::ShardTeleport
+    ) {
+        return ParsedSessionTx::UnsupportedLanePayload {
+            lane: header.allowed_lane,
+        };
+    }
     if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
         // H-13: Restrict 20-byte CompactFastTx strictly to Express lane, canonical flags == 0,
         // and explicit owner_account_idx sender binding!
@@ -1713,6 +1729,10 @@ pub enum SessionSpendError {
     /// `UnsignedTx::shielded` hides its real transfer amount (`amount == 0`) and cannot satisfy
     /// `max_spend_cap` accounting without an MPC spend-cap proof (`C-15`, fail-closed).
     UnprovedShieldedSpend,
+    /// Lane (`ItStreamChannel`, `AgentCapability`, `ShardTeleport`) uses a lane-specific payload
+    /// format without an inline Express spend-cap parser (`HIGH-04`, rejected fail-closed without
+    /// emitting a slashable breach proof).
+    UnsupportedLanePayload { lane: SessionLane },
     /// Authenticated policy breach carrying a self-consistent [`DelegationCapBreachProof`].
     Breach(Box<DelegationCapBreachProof>),
 }
@@ -1725,7 +1745,8 @@ impl SessionSpendError {
             | Self::HotLeafReused { .. }
             | Self::OutOfOrderSeq { .. }
             | Self::PreRevocationSpend { .. }
-            | Self::UnprovedShieldedSpend => None,
+            | Self::UnprovedShieldedSpend
+            | Self::UnsupportedLanePayload { .. } => None,
         }
     }
 }
@@ -1904,7 +1925,8 @@ impl DelegationCapBreachProof {
                     }
                     ParsedSessionTx::DomainNotAllowed { .. }
                     | ParsedSessionTx::FeeOverflow
-                    | ParsedSessionTx::UnprovedShieldedSpend => false,
+                    | ParsedSessionTx::UnprovedShieldedSpend
+                    | ParsedSessionTx::UnsupportedLanePayload { .. } => false,
                 }
             }
             DelegationBreachKind::SessionRevoked => {
@@ -2454,6 +2476,9 @@ impl SessionCapTracker {
                 ParsedSessionTx::UnprovedShieldedSpend => {
                     return Err(SessionSpendError::UnprovedShieldedSpend);
                 }
+                ParsedSessionTx::UnsupportedLanePayload { lane } => {
+                    return Err(SessionSpendError::UnsupportedLanePayload { lane });
+                }
             };
         if decoded_effective_spend != amount {
             return Err(build_proof(
@@ -2749,7 +2774,7 @@ pub fn derive_batch_gamma(
 }
 
 // ============================================================================
-// 4. Mode A — Stride-8 Poly-CW Folded Batch Auth (Zero Degree Blowup, Pure-IT)
+// 4. Mode A - Stride-8 Poly-CW Folded Batch Auth (Zero Degree Blowup, Pure-IT)
 // ============================================================================
 
 /// Evaluate length-bound universal polynomial hash over `limbs` using an 8-lane Stride-8 Horner loop:
@@ -3175,7 +3200,7 @@ impl ModeAVerifierState {
 }
 
 // ============================================================================
-// 5. Mode B — Transferable Linear Folded Multireceiver USS (Exact Degree N-1)
+// 5. Mode B - Transferable Linear Folded Multireceiver USS (Exact Degree N-1)
 // ============================================================================
 
 /// Evaluate polynomial `coeffs[0] + coeffs[1]*x + ... + coeffs[d]*x^d (mod PRIME_P)` via Horner.
@@ -4934,6 +4959,127 @@ mod tests {
             batch.derive_implicit_limbs(&pages).is_err(),
             "LOW-05: u64::MAX page_id overflow must return Err"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r9_high04_no_third_party_false_slashing_on_non_express_lanes() {
+        let dir = temp_dir("r9_high04_lanes");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &dir,
+            OtsSecretSeed::from_master_seed(&[0xB4u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let owner = ks.address();
+
+        for (idx, lane) in [
+            SessionLane::ItStreamChannel,
+            SessionLane::AgentCapability,
+            SessionLane::ShardTeleport,
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let mut hot = HotSessionOtsTree::from_seed([0xC0u8 + idx as u8; 32]);
+            let hdr = SessionDelegationHeader::new(
+                Network::Mainnet.chain_id(),
+                2,
+                1,
+                100,
+                10_000,
+                100,
+                lane,
+                owner,
+                hot.session_key_root(),
+            )
+            .unwrap();
+            let cert = SessionDelegationCert::sign_offline(&mut ks, hdr, None).unwrap();
+            let mut tracker = SessionCapTracker::from_verified_cert(&cert);
+
+            // Honest payloads of 20 B, 64 B (DX40 witness), and 138 B MUST NOT be slashable!
+            let payloads: [Vec<u8>; 3] = [vec![0x11u8; 20], vec![0x22u8; 64], vec![0x33u8; 138]];
+            for (seq_i, payload) in payloads.iter().enumerate() {
+                let seq = (seq_i + 1) as u64;
+                let sig = hot
+                    .sign_spend(&cert.cert_id(), lane, 2, 10, 50, seq, payload)
+                    .unwrap();
+                let res = tracker.check_and_record_spend(2, 10, 50, seq, payload, &sig);
+                assert_eq!(res, Err(SessionSpendError::UnsupportedLanePayload { lane }));
+
+                // Third-party attacker attempts to frame the honest spend as LaneMismatch or TxAmountMismatch:
+                let witness = encode_breach_tx_witness(payload);
+                let fake_lane_proof = DelegationCapBreachProof {
+                    header: hdr,
+                    cert_id: cert.cert_id(),
+                    owner_pubkey: cert.owner_pubkey,
+                    owner_sig: cert.owner_sig.clone(),
+                    breach_kind: DelegationBreachKind::LaneMismatch,
+                    observed_value: SessionLane::Express.to_u8() as u64,
+                    limit_value: lane.to_u8() as u64,
+                    prior_cumulative_spent: 0,
+                    prior_last_seq: 0,
+                    claimed_lane: lane,
+                    claimed_shard_id: 2,
+                    claimed_epoch: 10,
+                    claimed_amount: 50,
+                    claimed_seq: seq,
+                    offending_tx_bytes: witness.clone(),
+                    session_sig: sig,
+                };
+                assert!(
+                    fake_lane_proof.verify().is_err(),
+                    "HIGH-04: third party must NOT forge LaneMismatch on honest {lane:?} spend (len={})",
+                    payload.len()
+                );
+
+                let fake_amt_proof = DelegationCapBreachProof {
+                    breach_kind: DelegationBreachKind::TxAmountMismatch,
+                    observed_value: 50,
+                    limit_value: u64::MAX,
+                    ..fake_lane_proof
+                };
+                assert!(
+                    fake_amt_proof.verify().is_err(),
+                    "HIGH-04: third party must NOT forge TxAmountMismatch on honest {lane:?} spend (len={})",
+                    payload.len()
+                );
+            }
+
+            // Genuine outer lane escape (signing Express under a non-Express cert) MUST still slash!
+            let bad_payload = vec![0x99u8; 64];
+            let bad_sig = hot
+                .sign_spend(
+                    &cert.cert_id(),
+                    SessionLane::Express,
+                    2,
+                    10,
+                    50,
+                    10,
+                    &bad_payload,
+                )
+                .unwrap();
+            let genuine = tracker
+                .check_and_record_spend_with_lane(
+                    SessionLane::Express,
+                    2,
+                    10,
+                    50,
+                    10,
+                    &bad_payload,
+                    &bad_sig,
+                )
+                .expect_err("genuine outer lane escape must slash")
+                .into_breach()
+                .expect("must emit DelegationCapBreachProof");
+            assert_eq!(genuine.breach_kind, DelegationBreachKind::LaneMismatch);
+            genuine.verify().expect("genuine outer lane escape proof must verify");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
