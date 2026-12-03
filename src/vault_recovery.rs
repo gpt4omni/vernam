@@ -1890,7 +1890,10 @@ pub fn emit_blinding_complaints(
             match cross_map.get(&(dx, peer_x)).copied().flatten() {
                 Some(peer_val) if peer_val == expected => matches += 1,
                 _ => {
-                    if first_mismatch.is_none() {
+                    // H-19: Never assign `peer_x == dx` to `first_mismatch` (pairwise dispute
+                    // with the dealer itself would be unresolvable; emit `peer_x: None` direct
+                    // complaint if no non-dealer peer mismatched).
+                    if first_mismatch.is_none() && peer_x != dx {
                         first_mismatch = Some(peer_x);
                     }
                 }
@@ -1996,7 +1999,7 @@ pub fn answer_blinding_complaints(
         if c.round_id != round_id
             || c.dealer_x != dealer_x
             || c.accuser_x == dealer_x
-            || c.peer_x.is_some()
+            || matches!(c.peer_x, Some(px) if px != dealer_x)
             || !helper_set.contains(&c.accuser_x)
         {
             continue;
@@ -2307,8 +2310,17 @@ pub fn resolve_distributed_blinding_round_verified(
                     .or_default()
                     .insert(c.accuser_x);
             }
+            Some(px) if px == c.dealer_x => {
+                // H-19: Treat authenticated `peer_x == Some(dealer_x)` complaints as direct row
+                // complaints against `dealer_x` (targeting `accuser_x`, NEVER `dealer_x`) instead
+                // of silently dropping them and enabling Byzantine dealer split-brain!
+                direct_complainants
+                    .entry(c.dealer_x)
+                    .or_default()
+                    .insert(c.accuser_x);
+            }
             Some(px) => {
-                if px != c.accuser_x && px != c.dealer_x && helper_set.contains(&px) {
+                if px != c.accuser_x && helper_set.contains(&px) {
                     pairwise_disputes
                         .entry(c.dealer_x)
                         .or_default()
@@ -2318,22 +2330,13 @@ pub fn resolve_distributed_blinding_round_verified(
         }
     }
 
-    // H-08 / HIGH-19: Enforce `threshold >= 3`, `f_max <= threshold - 2`, AND
-    // `m >= threshold + 2 * f_max + 1` whenever Byzantine full-row public escalation is required,
-    // eliminating the `m = threshold + 2 * f_max` single-Byzantine-dealer split-brain DoS!
-    let has_full_row_escalation =
-        !direct_complainants.is_empty() || !resolutions.is_empty();
-    if has_full_row_escalation
-        && f_max > 0
+    // H-20: Do NOT inspect unauthenticated `resolutions` or abort globally before authenticating
+    // all messages! Record whether full-row public escalation is disallowed under Byzantine faults
+    // so offending dealers are disqualified individually below.
+    let full_row_escalation_forbidden = f_max > 0
         && (threshold < 3
             || f_max > threshold.saturating_sub(2)
-            || m < threshold + 2 * f_max + 1)
-    {
-        return Err(VaultRecoveryError::InvalidParameters(
-            "H-08/HIGH-19: full-row public blinding escalation under Byzantine faults requires threshold >= 3, f_max <= threshold - 2, and m >= threshold + 2*f_max + 1"
-                .into(),
-        ));
-    }
+            || m < threshold + 2 * f_max + 1);
 
     // H-08 / LOW-05: Collect authenticated dealer-signed pairwise cross-point resolutions & detect equivocation.
     let mut pw_signed_by_dealer: BTreeMap<(u64, u64, u64), BTreeSet<u128>> = BTreeMap::new();
@@ -2545,16 +2548,14 @@ pub fn resolve_distributed_blinding_round_verified(
             disqualified.push(dx);
             continue;
         }
-        if (!required_row_targets.is_empty() || num_resolved_targets > 0)
-            && f_max > 0
-            && (threshold < 3
-                || f_max > threshold.saturating_sub(2)
-                || m < threshold + 2 * f_max + 1)
+        // H-08 / HIGH-19 / H-20: If full-row public escalation is disallowed under this Byzantine
+        // parameter regime, disqualify ONLY the dealer triggering forbidden escalation or emitting
+        // a spurious self-signed resolution rather than aborting the entire recovery round!
+        if full_row_escalation_forbidden
+            && (!required_row_targets.is_empty() || num_resolved_targets > 0)
         {
-            return Err(VaultRecoveryError::InvalidParameters(
-                "H-08/HIGH-19: full-row public blinding escalation under Byzantine faults requires threshold >= 3, f_max <= threshold - 2, and m >= threshold + 2*f_max + 1"
-                    .into(),
-            ));
+            disqualified.push(dx);
+            continue;
         }
 
         // C-06: Verify every required full-row target has a dealer-signed resolution APPROVED by
@@ -5384,7 +5385,7 @@ mod tests {
             );
 
             // Attempting direct full-row public escalation on (m = 7, t = 3, f_max = 2 > t - 2)
-            // MUST fail closed with InvalidParameters (H-08)!
+            // MUST disqualify ONLY the escalated dealer rather than aborting the whole round (H-08/H-20)!
             let direct_bad = vec![BlindingComplaint::new_signed(
                 round_id,
                 2,
@@ -5392,44 +5393,45 @@ mod tests {
                 None,
                 &signers[&7],
             )];
-            assert!(matches!(
-                resolve_distributed_blinding_round_verified(
-                    2,
-                    target_x,
-                    round_id,
-                    &helper_xs,
-                    threshold,
-                    &per_helper_rows[&2],
-                    &all_cross,
-                    &direct_bad,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &pairwise_maps[&2],
-                    &verifier,
-                ),
-                Err(VaultRecoveryError::InvalidParameters(_))
-            ));
+            let res_h20 = resolve_distributed_blinding_round_verified(
+                2,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&2],
+                &all_cross,
+                &direct_bad,
+                &[],
+                &[],
+                &[],
+                &[],
+                &pairwise_maps[&2],
+                &verifier,
+            )
+            .expect("H-20: forbidden full-row escalation must disqualify offending dealer, not abort entire round");
+            assert!(res_h20.disqualified_dealers().contains(&2));
+            assert_eq!(res_h20.qualified_rows().len(), 6);
         }
     }
 
-    /// HIGH-19 + MED-13 + LOW-05 adversarial regression test:
-    /// 1. HIGH-19: `m = threshold + 2*f_max` (`m = 5, t = 3, f_max = 1`) MUST reject full-row
-    ///    Byzantine escalation; on `m = 6, t = 3, f_max = 1`, banning dealer self-voting ensures
-    ///    a Byzantine dealer matching `t - 1 = 2` honest helpers + self-vote gets only 2 < 3
-    ///    approvals and is disqualified identically by all honest helpers.
+    /// HIGH-19 + MED-13 + H-19 + H-20 adversarial regression test:
+    /// 1. HIGH-19 / H-20: `m = threshold + 2*f_max` (`m = 5, t = 3, f_max = 1`) disqualifies any
+    ///    dealer requiring forbidden full-row escalation (failing closed with ByzantineRecoveryFailed
+    ///    if fewer than `threshold` dealers qualify) without aborting on unauthenticated resolutions.
     /// 2. MED-13: Unsolicited dealer-signed `PairwiseBlindingResolution`s WITHOUT peer
     ///    confirmation in `pw_vote_map` MUST NOT fabricate `matched_by_pw` peer symmetry matches.
-    /// 3. LOW-05: A pairwise complaint with `peer_x == Some(dealer_x)` MUST be ignored rather than
-    ///    inserting `dealer_x` into unresolvable `required_row_targets`.
+    /// 3. H-19 / LOW-05: A pairwise complaint with `peer_x == Some(dealer_x)` is treated as a
+    ///    direct complaint targeting `accuser_x` (never inserting `dealer_x` into `required_row_targets`
+    ///    and never silently dropping the complaint).
     #[test]
     fn test_high19_med13_low05_quorum_self_vote_unsolicited_pw_and_dealer_peer_guard() {
         let target_x = 1u64;
         let round_id = 1913u64;
         let threshold = 3usize;
 
-        // 1a. HIGH-19: m = 5, t = 3 (m == t + 2*f_max) rejects full-row escalation.
+        // 1a. HIGH-19 / H-20: m = 5, t = 3 (m == t + 2*f_max) with no rows & forbidden full-row
+        // escalation disqualifies all dealers and fails closed with ByzantineRecoveryFailed.
         {
             let helper_xs = [2u64, 3, 4, 5, 6];
             let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
@@ -5470,9 +5472,9 @@ mod tests {
                         &pairwise_maps[&2],
                         &verifier,
                     ),
-                    Err(VaultRecoveryError::InvalidParameters(_))
+                    Err(VaultRecoveryError::ByzantineRecoveryFailed { .. })
                 ),
-                "HIGH-19: m = t + 2*f_max (5 = 3 + 2) must fail closed on full-row escalation"
+                "HIGH-19/H-20: m = t + 2*f_max (5 = 3 + 2) must disallow full-row escalation and fail closed when < threshold dealers remain"
             );
         }
 
@@ -5537,8 +5539,11 @@ mod tests {
             );
         }
 
-        // LOW-05: Byzantine helper 7 files pairwise complaint against honest dealer 2 with
-        // `peer_x == Some(dealer_x = 2)`! Must be ignored so honest dealer 2 stays qualified!
+        // H-19 + LOW-05: Helper 7 files complaint against honest dealer 2 with
+        // `peer_x == Some(dealer_x = 2)`. Treated as a direct complaint targeting accuser 7 (NOT
+        // dealer 2!): honest dealer 2 answers via `answer_blinding_complaints`, honest peers
+        // approve, and dealer 2 stays qualified; without a resolution, dealer 2 is disqualified
+        // (proving `peer_x == Some(dealer_x)` is NEVER silently dropped!).
         let low05_complaints = vec![BlindingComplaint::new_signed(
             round_id,
             2,
@@ -5546,7 +5551,7 @@ mod tests {
             Some(2),
             &signers[&7],
         )];
-        let res_low05 = resolve_distributed_blinding_round_verified(
+        let res_unanswered = resolve_distributed_blinding_round_verified(
             2,
             target_x,
             round_id,
@@ -5564,8 +5569,59 @@ mod tests {
         )
         .unwrap();
         assert!(
+            res_unanswered.disqualified_dealers().contains(&2),
+            "H-19: unanswered peer_x == Some(dealer_x) complaint must NOT be silently dropped"
+        );
+        let ans_d2 = answer_blinding_complaints(
+            2,
+            round_id,
+            &helper_xs,
+            threshold,
+            &dealer_rows[&2],
+            &low05_complaints,
+            &verifier,
+            &signers[&2],
+        )
+        .unwrap();
+        assert_eq!(ans_d2.len(), 1);
+        let mut ans_votes = Vec::new();
+        for &hx in &[3u64, 4, 5, 6] {
+            ans_votes.extend(
+                emit_blinding_resolution_votes(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &ans_d2,
+                    &pairwise_maps[&hx],
+                    &verifier,
+                    &signers[&hx],
+                )
+                .unwrap(),
+            );
+        }
+        let res_low05 = resolve_distributed_blinding_round_verified(
+            2,
+            target_x,
+            round_id,
+            &helper_xs,
+            threshold,
+            &per_helper_rows[&2],
+            &all_cross,
+            &low05_complaints,
+            &ans_d2,
+            &ans_votes,
+            &[],
+            &[],
+            &pairwise_maps[&2],
+            &verifier,
+        )
+        .unwrap();
+        assert!(
             !res_low05.disqualified_dealers().contains(&2),
-            "LOW-05: peer_x == Some(dealer_x) complaint must be ignored, not disqualify honest dealer 2"
+            "LOW-05/H-19: honest dealer 2 cleanly resolves peer_x == Some(2) direct complaint targeting accuser 7"
         );
 
         // MED-13: Remove all cross-evals for Byzantine dealer 7 and have dealer 7 emit
@@ -5612,5 +5668,263 @@ mod tests {
             res_med13.disqualified_dealers().contains(&7),
             "MED-13: unsolicited dealer-signed PairwiseBlindingResolutions without peer votes must NOT fabricate matched_by_pw"
         );
+    }
+
+    #[test]
+    fn test_r14_h19_h20_dealer_peer_complaint_and_preauth_resolutions_hardening() {
+        // --- Part 1 (H-19): Concrete mainnet BFT exploit (m = 6, t = 3, f_max = 1, helpers 1..=6, target = 7) ---
+        let target_x = 7u64;
+        let round_id = 1920u64;
+        let helper_xs = [1u64, 2, 3, 4, 5, 6];
+        let threshold = 3usize;
+        let secret = 0x1234_5678_9ABC_DEF0u128;
+        let coeff1 = 0x0102_0304_0506_0708u128;
+        let coeff2 = 0x0A0B_0C0D_0E0F_1011u128;
+        let shares: Vec<(u64, u128)> = (1u64..=7u64)
+            .map(|x| {
+                let xv = x as u128;
+                let y = add_mod(
+                    secret,
+                    add_mod(mul_mod(coeff1, xv), mul_mod(coeff2, mul_mod(xv, xv))),
+                );
+                (x, y)
+            })
+            .collect();
+        let expected_target = shares[6].1; // x = 7
+
+        let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut signers = BTreeMap::new();
+        let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+        for &hx in &helper_xs {
+            let signer = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                hx,
+                [0xA0u8 + hx as u8; 32],
+                5,
+            );
+            verifier.register_public_key(signer.public_key());
+            signers.insert(hx, signer);
+            pairwise_maps.insert(hx, BTreeMap::new());
+        }
+        for i in 0..helper_xs.len() {
+            for j in i..helper_xs.len() {
+                let a = helper_xs[i];
+                let b = helper_xs[j];
+                let mut k = [0u8; 32];
+                k[0] = a as u8;
+                k[1] = b as u8;
+                k[2] = 0x55;
+                pairwise_maps.get_mut(&a).unwrap().insert(b, k);
+                pairwise_maps.get_mut(&b).unwrap().insert(a, k);
+            }
+        }
+
+        // Honest dealers 2..=6 deal honest symmetric rows; Byzantine dealer 1 deals valid rows to
+        // {1, 2, 3, 4, 5} and a CORRUPTED canonical degree-2 row (vanishing at target_x = 7) to honest helper 6!
+        let mut per_helper_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+        for &hx in &helper_xs {
+            per_helper_rows.insert(hx, Vec::new());
+        }
+        for &dx in &helper_xs {
+            let mut rows = prepare_authenticated_recovery_blinding(
+                dx,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &pairwise_maps[&dx],
+            )
+            .unwrap();
+            if dx == 1 {
+                let bad_rows = prepare_authenticated_recovery_blinding(
+                    1,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &pairwise_maps[&1],
+                )
+                .unwrap();
+                let bad_for_6 = bad_rows.into_iter().find(|r| r.recipient_x == 6).unwrap();
+                for r in &mut rows {
+                    if r.recipient_x == 6 {
+                        *r = bad_for_6.clone();
+                    }
+                }
+            }
+            for r in rows {
+                per_helper_rows.get_mut(&r.recipient_x).unwrap().push(r);
+            }
+        }
+        let mut all_cross = Vec::new();
+        for &hx in &helper_xs {
+            all_cross.extend(
+                emit_authenticated_peer_cross_evaluations(
+                    hx,
+                    round_id,
+                    &helper_xs,
+                    &per_helper_rows[&hx],
+                    &pairwise_maps[&hx],
+                )
+                .unwrap(),
+            );
+        }
+
+        // H-19: Helper 6 emits complaints -> MUST NEVER set `peer_x == Some(dealer_x = 1)`!
+        let mut complaints = Vec::new();
+        for &hx in &[2u64, 3, 4, 5, 6] {
+            let emitted = emit_blinding_complaints(
+                hx,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&hx],
+                &all_cross,
+                &pairwise_maps[&hx],
+                &signers[&hx],
+            )
+            .unwrap();
+            for c in &emitted {
+                assert_ne!(
+                    c.peer_x,
+                    Some(c.dealer_x),
+                    "H-19: emit_blinding_complaints must never assign peer_x == Some(dealer_x)"
+                );
+            }
+            complaints.extend(emitted);
+        }
+        assert!(
+            complaints.iter().any(|c| c.dealer_x == 1 && c.accuser_x == 6),
+            "H-19: helper 6 must complain against Byzantine dealer 1"
+        );
+
+        // All honest helpers {2, 3, 4, 5, 6} MUST unanimously disqualify dealer 1 and recover exact target!
+        let mut blinded_shares = Vec::new();
+        for &hx in &[2u64, 3, 4, 5, 6] {
+            let resolved = resolve_distributed_blinding_round_verified(
+                hx,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&hx],
+                &all_cross,
+                &complaints,
+                &[],
+                &[],
+                &[],
+                &[],
+                &pairwise_maps[&hx],
+                &verifier,
+            )
+            .unwrap();
+            assert_eq!(
+                resolved.disqualified_dealers(),
+                &[1],
+                "H-19: honest helper {hx} must unanimously disqualify dealer 1"
+            );
+            let bs =
+                compute_blinded_helper_share_from_resolved(shares[(hx - 1) as usize].1, &resolved)
+                    .unwrap();
+            blinded_shares.push((hx, bs));
+        }
+        blinded_shares.push((1, 0xBAD0_0001u128));
+        let rec = recover_with_byzantine_filtering(target_x, &blinded_shares, threshold).unwrap();
+        assert_eq!(rec.recovered_share, expected_target);
+        assert_eq!(rec.byzantine_helper_xs, vec![1]);
+
+        // --- Part 2 (H-20): Unauthenticated garbage BlindingResolution & spurious Byzantine self-resolution
+        // on (m = 5, t = 3, f_max = 1) MUST NOT abort the honest recovery round! ---
+        let helper_xs_5 = [1u64, 2, 3, 4, 5];
+        let mut rows5: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+        for &hx in &helper_xs_5 {
+            rows5.insert(hx, Vec::new());
+        }
+        let mut dealer1_row_for_2 = None;
+        for &dx in &helper_xs_5 {
+            let rows = prepare_authenticated_recovery_blinding(
+                dx,
+                target_x,
+                round_id,
+                &helper_xs_5,
+                threshold,
+                &pairwise_maps[&dx],
+            )
+            .unwrap();
+            for r in rows {
+                if dx == 1 && r.recipient_x == 2 {
+                    dealer1_row_for_2 = Some(r.clone());
+                }
+                rows5.get_mut(&r.recipient_x).unwrap().push(r);
+            }
+        }
+        let mut cross5 = Vec::new();
+        for &hx in &helper_xs_5 {
+            cross5.extend(
+                emit_authenticated_peer_cross_evaluations(
+                    hx,
+                    round_id,
+                    &helper_xs_5,
+                    &rows5[&hx],
+                    &pairwise_maps[&hx],
+                )
+                .unwrap(),
+            );
+        }
+        // Unauthenticated forged BlindingResolution (signed with wrong signer key for dealer 2!):
+        let forged_res = BlindingResolution::new_signed(
+            round_id,
+            2,
+            3,
+            dealer1_row_for_2.clone().unwrap(),
+            &signers[&1], // wrong signer for dealer 2!
+        );
+        let ok_unauth = resolve_distributed_blinding_round_verified(
+            2,
+            target_x,
+            round_id,
+            &helper_xs_5,
+            threshold,
+            &rows5[&2],
+            &cross5,
+            &[],
+            &[forged_res],
+            &[],
+            &[],
+            &[],
+            &pairwise_maps[&2],
+            &verifier,
+        )
+        .expect("H-20: unauthenticated BlindingResolution must NEVER abort honest round");
+        assert!(ok_unauth.disqualified_dealers().is_empty());
+        assert_eq!(ok_unauth.qualified_rows().len(), 5);
+
+        // Spurious dealer-signed BlindingResolution from Byzantine dealer 1 disqualifies ONLY dealer 1!
+        let spurious_d1 = BlindingResolution::new_signed(
+            round_id,
+            1,
+            2,
+            dealer1_row_for_2.unwrap(),
+            &signers[&1],
+        );
+        let ok_spurious = resolve_distributed_blinding_round_verified(
+            2,
+            target_x,
+            round_id,
+            &helper_xs_5,
+            threshold,
+            &rows5[&2],
+            &cross5,
+            &[],
+            &[spurious_d1],
+            &[],
+            &[],
+            &[],
+            &pairwise_maps[&2],
+            &verifier,
+        )
+        .expect("H-20: spurious dealer-signed BlindingResolution must disqualify ONLY offending dealer");
+        assert_eq!(ok_spurious.disqualified_dealers(), &[1]);
+        assert_eq!(ok_spurious.qualified_rows().len(), 4);
     }
 }

@@ -28,7 +28,7 @@
 //! dealer preprocessing with distributed DKG + OT/MASCOT/LowGear offline preprocessing.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use vernam_mem::{
@@ -168,6 +168,8 @@ pub struct SpdzBeaverSquare8x {
     pub(crate) a: SpdzWire8x,
     pub(crate) a_sq: SpdzWire8x,
     sacrifice_seal: OnceLock<[u8; 32]>,
+    /// M-08: Single-use atomic latch preventing repeated or concurrent sacrifice on `&target`.
+    sacrifice_started: AtomicBool,
 }
 
 impl SpdzBeaverSquare8x {
@@ -177,6 +179,7 @@ impl SpdzBeaverSquare8x {
             a,
             a_sq,
             sacrifice_seal: OnceLock::new(),
+            sacrifice_started: AtomicBool::new(false),
         }
     }
 
@@ -238,6 +241,8 @@ pub struct SpdzBeaverTriple8x {
     pub(crate) b: SpdzWire8x,
     pub(crate) c: SpdzWire8x,
     sacrifice_seal: OnceLock<[u8; 32]>,
+    /// M-08: Single-use atomic latch preventing repeated or concurrent sacrifice on `&target`.
+    sacrifice_started: AtomicBool,
 }
 
 impl SpdzBeaverTriple8x {
@@ -248,6 +253,7 @@ impl SpdzBeaverTriple8x {
             b,
             c,
             sacrifice_seal: OnceLock::new(),
+            sacrifice_started: AtomicBool::new(false),
         }
     }
 
@@ -843,6 +849,7 @@ impl TurboSpdzCommittee {
             a: self.deal_wire8x_with_rng(&a_plain, rng),
             a_sq: self.deal_wire8x_with_rng(&a_sq_plain, rng),
             sacrifice_seal: OnceLock::new(),
+            sacrifice_started: AtomicBool::new(false),
         };
         a_plain.zeroize();
         a_sq_plain.zeroize();
@@ -895,6 +902,7 @@ impl TurboSpdzCommittee {
             b: self.deal_wire8x_with_rng(&b_plain, rng),
             c: self.deal_wire8x_with_rng(&c_plain, rng),
             sacrifice_seal: OnceLock::new(),
+            sacrifice_started: AtomicBool::new(false),
         };
         a_plain.zeroize();
         b_plain.zeroize();
@@ -928,6 +936,22 @@ impl TurboSpdzCommittee {
             || !sac.a_sq.is_valid_for_parties(n)
         {
             return Err(TurboSpdzError::InvalidParameters("square party count mismatch"));
+        }
+        // M-08: NEVER re-open `rho = t*a - a'` on an already-sacrificed or previously-attempted
+        // `&target` (preventing correlated-pair Beaver mask leakage)!
+        // - If `target` already carries a valid, unmutated seal from THIS exact committee `self`,
+        //   return `Ok(())` immediately with ZERO openings (`sac` is dropped unused).
+        // - If `target` was sealed by ANOTHER committee, tampered post-sacrifice, or already
+        //   started/failed a prior sacrifice attempt, fail closed with `SacrificeCheckFailed`!
+        if target.is_sacrificed() {
+            return if self.verify_square8x_sacrificed(target) {
+                Ok(())
+            } else {
+                Err(TurboSpdzError::SacrificeCheckFailed)
+            };
+        }
+        if target.sacrifice_started.swap(true, Ordering::AcqRel) {
+            return Err(TurboSpdzError::SacrificeCheckFailed);
         }
         // H-10 / MED-14: Mix caller challenge with a collision-free post-input joint coin flip.
         let coin_dom = self.next_session_domain(b"SAC_SQ_CHAL");
@@ -989,7 +1013,9 @@ impl TurboSpdzCommittee {
             }
         }
         let seal = self.compute_square8x_seal(target);
-        let _ = target.sacrifice_seal.set(seal);
+        if target.sacrifice_seal.set(seal).is_err() {
+            return Err(TurboSpdzError::SacrificeCheckFailed);
+        }
         Ok(())
     }
 
@@ -1031,6 +1057,22 @@ impl TurboSpdzCommittee {
             || !sac.c.is_valid_for_parties(n)
         {
             return Err(TurboSpdzError::InvalidParameters("triple party count mismatch"));
+        }
+        // M-08: NEVER re-open `rho = t*a - f` / `sigma = b - g` on an already-sacrificed or
+        // previously-attempted `&target` (preventing correlated-pair Beaver mask leakage)!
+        // - If `target` already carries a valid, unmutated seal from THIS exact committee `self`,
+        //   return `Ok(())` immediately with ZERO openings (`sac` is dropped unused).
+        // - If `target` was sealed by ANOTHER committee, tampered post-sacrifice, or already
+        //   started/failed a prior sacrifice attempt, fail closed with `SacrificeCheckFailed`!
+        if target.is_sacrificed() {
+            return if self.verify_triple8x_sacrificed(target) {
+                Ok(())
+            } else {
+                Err(TurboSpdzError::SacrificeCheckFailed)
+            };
+        }
+        if target.sacrifice_started.swap(true, Ordering::AcqRel) {
+            return Err(TurboSpdzError::SacrificeCheckFailed);
         }
         // H-10 / MED-14: Mix caller challenge with a collision-free post-input joint coin flip.
         let coin_dom = self.next_session_domain(b"SAC_TR_CHAL");
@@ -1119,7 +1161,9 @@ impl TurboSpdzCommittee {
             }
         }
         let seal = self.compute_triple8x_seal(target);
-        let _ = target.sacrifice_seal.set(seal);
+        if target.sacrifice_seal.set(seal).is_err() {
+            return Err(TurboSpdzError::SacrificeCheckFailed);
+        }
         Ok(())
     }
 
@@ -2523,14 +2567,14 @@ mod tests {
     fn test_spdz_52bit_full_21m_vrnm_supply_and_beaver_sacrifice() {
         // 15-of-16 dishonest majority (93.75% corrupt) + full 52-bit 21M VRNM supply!
         let committee = TurboSpdzCommittee::new(16, 52).unwrap();
-        let t1 = committee.generate_beaver_triple8x();
-        let t2 = committee.generate_beaver_triple8x();
+        let t1 = committee.try_generate_unverified_beaver_triple8x().unwrap();
+        let t2 = committee.try_generate_unverified_beaver_triple8x().unwrap();
         let chal = random_nonzero_field_elem();
         committee.sacrifice_verify_triple8x(&t1, t2, chal).unwrap();
 
         // Corrupt dealer triple (`c != a*b`) MUST be caught by sacrifice!
-        let mut bad_t = committee.generate_beaver_triple8x();
-        let sac2 = committee.generate_beaver_triple8x();
+        let mut bad_t = committee.try_generate_unverified_beaver_triple8x().unwrap();
+        let sac2 = committee.try_generate_unverified_beaver_triple8x().unwrap();
         let delta = Field8x::ONE;
         bad_t.c.val[0] = add_mod_8x(&bad_t.c.val[0], &delta);
         for p in 0..16 {
@@ -3052,5 +3096,90 @@ mod tests {
             committee.verify_mac_residuals_8x(b"HIGH15_FINAL", &good_sigmas),
             Err(TurboSpdzError::GlobalMacCheckFailed)
         );
+    }
+
+    #[test]
+    fn test_r14_m08_reject_repeat_and_cross_committee_resacrifice() {
+        let c1 = TurboSpdzCommittee::new(4, 16).unwrap();
+        let c2 = TurboSpdzCommittee::new(4, 16).unwrap();
+
+        // 1. Repeat sacrifice on the same &SpdzBeaverSquare8x under same committee MUST perform
+        //    ZERO openings (no rho reveal, no Beaver mask leakage), cross-committee MUST fail
+        //    closed, post-sacrifice tamper MUST fail closed, and failed sacrifice MUST NOT retry!
+        let mut sq = c1.try_generate_unverified_beaver_square8x().unwrap();
+        let sac_sq1 = c1.try_generate_unverified_beaver_square8x().unwrap();
+        let sac_sq2 = c1.try_generate_unverified_beaver_square8x().unwrap();
+        c1.sacrifice_verify_square8x(&sq, sac_sq1, 17).unwrap();
+        assert!(sq.is_sacrificed());
+        let ctr_before = c1.session_seq.load(Ordering::Acquire);
+        c1.sacrifice_verify_square8x(&sq, sac_sq2, 29).unwrap();
+        assert_eq!(
+            c1.session_seq.load(Ordering::Acquire),
+            ctr_before,
+            "M-08: repeat sacrifice on already-sealed square must perform ZERO openings!"
+        );
+        // Cross-committee re-sacrifice must fail closed (never silently drop seal and return Ok)!
+        let c2_sac_sq = c2.try_generate_unverified_beaver_square8x().unwrap();
+        assert_eq!(
+            c2.sacrifice_verify_square8x(&sq, c2_sac_sq, 31),
+            Err(TurboSpdzError::SacrificeCheckFailed),
+            "M-08: cross-committee re-sacrifice on square must fail closed"
+        );
+        // Post-sacrifice mutation MUST fail closed with ZERO openings!
+        sq.a_sq.val[0] = add_mod_8x(&sq.a_sq.val[0], &Field8x::ONE);
+        let sac_sq3 = c1.try_generate_unverified_beaver_square8x().unwrap();
+        assert_eq!(
+            c1.sacrifice_verify_square8x(&sq, sac_sq3, 33),
+            Err(TurboSpdzError::SacrificeCheckFailed),
+            "M-08: tampered post-sacrifice square must fail closed"
+        );
+        assert_eq!(c1.session_seq.load(Ordering::Acquire), ctr_before);
+        // Failed sacrifice attempt on corrupt unverified square MUST lock out any retry opening!
+        let mut bad_sq = c1.try_generate_unverified_beaver_square8x().unwrap();
+        bad_sq.a_sq.val[0] = add_mod_8x(&bad_sq.a_sq.val[0], &Field8x::ONE);
+        for p in 0..4 {
+            bad_sq.a_sq.mac[p] = add_mod_8x(&bad_sq.a_sq.mac[p], &c1.alpha_shares[p]);
+        }
+        let sac_bad1 = c1.try_generate_unverified_beaver_square8x().unwrap();
+        let sac_bad2 = c1.try_generate_unverified_beaver_square8x().unwrap();
+        assert_eq!(
+            c1.sacrifice_verify_square8x(&bad_sq, sac_bad1, 13),
+            Err(TurboSpdzError::SacrificeCheckFailed)
+        );
+        let ctr_after_fail = c1.session_seq.load(Ordering::Acquire);
+        assert_eq!(
+            c1.sacrifice_verify_square8x(&bad_sq, sac_bad2, 23),
+            Err(TurboSpdzError::SacrificeCheckFailed),
+            "M-08: retry sacrifice after failed attempt must fail closed without re-opening"
+        );
+        assert_eq!(c1.session_seq.load(Ordering::Acquire), ctr_after_fail);
+
+        // 2. Same M-08 guarantees for &SpdzBeaverTriple8x!
+        let mut tr = c1.try_generate_unverified_beaver_triple8x().unwrap();
+        let sac_tr1 = c1.try_generate_unverified_beaver_triple8x().unwrap();
+        let sac_tr2 = c1.try_generate_unverified_beaver_triple8x().unwrap();
+        c1.sacrifice_verify_triple8x(&tr, sac_tr1, 19).unwrap();
+        assert!(tr.is_sacrificed());
+        let ctr_tr = c1.session_seq.load(Ordering::Acquire);
+        c1.sacrifice_verify_triple8x(&tr, sac_tr2, 37).unwrap();
+        assert_eq!(
+            c1.session_seq.load(Ordering::Acquire),
+            ctr_tr,
+            "M-08: repeat sacrifice on already-sealed triple must perform ZERO openings!"
+        );
+        let c2_sac_tr = c2.try_generate_unverified_beaver_triple8x().unwrap();
+        assert_eq!(
+            c2.sacrifice_verify_triple8x(&tr, c2_sac_tr, 41),
+            Err(TurboSpdzError::SacrificeCheckFailed),
+            "M-08: cross-committee re-sacrifice on triple must fail closed"
+        );
+        tr.c.val[0] = add_mod_8x(&tr.c.val[0], &Field8x::ONE);
+        let sac_tr3 = c1.try_generate_unverified_beaver_triple8x().unwrap();
+        assert_eq!(
+            c1.sacrifice_verify_triple8x(&tr, sac_tr3, 43),
+            Err(TurboSpdzError::SacrificeCheckFailed),
+            "M-08: tampered post-sacrifice triple must fail closed"
+        );
+        assert_eq!(c1.session_seq.load(Ordering::Acquire), ctr_tr);
     }
 }

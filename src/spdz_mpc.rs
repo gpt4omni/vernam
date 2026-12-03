@@ -1164,71 +1164,139 @@ pub struct SpdzProtocolEngine {
 }
 
 type SharedTaintLatchEntry = (Weak<AtomicBool>, Weak<EpochTaintLatch>, Weak<Mutex<()>>);
-type SharedLatchGateEntry = (Weak<EpochTaintLatch>, Weak<Mutex<()>>, Weak<AtomicBool>);
 
-/// HIGH-16: Bind all `SpdzProtocolEngine` instances sharing the same `Arc<AtomicBool>` taint flag
-/// to the EXACT SAME `Arc<EpochTaintLatch>` and `Arc<Mutex<()>>` opening serialization gate!
+struct UnifiedSpdzStateRegistry {
+    by_flag: HashMap<usize, SharedTaintLatchEntry>,
+    by_latch: HashMap<usize, SharedTaintLatchEntry>,
+}
+
+impl UnifiedSpdzStateRegistry {
+    fn new() -> Self {
+        Self {
+            by_flag: HashMap::new(),
+            by_latch: HashMap::new(),
+        }
+    }
+
+    fn gc_if_large(&mut self) {
+        if self.by_flag.len() >= 256 || self.by_latch.len() >= 256 {
+            self.by_flag.retain(|_, (wf, wl, wg)| {
+                wf.strong_count() > 0 && wl.strong_count() > 0 && wg.strong_count() > 0
+            });
+            self.by_latch.retain(|_, (wf, wl, wg)| {
+                wf.strong_count() > 0 && wl.strong_count() > 0 && wg.strong_count() > 0
+            });
+        }
+    }
+}
+
+fn unified_spdz_registry() -> &'static Mutex<UnifiedSpdzStateRegistry> {
+    static REGISTRY: OnceLock<Mutex<UnifiedSpdzStateRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(UnifiedSpdzStateRegistry::new()))
+}
+
+/// HIGH-16 / H-16: Bind all `SpdzProtocolEngine` instances sharing the same `Arc<AtomicBool>`
+/// taint flag (or its companion `Arc<EpochTaintLatch>`) to the EXACT SAME bidirectional
+/// `(Arc<AtomicBool>, Arc<EpochTaintLatch>, Arc<Mutex<()>>)` tuple!
 fn shared_latch_for_taint(tainted: &Arc<AtomicBool>) -> (Arc<EpochTaintLatch>, Arc<Mutex<()>>) {
-    static REGISTRY: OnceLock<Mutex<HashMap<usize, SharedTaintLatchEntry>>> = OnceLock::new();
-    let map_mu = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map_mu.lock().unwrap_or_else(|e| e.into_inner());
-    let key = Arc::as_ptr(tainted) as usize;
-    if let Some((w_flag, w_latch, w_gate)) = map.get(&key)
+    let mut reg = unified_spdz_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let flag_key = Arc::as_ptr(tainted) as usize;
+    if let Some((w_flag, w_latch, w_gate)) = reg.by_flag.get(&flag_key)
         && let (Some(live_flag), Some(latch), Some(gate)) =
             (w_flag.upgrade(), w_latch.upgrade(), w_gate.upgrade())
         && Arc::ptr_eq(&live_flag, tainted)
     {
         if tainted.load(Ordering::Acquire) {
             latch.taint();
+        } else if latch.is_tainted() {
+            tainted.store(true, Ordering::Release);
         }
         return (latch, gate);
     }
-    if map.len() >= 256 {
-        map.retain(|_, (wf, wl, wg)| {
-            wf.strong_count() > 0 && wl.strong_count() > 0 && wg.strong_count() > 0
-        });
-    }
+    reg.gc_if_large();
     let latch = Arc::new(EpochTaintLatch::new(0, 0));
     if tainted.load(Ordering::Acquire) {
         latch.taint();
     }
     let gate = Arc::new(Mutex::new(()));
-    map.insert(
-        key,
-        (Arc::downgrade(tainted), Arc::downgrade(&latch), Arc::downgrade(&gate)),
+    let latch_key = Arc::as_ptr(&latch) as usize;
+    let entry = (
+        Arc::downgrade(tainted),
+        Arc::downgrade(&latch),
+        Arc::downgrade(&gate),
     );
+    reg.by_flag.insert(flag_key, entry.clone());
+    reg.by_latch.insert(latch_key, entry);
     (latch, gate)
 }
 
-/// HIGH-16: Bind all `SpdzProtocolEngine` instances sharing an explicit `Arc<EpochTaintLatch>`
-/// to the EXACT SAME `Arc<Mutex<()>>` opening serialization gate and companion `Arc<AtomicBool>`.
+/// HIGH-16 / H-16: Bind all `SpdzProtocolEngine` instances sharing an explicit
+/// `Arc<EpochTaintLatch>` (or its companion `Arc<AtomicBool>`) to the EXACT SAME bidirectional
+/// `(Arc<AtomicBool>, Arc<EpochTaintLatch>, Arc<Mutex<()>>)` tuple!
 fn shared_gate_for_latch(latch: &Arc<EpochTaintLatch>) -> (Arc<Mutex<()>>, Arc<AtomicBool>) {
-    static LATCH_REG: OnceLock<Mutex<HashMap<usize, SharedLatchGateEntry>>> = OnceLock::new();
-    let map_mu = LATCH_REG.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map_mu.lock().unwrap_or_else(|e| e.into_inner());
-    let key = Arc::as_ptr(latch) as usize;
-    if let Some((w_latch, w_gate, w_flag)) = map.get(&key)
-        && let (Some(live_latch), Some(gate), Some(flag)) =
-            (w_latch.upgrade(), w_gate.upgrade(), w_flag.upgrade())
+    let mut reg = unified_spdz_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let latch_key = Arc::as_ptr(latch) as usize;
+    if let Some((w_flag, w_latch, w_gate)) = reg.by_latch.get(&latch_key)
+        && let (Some(flag), Some(live_latch), Some(gate)) =
+            (w_flag.upgrade(), w_latch.upgrade(), w_gate.upgrade())
         && Arc::ptr_eq(&live_latch, latch)
     {
         if latch.is_tainted() {
             flag.store(true, Ordering::Release);
+        } else if flag.load(Ordering::Acquire) {
+            latch.taint();
         }
         return (gate, flag);
     }
-    if map.len() >= 256 {
-        map.retain(|_, (wl, wg, wf)| {
-            wl.strong_count() > 0 && wg.strong_count() > 0 && wf.strong_count() > 0
-        });
-    }
+    reg.gc_if_large();
     let gate = Arc::new(Mutex::new(()));
     let flag = Arc::new(AtomicBool::new(latch.is_tainted()));
-    map.insert(
-        key,
-        (Arc::downgrade(latch), Arc::downgrade(&gate), Arc::downgrade(&flag)),
+    let flag_key = Arc::as_ptr(&flag) as usize;
+    let entry = (
+        Arc::downgrade(&flag),
+        Arc::downgrade(latch),
+        Arc::downgrade(&gate),
     );
+    reg.by_latch.insert(latch_key, entry.clone());
+    reg.by_flag.insert(flag_key, entry);
     (gate, flag)
+}
+
+/// H-16: Panic-safe RAII drop guard that unconditionally taints BOTH `EpochTaintLatch` AND
+/// `AtomicBool` on unwind or error unless explicitly disarmed after a verified `Ok` opening.
+pub(crate) struct OpeningTaintGuard<'a> {
+    tainted: &'a AtomicBool,
+    latch: &'a EpochTaintLatch,
+    armed: bool,
+}
+
+impl<'a> OpeningTaintGuard<'a> {
+    #[inline]
+    pub(crate) fn new(tainted: &'a AtomicBool, latch: &'a EpochTaintLatch) -> Self {
+        Self {
+            tainted,
+            latch,
+            armed: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpeningTaintGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.latch.taint();
+            self.tainted.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl fmt::Debug for SpdzProtocolEngine {
@@ -1364,11 +1432,24 @@ impl SpdzProtocolEngine {
         Arc::clone(&self.latch)
     }
 
+    /// Share the exclusive opening serialization gate across companion verifiers (`H-17`).
+    #[inline]
+    pub(crate) fn opening_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.opening_gate)
+    }
+
     /// Returns `true` if this MAC key epoch has been permanently invalidated by a MAC check abort
-    /// (closing C-01: global SPDZ key `alpha` must never be reused after any abort).
+    /// (closing C-01 / H-16: bidirectionally syncs `tainted` and `latch`).
     #[inline]
     pub fn is_tainted(&self) -> bool {
-        self.tainted.load(Ordering::Acquire) || self.latch.is_tainted()
+        let flag_tainted = self.tainted.load(Ordering::Acquire);
+        let latch_tainted = self.latch.is_tainted();
+        if flag_tainted && !latch_tainted {
+            self.latch.taint();
+        } else if latch_tainted && !flag_tainted {
+            self.tainted.store(true, Ordering::Release);
+        }
+        flag_tainted || latch_tainted
     }
 
     /// Permanently invalidate this MAC key epoch so all subsequent operations fail closed (C-01).
@@ -1698,8 +1779,9 @@ impl SpdzProtocolEngine {
         }
 
         // 2 & 3. Run commit-then-reveal MAC residual verification strictly inside Ring 0
-        // `EpochTaintLatch::with_exclusive_opening` so any abort atomically taints `self.latch`
-        // via its stack-local DropBomb before any sibling thread or companion engine can open.
+        // `EpochTaintLatch::with_exclusive_opening` wrapped by `OpeningTaintGuard` (H-16) so any
+        // abort OR panic unwind atomically taints BOTH `self.latch` AND `self.tainted`.
+        let mut taint_guard = OpeningTaintGuard::new(&self.tainted, &self.latch);
         let res = self.latch.with_exclusive_opening(|tok| {
             let mut commits = Vec::with_capacity(n);
             let mut openings = Vec::with_capacity(n);
@@ -1775,15 +1857,18 @@ impl SpdzProtocolEngine {
         });
 
         match res {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                taint_guard.disarm();
+                Ok(v)
+            }
             Err(SpdzOpeningError::Inner(cert)) => {
-                self.tainted.store(true, Ordering::Release);
+                drop(taint_guard);
                 Err(cert)
             }
             Err(SpdzOpeningError::EpochTainted { .. })
             | Err(SpdzOpeningError::ReceiptMismatch)
             | Err(SpdzOpeningError::OpeningBusy) => {
-                self.tainted.store(true, Ordering::Release);
+                drop(taint_guard);
                 Err(BlameCertificate::new(
                     session_id,
                     None,
@@ -1943,6 +2028,7 @@ impl SpdzProtocolEngine {
             }
         }
 
+        let mut taint_guard = OpeningTaintGuard::new(&self.tainted, &self.latch);
         let res = self.latch.with_exclusive_opening(|tok| {
             // C-01 Phase 1: Fix all opened value shares via commit-then-reveal BEFORE sampling
             // the RLC challenge `effective_gamma`!
@@ -2066,15 +2152,18 @@ impl SpdzProtocolEngine {
         });
 
         match res {
-            Ok(vals) => Ok(vals),
+            Ok(vals) => {
+                taint_guard.disarm();
+                Ok(vals)
+            }
             Err(SpdzOpeningError::Inner(cert)) => {
-                self.tainted.store(true, Ordering::Release);
+                drop(taint_guard);
                 Err(cert)
             }
             Err(SpdzOpeningError::EpochTainted { .. })
             | Err(SpdzOpeningError::ReceiptMismatch)
             | Err(SpdzOpeningError::OpeningBusy) => {
-                self.tainted.store(true, Ordering::Release);
+                drop(taint_guard);
                 Err(BlameCertificate::new(
                     session_id,
                     None,
@@ -2478,6 +2567,9 @@ impl SpdzProtocolEngine {
             }
         };
         if !ct_eq_u128(cons_open, 0) {
+            // L-03: A non-zero conservation delta passed MAC verification under alpha, proving
+            // MAC key compromise or forgery. Permanently taint this epoch before returning.
+            self.mark_tainted();
             return Err(BlameCertificate::new(
                 session_id,
                 None,
@@ -3421,5 +3513,138 @@ mod tests {
         bad_c.shares_mut()[0].value = add_mod(bad_c.shares()[0].value, 1);
         assert!(eng_c.open_batch_and_mac_check(400, &[&bad_c], 5, &commit).is_err());
         assert!(eng_d.is_tainted());
+    }
+
+    #[test]
+    fn test_r14_h16_l03_unified_registry_panic_unwind_taint_and_pss_cons_taint() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let base = SpdzProtocolEngine::new(cfg).unwrap();
+        let keys = base.party_keys().to_vec();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        // 1. H-16: Cross-constructor bidirectional registry unification!
+        // Path A: from_party_keys_with_taint -> from_party_keys_with_latch(e1.shared_latch())
+        let flag_a = Arc::new(AtomicBool::new(false));
+        let e_a1 = SpdzProtocolEngine::from_party_keys_with_taint(
+            cfg,
+            keys.clone(),
+            Arc::clone(&flag_a),
+        )
+        .unwrap();
+        let e_a2 = SpdzProtocolEngine::from_party_keys_with_latch(
+            cfg,
+            keys.clone(),
+            e_a1.shared_latch(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&e_a1.tainted_flag(), &e_a2.tainted_flag()));
+        assert!(Arc::ptr_eq(&e_a1.opening_gate(), &e_a2.opening_gate()));
+
+        // Path B: from_party_keys_with_latch -> from_party_keys_with_taint(e1.tainted_flag())
+        let latch_b = Arc::new(EpochTaintLatch::new(2, 1));
+        let e_b1 = SpdzProtocolEngine::from_party_keys_with_latch(
+            cfg,
+            keys.clone(),
+            Arc::clone(&latch_b),
+        )
+        .unwrap();
+        let e_b2 = SpdzProtocolEngine::from_party_keys_with_taint(
+            cfg,
+            keys.clone(),
+            e_b1.tainted_flag(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&e_b1.shared_latch(), &e_b2.shared_latch()));
+        assert!(Arc::ptr_eq(&e_b1.opening_gate(), &e_b2.opening_gate()));
+
+        // Benign concurrent openings across cross-constructor siblings must NOT poison!
+        let good = e_a1.deal_secret(77).unwrap();
+        std::thread::scope(|sc| {
+            let h1 = sc.spawn(|| {
+                for sid in 1..16u64 {
+                    assert_eq!(e_a1.open_and_mac_check(sid, &good, &commit).unwrap(), 77);
+                }
+            });
+            let h2 = sc.spawn(|| {
+                for sid in 101..116u64 {
+                    assert_eq!(e_a2.open_and_mac_check(sid, &good, &commit).unwrap(), 77);
+                }
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        assert!(!e_a1.is_tainted() && !e_a2.is_tainted());
+
+        // 2. H-16: Panic mid-opening MUST taint BOTH `latch` AND `Arc<AtomicBool>` even if the
+        // ephemeral engine is dropped right after unwind!
+        struct PanickingCommit;
+        impl SpdzCommitmentScheme for PanickingCommit {
+            type Commitment = [u8; 32];
+            type Opening = ();
+            fn commit(&self, _sid: u64, _party: u16, _val: u128) -> (Self::Commitment, Self::Opening) {
+                ([0u8; 32], ())
+            }
+            fn verify_opening(
+                &self,
+                _sid: u64,
+                _party: u16,
+                _c: &Self::Commitment,
+                _o: &Self::Opening,
+            ) -> Result<u128, BlameCertificate> {
+                panic!("simulated panic mid-opening");
+            }
+        }
+        let shared_flag = Arc::new(AtomicBool::new(false));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ephemeral = SpdzProtocolEngine::from_party_keys_with_taint(
+                cfg,
+                keys.clone(),
+                Arc::clone(&shared_flag),
+            )
+            .unwrap();
+            let v = ephemeral.deal_secret(55).unwrap();
+            let _ = ephemeral.open_and_mac_check(900, &v, &PanickingCommit);
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            shared_flag.load(Ordering::Acquire),
+            "H-16: panic unwind inside opening MUST taint Arc<AtomicBool>"
+        );
+        // Ephemeral engine dropped -> constructing a new engine on `shared_flag` MUST stay tainted!
+        let rebuilt = SpdzProtocolEngine::from_party_keys_with_taint(
+            cfg,
+            keys.clone(),
+            Arc::clone(&shared_flag),
+        )
+        .unwrap();
+        assert!(rebuilt.is_tainted());
+        assert!(rebuilt.shared_latch().is_tainted());
+
+        // 3. L-03: `authenticated_pss_refresh` with valid MAC on non-zero inflation delta MUST
+        // taint `alpha` permanently before returning RefreshMacFailed!
+        let pss_eng = SpdzProtocolEngine::from_party_keys(cfg, keys).unwrap();
+        let mut slots = vec![pss_eng.deal_secret(500).unwrap()];
+        // Craft a validly MAC'd non-zero refresh delta (`delta_val = 10` instead of `0`)!
+        let bogus_nonzero = pss_eng.deal_secret(10).unwrap();
+        let mut value_deltas = vec![vec![vec![0u128; 4]; 1]; 4];
+        let mut mac_deltas = vec![vec![vec![0u128; 4]; 1]; 4];
+        for recv in 0..4 {
+            value_deltas[0][0][recv] = bogus_nonzero.shares()[recv].value;
+            mac_deltas[0][0][recv] = bogus_nonzero.shares()[recv].mac;
+        }
+        let err = pss_eng
+            .authenticated_pss_refresh(950, &mut slots, &value_deltas, &mac_deltas, 7, &commit)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::RefreshMacFailed,
+                ..
+            })
+        ));
+        assert!(
+            pss_eng.is_tainted(),
+            "L-03: non-zero conservation delta passing MAC check MUST permanently taint alpha!"
+        );
     }
 }

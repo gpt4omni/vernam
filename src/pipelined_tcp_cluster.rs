@@ -372,8 +372,49 @@ pub fn read_and_verify_vrm3_frame_tcp(
     )
 }
 
+/// Read and Carter-Wegman-MAC-verify ONE `VRM3` frame from a buffered TCP reader into `buf`,
+/// retrying idle inter-frame waits cleanly while `shutdown` is false and arming `SO_RCVTIMEO`
+/// to the remaining frame deadline strictly AFTER byte 0 arrives (`L-27` / `L-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn read_and_verify_vrm3_frame_tcp_with_shutdown(
+    reader: &mut BufReader<TcpStream>,
+    r_root: u128,
+    s_root: u128,
+    expected_sender_id: u32,
+    last_rx_seq: &mut u64,
+    allowed_kinds: &[u8],
+    max_payload_bytes: usize,
+    max_frame_duration: Duration,
+    shutdown: Option<&AtomicBool>,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
+    // L-07: During idle inter-frame wait (before byte 0 arrives), poll with a bounded timeout so
+    // persistent validator links survive > 10s quiet periods while still noticing `shutdown`.
+    let idle_poll = if shutdown.is_some() {
+        Some(Duration::from_millis(250).min(max_frame_duration))
+    } else {
+        Some(max_frame_duration)
+    };
+    let _ = reader.get_ref().set_read_timeout(idle_poll);
+    read_and_verify_vrm3_frame_inner(
+        reader,
+        r_root,
+        s_root,
+        expected_sender_id,
+        last_rx_seq,
+        allowed_kinds,
+        max_payload_bytes,
+        max_frame_duration,
+        shutdown,
+        buf,
+        |r, rem| {
+            let _ = r.get_ref().set_read_timeout(Some(rem));
+        },
+    )
+}
+
 /// Read and verify ONE `VRM3` frame from a `BufReader<TcpStream>` with an explicit wall-clock
-/// deadline, shrinking `SO_RCVTIMEO` to `remaining` before each read (`L-27`).
+/// deadline, shrinking `SO_RCVTIMEO` to `remaining` before each read (`L-27` / `L-07`).
 #[allow(clippy::too_many_arguments)]
 pub fn read_and_verify_vrm3_frame_tcp_with_deadline(
     reader: &mut BufReader<TcpStream>,
@@ -386,8 +427,7 @@ pub fn read_and_verify_vrm3_frame_tcp_with_deadline(
     max_frame_duration: Duration,
     buf: &mut Vec<u8>,
 ) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
-    let _ = reader.get_ref().set_read_timeout(Some(max_frame_duration));
-    read_and_verify_vrm3_frame_inner(
+    read_and_verify_vrm3_frame_tcp_with_shutdown(
         reader,
         r_root,
         s_root,
@@ -396,10 +436,8 @@ pub fn read_and_verify_vrm3_frame_tcp_with_deadline(
         allowed_kinds,
         max_payload_bytes,
         max_frame_duration,
+        None,
         buf,
-        |r, rem| {
-            let _ = r.get_ref().set_read_timeout(Some(rem));
-        },
     )
 }
 
@@ -455,6 +493,7 @@ pub fn read_and_verify_vrm3_frame_with_deadline<R: Read>(
         allowed_kinds,
         max_payload_bytes,
         max_frame_duration,
+        None,
         buf,
         |_, _| {},
     )
@@ -470,24 +509,37 @@ fn read_and_verify_vrm3_frame_inner<R: Read>(
     allowed_kinds: &[u8],
     max_payload_bytes: usize,
     max_frame_duration: Duration,
+    shutdown: Option<&AtomicBool>,
     buf: &mut Vec<u8>,
     mut on_remaining: impl FnMut(&mut R, Duration),
 ) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
     let mut hdr = [0u8; VRM3_HEADER_LEN];
-    // M-12: Read byte 0 first so clean EOF (0 bytes) returns Ok(None), while a truncated
-    // partial header (1..23 bytes) returns Err(InvalidFrame) instead of silent Ok(None)!
+    // M-12 / L-07: Read byte 0 first so clean EOF (0 bytes) returns Ok(None), while a truncated
+    // partial header (1..23 bytes) returns Err(InvalidFrame). When `shutdown` is supplied,
+    // idle `WouldBlock`/`TimedOut` before byte 0 retries cleanly instead of tearing down the link!
     loop {
+        if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         match reader.read(&mut hdr[0..1]) {
             Ok(0) => return Ok(None),
             Ok(1) => break,
             Ok(_) => unreachable!(),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if shutdown.is_some()
+                    && (e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
             Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
         }
     }
-    // M-15: Start hard per-frame wall-clock timer as soon as byte 0 arrives!
+    // M-15 / L-07: Arm the hard per-frame wall-clock deadline strictly AFTER byte 0 arrives!
     let frame_start = Instant::now();
+    on_remaining(reader, max_frame_duration);
     read_exact_with_frame_deadline_hook(
         reader,
         &mut hdr[1..],
@@ -865,6 +917,9 @@ pub fn verify_and_execute_wire_soa_batch(
     let shard_id = u32::from_le_bytes(payload[4..8].try_into().unwrap());
     let wave_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
     let expected_tag = u128::from_le_bytes(payload[16..32].try_into().unwrap());
+    if expected_tag >= crate::field::PRIME_P {
+        return Err(PipelinedTcpError::InvalidMac);
+    }
 
     let expected_len = n
         .checked_mul(32)
@@ -884,11 +939,10 @@ pub fn verify_and_execute_wire_soa_batch(
     let key = ModeAVerifierKey::new(shard_id as usize, r_wave, s_wave);
     let max_acct = accounts.len();
 
-    // Atomic ledger snapshot: restored bit-for-bit on ANY MAC/auth failure or mid-batch invalid tx!
-    let backup = accounts.to_vec();
-
-    let mut acc0 = 0u128;
-    let mut acc1 = 0u128;
+    // M-14: Sparse O(n) undo log (zero full-table `accounts.to_vec()` clone!) + defer ALL
+    // state-dependent and per-sender errors until AFTER Mode A batch MAC verification passes!
+    let mut undo_log: Vec<(usize, AccountSlot)> = Vec::with_capacity(n.saturating_mul(2));
+    let mut resolved_pages: Vec<u64> = Vec::with_capacity(n);
 
     // Fast path using AVX-512IFMA 8-wide Horner when available!
     #[cfg(target_arch = "x86_64")]
@@ -906,6 +960,8 @@ pub fn verify_and_execute_wire_soa_batch(
                     a_bytes,
                     t_bytes,
                     accounts,
+                    &mut undo_log,
+                    &mut resolved_pages,
                     &key,
                     expected_tag,
                 )
@@ -913,58 +969,72 @@ pub fn verify_and_execute_wire_soa_batch(
             return match outcome {
                 AvxVerifyOutcome::Ok => Ok((wave_id, n)),
                 AvxVerifyOutcome::InvalidTx(msg) => {
-                    accounts.copy_from_slice(&backup);
+                    for (idx, prev) in undo_log.into_iter().rev() {
+                        accounts[idx] = prev;
+                    }
                     Err(PipelinedTcpError::InvalidFrame(msg))
                 }
                 AvxVerifyOutcome::InvalidMac => {
-                    accounts.copy_from_slice(&backup);
+                    for (idx, prev) in undo_log.into_iter().rev() {
+                        accounts[idx] = prev;
+                    }
                     Err(PipelinedTcpError::InvalidMac)
                 }
             };
         }
     }
 
-    // Portable scalar fallback.
+    // Portable scalar fallback (M-14: fold & verify Mode A MAC BEFORE running per-sender SHA3 or
+    // exposing ANY balance/overflow/bounds error!).
+    let mut acc0 = 0u128;
+    let mut acc1 = 0u128;
+    let mut first_err: Option<&'static str> = None;
     for i in 0..n {
         let s_u32 = u32::from_le_bytes(s_bytes[i * 4..i * 4 + 4].try_into().unwrap());
         let r_u32 = u32::from_le_bytes(r_bytes[i * 4..i * 4 + 4].try_into().unwrap());
         let amt = u64::from_le_bytes(a_bytes[i * 8..i * 8 + 8].try_into().unwrap());
         let s = s_u32 as usize;
         let r = r_u32 as usize;
+        let mut page = 0u64;
         if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
-            accounts.copy_from_slice(&backup);
-            return Err(PipelinedTcpError::InvalidFrame("invalid wire tx"));
+            if first_err.is_none() {
+                first_err = Some("invalid wire tx");
+            }
+            if s < max_acct {
+                page = accounts[s].last_page.wrapping_add(1);
+                undo_log.push((s, accounts[s]));
+                accounts[s].balance = accounts[s].balance.wrapping_sub(amt);
+                accounts[s].last_page = page;
+            }
+            if r < max_acct {
+                undo_log.push((r, accounts[r]));
+                accounts[r].balance = accounts[r].balance.wrapping_add(amt);
+            }
+        } else {
+            match accounts[s].last_page.checked_add(1) {
+                Some(p) => page = p,
+                None => {
+                    if first_err.is_none() {
+                        first_err = Some("sender page_id overflow");
+                    }
+                    page = accounts[s].last_page.wrapping_add(1);
+                }
+            }
+            undo_log.push((s, accounts[s]));
+            accounts[s].balance -= amt;
+            accounts[s].last_page = page;
+            undo_log.push((r, accounts[r]));
+            match accounts[r].balance.checked_add(amt) {
+                Some(new_recip) => accounts[r].balance = new_recip,
+                None => {
+                    if first_err.is_none() {
+                        first_err = Some("recipient overflow");
+                    }
+                    accounts[r].balance = accounts[r].balance.wrapping_add(amt);
+                }
+            }
         }
-        let Some(page) = accounts[s].last_page.checked_add(1) else {
-            accounts.copy_from_slice(&backup);
-            return Err(PipelinedTcpError::InvalidFrame("sender page_id overflow"));
-        };
-        // C-26: Strictly verify per-sender authorization BEFORE mutating account state!
-        let mut got_tag = [0u8; 16];
-        got_tag.copy_from_slice(&t_bytes[i * 16..i * 16 + 16]);
-        let exp_tag = compute_wire_tx_sender_auth(
-            validator_id,
-            &sender_verifier_keys[s],
-            shard_id,
-            s_u32,
-            r_u32,
-            amt,
-            page,
-        );
-        if !ct_eq_16(&exp_tag, &got_tag) {
-            accounts.copy_from_slice(&backup);
-            return Err(PipelinedTcpError::InvalidFrame(
-                "invalid per-sender wire tx authorization",
-            ));
-        }
-
-        accounts[s].balance -= amt;
-        accounts[s].last_page = page;
-        let Some(new_recip) = accounts[r].balance.checked_add(amt) else {
-            accounts.copy_from_slice(&backup);
-            return Err(PipelinedTcpError::InvalidFrame("recipient overflow"));
-        };
-        accounts[r].balance = new_recip;
+        resolved_pages.push(page);
 
         let w0 = (s as u128)
             | ((r as u128) << 32)
@@ -974,10 +1044,49 @@ pub fn verify_and_execute_wire_soa_batch(
         acc1 = add_mod(mul_mod(acc1, key.r_sq()), w1);
     }
 
+    // M-14: Verify Mode A batch MAC FIRST! Unauthenticated callers NEVER learn state errors or
+    // trigger O(n) SHA3 per-sender verification work.
     let computed = key.finalize_tag(acc0, acc1);
     if !ct_eq_u128(computed, expected_tag) {
-        accounts.copy_from_slice(&backup);
+        for (idx, prev) in undo_log.into_iter().rev() {
+            accounts[idx] = prev;
+        }
         return Err(PipelinedTcpError::InvalidMac);
+    }
+    // C-26: Mode A authenticated; now verify every per-sender authorization tag!
+    for i in 0..n {
+        let s_u32 = u32::from_le_bytes(s_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        let r_u32 = u32::from_le_bytes(r_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        let amt = u64::from_le_bytes(a_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        let s = s_u32 as usize;
+        if s >= max_acct {
+            break;
+        }
+        let mut got_tag = [0u8; 16];
+        got_tag.copy_from_slice(&t_bytes[i * 16..i * 16 + 16]);
+        let exp_tag = compute_wire_tx_sender_auth(
+            validator_id,
+            &sender_verifier_keys[s],
+            shard_id,
+            s_u32,
+            r_u32,
+            amt,
+            resolved_pages[i],
+        );
+        if !ct_eq_16(&exp_tag, &got_tag) {
+            for (idx, prev) in undo_log.into_iter().rev() {
+                accounts[idx] = prev;
+            }
+            return Err(PipelinedTcpError::InvalidFrame(
+                "invalid per-sender wire tx authorization",
+            ));
+        }
+    }
+    if let Some(msg) = first_err {
+        for (idx, prev) in undo_log.into_iter().rev() {
+            accounts[idx] = prev;
+        }
+        return Err(PipelinedTcpError::InvalidFrame(msg));
     }
     Ok((wave_id, n))
 }
@@ -995,6 +1104,8 @@ unsafe fn verify_wire_soa_avx512(
     a_bytes: &[u8],
     t_bytes: &[u8],
     accounts: &mut [AccountSlot],
+    undo_log: &mut Vec<(usize, AccountSlot)>,
+    resolved_pages: &mut Vec<u64>,
     key: &ModeAVerifierKey,
     expected_tag: u128,
 ) -> AvxVerifyOutcome {
@@ -1030,6 +1141,7 @@ unsafe fn verify_wire_soa_avx512(
     let mut w1_l0 = [0u64; 8];
     let mut w1_l1 = [0u64; 8];
     let mut w1_l2 = [0u64; 8];
+    let mut first_err: Option<&'static str> = None;
 
     let chunks_end = n & !7;
     let mut i = 0usize;
@@ -1042,35 +1154,42 @@ unsafe fn verify_wire_soa_avx512(
             let amt = u64::from_le(unsafe { std::ptr::read_unaligned(a_ptr.add(idx * 8).cast()) });
             let s = s_u32 as usize;
             let r = r_u32 as usize;
+            let mut page = 0u64;
             if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
-                return AvxVerifyOutcome::InvalidTx("invalid wire tx");
+                if first_err.is_none() {
+                    first_err = Some("invalid wire tx");
+                }
+                if s < max_acct {
+                    page = accounts[s].last_page.wrapping_add(1);
+                    undo_log.push((s, accounts[s]));
+                    accounts[s].balance = accounts[s].balance.wrapping_sub(amt);
+                    accounts[s].last_page = page;
+                }
+                if r < max_acct {
+                    undo_log.push((r, accounts[r]));
+                    accounts[r].balance = accounts[r].balance.wrapping_add(amt);
+                }
+            } else {
+                match accounts[s].last_page.checked_add(1) {
+                    Some(p) => page = p,
+                    None => {
+                        if first_err.is_none() {
+                            first_err = Some("sender page_id overflow");
+                        }
+                        page = accounts[s].last_page.wrapping_add(1);
+                    }
+                }
+                undo_log.push((s, accounts[s]));
+                accounts[s].balance -= amt;
+                accounts[s].last_page = page;
+                undo_log.push((r, accounts[r]));
+                let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
+                if ovf && first_err.is_none() {
+                    first_err = Some("recipient overflow");
+                }
+                accounts[r].balance = nb;
             }
-            let Some(page) = accounts[s].last_page.checked_add(1) else {
-                return AvxVerifyOutcome::InvalidTx("sender page_id overflow");
-            };
-            // C-26: Verify per-sender authorization before mutating account state!
-            let mut got_tag = [0u8; 16];
-            got_tag.copy_from_slice(&t_bytes[idx * 16..idx * 16 + 16]);
-            let exp_tag = compute_wire_tx_sender_auth(
-                validator_id,
-                &sender_verifier_keys[s],
-                shard_id,
-                s_u32,
-                r_u32,
-                amt,
-                page,
-            );
-            if !ct_eq_16(&exp_tag, &got_tag) {
-                return AvxVerifyOutcome::InvalidTx("invalid per-sender wire tx authorization");
-            }
-
-            accounts[s].balance -= amt;
-            accounts[s].last_page = page;
-            let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
-            if ovf {
-                return AvxVerifyOutcome::InvalidTx("recipient overflow");
-            }
-            accounts[r].balance = nb;
+            resolved_pages.push(page);
 
             let lo64 = (s_u32 as u64) | ((r_u32 as u64) << 32);
             let amt_lo56 = amt & 0x00FF_FFFF_FFFF_FFFF;
@@ -1127,33 +1246,42 @@ unsafe fn verify_wire_soa_avx512(
         let amt = u64::from_le(unsafe { std::ptr::read_unaligned(a_ptr.add(i * 8).cast()) });
         let s = s_u32 as usize;
         let r = r_u32 as usize;
+        let mut page = 0u64;
         if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
-            return AvxVerifyOutcome::InvalidTx("invalid wire tx");
+            if first_err.is_none() {
+                first_err = Some("invalid wire tx");
+            }
+            if s < max_acct {
+                page = accounts[s].last_page.wrapping_add(1);
+                undo_log.push((s, accounts[s]));
+                accounts[s].balance = accounts[s].balance.wrapping_sub(amt);
+                accounts[s].last_page = page;
+            }
+            if r < max_acct {
+                undo_log.push((r, accounts[r]));
+                accounts[r].balance = accounts[r].balance.wrapping_add(amt);
+            }
+        } else {
+            match accounts[s].last_page.checked_add(1) {
+                Some(p) => page = p,
+                None => {
+                    if first_err.is_none() {
+                        first_err = Some("sender page_id overflow");
+                    }
+                    page = accounts[s].last_page.wrapping_add(1);
+                }
+            }
+            undo_log.push((s, accounts[s]));
+            accounts[s].balance -= amt;
+            accounts[s].last_page = page;
+            undo_log.push((r, accounts[r]));
+            let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
+            if ovf && first_err.is_none() {
+                first_err = Some("recipient overflow");
+            }
+            accounts[r].balance = nb;
         }
-        let Some(page) = accounts[s].last_page.checked_add(1) else {
-            return AvxVerifyOutcome::InvalidTx("sender page_id overflow");
-        };
-        let mut got_tag = [0u8; 16];
-        got_tag.copy_from_slice(&t_bytes[i * 16..i * 16 + 16]);
-        let exp_tag = compute_wire_tx_sender_auth(
-            validator_id,
-            &sender_verifier_keys[s],
-            shard_id,
-            s_u32,
-            r_u32,
-            amt,
-            page,
-        );
-        if !ct_eq_16(&exp_tag, &got_tag) {
-            return AvxVerifyOutcome::InvalidTx("invalid per-sender wire tx authorization");
-        }
-        accounts[s].balance -= amt;
-        accounts[s].last_page = page;
-        let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
-        if ovf {
-            return AvxVerifyOutcome::InvalidTx("recipient overflow");
-        }
-        accounts[r].balance = nb;
+        resolved_pages.push(page);
 
         let w0 = (s_u32 as u128)
             | ((r_u32 as u128) << 32)
@@ -1164,12 +1292,39 @@ unsafe fn verify_wire_soa_avx512(
         i += 1;
     }
 
+    // M-14: Verify Mode A batch MAC BEFORE per-sender SHA3 or returning ANY state error!
     let computed = key.finalize_tag(acc0, acc1);
-    if ct_eq_u128(computed, expected_tag) {
-        AvxVerifyOutcome::Ok
-    } else {
-        AvxVerifyOutcome::InvalidMac
+    if !ct_eq_u128(computed, expected_tag) {
+        return AvxVerifyOutcome::InvalidMac;
     }
+    // C-26: Verify per-sender authorization tags after Mode A passes.
+    for j in 0..n {
+        let s_u32 = u32::from_le(unsafe { std::ptr::read_unaligned(s_ptr.add(j * 4).cast()) });
+        let r_u32 = u32::from_le(unsafe { std::ptr::read_unaligned(r_ptr.add(j * 4).cast()) });
+        let amt = u64::from_le(unsafe { std::ptr::read_unaligned(a_ptr.add(j * 8).cast()) });
+        let s = s_u32 as usize;
+        if s >= max_acct {
+            break;
+        }
+        let mut got_tag = [0u8; 16];
+        got_tag.copy_from_slice(&t_bytes[j * 16..j * 16 + 16]);
+        let exp_tag = compute_wire_tx_sender_auth(
+            validator_id,
+            &sender_verifier_keys[s],
+            shard_id,
+            s_u32,
+            r_u32,
+            amt,
+            resolved_pages[j],
+        );
+        if !ct_eq_16(&exp_tag, &got_tag) {
+            return AvxVerifyOutcome::InvalidTx("invalid per-sender wire tx authorization");
+        }
+    }
+    if let Some(msg) = first_err {
+        return AvxVerifyOutcome::InvalidTx(msg);
+    }
+    AvxVerifyOutcome::Ok
 }
 
 // ============================================================================
@@ -1317,6 +1472,14 @@ impl FiberDelaySender {
                     }
                 }
                 let _ = writer.flush();
+                // H-21: Mark this peer sender dead, drain queued frames, and wake any producers
+                // blocked on `MAX_FIBER_QUEUE_FRAMES` so a single crashed/stalled follower (f = 1)
+                // can NEVER deadlock proposer V0 or healthy vote_reader threads!
+                sd.store(true, Ordering::Release);
+                let (mu, cv) = &*q;
+                let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.clear();
+                cv.notify_all();
             })
             .expect("failed to spawn TCP fiber writer");
 
@@ -1331,6 +1494,10 @@ impl FiberDelaySender {
 
     /// Encode and enqueue a `VRM3` frame with strictly monotonic `seq_no` under a single lock,
     /// returning the exact wire byte length enqueued (B-03: counts all batch, vote, & commit bytes).
+    ///
+    /// H-21: Fails fast if the peer writer exited or remains stalled at `MAX_FIBER_QUEUE_FRAMES`
+    /// beyond a bounded backpressure wait so a single `f = 1` crashed/slow follower can never
+    /// head-of-line block healthy BFT consensus loops!
     fn send_vrm3(
         &self,
         kind: u8,
@@ -1339,6 +1506,9 @@ impl FiberDelaySender {
         payload: &[u8],
         one_way_delay: Duration,
     ) -> Result<u64, PipelinedTcpError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut st = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
         let (seq, r_out, s_out) = &mut *st;
         *seq += 1;
@@ -1349,8 +1519,20 @@ impl FiberDelaySender {
 
         let (mu, cv) = &*self.queue;
         let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
         while g.len() >= MAX_FIBER_QUEUE_FRAMES && !self.shutdown.load(Ordering::Acquire) {
-            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= wait_deadline {
+                // Peer socket stalled with full queue: mark this peer sender dead so healthy
+                // quorum (3 of 4) continues without head-of-line blocking!
+                self.shutdown.store(true, Ordering::Release);
+                g.clear();
+                cv.notify_all();
+                return Err(PipelinedTcpError::Timeout);
+            }
+            let rem = wait_deadline.saturating_duration_since(now);
+            let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = ng;
         }
         if self.shutdown.load(Ordering::Acquire) {
             return Ok(0);
@@ -1640,10 +1822,125 @@ const MAX_OVERRIDE_CANDIDATES_PER_WAVE: usize = 4;
 
 #[inline]
 fn qc_voter_count(payload: &[u8]) -> u32 {
-    if payload.len() < 52 {
+    if payload.len() != DAG_QC_PAYLOAD_LEN {
         return 0;
     }
-    u32::from_le_bytes(payload[48..52].try_into().unwrap()).count_ones()
+    let mask = u32::from_le_bytes(payload[48..52].try_into().unwrap());
+    // M-13: Strictly reject out-of-range bits (`!0x0F`) and missing leader bit (`mask & 1 == 0`).
+    if (mask & !0x0F) != 0 || (mask & 1) == 0 || mask.count_ones() < 3 {
+        return 0;
+    }
+    mask.count_ones()
+}
+
+/// M-13: Pre-verify a buffered QC candidate's `view`, `voter_mask`, leader pairwise MAC, and peer
+/// pairwise MACs BEFORE admitting it into `pending_precommits` or `pending_commits` so poisoned
+/// bogus QCs can NEVER fill all `MAX_QC_CANDIDATES_PER_WAVE` slots and shadow genuine 4-voter QCs!
+#[allow(clippy::too_many_arguments)]
+fn preverify_qc_for_buffering(
+    my_vid: u32,
+    expected_shard_id: u32,
+    expected_view: u64,
+    expected_phase: u8,
+    qc_payload: &[u8],
+    inbound_pair_keys: &[(u128, u128); 4],
+) -> Result<u32, PipelinedTcpError> {
+    if qc_payload.len() != DAG_QC_PAYLOAD_LEN {
+        return Err(PipelinedTcpError::InvalidFrame("invalid DAG QC length"));
+    }
+    let wave_id = u64::from_le_bytes(qc_payload[0..8].try_into().unwrap());
+    let mut qc_digest = [0u8; 32];
+    qc_digest.copy_from_slice(&qc_payload[8..40]);
+    let view = u64::from_le_bytes(qc_payload[40..48].try_into().unwrap());
+    let voter_mask = u32::from_le_bytes(qc_payload[48..52].try_into().unwrap());
+    let peer_a_id = u32::from_le_bytes(qc_payload[52..56].try_into().unwrap());
+    let mut peer_a_tag = [0u8; 16];
+    peer_a_tag.copy_from_slice(&qc_payload[56..72]);
+    let peer_b_id = u32::from_le_bytes(qc_payload[72..76].try_into().unwrap());
+    let mut peer_b_tag = [0u8; 16];
+    peer_b_tag.copy_from_slice(&qc_payload[76..92]);
+    let mut leader_tag = [0u8; 16];
+    leader_tag.copy_from_slice(&qc_payload[92..108]);
+
+    if view != expected_view {
+        return Err(PipelinedTcpError::InvalidFrame("DAG QC view mismatch"));
+    }
+    if (voter_mask & !0x0F) != 0 || voter_mask.count_ones() < 3 || (voter_mask & 1) == 0 {
+        return Err(PipelinedTcpError::InvalidFrame(
+            "DAG QC insufficient quorum bitmask",
+        ));
+    }
+    let (r0, s0) = inbound_pair_keys[0];
+    let exp_leader = compute_pairwise_wave_vote_tag(
+        r0,
+        s0,
+        0,
+        my_vid,
+        expected_shard_id,
+        expected_view,
+        expected_phase,
+        wave_id,
+        &qc_digest,
+    );
+    if !ct_eq_16(&exp_leader, &leader_tag) {
+        return Err(PipelinedTcpError::InvalidMac);
+    }
+
+    let mut verified_remote = 1u32 << 0;
+    if peer_a_id == 0
+        || peer_a_id > 3
+        || peer_a_id == my_vid
+        || (voter_mask & (1u32 << peer_a_id)) == 0
+    {
+        return Err(PipelinedTcpError::InvalidFrame("DAG QC invalid peer_a_id"));
+    }
+    let (ra, sa) = inbound_pair_keys[peer_a_id as usize];
+    let exp_a = compute_pairwise_wave_vote_tag(
+        ra,
+        sa,
+        peer_a_id,
+        my_vid,
+        expected_shard_id,
+        expected_view,
+        expected_phase,
+        wave_id,
+        &qc_digest,
+    );
+    if ct_eq_16(&exp_a, &peer_a_tag) {
+        verified_remote |= 1u32 << peer_a_id;
+    }
+
+    if peer_b_id != 0 {
+        if peer_b_id > 3
+            || peer_b_id == my_vid
+            || peer_b_id == peer_a_id
+            || (voter_mask & (1u32 << peer_b_id)) == 0
+        {
+            return Err(PipelinedTcpError::InvalidFrame("DAG QC invalid peer_b_id"));
+        }
+        let (rb, sb) = inbound_pair_keys[peer_b_id as usize];
+        let exp_b = compute_pairwise_wave_vote_tag(
+            rb,
+            sb,
+            peer_b_id,
+            my_vid,
+            expected_shard_id,
+            expected_view,
+            expected_phase,
+            wave_id,
+            &qc_digest,
+        );
+        if ct_eq_16(&exp_b, &peer_b_tag) {
+            verified_remote |= 1u32 << peer_b_id;
+        }
+    }
+
+    let local_potential = if (voter_mask & (1u32 << my_vid)) != 0 { 1 } else { 0 };
+    let max_achievable = verified_remote.count_ones() + local_potential;
+    if max_achievable < 3 {
+        return Err(PipelinedTcpError::InvalidMac);
+    }
+    Ok(max_achievable)
 }
 
 fn insert_qc_candidate(
@@ -1705,6 +2002,9 @@ pub struct FollowerConsensusState {
     /// at `MAX_OVERRIDE_CANDIDATES_PER_WAVE` per wave so a bogus bad-MAC batch cannot shadow a
     /// real split-tag batch awaiting H-20 3-of-4 quorum commit-override.
     quorum_override_candidates: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
+    /// M-13: Total bytes stored in `quorum_override_candidates`, enforced jointly with
+    /// `pending_batches_bytes` against `MAX_PENDING_BATCH_TOTAL_BYTES` (16 MiB).
+    override_candidates_bytes: usize,
     /// H-28 / L-13 / M-26: Bounded multi-candidate buffer of future pipelined `KIND_DAG_BATCH`
     /// payloads keyed by `(wave_id -> batch_digest -> (payload, Arc<[[u8; 32]]>, r_batch, s_batch))`,
     /// gated on `shard_id == self.shard_id`, active override/staging state, and a strict
@@ -1765,6 +2065,7 @@ impl FollowerConsensusState {
             speculative_accounts,
             staged_waves: BTreeMap::new(),
             quorum_override_candidates: BTreeMap::new(),
+            override_candidates_bytes: 0,
             pending_batches: BTreeMap::new(),
             pending_batches_bytes: 0,
             cached_sender_keys: None,
@@ -1848,20 +2149,32 @@ impl FollowerConsensusState {
                     ) && (self.quorum_override_candidates.contains_key(&peeked_wave)
                         || self.quorum_override_candidates.len() < self.max_staged_waves)
                     {
+                        let total_buffered = self
+                            .pending_batches_bytes
+                            .saturating_add(self.override_candidates_bytes);
                         let wave_map = self
                             .quorum_override_candidates
                             .entry(peeked_wave)
                             .or_default();
                         if !wave_map.contains_key(&batch_digest)
                             && wave_map.len() < MAX_OVERRIDE_CANDIDATES_PER_WAVE
+                            && total_buffered.saturating_add(payload.len())
+                                <= MAX_PENDING_BATCH_TOTAL_BYTES
                         {
                             wave_map.insert(batch_digest, payload.to_vec());
+                            self.override_candidates_bytes =
+                                self.override_candidates_bytes.saturating_add(payload.len());
                         }
                     }
                     return Err(err);
                 }
             };
-        self.quorum_override_candidates.remove(&wave_id);
+        if let Some(removed) = self.quorum_override_candidates.remove(&wave_id) {
+            for (_, p) in removed {
+                self.override_candidates_bytes =
+                    self.override_candidates_bytes.saturating_sub(p.len());
+            }
+        }
         self.staged_waves.insert(
             wave_id,
             StagedWaveEntry {
@@ -2025,7 +2338,10 @@ impl FollowerConsensusState {
                     "M-26: pending_batches per-wave candidate cap exceeded",
                 ));
             }
-            if self.pending_batches_bytes.saturating_add(payload.len())
+            if self
+                .pending_batches_bytes
+                .saturating_add(self.override_candidates_bytes)
+                .saturating_add(payload.len())
                 > MAX_PENDING_BATCH_TOTAL_BYTES
             {
                 return Err(PipelinedTcpError::InvalidFrame(
@@ -2086,6 +2402,16 @@ impl FollowerConsensusState {
             let _ = self.drain_ready_qcs(&mut out);
             return Ok(out);
         }
+        // M-13: Cryptographically verify view, canonical voter_mask, leader MAC, and peer MACs
+        // BEFORE buffering into `pending_precommits` so bogus QCs can never shadow genuine QCs!
+        preverify_qc_for_buffering(
+            self.validator_id,
+            self.shard_id,
+            self.view,
+            PHASE_PREPARE,
+            payload,
+            &self.inbound_pair_keys,
+        )?;
         insert_qc_candidate(
             &mut self.pending_precommits,
             wave_id,
@@ -2121,6 +2447,16 @@ impl FollowerConsensusState {
                 "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
             ));
         }
+        // M-13: Cryptographically verify view, canonical voter_mask, leader MAC, and peer MACs
+        // BEFORE buffering into `pending_commits` so bogus QCs can never shadow genuine QCs!
+        preverify_qc_for_buffering(
+            self.validator_id,
+            self.shard_id,
+            self.view,
+            PHASE_COMMIT,
+            payload,
+            &self.inbound_pair_keys,
+        )?;
         insert_qc_candidate(
             &mut self.pending_commits,
             wave_id,
@@ -2318,7 +2654,15 @@ impl FollowerConsensusState {
                                     &mut self.committed_accounts,
                                 ) {
                                     Ok(_) => {
-                                        self.quorum_override_candidates.remove(&w);
+                                        if let Some(removed) =
+                                            self.quorum_override_candidates.remove(&w)
+                                        {
+                                            for (_, p) in removed {
+                                                self.override_candidates_bytes = self
+                                                    .override_candidates_bytes
+                                                    .saturating_sub(p.len());
+                                            }
+                                        }
                                         self.speculative_accounts =
                                             self.committed_accounts.clone();
                                         self.staged_waves.clear();
@@ -2718,8 +3062,9 @@ pub fn run_pipelined_tcp_consensus(
                     };
 
                     while !sd.load(Ordering::Acquire) {
-                        // H-08 / H-22 / L-27: Pre-payload validation + shrinking SO_RCVTIMEO per read.
-                        match read_and_verify_vrm3_frame_tcp(
+                        // H-08 / H-22 / L-27 / L-07: Retry idle inter-frame waits while checking
+                        // `sd`, and arm shrinking SO_RCVTIMEO strictly after byte 0 arrives.
+                        match read_and_verify_vrm3_frame_tcp_with_shutdown(
                             &mut reader,
                             r_in,
                             s_in,
@@ -2727,6 +3072,8 @@ pub fn run_pipelined_tcp_consensus(
                             &mut last_rx_seq,
                             &[KIND_DAG_BATCH, KIND_DAG_PRECOMMIT, KIND_DAG_COMMIT],
                             VRM3_MAX_PAYLOAD_BYTES,
+                            MAX_VRM3_FRAME_READ_DURATION,
+                            Some(&sd),
                             &mut frame_buf,
                         ) {
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_BATCH => {
@@ -2847,8 +3194,9 @@ pub fn run_pipelined_tcp_consensus(
                     let mut last_vote_seq = 0u64;
                     let (other_a, other_b) = other_two_followers(expected_peer_id);
                     while !sd.load(Ordering::Acquire) {
-                        // H-08 / H-22 / L-27: Strict pre-payload validation + shrinking SO_RCVTIMEO.
-                        match read_and_verify_vrm3_frame_tcp(
+                        // H-08 / H-22 / L-27 / L-07: Retry idle inter-frame waits while checking
+                        // `sd`, and arm shrinking SO_RCVTIMEO strictly after byte 0 arrives.
+                        match read_and_verify_vrm3_frame_tcp_with_shutdown(
                             &mut reader,
                             r_vote_in,
                             s_vote_in,
@@ -2856,6 +3204,8 @@ pub fn run_pipelined_tcp_consensus(
                             &mut last_vote_seq,
                             &[KIND_DAG_VOTE, KIND_DAG_COMMIT_VOTE, KIND_DAG_COMMIT_ACK],
                             DAG_VOTE_PAYLOAD_LEN,
+                            MAX_VRM3_FRAME_READ_DURATION,
+                            Some(&sd),
                             &mut buf,
                         ) {
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_VOTE => {
@@ -3225,14 +3575,17 @@ pub fn run_pipelined_tcp_consensus(
                 );
                 payload_buf[tag_base + i * 16..tag_base + i * 16 + 16].copy_from_slice(&st);
             }
-            let fb = cleanup.peer_senders[peer_idx].send_vrm3(
+            // H-21: A single crashed/stalled follower (f = 1) must NOT abort proposer V0;
+            // healthy 3-of-4 quorum continues committing waves!
+            if let Ok(fb) = cleanup.peer_senders[peer_idx].send_vrm3(
                 KIND_DAG_BATCH,
                 2,
                 0,
                 &payload_buf,
                 one_way,
-            )?;
-            total_wire_bytes_atom.fetch_add(fb, Ordering::Relaxed);
+            ) {
+                total_wire_bytes_atom.fetch_add(fb, Ordering::Relaxed);
+            }
         }
     }
 
@@ -4188,8 +4541,9 @@ mod tests {
         )
         .unwrap();
         // Deliver premature poisoned PreCommit(0) and Commit(0) before Batch(0).
-        assert!(fc.on_precommit(&poisoned_pre0).unwrap().is_empty());
-        assert!(fc.on_commit(&poisoned_com0).unwrap().is_empty());
+        // M-13: Poisoned QCs with forged peer MACs are now rejected immediately before buffering!
+        assert!(matches!(fc.on_precommit(&poisoned_pre0), Err(PipelinedTcpError::InvalidMac)));
+        assert!(matches!(fc.on_commit(&poisoned_com0), Err(PipelinedTcpError::InvalidMac)));
         // Now Batch(0) arrives -> MUST emit Prepare vote (never swallowed by poisoned PreCommit(0)!).
         let out_b0 = fc
             .on_batch(&p0, &sender_keys, rm, sm)
@@ -4230,7 +4584,7 @@ mod tests {
             v1_in[0],
         )
         .unwrap();
-        assert!(fc.on_commit(&poisoned_3_com1).unwrap().is_empty());
+        assert!(matches!(fc.on_commit(&poisoned_3_com1), Err(PipelinedTcpError::InvalidMac)));
         assert!(fc.on_commit(&clean_4_com1).unwrap().is_empty());
         // Now commit wave 0 -> both wave 0 and wave 1 MUST commit via clean 4-voter CommitQC(1)!
         let clean_com0 = make_clean_3_qc(PHASE_COMMIT, 0, &dig0);
@@ -4434,5 +4788,139 @@ mod tests {
         .expect("B-04 4-node TCP cluster");
         assert!(rep.follower_convergence_verified);
         assert!(rep.benchmark_scope_note.contains("convergence"));
+    }
+
+    #[test]
+    fn test_r14_h21_m13_m14_l07_crash_tolerance_qc_preauth_oracle_and_idle_read() {
+        // --- 1. H-21: Crashed f = 1 follower MUST NOT deadlock FiberDelaySender when > MAX_FIBER_QUEUE_FRAMES sent! ---
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_and_drop = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            drop(sock); // Immediate follower crash!
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let _ = client.set_nodelay(true);
+        let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+        let counter = Arc::new(AtomicU64::new(0));
+        let sender = FiberDelaySender::spawn(client, 111, 222, Arc::clone(&counter));
+        accept_and_drop.join().unwrap();
+        let t_start = Instant::now();
+        let payload = [0xAAu8; 64];
+        for _ in 0..(MAX_FIBER_QUEUE_FRAMES + 512) {
+            let _ = sender.send_vrm3(
+                KIND_DAG_BATCH,
+                0,
+                0,
+                &payload,
+                Duration::ZERO,
+            );
+        }
+        assert!(
+            t_start.elapsed() < Duration::from_secs(5),
+            "H-21: sending past MAX_FIBER_QUEUE_FRAMES to crashed follower must fail fast without deadlocking"
+        );
+        sender.join();
+
+        // --- 2. M-13: Bogus voter_mask (0xFFFF_FFFF) and forged-MAC QCs rejected pre-buffer! ---
+        let r_link = 0x1234_5678_9ABC_DEF1u128;
+        let s_link = 0x0FED_CBA9_8765_4321u128;
+        let in_keys: [(u128, u128); 4] = [
+            derive_pairwise_link_root(r_link, s_link, 0, 1),
+            (0, 0),
+            derive_pairwise_link_root(r_link, s_link, 2, 1),
+            derive_pairwise_link_root(r_link, s_link, 3, 1),
+        ];
+        let to_2 = derive_pairwise_link_root(r_link, s_link, 1, 2);
+        let to_3 = derive_pairwise_link_root(r_link, s_link, 1, 3);
+        let accounts = vec![AccountSlot { balance: 1_000, last_page: 0 }; 16];
+        let mut follower = FollowerConsensusState::new(1, 0, 0, accounts.clone(), in_keys, to_2, to_3, 16);
+
+        let mut bogus_mask_qc = [0u8; DAG_QC_PAYLOAD_LEN];
+        bogus_mask_qc[48..52].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(qc_voter_count(&bogus_mask_qc), 0);
+        for _ in 0..8 {
+            assert!(follower.on_precommit(&bogus_mask_qc).is_err());
+            assert!(follower.on_commit(&bogus_mask_qc).is_err());
+        }
+        let mut bogus_mac_qc = [0u8; DAG_QC_PAYLOAD_LEN];
+        bogus_mac_qc[48..52].copy_from_slice(&0x0Fu32.to_le_bytes());
+        bogus_mac_qc[52..56].copy_from_slice(&2u32.to_le_bytes());
+        bogus_mac_qc[72..76].copy_from_slice(&3u32.to_le_bytes());
+        for _ in 0..8 {
+            assert!(follower.on_precommit(&bogus_mac_qc).is_err());
+            assert!(follower.on_commit(&bogus_mac_qc).is_err());
+        }
+        assert!(follower.pending_precommits.is_empty());
+        assert!(follower.pending_commits.is_empty());
+
+        // --- 3. M-14: Pre-MAC state error oracle eliminated! ---
+        let sender_keys = vec![[0x33u8; 32]; 16];
+        let mut accts_oracle = accounts.clone();
+        let mut bad_payload = Vec::new();
+        // Overdraft tx (amount = 999_999 > balance 1_000) WITH bogus Mode A tag!
+        encode_soa_dag_batch_payload(
+            0,
+            0,
+            0xDEAD_BEEFu128,
+            &[0],
+            &[1],
+            &[999_999],
+            &[[0u8; 16]],
+            &mut bad_payload,
+        )
+        .unwrap();
+        let err = verify_and_execute_wire_soa_batch(
+            &bad_payload,
+            1,
+            &sender_keys,
+            &mut accts_oracle,
+            777,
+            888,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelinedTcpError::InvalidMac),
+            "M-14: bogus Mode A MAC must return InvalidMac BEFORE state-dependent overdraft error (got {err:?})"
+        );
+        assert_eq!(accts_oracle, accounts);
+
+        // --- 4. L-07: Idle inter-frame quiet period > max_frame_duration MUST NOT tear down link! ---
+        let idle_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let idle_addr = idle_listener.local_addr().unwrap();
+        let r_root = 12345u128;
+        let s_root = 67890u128;
+        let sender_h = thread::spawn(move || {
+            let mut c = TcpStream::connect(idle_addr).unwrap();
+            // Sleep LONGER than max_frame_duration (80ms) before sending byte 0!
+            thread::sleep(Duration::from_millis(180));
+            let mut frame = Vec::new();
+            encode_vrm3_frame(KIND_DAG_BATCH, 0, 0, 1, b"idle_ok", r_root, s_root, &mut frame)
+                .unwrap();
+            c.write_all(&frame).unwrap();
+            c.flush().unwrap();
+        });
+        let (srv, _) = idle_listener.accept().unwrap();
+        let mut reader = BufReader::new(srv);
+        let sd = AtomicBool::new(false);
+        let mut last_seq = 0u64;
+        let mut rx_buf = Vec::new();
+        let hdr = read_and_verify_vrm3_frame_tcp_with_shutdown(
+            &mut reader,
+            r_root,
+            s_root,
+            0,
+            &mut last_seq,
+            &[KIND_DAG_BATCH],
+            1024,
+            Duration::from_millis(80),
+            Some(&sd),
+            &mut rx_buf,
+        )
+        .expect("L-07: idle wait before byte 0 must NOT time out persistent TCP link")
+        .expect("L-07: valid frame after idle gap must decode cleanly");
+        assert_eq!(hdr.kind, KIND_DAG_BATCH);
+        assert_eq!(&rx_buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + 7], b"idle_ok");
+        sender_h.join().unwrap();
     }
 }

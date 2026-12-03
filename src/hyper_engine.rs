@@ -298,20 +298,32 @@ impl FoldedUssBatchPoly {
     }
 }
 
+/// M-12: Maximum allowed Mode B verifier committee size (`coeffs.len() == expected_num_verifiers`).
+pub const MAX_MODE_B_VERIFIERS: usize = 256;
+
 /// Honest verifier `V_h`'s private Mode B USS evaluation share `(v_h, a0_eval, a1_eval, a2_eval)`
 /// for a batch where `Sigma_batch(v_h) == a0_eval + a1_eval * P_0(gamma) + a2_eval * P_1(gamma)`.
 #[derive(Clone)]
 pub struct ModeBUssVerifierShare {
     pub verifier_x: u64,
+    /// M-12: Exact expected verifier count `N` (`folded_poly.coeffs.len() == expected_num_verifiers`).
+    pub expected_num_verifiers: usize,
     pub a0_eval: u128,
     pub a1_eval: u128,
     pub a2_eval: u128,
 }
 
 impl ModeBUssVerifierShare {
-    pub fn new(verifier_x: u64, a0_eval: u128, a1_eval: u128, a2_eval: u128) -> Self {
+    pub fn new(
+        verifier_x: u64,
+        expected_num_verifiers: usize,
+        a0_eval: u128,
+        a1_eval: u128,
+        a2_eval: u128,
+    ) -> Self {
         Self {
             verifier_x,
+            expected_num_verifiers,
             a0_eval: reduce(a0_eval),
             a1_eval: reduce(a1_eval),
             a2_eval: reduce(a2_eval),
@@ -436,9 +448,11 @@ pub fn derive_validator_owned_verifier_key(
     if k == 0 { 1 } else { k }
 }
 
-/// Compute a keyed `SHA3-256` per-owner authentication tag for an `OwnedObject` fast-path mutation
-/// binding ALL fields `(owned_verifier_key_r, shard_id, object_id, owner_id, expected_version, delta)`
-/// inside the hash so same-version retries with different `delta` leak ZERO bits of the key (C-27).
+/// Compute a keyed `SHA3-256` per-owner authentication tag for a non-monetary `OwnedObject`
+/// fast-path mutation binding `(owned_verifier_key_r, shard_id, object_id, owner_id, expected_version, delta)`.
+///
+/// For monetary `OwnedObject` transfers, callers MUST use [`compute_per_owner_transfer_tag`]
+/// which additionally binds `(counterparty_object_id, counterparty_owner_id)` (`C-09`).
 #[inline]
 pub fn compute_per_owner_object_tag(
     owned_verifier_key_r: u128,
@@ -461,6 +475,43 @@ pub fn compute_per_owner_object_tag(
     msg[48..56].copy_from_slice(&expected_version.to_le_bytes());
     msg[56..64].copy_from_slice(&delta.to_le_bytes());
     let h = crate::keccak::sha3_256(&msg);
+    crate::ct_hardening::zeroize_bytes(&mut msg);
+    let tag = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
+    if tag == 0 { 1 } else { tag }
+}
+
+/// C-09: Compute a recipient/counterparty-bound keyed `SHA3-256` per-owner authentication tag for
+/// a monetary `OwnedObject` fast-path transfer leg, cryptographically binding
+/// `(owned_verifier_key_r, shard_id, object_id, owner_id, expected_version, delta, counterparty_object_id, counterparty_owner_id)`
+/// so a malicious batch proposer can NEVER redirect a signed debit to a different recipient object!
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn compute_per_owner_transfer_tag(
+    owned_verifier_key_r: u128,
+    shard_id: usize,
+    object_id: u64,
+    owner_id: u32,
+    expected_version: u64,
+    delta: i64,
+    counterparty_object_id: u64,
+    counterparty_owner_id: u32,
+) -> u128 {
+    let r = reduce(owned_verifier_key_r);
+    if r == 0 {
+        return 0;
+    }
+    let mut msg = [0u8; 76];
+    msg[0..16].copy_from_slice(b"VRNMHYP_OWNX_V4!");
+    msg[16..32].copy_from_slice(&r.to_le_bytes());
+    msg[32..36].copy_from_slice(&(shard_id as u32).to_le_bytes());
+    msg[36..44].copy_from_slice(&object_id.to_le_bytes());
+    msg[44..48].copy_from_slice(&owner_id.to_le_bytes());
+    msg[48..56].copy_from_slice(&expected_version.to_le_bytes());
+    msg[56..64].copy_from_slice(&delta.to_le_bytes());
+    msg[64..72].copy_from_slice(&counterparty_object_id.to_le_bytes());
+    msg[72..76].copy_from_slice(&counterparty_owner_id.to_le_bytes());
+    let h = crate::keccak::sha3_256(&msg);
+    crate::ct_hardening::zeroize_bytes(&mut msg);
     let tag = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if tag == 0 { 1 } else { tag }
 }
@@ -607,6 +658,7 @@ pub fn sign_mode_b_folded_uss(
 
     let share = ModeBUssVerifierShare::new(
         verifier_x,
+        n_v,
         eval_at(a0_poly),
         eval_at(a1_poly),
         eval_at(a2_poly),
@@ -1184,12 +1236,14 @@ fn verify_shard_auth(auth: &ResolvedShardAuth, acc_w0: u128, acc_w1: u128) -> (b
             (ct_eq_u128(computed, *expected_tag), computed)
         }
         ResolvedShardAuth::ModeB { share, folded_poly } => {
-            // Forbid gamma < 2, non-canonical gamma/coeffs, empty coeffs, or invalid verifier_x (C-04, C-13).
+            // Forbid gamma < 2, non-canonical gamma/coeffs, degree mismatch (M-12), or invalid verifier_x.
             if folded_poly.gamma < 2
                 || folded_poly.gamma >= PRIME_P
-                || folded_poly.coeffs.is_empty()
+                || share.expected_num_verifiers == 0
+                || share.expected_num_verifiers > MAX_MODE_B_VERIFIERS
+                || folded_poly.coeffs.len() != share.expected_num_verifiers
                 || share.verifier_x == 0
-                || (share.verifier_x as usize) > folded_poly.coeffs.len()
+                || (share.verifier_x as usize) > share.expected_num_verifiers
                 || share.a0_eval >= PRIME_P
                 || share.a1_eval == 0
                 || share.a1_eval >= PRIME_P
@@ -1565,6 +1619,9 @@ impl HyperShardedCluster {
             return Err(HyperError::InvalidParameters("shard_id out of range"));
         }
         if share.verifier_x == 0
+            || share.expected_num_verifiers == 0
+            || share.expected_num_verifiers > MAX_MODE_B_VERIFIERS
+            || (share.verifier_x as usize) > share.expected_num_verifiers
             || share.a0_eval >= PRIME_P
             || share.a1_eval == 0
             || share.a1_eval >= PRIME_P
@@ -1572,12 +1629,18 @@ impl HyperShardedCluster {
             || share.a2_eval >= PRIME_P
         {
             return Err(HyperError::InvalidParameters(
-                "registered ModeBUssVerifierShare must have non-zero canonical a1_eval/a2_eval",
+                "registered ModeBUssVerifierShare must have valid expected_num_verifiers and non-zero canonical a1_eval/a2_eval",
             ));
         }
         self.registered_mode_b_shares.insert(
             (shard_id, share.verifier_x),
-            ModeBUssVerifierShare::new(share.verifier_x, share.a0_eval, share.a1_eval, share.a2_eval),
+            ModeBUssVerifierShare::new(
+                share.verifier_x,
+                share.expected_num_verifiers,
+                share.a0_eval,
+                share.a1_eval,
+                share.a2_eval,
+            ),
         );
         Ok(())
     }
@@ -1806,11 +1869,22 @@ impl HyperShardedCluster {
                 } => {
                     // H-05: Unconditionally remove (burn) single-use Mode B share BEFORE verification!
                     let burned_share = self.registered_mode_b_shares.remove(&(s, *verifier_x));
+                    let Some(reg_share) = burned_share else {
+                        return Err(HyperError::InvalidBatchAuth {
+                            shard: s,
+                            verifier: *verifier_x as usize,
+                        });
+                    };
+                    // M-12: Strictly enforce exact polynomial degree `k = N - 1`
+                    // (`folded_poly.coeffs.len() == reg_share.expected_num_verifiers <= MAX_MODE_B_VERIFIERS`)
+                    // BEFORE cloning or Horner evaluation, blocking subset-split polynomial injection and RAM DoS!
                     if folded_poly.gamma < 2
                         || folded_poly.gamma >= PRIME_P
-                        || folded_poly.coeffs.is_empty()
+                        || reg_share.expected_num_verifiers == 0
+                        || reg_share.expected_num_verifiers > MAX_MODE_B_VERIFIERS
+                        || folded_poly.coeffs.len() != reg_share.expected_num_verifiers
                         || *verifier_x == 0
-                        || (*verifier_x as usize) > folded_poly.coeffs.len()
+                        || (*verifier_x as usize) > reg_share.expected_num_verifiers
                         || folded_poly.coeffs.iter().any(|&c| c >= PRIME_P)
                     {
                         return Err(HyperError::InvalidBatchAuth {
@@ -1818,12 +1892,6 @@ impl HyperShardedCluster {
                             verifier: *verifier_x as usize,
                         });
                     }
-                    let Some(reg_share) = burned_share else {
-                        return Err(HyperError::InvalidBatchAuth {
-                            shard: s,
-                            verifier: *verifier_x as usize,
-                        });
-                    };
                     // C-04: Deterministically derive expected post-commit gamma over the full
                     // committed batch (senders, recipients, amounts, resolved pages) and reject
                     // any untrusted/mismatched `folded_poly.gamma`!
@@ -2062,9 +2130,13 @@ impl HyperShardedCluster {
     /// - Unconditionally burns registered linear `owned_mode_a_key` on entry BEFORE verification/rollback.
     /// - Uses isolated `owned_owner_keys` namespace (strictly separate from L1 `sender_keys`).
     /// - Verifies per-owner keyed `SHA3-256` PRF tags BEFORE exposing state-dependent owner/version
-    ///   errors, and NEVER permanently freezes an `OwnedObjectSlot` on unauthenticated failed attempts (C-12).
-    /// - Enforces strict zero-sum monetary conservation (`sum(deltas) == 0`) on monetary objects,
-    ///   forbidding unbounded VRNM minting unless explicitly marked `OWNED_FLAG_NON_MONETARY_STATE`.
+    /// Execute a fast-path `OwnedObject` mutation batch for **non-monetary** state objects (`C-09`).
+    ///
+    /// - Enforces cluster shutdown/panic checks on entry (`L-06`).
+    /// - Verifies Mode A batch tag BEFORE exposing `ObjectNotFound` or any state error (`L-06` / `L-13`).
+    /// - Rejects any non-zero mutation on a monetary `OwnedObjectSlot`: monetary transfers MUST
+    ///   use [`Self::execute_owned_object_fast_batch_bound`] with counterparty-bound per-owner tags
+    ///   ([`compute_per_owner_transfer_tag`]) so batch proposers can NEVER redirect monetary debits (`C-09`).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_owned_object_fast_batch(
         &mut self,
@@ -2077,6 +2149,73 @@ impl HyperShardedCluster {
         expected_tag: u128,
         owner_tags: Option<&[u128]>,
     ) -> Result<usize, HyperError> {
+        self.execute_owned_object_fast_batch_inner(
+            shard_id,
+            object_indices,
+            owner_ids,
+            expected_versions,
+            deltas,
+            None,
+            verifier_id,
+            expected_tag,
+            owner_tags,
+        )
+    }
+
+    /// Execute a fast-path `OwnedObject` batch with **counterparty-bound per-owner auth** (`C-09`, `L-06`).
+    ///
+    /// - Monetary debit/credit legs MUST bind `(counterparty_object_id, counterparty_owner_id)`
+    ///   inside [`compute_per_owner_transfer_tag`] and satisfy exact pairwise zero-sum conservation
+    ///   for every `(from_obj, from_owner, to_obj, to_owner)` transfer tuple so a malicious batch
+    ///   proposer can NEVER steal or redirect a signed monetary debit.
+    /// - Non-monetary state legs (`OWNED_FLAG_NON_MONETARY_STATE` without `OWNED_FLAG_MONETARY_BALANCE`)
+    ///   may pass counterparty `(0, 0)` and sign with [`compute_per_owner_object_tag`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_owned_object_fast_batch_bound(
+        &mut self,
+        shard_id: usize,
+        object_indices: &[usize],
+        owner_ids: &[u32],
+        expected_versions: &[u64],
+        deltas: &[i64],
+        counterparty_object_ids: &[u64],
+        counterparty_owner_ids: &[u32],
+        verifier_id: usize,
+        expected_tag: u128,
+        owner_tags: Option<&[u128]>,
+    ) -> Result<usize, HyperError> {
+        self.execute_owned_object_fast_batch_inner(
+            shard_id,
+            object_indices,
+            owner_ids,
+            expected_versions,
+            deltas,
+            Some((counterparty_object_ids, counterparty_owner_ids)),
+            verifier_id,
+            expected_tag,
+            owner_tags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_owned_object_fast_batch_inner(
+        &mut self,
+        shard_id: usize,
+        object_indices: &[usize],
+        owner_ids: &[u32],
+        expected_versions: &[u64],
+        deltas: &[i64],
+        counterparties: Option<(&[u64], &[u32])>,
+        verifier_id: usize,
+        expected_tag: u128,
+        owner_tags: Option<&[u128]>,
+    ) -> Result<usize, HyperError> {
+        // L-06: Reject immediately if the cluster has shut down or any worker panicked.
+        if self.shared.shutdown.load(Ordering::Acquire)
+            || self.shared.worker_panicked.load(Ordering::Acquire)
+        {
+            return Err(HyperError::ClusterShutdown);
+        }
         if shard_id >= self.shared.num_shards {
             return Err(HyperError::InvalidParameters("shard_id out of range"));
         }
@@ -2101,6 +2240,13 @@ impl HyperShardedCluster {
         if owner_ids.len() != n || expected_versions.len() != n || deltas.len() != n {
             return Err(HyperError::InvalidParameters("mismatched owned-object slice lengths"));
         }
+        if let Some((cp_oids, cp_owners)) = counterparties {
+            if cp_oids.len() != n || cp_owners.len() != n {
+                return Err(HyperError::InvalidParameters(
+                    "mismatched counterparty slice lengths",
+                ));
+            }
+        }
         let req_owner_auth = self.shared.require_per_sender_auth.load(Ordering::Acquire);
         if let Some(otags) = owner_tags {
             if otags.len() != n {
@@ -2118,51 +2264,15 @@ impl HyperShardedCluster {
         let owned_keys = unsafe { &*self.shared.shards[shard_id].owned_owner_keys.get() };
         let backup = objs.clone();
 
-        // H-05 & C-12 Pass 1: Verify per-owner keyed SHA3-256 PRF auth BEFORE exposing any
-        // state-dependent owner/version/balance errors (zero permanent version-freeze DoS!).
-        for i in 0..n {
-            let idx = object_indices[i];
-            let Some(obj_ref) = objs.get(idx) else {
-                return Err(HyperError::ObjectNotFound {
-                    object_id: idx as u64,
-                });
-            };
-            let oid = obj_ref.object_id;
-
-            if let Some(otags) = owner_tags {
-                let claimed_owner = owner_ids[i];
-                let owner_shard = (claimed_owner as usize) & self.shared.shard_mask;
-                let owner_local = (claimed_owner as usize) >> self.shared.shard_shift;
-                let owner_key_r = if owner_shard == shard_id {
-                    owned_keys.get(owner_local).copied().unwrap_or(0)
-                } else {
-                    // SAFETY: Exclusive `&mut self` guarantees workers are idle.
-                    let other_keys =
-                        unsafe { &*self.shared.shards[owner_shard].owned_owner_keys.get() };
-                    other_keys.get(owner_local).copied().unwrap_or(0)
-                };
-                let expected_owner_tag = compute_per_owner_object_tag(
-                    owner_key_r,
-                    shard_id,
-                    oid,
-                    claimed_owner,
-                    expected_versions[i],
-                    deltas[i],
-                );
-                if owner_key_r == 0 || !ct_eq_u128(expected_owner_tag, otags[i]) {
-                    return Err(HyperError::InvalidBatchAuth {
-                        shard: shard_id,
-                        verifier: verifier_id,
-                    });
-                }
-            }
-        }
-
-        // Pass 2: Execute mutations, enforce monetary conservation (H-05), and verify Mode A tag
-        // BEFORE returning any state-dependent error (L-13)!
+        // Pass 1 (L-06 / L-13): Fold Mode A batch tag & stage mutations FIRST, deferring ALL
+        // state-dependent errors (including `ObjectNotFound`, owner/version mismatch, and balance
+        // errors) until AFTER Mode A batch authentication passes!
         let mut acc0 = 0u128;
         let mut acc1 = 0u128;
         let mut net_monetary_delta: i128 = 0;
+        let mut debit_pairs: BTreeMap<(u64, u32, u64, u32), u128> = BTreeMap::new();
+        let mut credit_pairs: BTreeMap<(u64, u32, u64, u32), u128> = BTreeMap::new();
+        let mut unbound_monetary_idx: Option<usize> = None;
         let mut first_state_err: Option<HyperError> = None;
 
         for i in 0..n {
@@ -2193,6 +2303,22 @@ impl HyperShardedCluster {
                 && (obj.flags & OWNED_FLAG_MONETARY_BALANCE) == 0;
             if !is_non_monetary {
                 net_monetary_delta += deltas[i] as i128;
+                if deltas[i] != 0 {
+                    if let Some((cp_oids, cp_owners)) = counterparties {
+                        let amt = deltas[i].unsigned_abs() as u128;
+                        if deltas[i] < 0 {
+                            let tuple = (obj.object_id, owner_ids[i], cp_oids[i], cp_owners[i]);
+                            let e = debit_pairs.entry(tuple).or_insert(0);
+                            *e = e.saturating_add(amt);
+                        } else {
+                            let tuple = (cp_oids[i], cp_owners[i], obj.object_id, owner_ids[i]);
+                            let e = credit_pairs.entry(tuple).or_insert(0);
+                            *e = e.saturating_add(amt);
+                        }
+                    } else if unbound_monetary_idx.is_none() {
+                        unbound_monetary_idx = Some(i);
+                    }
+                }
             }
             let new_val = if deltas[i] >= 0 {
                 obj.state_value.checked_add(deltas[i] as u64)
@@ -2242,8 +2368,8 @@ impl HyperShardedCluster {
             acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
         }
 
-        // H-13, H-05 & L-13: Verify Mode A batch tag BEFORE exposing ANY state or conservation
-        // error so unauthenticated callers never probe object ownership, version, or balance state!
+        // H-13, H-05, L-06 & L-13: Verify Mode A batch tag FIRST before exposing `ObjectNotFound`
+        // or ANY state/conservation error!
         let computed = key.finalize_owned_object_tag(acc0, acc1);
         if !ct_eq_u128(computed, expected_tag) {
             *objs = backup;
@@ -2252,17 +2378,97 @@ impl HyperShardedCluster {
                 verifier: verifier_id,
             });
         }
+
+        // Pass 2 (C-09, H-05 & C-12): Verify per-owner keyed SHA3-256 PRF auth against pre-state
+        // BEFORE exposing any owner/version/balance state errors!
+        if let Some(otags) = owner_tags {
+            for i in 0..n {
+                let idx = object_indices[i];
+                let Some(obj_ref) = backup.get(idx) else {
+                    continue;
+                };
+                let oid = obj_ref.object_id;
+                let claimed_owner = owner_ids[i];
+                let owner_shard = (claimed_owner as usize) & self.shared.shard_mask;
+                let owner_local = (claimed_owner as usize) >> self.shared.shard_shift;
+                let owner_key_r = if owner_shard == shard_id {
+                    owned_keys.get(owner_local).copied().unwrap_or(0)
+                } else {
+                    // SAFETY: Exclusive `&mut self` guarantees workers are idle.
+                    let other_keys =
+                        unsafe { &*self.shared.shards[owner_shard].owned_owner_keys.get() };
+                    other_keys.get(owner_local).copied().unwrap_or(0)
+                };
+                let is_non_monetary = (obj_ref.flags & OWNED_FLAG_NON_MONETARY_STATE) != 0
+                    && (obj_ref.flags & OWNED_FLAG_MONETARY_BALANCE) == 0;
+                let expected_owner_tag = if !is_non_monetary && deltas[i] != 0 {
+                    if let Some((cp_oids, cp_owners)) = counterparties {
+                        compute_per_owner_transfer_tag(
+                            owner_key_r,
+                            shard_id,
+                            oid,
+                            claimed_owner,
+                            expected_versions[i],
+                            deltas[i],
+                            cp_oids[i],
+                            cp_owners[i],
+                        )
+                    } else {
+                        *objs = backup;
+                        return Err(HyperError::InvalidTx {
+                            shard: shard_id,
+                            index: i,
+                            reason: "monetary OwnedObject transfers require counterparty-bound auth via execute_owned_object_fast_batch_bound",
+                        });
+                    }
+                } else {
+                    compute_per_owner_object_tag(
+                        owner_key_r,
+                        shard_id,
+                        oid,
+                        claimed_owner,
+                        expected_versions[i],
+                        deltas[i],
+                    )
+                };
+                if owner_key_r == 0 || !ct_eq_u128(expected_owner_tag, otags[i]) {
+                    *objs = backup;
+                    return Err(HyperError::InvalidBatchAuth {
+                        shard: shard_id,
+                        verifier: verifier_id,
+                    });
+                }
+            }
+        }
+
         if let Some(state_err) = first_state_err {
             *objs = backup;
             return Err(state_err);
         }
-        // H-05: Enforce strict zero-sum conservation on monetary OwnedObjectSlot balances!
+        // C-09: Reject counterparty-unbound monetary mutations even if per-owner auth is disabled.
+        if let Some(idx_bad) = unbound_monetary_idx {
+            *objs = backup;
+            return Err(HyperError::InvalidTx {
+                shard: shard_id,
+                index: idx_bad,
+                reason: "monetary OwnedObject transfers require counterparty-bound auth via execute_owned_object_fast_batch_bound",
+            });
+        }
+        // H-05 & C-09: Enforce strict global AND pairwise zero-sum conservation on monetary objects!
         if net_monetary_delta != 0 {
             *objs = backup;
             return Err(HyperError::InvalidTx {
                 shard: shard_id,
                 index: 0,
                 reason: "unbacked monetary minting/burning forbidden in OwnedObject fast path",
+            });
+        }
+        if debit_pairs != credit_pairs {
+            *objs = backup;
+            return Err(HyperError::InvalidTx {
+                shard: shard_id,
+                index: 0,
+                reason: "monetary OwnedObject debit/credit counterparty mismatch (C-09)",
             });
         }
         Ok(n)
@@ -2969,23 +3175,35 @@ mod tests {
         let indices = vec![0usize, 1, 2, 3];
         let owners = vec![0u32, 4, 8, 12]; // shard 0 owners (local << 2 | 0)
         let versions = vec![0u64, 0, 0, 0];
-        // H-05: Monetary OwnedObjects require strict zero-sum conservation (`+50 - 50 + 10 - 10 == 0`).
+        // H-05 & C-09: Monetary OwnedObjects require strict pairwise zero-sum conservation
+        // (`(1 -> 0: 50)` and `(3 -> 2: 10)`) with counterparty-bound per-owner tags!
         let deltas = vec![50i64, -50, 10, -10];
-        // C-27: Use strictly separate Owned-Object verifier keys (NOT L1 sender_keys!).
+        let cp_oids = vec![1u64, 0, 3, 2];
+        let cp_owners = vec![4u32, 0, 12, 8];
+        // C-27 / C-09: Use strictly separate Owned-Object verifier keys & counterparty binding!
         let owner_tags: Vec<u128> = indices
             .iter()
             .enumerate()
             .map(|(i, &idx)| {
                 let ok = cluster.owned_owner_key_for(owners[i]).unwrap();
-                compute_per_owner_object_tag(ok, 0, idx as u64, owners[i], versions[i], deltas[i])
+                compute_per_owner_transfer_tag(
+                    ok,
+                    0,
+                    idx as u64,
+                    owners[i],
+                    versions[i],
+                    deltas[i],
+                    cp_oids[i],
+                    cp_owners[i],
+                )
             })
             .collect();
         let tag = cluster.sign_owned_object_fast_batch(0, &indices, &deltas, &key);
 
         // H-13 & H-05: Missing owner_tags MUST be rejected AND immediately burn single-use `key`!
         assert!(matches!(
-            cluster.execute_owned_object_fast_batch(
-                0, &indices, &owners, &versions, &deltas, 0, tag, None
+            cluster.execute_owned_object_fast_batch_bound(
+                0, &indices, &owners, &versions, &deltas, &cp_oids, &cp_owners, 0, tag, None
             ),
             Err(HyperError::InvalidBatchAuth { shard: 0, .. })
         ));
@@ -3000,12 +3218,14 @@ mod tests {
         cluster.register_owned_object_mode_a_key(0, &key_ok).unwrap();
         let tag_ok = cluster.sign_owned_object_fast_batch(0, &indices, &deltas, &key_ok);
         let ok_n = cluster
-            .execute_owned_object_fast_batch(
+            .execute_owned_object_fast_batch_bound(
                 0,
                 &indices,
                 &owners,
                 &versions,
                 &deltas,
+                &cp_oids,
+                &cp_owners,
                 0,
                 tag_ok,
                 Some(&owner_tags),
@@ -3018,12 +3238,14 @@ mod tests {
         cluster.register_owned_object_mode_a_key(0, &key_ok).unwrap();
         let tag_replay = cluster.sign_owned_object_fast_batch(0, &indices, &deltas, &key_ok);
         assert!(matches!(
-            cluster.execute_owned_object_fast_batch(
+            cluster.execute_owned_object_fast_batch_bound(
                 0,
                 &indices,
                 &owners,
                 &versions,
                 &deltas,
+                &cp_oids,
+                &cp_owners,
                 0,
                 tag_replay,
                 Some(&owner_tags)
@@ -3319,15 +3541,17 @@ mod tests {
             .register_owned_object_mode_a_key(0, &k_mint)
             .unwrap();
         let ok0 = mint_cluster.owned_owner_key_for(0).unwrap();
-        let otags_mint = vec![compute_per_owner_object_tag(ok0, 0, 0, 0, 0, 100)];
+        let otags_mint = vec![compute_per_owner_transfer_tag(ok0, 0, 0, 0, 0, 100, 1, 4)];
         let tag_mint = mint_cluster.sign_owned_object_fast_batch(0, &[0], &[100], &k_mint);
         assert!(matches!(
-            mint_cluster.execute_owned_object_fast_batch(
+            mint_cluster.execute_owned_object_fast_batch_bound(
                 0,
                 &[0],
                 &[0],
                 &[0],
                 &[100],
+                &[1],
+                &[4],
                 0,
                 tag_mint,
                 Some(&otags_mint),
@@ -3355,12 +3579,14 @@ mod tests {
         let bogus_tag = dos_cluster.sign_owned_object_fast_batch(0, &[0, 1], &[-10, 10], &k_atk);
         assert!(
             dos_cluster
-                .execute_owned_object_fast_batch(
+                .execute_owned_object_fast_batch_bound(
                     0,
                     &[0, 1],
                     &[0, 4],
                     &[0, 0],
                     &[-10, 10],
+                    &[1, 0],
+                    &[4, 0],
                     0,
                     bogus_tag,
                     Some(&[0xDEAD_BEEF, 0xBAD_C0DE]),
@@ -3381,18 +3607,20 @@ mod tests {
         let ok0 = dos_cluster.owned_owner_key_for(0).unwrap();
         let ok4 = dos_cluster.owned_owner_key_for(4).unwrap();
         let good_otags = vec![
-            compute_per_owner_object_tag(ok0, 0, 0, 0, 0, -10),
-            compute_per_owner_object_tag(ok4, 0, 1, 4, 0, 10),
+            compute_per_owner_transfer_tag(ok0, 0, 0, 0, 0, -10, 1, 4),
+            compute_per_owner_transfer_tag(ok4, 0, 1, 4, 0, 10, 0, 0),
         ];
         let good_tag = dos_cluster.sign_owned_object_fast_batch(0, &[0, 1], &[-10, 10], &k_ok);
         assert_eq!(
             dos_cluster
-                .execute_owned_object_fast_batch(
+                .execute_owned_object_fast_batch_bound(
                     0,
                     &[0, 1],
                     &[0, 4],
                     &[0, 0],
                     &[-10, 10],
+                    &[1, 0],
+                    &[4, 0],
                     0,
                     good_tag,
                     Some(&good_otags),
@@ -3446,5 +3674,196 @@ mod tests {
             matches!(err_owned, HyperError::InvalidBatchAuth { shard: 0, .. }),
             "L-13: bogus OwnedObject batch auth MUST return InvalidBatchAuth before OwnedObjectOwnerMismatch, got {err_owned:?}"
         );
+    }
+
+    #[test]
+    fn test_r14_c09_m12_l06_counterparty_bound_owned_objects_mode_b_degree_and_shutdown() {
+        // --- 1. C-09: Recipient-bound monetary OwnedObject transfers block proposer redirection! ---
+        let mut cluster = HyperShardedCluster::new(4, 16, 1_000).unwrap();
+        let ok_alice = cluster.owned_owner_key_for(0).unwrap();
+        let ok_bob = cluster.owned_owner_key_for(4).unwrap();
+        let ok_mallory = cluster.owned_owner_key_for(8).unwrap();
+
+        // Alice (obj 0, owner 0) signs debit of -50 specifically bound to Bob (obj 1, owner 4).
+        let alice_debit_tag = compute_per_owner_transfer_tag(ok_alice, 0, 0, 0, 0, -50, 1, 4);
+        // Mallory (obj 2, owner 8) signs credit of +50 claiming Alice (obj 0, owner 0) as counterparty.
+        let mallory_credit_tag = compute_per_owner_transfer_tag(ok_mallory, 0, 2, 8, 0, 50, 0, 0);
+
+        // Attack 1a: Proposer drops Bob and pairs Alice's debit (cp=Bob) with Mallory's credit (cp=Alice).
+        let k1 = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster.register_owned_object_mode_a_key(0, &k1).unwrap();
+        let tag_atk1 = cluster.sign_owned_object_fast_batch(0, &[0, 2], &[-50, 50], &k1);
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch_bound(
+                0,
+                &[0, 2],
+                &[0, 8],
+                &[0, 0],
+                &[-50, 50],
+                &[1, 0], // Alice bound to Bob (obj 1), Mallory bound to Alice (obj 0)
+                &[4, 0],
+                0,
+                tag_atk1,
+                Some(&[alice_debit_tag, mallory_credit_tag]),
+            ),
+            Err(HyperError::InvalidTx {
+                reason: "monetary OwnedObject debit/credit counterparty mismatch (C-09)",
+                ..
+            })
+        ));
+        assert_eq!(cluster.owned_objects(0)[0].state_value, 1_000);
+        assert_eq!(cluster.owned_objects(0)[2].state_value, 1_000);
+
+        // Attack 1b: Proposer rewrites Alice's counterparty to Mallory (obj 2, owner 8) -> owner tag fails!
+        let k2 = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster.register_owned_object_mode_a_key(0, &k2).unwrap();
+        let tag_atk2 = cluster.sign_owned_object_fast_batch(0, &[0, 2], &[-50, 50], &k2);
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch_bound(
+                0,
+                &[0, 2],
+                &[0, 8],
+                &[0, 0],
+                &[-50, 50],
+                &[2, 0], // rewritten counterparty to Mallory!
+                &[8, 0],
+                0,
+                tag_atk2,
+                Some(&[alice_debit_tag, mallory_credit_tag]),
+            ),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+
+        // Attack 1c: Legacy counterparty-unbound execute_owned_object_fast_batch MUST reject monetary debits!
+        let k3 = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster.register_owned_object_mode_a_key(0, &k3).unwrap();
+        let tag_atk3 = cluster.sign_owned_object_fast_batch(0, &[0, 2], &[-50, 50], &k3);
+        let legacy_otags = [
+            compute_per_owner_object_tag(ok_alice, 0, 0, 0, 0, -50),
+            compute_per_owner_object_tag(ok_mallory, 0, 2, 8, 0, 50),
+        ];
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch(
+                0,
+                &[0, 2],
+                &[0, 8],
+                &[0, 0],
+                &[-50, 50],
+                0,
+                tag_atk3,
+                Some(&legacy_otags),
+            ),
+            Err(HyperError::InvalidTx { .. })
+        ));
+
+        // Honest Alice -> Bob bound transfer succeeds cleanly!
+        let k4 = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster.register_owned_object_mode_a_key(0, &k4).unwrap();
+        let tag_ok = cluster.sign_owned_object_fast_batch(0, &[0, 1], &[-50, 50], &k4);
+        let bob_credit_tag = compute_per_owner_transfer_tag(ok_bob, 0, 1, 4, 0, 50, 0, 0);
+        assert_eq!(
+            cluster
+                .execute_owned_object_fast_batch_bound(
+                    0,
+                    &[0, 1],
+                    &[0, 4],
+                    &[0, 0],
+                    &[-50, 50],
+                    &[1, 0],
+                    &[4, 0],
+                    0,
+                    tag_ok,
+                    Some(&[alice_debit_tag, bob_credit_tag]),
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(cluster.owned_objects(0)[0].state_value, 950);
+        assert_eq!(cluster.owned_objects(0)[1].state_value, 1_050);
+
+        // --- 2. M-12: Mode B folded polynomial MUST enforce exact degree `coeffs.len() == N`! ---
+        let mut mb_cluster = HyperShardedCluster::new(4, 16, 10_000).unwrap();
+        let mut batches = build_valid_mode_a_batches(&mut mb_cluster, 4, 16, 4, 0, true, true, true);
+        let a0 = [11u128, 22, 33, 44];
+        let a1 = [55u128, 66, 77, 88];
+        let a2 = [99u128, 111, 122, 133];
+        let (mut folded, share) = sign_mode_b_folded_uss(
+            4,
+            1,
+            0,
+            &a0,
+            &a1,
+            &a2,
+            &batches[0].senders,
+            &batches[0].recipients,
+            &batches[0].amounts,
+            &[1, 1, 1, 1],
+        );
+        assert_eq!(share.expected_num_verifiers, 4);
+        // Oversized expected_num_verifiers rejected at registration!
+        let bad_share = ModeBUssVerifierShare::new(1, MAX_MODE_B_VERIFIERS + 1, 1, 2, 3);
+        assert!(mb_cluster.register_shard_mode_b_share(0, &bad_share).is_err());
+
+        // Inject extra degree-4 term `c * (X - 1)` so `Sigma'(1) == Sigma(1)` while `coeffs.len() == 5 != 4`!
+        mb_cluster.register_shard_mode_b_share(0, &share).unwrap();
+        let c = 777u128;
+        let orig0 = folded.coeffs[0];
+        let orig1 = folded.coeffs[1];
+        folded.coeffs[0] = crate::field::sub_mod(orig0, c);
+        folded.coeffs[1] = add_mod(orig1, c);
+        folded.coeffs.push(0); // extra degree coefficient -> len 5 != expected 4!
+        batches[0].auth = ShardBatchAuth::ModeBLinearFoldedUss {
+            verifier_x: 1,
+            folded_poly: folded,
+        };
+        assert!(
+            matches!(
+                mb_cluster.execute_sharded_batch(&batches),
+                Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+            ),
+            "M-12: Mode B folded_poly with coeffs.len() != expected_num_verifiers MUST be rejected!"
+        );
+
+        // --- 3. L-06: OOB object index with bogus Mode A tag MUST return InvalidBatchAuth (NOT
+        // ObjectNotFound), and shut-down cluster MUST fail immediately with ClusterShutdown! ---
+        let k_oob = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster.register_owned_object_mode_a_key(0, &k_oob).unwrap();
+        let err_oob = cluster
+            .execute_owned_object_fast_batch(0, &[99_999], &[0], &[0], &[0], 0, 0xCAFE_BABE, None)
+            .unwrap_err();
+        assert!(
+            matches!(err_oob, HyperError::InvalidBatchAuth { shard: 0, .. }),
+            "L-06: OOB index pre-auth must return InvalidBatchAuth, not ObjectNotFound (got {err_oob:?})"
+        );
+        cluster.shared.shutdown.store(true, Ordering::Release);
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch(0, &[0], &[0], &[0], &[0], 0, 1, None),
+            Err(HyperError::ClusterShutdown)
+        ));
     }
 }
