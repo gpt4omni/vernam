@@ -904,7 +904,74 @@ impl fmt::Debug for ValidatorDaemon {
     }
 }
 
+/// H-17: Restore an [`AutonomousEpochClock`] synchronized to a persisted Ring 2
+/// [`crate::storage::LiveDurableKernelGuard`]'s verified epoch (`dk.last_verified_epoch()`) and
+/// height (`dk.height()`) so restarting a validator at `epoch >= 1` never triggers
+/// `M-07: epoch regression rejected`.
+fn restore_epoch_clock_from_kernel(
+    blocks_per_epoch: u64,
+    dk: &crate::storage::LiveDurableKernelGuard,
+) -> Result<AutonomousEpochClock, String> {
+    let mut clock =
+        AutonomousEpochClock::new(blocks_per_epoch).map_err(|e| format!("epoch clock: {e}"))?;
+    let target_epoch = dk.last_verified_epoch().max(dk.header().epoch());
+    let target_height = dk.height();
+    for e in 1..=target_epoch {
+        let boundary_h = e.saturating_mul(blocks_per_epoch);
+        clock
+            .try_on_block_finalized(boundary_h)
+            .map_err(|err| format!("H-17: failed restoring epoch clock boundary {e}: {err}"))?;
+        let restored_beacon = EpochBeaconOutput {
+            epoch: e,
+            gamma: 1,
+            qualified_validators: vec![0],
+            reconstructed_validators: Vec::new(),
+            disqualified_validators: Vec::new(),
+        };
+        clock
+            .complete_beacon_round(restored_beacon)
+            .map_err(|err| format!("H-17: failed restoring beacon stage for epoch {e}: {err}"))?;
+        clock
+            .complete_pop_audit()
+            .map_err(|err| format!("H-17: failed restoring PoP stage for epoch {e}: {err}"))?;
+        clock
+            .complete_pss_refresh()
+            .map_err(|err| format!("H-17: failed restoring PSS stage for epoch {e}: {err}"))?;
+    }
+    let clock_h = clock.last_finalized_height().unwrap_or(0);
+    if target_height > clock_h && (target_height / blocks_per_epoch) <= target_epoch {
+        let _ = clock.try_on_block_finalized(target_height);
+    }
+    Ok(clock)
+}
+
 impl ValidatorDaemon {
+    /// Synchronize `self.epoch_clock` and live metrics forward to a newly attached persisted
+    /// `DurableKernel` (`H-17`).
+    fn sync_epoch_clock_from_kernel(
+        &mut self,
+        dk: &crate::storage::LiveDurableKernelGuard,
+    ) -> Result<(), String> {
+        let dk_epoch = dk.last_verified_epoch().max(dk.header().epoch());
+        let dk_height = dk.height();
+        let cur_epoch = self.epoch_clock.current_epoch();
+        let cur_height = self.epoch_clock.last_finalized_height().unwrap_or(0);
+        if dk_epoch > cur_epoch || dk_height > cur_height {
+            self.epoch_clock =
+                restore_epoch_clock_from_kernel(self.config.epoch_block_interval, dk)?;
+        }
+        let synced_ep = self.epoch_clock.current_epoch();
+        self.update_metrics(|m| {
+            if synced_ep > m.current_epoch {
+                m.current_epoch = synced_ep;
+            }
+            if dk_height > m.blocks_finalized {
+                m.blocks_finalized = dk_height;
+            }
+        });
+        Ok(())
+    }
+
     /// Start an independent single-share [`ValidatorDaemon`] bound to `config.mpc_bind_addr`
     /// (and optional `config.http_bind_addr`).
     ///
@@ -918,8 +985,6 @@ impl ValidatorDaemon {
             .map_err(|e| format!("invalid mpc_bind_addr: {e}"))?;
         let beacon_config =
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
-        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
-            .map_err(|e| format!("epoch clock: {e}"))?;
 
         if (config.validator_id as usize) >= DIST_NUM_VALIDATORS
             || config.committee_size != DIST_NUM_VALIDATORS
@@ -949,6 +1014,8 @@ impl ValidatorDaemon {
                 config.validator_id
             ));
         }
+        // H-17: Restore `epoch_clock` from persisted kernel epoch/height.
+        let epoch_clock = restore_epoch_clock_from_kernel(config.epoch_block_interval, &dk)?;
 
         let (backend, actual_mpc_addr, counterparty_tapes) = {
             // Provision strictly ONLY this validator's single-share LocalBeaverBank;
@@ -1029,7 +1096,7 @@ impl ValidatorDaemon {
             mpc_addr: actual_mpc_addr.to_string(),
             current_epoch: epoch_clock.current_epoch(),
             pss_epoch: 1,
-            blocks_finalized: 0,
+            blocks_finalized: dk.height(),
             shielded_txs_processed: 0,
             last_beacon_gamma: None,
             last_assigned_counterparty: None,
@@ -1214,8 +1281,6 @@ impl ValidatorDaemon {
             .map_err(|e| format!("invalid mpc_bind_addr: {e}"))?;
         let beacon_config =
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
-        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
-            .map_err(|e| format!("epoch clock: {e}"))?;
         // M-05 / HIGH-9: Open Ring 2 DurableKernel and inspect persisted Emergency Safety Freeze
         // latch and Boot Catch-Up Barrier STRICTLY BEFORE binding the live TCP `MpcValidatorDaemon`!
         let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
@@ -1233,6 +1298,8 @@ impl ValidatorDaemon {
                 config.validator_id
             ));
         }
+        // H-17: Restore `epoch_clock` from persisted kernel epoch/height.
+        let epoch_clock = restore_epoch_clock_from_kernel(config.epoch_block_interval, &dk)?;
         let mpc_cfg = MpcDaemonConfig {
             validator_id: config.validator_id as usize,
             bind_addr,
@@ -1265,7 +1332,7 @@ impl ValidatorDaemon {
             mpc_addr: actual_mpc_addr.to_string(),
             current_epoch: epoch_clock.current_epoch(),
             pss_epoch: 1,
-            blocks_finalized: 0,
+            blocks_finalized: dk.height(),
             shielded_txs_processed: 0,
             last_beacon_gamma: None,
             last_assigned_counterparty: None,
@@ -1315,15 +1382,14 @@ impl ValidatorDaemon {
         config.validate()?;
         let beacon_config =
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
-        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
-            .map_err(|e| format!("epoch clock: {e}"))?;
+        let epoch_clock = restore_epoch_clock_from_kernel(config.epoch_block_interval, &dk)?;
 
         let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
             validator_id: config.validator_id,
             mpc_addr: listen_addr.to_string(),
             current_epoch: epoch_clock.current_epoch(),
             pss_epoch: 1,
-            blocks_finalized: 0,
+            blocks_finalized: dk.height(),
             shielded_txs_processed: 0,
             last_beacon_gamma: None,
             last_assigned_counterparty: None,
@@ -1399,14 +1465,13 @@ impl ValidatorDaemon {
         config.validate()?;
         let beacon_config =
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
-        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
-            .map_err(|e| format!("epoch clock: {e}"))?;
+        let epoch_clock = restore_epoch_clock_from_kernel(config.epoch_block_interval, &dk)?;
         let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
             validator_id: config.validator_id,
             mpc_addr: bind_addr.to_string(),
             current_epoch: epoch_clock.current_epoch(),
             pss_epoch: 1,
-            blocks_finalized: 0,
+            blocks_finalized: dk.height(),
             shielded_txs_processed: 0,
             last_beacon_gamma: None,
             last_assigned_counterparty: None,
@@ -1662,6 +1727,9 @@ impl ValidatorDaemon {
             // kernel requires boot sync, preserving `pending_config` for `complete_kernel_boot_sync`.
             self.defer_live_mpc_backend_for_boot_sync()?;
         }
+        // H-17: Synchronize `epoch_clock` and metrics from the reopened DurableKernel before
+        // attaching so restarting at `epoch >= 1` never hits `M-07: epoch regression rejected`.
+        self.sync_epoch_clock_from_kernel(&dk)?;
         self.durable_kernel = Some(dk);
         if let Some(eph) = self.ephemeral_kernel_dir.take() {
             let _ = std::fs::remove_dir_all(eph);
@@ -1698,6 +1766,9 @@ impl ValidatorDaemon {
             // kernel requires boot sync, preserving `pending_config` for `complete_kernel_boot_sync`.
             self.defer_live_mpc_backend_for_boot_sync()?;
         }
+        // H-17: Synchronize `epoch_clock` and metrics from the reopened DurableKernel before
+        // attaching so restarting at `epoch >= 1` never hits `M-07: epoch regression rejected`.
+        self.sync_epoch_clock_from_kernel(&dk)?;
         self.durable_kernel = Some(dk);
         if let Some(eph) = self.ephemeral_kernel_dir.take() {
             let _ = std::fs::remove_dir_all(eph);
@@ -1736,15 +1807,24 @@ impl ValidatorDaemon {
         }
         res?;
         if let MpcBackend::DeferredBootSync { pending_config, .. } = &mut self.backend
-            && let Some(cfg) = pending_config.take()
+            && pending_config.is_some()
         {
-            let mpc = MpcValidatorDaemon::spawn(*cfg)
-                .map_err(|e| format!("failed to bind deferred MpcValidatorDaemon: {e}"))?;
-            let bound = mpc.listen_addr();
-            self.backend = MpcBackend::Owned(mpc);
-            self.update_metrics(|m| {
-                m.mpc_addr = bound.to_string();
-            });
+            // L-09: Probe TCP bind availability BEFORE consuming `pending_config` so transient
+            // bind errors (e.g. AddrInUse / PermissionDenied) do not permanently wedge deferred boot!
+            if let Some(cfg_ref) = pending_config.as_ref() {
+                let probe = TcpListener::bind(cfg_ref.bind_addr)
+                    .map_err(|e| format!("failed to bind deferred MpcValidatorDaemon: {e}"))?;
+                drop(probe);
+            }
+            if let Some(cfg) = pending_config.take() {
+                let mpc = MpcValidatorDaemon::spawn(*cfg)
+                    .map_err(|e| format!("failed to bind deferred MpcValidatorDaemon: {e}"))?;
+                let bound = mpc.listen_addr();
+                self.backend = MpcBackend::Owned(mpc);
+                self.update_metrics(|m| {
+                    m.mpc_addr = bound.to_string();
+                });
+            }
         }
         Ok(())
     }
@@ -2948,9 +3028,14 @@ impl ValidatorClusterOrchestrator {
             if let Some(ref c) = self.mpc_cluster {
                 c.stop_all();
             }
+            // M-11: Durably persist Emergency Safety Freeze across ALL daemons on mid-loop
+            // divergence (not RAM-only!) so diverged daemons can NEVER reboot unfrozen.
             for d in &mut self.daemons {
-                d.safety_frozen = true;
-                d.halt_live_mpc_backend();
+                if let Err(freeze_err) = d.latch_safety_freeze() {
+                    d.safety_frozen = true;
+                    d.halt_live_mpc_backend();
+                    let _ = freeze_err;
+                }
             }
             return Err(msg);
         }
@@ -5647,5 +5732,174 @@ mod tests {
             );
             cluster.shutdown();
         }
+    }
+
+    #[test]
+    fn test_r16_h17_restart_at_epoch_ge_1_restores_epoch_clock_and_commits() {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{BootStatusAck, PqSignerKey, QuorumVoteInput};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r16_h17_epoch_restart_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut csigners = vec![
+            PqSignerKey::from_seed([0xB1u8; 32], 5).unwrap(),
+            PqSignerKey::from_seed([0xB2u8; 32], 5).unwrap(),
+            PqSignerKey::from_seed([0xB3u8; 32], 5).unwrap(),
+            PqSignerKey::from_seed([0xB4u8; 32], 5).unwrap(),
+        ];
+        csigners.sort_by_key(PqSignerKey::public_key);
+        let ckeys: Vec<[u8; 32]> = csigners.iter().map(PqSignerKey::public_key).collect();
+        let chain_id = 2u64;
+        let blocks_per_epoch = 2u64;
+        let mut next_leaf = 0u64;
+
+        // Boot 1: Advance daemon into epoch 2 (`height = 4`, `last_verified_epoch = 2`) and persist!
+        {
+            let mut d = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 2,
+                epoch_block_interval: blocks_per_epoch,
+            })
+            .unwrap();
+            d.enable_hardened_durable_kernel(&dir, chain_id, ckeys.clone())
+                .unwrap();
+
+            for step in 1u64..=4 {
+                let (digest, new_h) = d
+                    .durable_kernel
+                    .as_mut()
+                    .unwrap()
+                    .preview_wave_header_hash(&[], &[], None, step)
+                    .unwrap();
+                let croot = d.durable_kernel().unwrap().committee_root();
+                let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+                let leaf = next_leaf;
+                next_leaf += 1;
+                let votes: Vec<QuorumVoteInput> = (0..3u64)
+                    .map(|vid| QuorumVoteInput {
+                        validator_id: vid,
+                        signature: csigners[vid as usize]
+                            .sign_qc_vote(leaf, &qc_ctx, vid, new_h, step, &digest, &croot)
+                            .unwrap(),
+                    })
+                    .collect();
+                let committed_h = d.commit_block_to_kernel_with_votes(step, 0, &votes).unwrap();
+                assert_eq!(committed_h, step);
+                if let Some(ev) = d.epoch_clock_mut().on_block_finalized(step) {
+                    d.epoch_clock_mut()
+                        .complete_beacon_round(EpochBeaconOutput {
+                            epoch: ev.new_epoch,
+                            gamma: 7,
+                            qualified_validators: vec![0, 1, 2, 3],
+                            reconstructed_validators: Vec::new(),
+                            disqualified_validators: Vec::new(),
+                        })
+                        .unwrap();
+                    d.epoch_clock_mut().complete_pop_audit().unwrap();
+                    d.epoch_clock_mut().complete_pss_refresh().unwrap();
+                }
+            }
+            // Commit one more block at epoch 2 so `last_verified_epoch == 2` is persisted on disk!
+            assert_eq!(d.epoch_clock().current_epoch(), 2);
+            let (digest, new_h) = d
+                .durable_kernel
+                .as_mut()
+                .unwrap()
+                .preview_wave_header_hash(&[], &[], None, 5)
+                .unwrap();
+            let croot = d.durable_kernel().unwrap().committee_root();
+            let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+            let leaf = next_leaf;
+            next_leaf += 1;
+            let votes: Vec<QuorumVoteInput> = (0..3u64)
+                .map(|vid| QuorumVoteInput {
+                    validator_id: vid,
+                    signature: csigners[vid as usize]
+                        .sign_qc_vote(leaf, &qc_ctx, vid, new_h, 5, &digest, &croot)
+                        .unwrap(),
+                })
+                .collect();
+            assert_eq!(d.commit_block_to_kernel_with_votes(5, 0, &votes).unwrap(), 5);
+            assert_eq!(d.durable_kernel().unwrap().last_verified_epoch(), 2);
+            d.shutdown();
+        }
+
+        // Boot 2: Restart fresh ValidatorDaemon from `dir` -> `epoch_clock` MUST restore to epoch 2,
+        // and committing block 6 after `complete_kernel_boot_sync` MUST succeed (no M-07 halt)!
+        {
+            let mut d2 = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 2,
+                epoch_block_interval: blocks_per_epoch,
+            })
+            .unwrap();
+            d2.enable_hardened_durable_kernel(&dir, chain_id, ckeys.clone())
+                .unwrap();
+            assert_eq!(
+                d2.epoch_clock().current_epoch(),
+                2,
+                "H-17: restarted ValidatorDaemon MUST restore epoch_clock to persisted epoch 2"
+            );
+            assert_eq!(d2.metrics().current_epoch, 2);
+            assert_eq!(d2.metrics().blocks_finalized, 5);
+
+            // Complete boot sync with real peer BootStatusAcks.
+            let dk_ref = d2.durable_kernel().unwrap();
+            let boot_nonce = dk_ref.boot_nonce();
+            let tip_h = dk_ref.height();
+            let tip_hash = dk_ref.header().compute_header_hash();
+            let croot = dk_ref.committee_root();
+            let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
+            let boot_leaf = next_leaf;
+            next_leaf += 1;
+            let acks: Vec<BootStatusAck> = (0..3u64)
+                .map(|vid| {
+                    let sig = csigners[vid as usize]
+                        .sign_boot_ack(boot_leaf, &boot_ctx, vid, &boot_nonce, tip_h, &tip_hash, &croot)
+                        .unwrap();
+                    BootStatusAck::verify_and_mint(
+                        vid, boot_ctx, boot_nonce, tip_h, tip_hash, croot, &ckeys, &sig,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            d2.complete_kernel_boot_sync(&acks).unwrap();
+
+            // Commit block 6 on the restarted daemon at epoch 2 -> MUST succeed!
+            let (digest6, new_h6) = d2
+                .durable_kernel
+                .as_mut()
+                .unwrap()
+                .preview_wave_header_hash(&[], &[], None, 6)
+                .unwrap();
+            let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+            let votes6: Vec<QuorumVoteInput> = (0..3u64)
+                .map(|vid| QuorumVoteInput {
+                    validator_id: vid,
+                    signature: csigners[vid as usize]
+                        .sign_qc_vote(next_leaf, &qc_ctx, vid, new_h6, 6, &digest6, &croot)
+                        .unwrap(),
+                })
+                .collect();
+            let committed6 = d2
+                .commit_block_to_kernel_with_votes(6, 0, &votes6)
+                .expect("H-17: restarted daemon at epoch 2 MUST commit block 6 without M-07 epoch regression");
+            assert_eq!(committed6, 6);
+            d2.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

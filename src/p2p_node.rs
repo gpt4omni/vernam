@@ -1651,6 +1651,14 @@ pub struct P2pNodeState {
     pub ots_auth_roots: BTreeMap<u32, [u8; 32]>,
     /// Accounts whose CW-MAC key ownership has been claimed (blocks unauthenticated takeover, H-33).
     registered_accounts: BTreeSet<u32>,
+    /// H-06: Verified peer addresses reloaded from `peers.json` on restart (kept strictly separate
+    /// from operator `config.seeds` so discovered peers are NEVER elevated to unevictable anchors!).
+    reloaded_peers: BTreeSet<String>,
+    /// H-07: Dedicated strict per-IP and global handshake rate limiter preventing unauthenticated
+    /// `POST /p2p/handshake` floods from exhausting `ValidatorTransportIdentity`'s WOTS+ budget.
+    handshake_rate_limiter: HandshakeRateLimiter,
+    /// Monotonic node startup instant for Prometheus `vernam_uptime_seconds` (`Part B`).
+    started_at: Instant,
     /// Recent human-readable P2P & consensus events.
     pub recent_events: Vec<String>,
 }
@@ -1856,9 +1864,74 @@ impl ValidatorTransportCert {
     }
 }
 
+/// H-07: Strict per-IP (IPv6 `/64`-bucketed) and global sliding-window rate limiter dedicated
+/// exclusively to `POST /p2p/handshake` so unauthenticated floods cannot exhaust
+/// `ValidatorTransportIdentity`'s WOTS+ leaf budget or trigger continuous sub-tree rebuilds.
+const HANDSHAKE_RATE_WINDOW_SECS: u64 = 60;
+const HANDSHAKE_MAX_PER_IP_PER_WINDOW: u32 = 10;
+const HANDSHAKE_MAX_GLOBAL_PER_WINDOW: u32 = 64;
+const HANDSHAKE_LIMITER_MAX_TRACKED_IPS: usize = 4_096;
+
+#[derive(Debug, Default)]
+struct HandshakeRateLimiter {
+    global_window_start: u64,
+    global_count: u32,
+    per_ip: BTreeMap<IpAddr, (u64, u32)>,
+}
+
+impl HandshakeRateLimiter {
+    fn bucket_ip(ip: IpAddr) -> IpAddr {
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(
+                    segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+                ))
+            }
+        }
+    }
+
+    fn allow(&mut self, ip: Option<IpAddr>, now: u64) -> bool {
+        if now.saturating_sub(self.global_window_start) >= HANDSHAKE_RATE_WINDOW_SECS {
+            self.global_window_start = now;
+            self.global_count = 0;
+        }
+        if self.global_count >= HANDSHAKE_MAX_GLOBAL_PER_WINDOW {
+            return false;
+        }
+        if let Some(raw_ip) = ip {
+            let key = Self::bucket_ip(raw_ip);
+            if !self.per_ip.contains_key(&key) && self.per_ip.len() >= HANDSHAKE_LIMITER_MAX_TRACKED_IPS {
+                self.per_ip
+                    .retain(|_, (ws, _)| now.saturating_sub(*ws) < HANDSHAKE_RATE_WINDOW_SECS);
+                if self.per_ip.len() >= HANDSHAKE_LIMITER_MAX_TRACKED_IPS
+                    && let Some(oldest_ip) = self
+                        .per_ip
+                        .iter()
+                        .min_by_key(|(_, (ws, _))| *ws)
+                        .map(|(k, _)| *k)
+                {
+                    self.per_ip.remove(&oldest_ip);
+                }
+            }
+            let entry = self.per_ip.entry(key).or_insert((now, 0));
+            if now.saturating_sub(entry.0) >= HANDSHAKE_RATE_WINDOW_SECS {
+                *entry = (now, 0);
+            }
+            if entry.1 >= HANDSHAKE_MAX_PER_IP_PER_WINDOW {
+                return false;
+            }
+            entry.1 = entry.1.saturating_add(1);
+        }
+        self.global_count = self.global_count.saturating_add(1);
+        true
+    }
+}
+
 /// Dedicated non-consensus hierarchical WOTS+ identity used exclusively for `/p2p/handshake`
 /// challenge signing (isolated from `P2pNodeState` lock and never consuming consensus leaves
-/// beyond a single startup root certification, `CRIT-05`, `H-20`, `HIGH-1`).
+/// beyond a single startup root certification, `CRIT-05`, `H-20`, `HIGH-1`, `H-07`).
 struct ValidatorTransportIdentity {
     seed: OtsSecretSeed,
     tree: OtsMerkleTree,
@@ -1867,9 +1940,14 @@ struct ValidatorTransportIdentity {
     root_tree: Option<OtsMerkleTree>,
     root_next_leaf: u32,
     cert: Option<ValidatorTransportCert>,
+    /// H-07: Bounded FIFO cache of recently signed challenge digests so repeated/replayed
+    /// challenges return the existing signature without burning additional WOTS+ leaves!
+    recent_challenges: VecDeque<([u8; 32], OtsPublicKey, OtsSignature, Option<Vec<u8>>)>,
 }
 
 impl ValidatorTransportIdentity {
+    const CHALLENGE_CACHE_CAP: usize = 64;
+
     fn new_ephemeral(height: u8) -> Result<Self, String> {
         let mut raw_seed = [0u8; 32];
         fill_os_random(&mut raw_seed);
@@ -1885,7 +1963,55 @@ impl ValidatorTransportIdentity {
             root_tree: None,
             root_next_leaf: 0,
             cert: None,
+            recent_challenges: VecDeque::with_capacity(Self::CHALLENGE_CACHE_CAP),
         })
+    }
+
+    fn challenge_cache_key(chain_id: u64, msg: &[u8]) -> [u8; 32] {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_P2P_HS_CACHE_V1");
+        h.update(&chain_id.to_le_bytes());
+        h.update(msg);
+        h.finalize()
+    }
+
+    /// H-07: Pre-build a replacement transport sub-tree OUTSIDE the `transport_identity` mutex
+    /// whenever the active sub-tree is exhausted, avoiding synchronous keygen stalls under lock!
+    fn sign_handshake_challenge_off_lock(
+        arc: &Arc<Mutex<Self>>,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> (OtsPublicKey, Option<OtsSignature>, Option<Vec<u8>>) {
+        let cache_key = Self::challenge_cache_key(chain_id, msg);
+        let needed_height = {
+            let tg = lock_or_recover(arc.as_ref());
+            if let Some((_, tpk, sig, cert)) = tg
+                .recent_challenges
+                .iter()
+                .find(|(k, _, _, _)| crate::safety_finality::ct_eq_32(k, &cache_key))
+            {
+                return (tpk.clone(), Some(sig.clone()), cert.clone());
+            }
+            let max_leaves = tg.tree.public_key().max_signatures();
+            if tg.next_leaf >= max_leaves {
+                if tg.cert.is_none() {
+                    Some(5u8)
+                } else if tg
+                    .root_tree
+                    .as_ref()
+                    .is_some_and(|rt| tg.root_next_leaf < rt.public_key().max_signatures())
+                {
+                    Some(7u8)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let prebuilt = needed_height.and_then(|h| Self::new_ephemeral(h).ok());
+        let mut tg = lock_or_recover(arc.as_ref());
+        tg.sign_handshake_challenge_with_prebuilt(chain_id, msg, prebuilt)
     }
 
     fn new_certified(
@@ -1938,15 +2064,33 @@ impl ValidatorTransportIdentity {
     /// Automatically rotates the active sub-tree on exhaustion (for both uncertified nodes AND
     /// certified validators via their root transport delegation tree, `HIGH-1`) without ever
     /// touching consensus WOTS+ leaves (`CRIT-05`).
+    #[cfg(test)]
     fn sign_handshake_challenge(
         &mut self,
         chain_id: u64,
         msg: &[u8],
     ) -> (OtsPublicKey, Option<OtsSignature>, Option<Vec<u8>>) {
+        self.sign_handshake_challenge_with_prebuilt(chain_id, msg, None)
+    }
+
+    fn sign_handshake_challenge_with_prebuilt(
+        &mut self,
+        chain_id: u64,
+        msg: &[u8],
+        prebuilt: Option<Self>,
+    ) -> (OtsPublicKey, Option<OtsSignature>, Option<Vec<u8>>) {
+        let cache_key = Self::challenge_cache_key(chain_id, msg);
+        if let Some((_, tpk, sig, cert)) = self
+            .recent_challenges
+            .iter()
+            .find(|(k, _, _, _)| crate::safety_finality::ct_eq_32(k, &cache_key))
+        {
+            return (tpk.clone(), Some(sig.clone()), cert.clone());
+        }
         let max_leaves = self.tree.public_key().max_signatures();
         if self.next_leaf >= max_leaves {
             if self.cert.is_none() {
-                if let Ok(fresh) = Self::new_ephemeral(5) {
+                if let Some(fresh) = prebuilt.or_else(|| Self::new_ephemeral(5).ok()) {
                     self.seed = fresh.seed;
                     self.tree = fresh.tree;
                     self.next_leaf = 0;
@@ -1956,7 +2100,7 @@ impl ValidatorTransportIdentity {
                 self.root_tree.as_ref(),
                 self.cert.as_mut(),
             ) && self.root_next_leaf < rtree.public_key().max_signatures()
-                && let Ok(fresh_sub) = Self::new_ephemeral(7)
+                && let Some(fresh_sub) = prebuilt.or_else(|| Self::new_ephemeral(7).ok())
             {
                 let sub_pk = fresh_sub.tree.public_key();
                 let sub_msg = ValidatorTransportCert::sub_delegation_sign_bytes(
@@ -1989,6 +2133,13 @@ impl ValidatorTransportIdentity {
             .tree
             .sign_leaf_raw(&self.seed, leaf, TxDomain::P2pTx, chain_id, &domain_msg)
             .ok();
+        if let Some(ref s) = sig {
+            if self.recent_challenges.len() >= Self::CHALLENGE_CACHE_CAP {
+                self.recent_challenges.pop_front();
+            }
+            self.recent_challenges
+                .push_back((cache_key, tpk.clone(), s.clone(), cert_bytes.clone()));
+        }
         (tpk, sig, cert_bytes)
     }
 }
@@ -2245,6 +2396,9 @@ impl P2pNodeState {
             spent_legacy_path_b_nullifiers: BTreeSet::new(),
             ots_auth_roots: BTreeMap::new(),
             registered_accounts: BTreeSet::new(),
+            reloaded_peers: BTreeSet::new(),
+            handshake_rate_limiter: HandshakeRateLimiter::default(),
+            started_at: Instant::now(),
             recent_events: Vec::with_capacity(MAX_RECENT_EVENTS),
         };
 
@@ -2390,6 +2544,14 @@ impl P2pNodeState {
     pub fn is_safety_or_kernel_frozen(&self) -> bool {
         self.finality_guard.is_safety_frozen()
             || self.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen())
+    }
+
+    /// Returns `true` when Ring 2 `DurableKernel` is still awaiting live peer `BootStatusAck`s.
+    #[inline]
+    pub fn is_boot_sync_pending(&self) -> bool {
+        self.durable_kernel
+            .as_ref()
+            .is_some_and(|dk| dk.is_boot_sync_pending())
     }
 
     /// Compute current tracked circulating supply for Ring 2 `DurableKernel` conservation checks.
@@ -2571,16 +2733,23 @@ impl P2pNodeState {
         self.transport_identity.as_ref().map(Arc::clone)
     }
 
-    /// Prune stale entries from `peer_resolved_ips` that are no longer tracked in active
-    /// `self.peers` or `self.mesh_peers` (`H-17`).
+    /// Prune stale entries from `peer_resolved_ips`, `unsolicited_inbound_peers`,
+    /// `verified_handshake_peers`, and `reloaded_peers` that are no longer tracked in active
+    /// `self.peers` or `self.mesh_peers` (`H-17`, `M-15`).
     pub fn prune_peer_resolved_ips(&mut self) {
         let peers = &self.peers;
         let mesh = &self.mesh_peers;
         self.peer_resolved_ips
             .retain(|addr, _| peers.contains_key(addr) || mesh.contains_addr(addr));
+        self.unsolicited_inbound_peers
+            .retain(|addr| peers.contains_key(addr) || mesh.contains_addr(addr));
+        self.verified_handshake_peers
+            .retain(|addr| peers.contains_key(addr) || mesh.contains_addr(addr));
+        self.reloaded_peers
+            .retain(|addr| peers.contains_key(addr) || mesh.contains_addr(addr));
     }
 
-    /// Record a cryptographically verified peer handshake identity (`M-25`, `H-1`).
+    /// Record a cryptographically verified peer handshake identity (`M-25`, `H-1`, `M-15`).
     pub fn record_verified_peer_handshake(&mut self, addr: &str, validator_id: Option<u64>) {
         if let Ok(norm) = normalize_addr(addr) {
             self.verified_handshake_peers.insert(norm.clone());
@@ -2591,6 +2760,13 @@ impl P2pNodeState {
                 }
             }
             self.set_peer_health(&norm, true);
+            // M-15: If admission into `mesh_peers` failed (`healthy == false`), do NOT leak
+            // rejected addresses into `verified_handshake_peers` or `verified_peer_validators`.
+            let admitted_healthy = self.peers.get(&norm).is_some_and(|p| p.healthy);
+            if !admitted_healthy {
+                self.verified_handshake_peers.remove(&norm);
+                self.verified_peer_validators.remove(&norm);
+            }
         }
     }
 
@@ -2811,17 +2987,23 @@ impl P2pNodeState {
                 )
             })?;
             for p in peers {
-                // H-08: Never reload unverified `healthy: false` peers into `self.peers` or
-                // `self.config.seeds` (blocks persistent tarpit/reflection across restarts).
+                // H-08 / H-06: Never reload unverified `healthy: false` peers, and NEVER append
+                // reloaded `peers.json` entries into operator `self.config.seeds` (which would
+                // elevate discovered peers into unevictable `AntiEclipsePeerTable` anchors!).
                 if !p.healthy {
                     continue;
                 }
                 let addr = p.addr.clone();
-                if self.upsert_peer(p).is_ok()
-                    && !self.config.seeds.contains(&addr)
-                    && !self.is_self(None, &addr)
-                {
-                    self.config.seeds.push(addr);
+                if self.upsert_peer(p).is_ok() && !self.is_self(None, &addr) {
+                    if let Ok(norm) = normalize_addr(&addr)
+                        && !self
+                            .config
+                            .seeds
+                            .iter()
+                            .any(|s| normalize_addr(s).ok().as_deref() == Some(norm.as_str()))
+                    {
+                        self.reloaded_peers.insert(norm);
+                    }
                 }
             }
         }
@@ -3716,17 +3898,28 @@ impl P2pNodeState {
         let _ = self.try_persist_peers_json();
     }
 
-    /// Fallible version of [`Self::persist_peers_json`] propagating I/O errors (`MED-06`, `H-08`).
-    /// Only persists `healthy == true` verified peers so unverified/unreachable tarpit peers are
-    /// NEVER persisted to disk or reloaded into `seeds` across restarts.
+    /// Fallible version of [`Self::persist_peers_json`] propagating I/O errors (`MED-06`, `H-08`, `H-06`).
+    /// Only persists `healthy == true` verified outbound/tried peers (NEVER unsolicited inbound
+    /// `/p2p/announce` peers or unverified tarpits!).
     pub fn try_persist_peers_json(&self) -> io::Result<()> {
         let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
+        let outbound_addrs: BTreeSet<&str> = self
+            .mesh_peers
+            .outbound_peers()
+            .into_iter()
+            .map(|m| m.addr.as_str())
+            .collect();
         let peers: Vec<PeerInfo> = self
             .peers
             .values()
-            .filter(|p| p.healthy)
+            .filter(|p| {
+                p.healthy
+                    && !self.unsolicited_inbound_peers.contains(&p.addr)
+                    && (outbound_addrs.contains(p.addr.as_str())
+                        || self.mesh_peers.contains_tried(&p.addr))
+            })
             .cloned()
             .collect();
         let json = peers_to_json(&peers);
@@ -3872,7 +4065,13 @@ impl P2pNodeState {
                 if self.finality_guard.is_safety_frozen()
                     && let Some(ref mut dk) = self.durable_kernel
                 {
-                    let _ = dk.latch_safety_freeze("FinalityGuard Emergency Safety Freeze");
+                    if let Err(freeze_err) =
+                        dk.latch_safety_freeze("FinalityGuard Emergency Safety Freeze")
+                    {
+                        self.push_event(format!(
+                            "CRITICAL: DurableKernel latch_safety_freeze failed: {freeze_err}"
+                        ));
+                    }
                 }
                 self.persist_address_state();
             }
@@ -4241,10 +4440,13 @@ impl P2pNodeState {
                         .min_by_key(|(_, p)| p.last_seen_secs)
                         .map(|(k, _)| k.clone());
                     if let Some(evict_key) = stale_in_subnet {
-                        // H-32: Evict ONLY this single stale unverified peer (NEVER subnet-wide evict_banned!).
+                        // H-32 / M-15: Evict ONLY this single stale unverified peer and prune sidecar sets.
                         self.peers.remove(&evict_key);
                         self.peer_resolved_ips.remove(&evict_key);
                         self.verified_peer_validators.remove(&evict_key);
+                        self.verified_handshake_peers.remove(&evict_key);
+                        self.unsolicited_inbound_peers.remove(&evict_key);
+                        self.reloaded_peers.remove(&evict_key);
                         self.mesh_peers.remove_unverified_addr(&evict_key);
                     } else {
                         return Err(format!(
@@ -4262,10 +4464,13 @@ impl P2pNodeState {
                     .min_by_key(|(_, p)| p.last_seen_secs)
                     .map(|(k, _)| k.clone());
                 if let Some(evict_key) = stale_unhealthy {
-                    // H-32: Evict ONLY this single stale unverified peer (NEVER subnet-wide evict_banned!).
+                    // H-32 / M-15: Evict ONLY this single stale unverified peer and prune sidecar sets.
                     self.peers.remove(&evict_key);
                     self.peer_resolved_ips.remove(&evict_key);
                     self.verified_peer_validators.remove(&evict_key);
+                    self.verified_handshake_peers.remove(&evict_key);
+                    self.unsolicited_inbound_peers.remove(&evict_key);
+                    self.reloaded_peers.remove(&evict_key);
                     self.mesh_peers.remove_unverified_addr(&evict_key);
                 } else {
                     return Err(format!("peer table full (max {MAX_PEERS} peers)"));
@@ -4295,6 +4500,9 @@ impl P2pNodeState {
             && !self.mesh_peers.contains_addr(&evicted)
         {
             self.peer_resolved_ips.remove(&evicted);
+            self.unsolicited_inbound_peers.remove(&evicted);
+            self.verified_handshake_peers.remove(&evicted);
+            self.reloaded_peers.remove(&evicted);
         }
         if let Some(ip) = resolved_ip {
             self.peer_resolved_ips.insert(norm_addr.clone(), ip);
@@ -4404,13 +4612,17 @@ impl P2pNodeState {
             &self.ban_manager,
             now,
         )?;
-        // H-17: Immediately remove any evicted `new_table` key from `peer_resolved_ips` so
-        // unauthenticated `/p2p/announce` floods can NEVER leak memory unboundedly!
+        // H-17 / M-15: Immediately remove any evicted `new_table` key from `peer_resolved_ips`,
+        // `unsolicited_inbound_peers`, and `verified_handshake_peers` so unauthenticated floods
+        // can NEVER leak memory unboundedly!
         if let Some(evicted) = evicted_addr
             && !self.peers.contains_key(&evicted)
             && !self.mesh_peers.contains_addr(&evicted)
         {
             self.peer_resolved_ips.remove(&evicted);
+            self.unsolicited_inbound_peers.remove(&evicted);
+            self.verified_handshake_peers.remove(&evicted);
+            self.reloaded_peers.remove(&evicted);
         }
         if inserted {
             self.unsolicited_inbound_peers.insert(norm_addr.clone());
@@ -4418,20 +4630,29 @@ impl P2pNodeState {
                 self.peer_resolved_ips.insert(norm_addr, ip);
             }
         }
-        if self.peer_resolved_ips.len() > MAX_PEERS * 6 {
+        if self.peer_resolved_ips.len() > MAX_PEERS * 6
+            || self.unsolicited_inbound_peers.len() > MAX_PEERS * 6
+            || self.verified_handshake_peers.len() > MAX_PEERS * 6
+        {
             self.prune_peer_resolved_ips();
         }
         Ok(inserted)
     }
 
-    /// Register a peer candidate actively discovered via Pass 2b PEX (`GET /p2p/peers`) from an
-    /// existing outbound peer: still routed through bounded `new_table` (anti-eclipse), but NOT
-    /// tagged as an unsolicited `/p2p/announce` inbound peer so transitive mesh discovery can
-    /// promote verified PEX peers to outbound (`HIGH-2`).
+    /// Register a peer candidate actively discovered via Pass 2b PEX (`GET /p2p/peers`) from a
+    /// verified outbound peer: still routed through bounded `new_table` (anti-eclipse), and ONLY
+    /// omits `unsolicited_inbound_peers` tagging for genuinely NEW candidates (never laundering an
+    /// already-tagged unsolicited inbound peer into outbound slots, `HIGH-2`, `H-05`).
     pub fn register_pex_candidate(&mut self, peer: PeerInfo) -> Result<bool, String> {
         let norm_opt = normalize_addr(&peer.addr).ok();
+        let was_unsolicited = norm_opt
+            .as_deref()
+            .is_some_and(|n| self.unsolicited_inbound_peers.contains(n));
         let inserted = self.register_unverified_announce_candidate(peer, &[])?;
-        if let Some(norm) = norm_opt {
+        if inserted
+            && !was_unsolicited
+            && let Some(norm) = norm_opt
+        {
             self.unsolicited_inbound_peers.remove(&norm);
         }
         Ok(inserted)
@@ -4462,6 +4683,8 @@ impl P2pNodeState {
             self.peer_consecutive_failures.remove(&norm);
             self.verified_peer_validators.remove(&norm);
             self.verified_handshake_peers.remove(&norm);
+            self.unsolicited_inbound_peers.remove(&norm);
+            self.reloaded_peers.remove(&norm);
             // M-03 & L-11: Pass `effective_ip` so alias/subnet eviction catches DNS peers that
             // drifted to a different IP at ban time, while only evicting same-`/24` or `/48`
             // neighbors once `SUBNET_BAN_STRIKE_THRESHOLD` (4 distinct banned peers) is reached.
@@ -4497,6 +4720,9 @@ impl P2pNodeState {
         if self.mesh_peers.contains_new(&norm) && !self.peers.contains_key(&norm) {
             self.mesh_peers.remove_unverified_addr(&norm);
             self.peer_resolved_ips.remove(&norm);
+            self.unsolicited_inbound_peers.remove(&norm);
+            self.verified_handshake_peers.remove(&norm);
+            self.reloaded_peers.remove(&norm);
             return;
         }
         if let Some(p) = self.peers.get_mut(&norm) {
@@ -4514,6 +4740,7 @@ impl P2pNodeState {
             self.verified_peer_validators.remove(&norm);
             self.verified_handshake_peers.remove(&norm);
             self.unsolicited_inbound_peers.remove(&norm);
+            self.reloaded_peers.remove(&norm);
             // HIGH-2: Evict dead peers from `outbound`, `inbound`, `new_table`, and `tried` so
             // 12 dead addresses can NEVER permanently wedge all outbound slots and halt gossip!
             self.mesh_peers.remove_unreachable(&norm);
@@ -5418,6 +5645,88 @@ impl P2pNodeState {
             self.config.node_id,
             self.height,
             self.healthy_peer_count()
+        )
+    }
+
+    /// Serialize `GET /healthz` Kubernetes/load-balancer liveness probe payload (`Part B`).
+    pub fn healthz_json(&self) -> String {
+        format!(
+            "{{\"status\":\"alive\",\"version\":\"{}\"}}",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    /// Build `(ready, json_body)` for `GET /ready` readiness probe (`Part B`).
+    /// Returns `(true, ...)` ONLY when `!safety_frozen && !boot_sync_pending`.
+    pub fn ready_json(&self) -> (bool, String) {
+        let safety_frozen = self.is_safety_or_kernel_frozen();
+        let boot_sync_pending = self.is_boot_sync_pending();
+        if !safety_frozen && !boot_sync_pending {
+            (
+                true,
+                format!(
+                    "{{\"ready\":true,\"height\":{},\"peers\":{},\"version\":\"{}\"}}",
+                    self.height,
+                    self.healthy_peer_count(),
+                    env!("CARGO_PKG_VERSION")
+                ),
+            )
+        } else {
+            let reason = match (safety_frozen, boot_sync_pending) {
+                (true, true) => "safety_frozen and boot_sync_pending",
+                (true, false) => "safety_frozen",
+                (false, true) => "boot_sync_pending",
+                (false, false) => "unknown",
+            };
+            (
+                false,
+                format!(
+                    "{{\"ready\":false,\"safety_frozen\":{safety_frozen},\"boot_sync_pending\":{boot_sync_pending},\"reason\":\"{reason}\"}}"
+                ),
+            )
+        }
+    }
+
+    /// Render Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`)
+    /// for `GET /metrics` with zero external crates (`Part B`).
+    pub fn metrics_prometheus(&self) -> String {
+        let safety_frozen = u8::from(self.is_safety_or_kernel_frozen());
+        let boot_sync_pending = u8::from(self.is_boot_sync_pending());
+        let peers_total = self.peers.len();
+        let mempool_txs = self.uss_shares.len();
+        let hardened_mode = u8::from(self.hardened_mode);
+        let uptime_seconds = self.started_at.elapsed().as_secs();
+        format!(
+            concat!(
+                "# HELP vernam_block_height Current committed block height.\n",
+                "# TYPE vernam_block_height gauge\n",
+                "vernam_block_height {}\n",
+                "# HELP vernam_safety_frozen Whether Emergency Safety Freeze is latched (1=frozen, 0=active).\n",
+                "# TYPE vernam_safety_frozen gauge\n",
+                "vernam_safety_frozen {}\n",
+                "# HELP vernam_boot_sync_pending Whether Ring 2 DurableKernel boot catch-up sync is pending (1=pending, 0=ready).\n",
+                "# TYPE vernam_boot_sync_pending gauge\n",
+                "vernam_boot_sync_pending {}\n",
+                "# HELP vernam_peers_total Total tracked P2P peers.\n",
+                "# TYPE vernam_peers_total gauge\n",
+                "vernam_peers_total {}\n",
+                "# HELP vernam_mempool_txs Pending mempool / staged transaction entries.\n",
+                "# TYPE vernam_mempool_txs gauge\n",
+                "vernam_mempool_txs {}\n",
+                "# HELP vernam_hardened_mode Whether hardened mainnet/production mode is enabled (1=hardened, 0=dev).\n",
+                "# TYPE vernam_hardened_mode gauge\n",
+                "vernam_hardened_mode {}\n",
+                "# HELP vernam_uptime_seconds Seconds elapsed since P2P node state initialization.\n",
+                "# TYPE vernam_uptime_seconds gauge\n",
+                "vernam_uptime_seconds {}\n",
+            ),
+            self.height,
+            safety_frozen,
+            boot_sync_pending,
+            peers_total,
+            mempool_txs,
+            hardened_mode,
+            uptime_seconds,
         )
     }
 
@@ -6374,6 +6683,25 @@ fn serve_accept_loop(
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                // M-16: Enforce `PeerBanManager` IP & subnet bans immediately on inbound TCP
+                // accept so banned IPs/subnets cannot reach `/p2p/handshake`, `/p2p/block_qc`,
+                // `/p2p/fraud`, `/tx/signed`, or `/p2p/announce`!
+                let is_banned_ip = {
+                    let guard = lock_or_recover(state.as_ref());
+                    guard
+                        .ban_manager
+                        .is_banned_with_ip(&peer_addr.to_string(), Some(peer_addr.ip()), now_secs())
+                };
+                if is_banned_ip {
+                    let resp = HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "peer IP or subnet is banned",
+                    )
+                    .to_http_bytes();
+                    write_early_error_and_close(&mut stream, &resp);
+                    continue;
+                }
                 let allowed = lock_or_recover(rate_limiter.as_ref()).allow(peer_addr.ip());
                 if !allowed {
                     let resp = HttpResponse::err_json(
@@ -6443,9 +6771,10 @@ fn handle_http_connection(
     stream: &mut TcpStream,
 ) {
     let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let advertise_addr = lock_or_recover(state.as_ref()).config.advertise_addr.clone();
     let response = match read_http_request(stream, Some(&advertise_addr)) {
-        Ok(req) => route_p2p_request(state, queue, &req),
+        Ok(req) => route_p2p_request_with_ip(state, queue, &req, peer_ip),
         Err((code, status, err)) => HttpResponse::err_json(code, status, &err),
     };
     let bytes = response.to_http_bytes();
@@ -6512,10 +6841,20 @@ fn check_p2p_post_csrf(req: &HttpRequest) -> Option<HttpResponse> {
 }
 
 /// Route a parsed [`HttpRequest`] against `state` and enqueue async gossip jobs as needed.
+#[cfg(test)]
 fn route_p2p_request(
     state: &Arc<Mutex<P2pNodeState>>,
     queue: &Arc<GossipQueue>,
     req: &HttpRequest,
+) -> HttpResponse {
+    route_p2p_request_with_ip(state, queue, req, None)
+}
+
+fn route_p2p_request_with_ip(
+    state: &Arc<Mutex<P2pNodeState>>,
+    queue: &Arc<GossipQueue>,
+    req: &HttpRequest,
+    peer_ip: Option<IpAddr>,
 ) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::no_content();
@@ -6537,6 +6876,36 @@ fn route_p2p_request(
             HttpResponse::ok_json(guard.health_json())
         }
 
+        ("GET", "/healthz") => {
+            let guard = lock_or_recover(state.as_ref());
+            HttpResponse::ok_json(guard.healthz_json())
+        }
+
+        ("GET", "/ready") => {
+            let guard = lock_or_recover(state.as_ref());
+            let (ready, body) = guard.ready_json();
+            if ready {
+                HttpResponse::ok_json(body)
+            } else {
+                HttpResponse {
+                    status_code: 503,
+                    status_text: "Service Unavailable",
+                    content_type: "application/json",
+                    body,
+                }
+            }
+        }
+
+        ("GET", "/metrics") => {
+            let guard = lock_or_recover(state.as_ref());
+            HttpResponse {
+                status_code: 200,
+                status_text: "OK",
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body: guard.metrics_prometheus(),
+            }
+        }
+
         ("GET", "/status") => {
             let guard = lock_or_recover(state.as_ref());
             HttpResponse::ok_json(guard.status_json())
@@ -6549,10 +6918,9 @@ fn route_p2p_request(
         }
 
         ("POST", "/p2p/handshake") => {
-            // CRIT-05 & M-25: Transport-keyed SHA3-256 challenge-response handshake.
-            // NEVER invokes consensus WOTS+ `HashOtsValidatorKey::sign_message` on HTTP
-            // requests (eliminating remote WOTS+ signing oracle, leaf-exhaustion panic,
-            // mutex poisoning, and restart leaf reuse!).
+            // CRIT-05, M-25 & H-07: Transport-keyed SHA3-256 challenge-response handshake with
+            // dedicated per-IP/global rate limiting, exact-challenge dedup cache, and off-lock
+            // sub-tree pre-generation. NEVER invokes consensus WOTS+ signing on HTTP requests.
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -6599,19 +6967,33 @@ fn route_p2p_request(
                 nonce,
                 timestamp_secs,
             };
-            // CRIT-05, HIGH-12, H-20 & H-21: Copy minimal metadata and clone the dedicated
-            // non-consensus `transport_identity` Arc, then RELEASE the global state mutex BEFORE
-            // any MAC or non-consensus WOTS+ handshake signing!
+            // CRIT-05, HIGH-12, H-20, H-21 & H-07: Enforce IP ban + strict per-IP/global
+            // handshake rate limit BEFORE acquiring `transport_identity` or burning any WOTS+ leaf!
             let (responder_id, advertise_addr, local_vid, chain_id, mut hs_key, transport_arc) = {
                 let mut guard = lock_or_recover(state.as_ref());
+                if let Some(ip) = peer_ip
+                    && guard
+                        .ban_manager
+                        .is_banned_with_ip(&ip.to_string(), Some(ip), now)
+                {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "peer IP or subnet is banned",
+                    );
+                }
+                if !guard.handshake_rate_limiter.allow(peer_ip, now) {
+                    return HttpResponse::err_json(
+                        429,
+                        "Too Many Requests",
+                        "H-07: /p2p/handshake per-IP or global rate limit exceeded",
+                    );
+                }
                 let rid = derive_node_id(b"vernam-p2p-node", guard.config.node_id);
                 let adv = guard.config.advertise_addr.clone();
                 let lvid = guard.local_validator_key.as_ref().map(|k| k.validator_id);
                 let cid = guard.chain_id;
                 let t_arc = guard.ensure_transport_identity();
-                // If the peer presented a registered pairwise key via X-VRNM-Peer-Addr, derive
-                // a dedicated SHA3-256 handshake key from it; otherwise use this node's ephemeral
-                // `handshake_mac_key` (zero WOTS+ consensus leaves ever consumed!).
                 let key = req
                     .peer_addr_header
                     .as_deref()
@@ -6630,11 +7012,9 @@ fn route_p2p_request(
             let msg = challenge.canonical_bytes(&responder_id, &advertise_addr);
             let hs_mac = compute_p2p_handshake_mac(&hs_key, &msg, local_vid);
             zeroize_slice(&mut hs_key);
-            // H-20: Sign the challenge with the dedicated non-consensus transport WOTS+ key
-            // outside `P2pNodeState` lock (ZERO consensus WOTS+ leaves consumed per HTTP request!).
+            // H-20 & H-07: Sign with cached-dedup + off-lock sub-tree rotation outside P2pNodeState!
             let transport_bundle = transport_arc.map(|arc| {
-                let mut tg = lock_or_recover(arc.as_ref());
-                tg.sign_handshake_challenge(chain_id, &msg)
+                ValidatorTransportIdentity::sign_handshake_challenge_off_lock(&arc, chain_id, &msg)
             });
             let resp = HandshakeResponse::build(
                 &challenge,
@@ -7583,7 +7963,13 @@ fn route_p2p_request(
             if guard.finality_guard.is_safety_frozen()
                 && let Some(ref mut dk) = guard.durable_kernel
             {
-                let _ = dk.latch_safety_freeze("P2P verified fraud proof Emergency Safety Freeze");
+                if let Err(freeze_err) =
+                    dk.latch_safety_freeze("P2P verified fraud proof Emergency Safety Freeze")
+                {
+                    guard.push_event(format!(
+                        "CRITICAL: DurableKernel latch_safety_freeze failed on fraud proof: {freeze_err}"
+                    ));
+                }
             }
             if guard.seen_fraud_proof_ids.len() >= 4_096 {
                 if let Some(&first) = guard.seen_fraud_proof_ids.iter().next() {
@@ -8569,20 +8955,30 @@ fn run_announce_and_sync(
 ) -> SyncReport {
     let mut report = SyncReport::default();
 
-    // Snapshot seeds, healthy active peer addresses, and our announce payload without holding the lock across I/O.
-    // H-08: Only dial configured seeds and verified `healthy` peers in Pass 1 (NEVER dial
-    // unverified `healthy == false` announce tarpits in the sync loop!).
+    // Snapshot seeds, verified outbound/reloaded peer addresses, and our announce payload without
+    // holding the lock across I/O.
+    // H-08 & H-05: Only dial configured seeds, verified `mesh_peers.outbound_peers()`, and
+    // non-anchor reloaded peers in Pass 1 (NEVER dial unsolicited inbound `/p2p/announce` peers
+    // or unverified `healthy == false` tarpits in Pass 1!).
     let (seeds, known_addrs, announce_body) = {
         let guard = lock_or_recover(state.as_ref());
         let self_info = guard.self_peer_info();
         let body = peer_info_to_json(&self_info);
         let seeds = guard.config.seeds.clone();
-        let peers: Vec<String> = guard
-            .peers
-            .iter()
-            .filter(|(_, p)| p.healthy)
-            .map(|(k, _)| k.clone())
+        let mut peers: Vec<String> = guard
+            .mesh_peers
+            .outbound_peers()
+            .into_iter()
+            .map(|m| m.addr.clone())
+            .filter(|addr| !guard.unsolicited_inbound_peers.contains(addr))
             .collect();
+        for addr in &guard.reloaded_peers {
+            if !guard.unsolicited_inbound_peers.contains(addr)
+                && !peers.iter().any(|p| p == addr)
+            {
+                peers.push(addr.clone());
+            }
+        }
         (seeds, peers, body)
     };
 
@@ -8696,14 +9092,19 @@ fn run_announce_and_sync(
                         }
                     }
                 }
-                // H-1 & H-05: In hardened mode, enqueue cryptographic `/p2p/handshake` dial-back
-                // on the isolated priority queue so seed/outbound peers are never starved by DNS floods!
+                // H-1, H-05 & H-05(R16): Reserve `priority_dialback_jobs` STRICTLY for configured
+                // operator seeds (`is_seed == true`); route non-seed outbound targets through the
+                // regular dialback queue so PEX referrals can never starve seed dial-backs!
                 if hardened {
                     let already_verified = norm_target
                         .as_deref()
                         .is_some_and(|nt| guard.verified_handshake_peers.contains(nt));
                     if !already_verified {
-                        queue.push_priority_dialback(target.clone());
+                        if is_seed {
+                            queue.push_priority_dialback(target.clone());
+                        } else {
+                            queue.push_dialback(target.clone(), None);
+                        }
                     }
                 } else {
                     guard.set_peer_health(&target, true);
@@ -8785,13 +9186,15 @@ fn run_announce_and_sync(
                             report.peers_discovered += 1;
                         }
                     }
-                    // H-1 & H-05: Never bypass hardened handshake auth in Pass 2 either!
+                    // H-1 & H-05: Never bypass hardened handshake auth in Pass 2 either, and
+                    // NEVER push Pass 2 PEX referrals onto `priority_dialback_jobs` (reserved
+                    // strictly for configured operator seeds!).
                     if hardened {
                         let already_verified = norm_target
                             .as_deref()
                             .is_some_and(|nt| guard.verified_handshake_peers.contains(nt));
                         if !already_verified {
-                            queue.push_priority_dialback(target.clone());
+                            queue.push_dialback(target.clone(), None);
                         }
                     } else {
                         guard.set_peer_health(&target, true);
@@ -9360,10 +9763,22 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
                 let verified_vid = resp
                     .validator_id
                     .filter(|&vid| guard.validator_auth_registry.has_validator(vid));
+                // L-14: Refuse P2P peer admission for slashed equivocating validators!
+                if let Some(vid) = verified_vid
+                    && guard.finality_guard.slashed_equivocators().contains(&vid)
+                {
+                    guard.record_peer_unreachable(addr);
+                    return;
+                }
                 ensure_peer_promoted(&mut guard, addr, verified_vid);
                 guard.record_verified_peer_handshake(addr, verified_vid);
                 verified_success = true;
             } else if let Some(cert_vid) = transport_cert_vid {
+                // L-14: Refuse P2P peer admission for slashed equivocating validators!
+                if guard.finality_guard.slashed_equivocators().contains(&cert_vid) {
+                    guard.record_peer_unreachable(addr);
+                    return;
+                }
                 // H-20: Permissionless hardened validator handshake verified via ValidatorTransportCert
                 // + non-consensus transport WOTS+ signature (zero consensus leaves burned per HTTP
                 // handshake!), populating `verified_peer_validators` so `/p2p/fraud` bans equivocators!
@@ -9371,6 +9786,12 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
                 guard.record_verified_peer_handshake(addr, Some(cert_vid));
                 verified_success = true;
             } else if pairwise_verified {
+                if let Some(vid) = pairwise_vid
+                    && guard.finality_guard.slashed_equivocators().contains(&vid)
+                {
+                    guard.record_peer_unreachable(addr);
+                    return;
+                }
                 // M-01 & H-20: Pairwise-only handshake NEVER trusts unsigned self-reported
                 // `resp.validator_id`; uses ONLY explicit operator-bound `pairwise_peer_validators`.
                 ensure_peer_promoted(&mut guard, addr, pairwise_vid);
@@ -15302,5 +15723,255 @@ mod tests {
             st_rot.certify_and_accept_qc_block(blk2, hdr2, qc2).unwrap(),
             "LOW-2: height-2 signed by rotated committee must link cleanly to preserved height-1 lock"
         );
+    }
+
+    #[test]
+    fn test_r16_h05_h06_h07_m15_m16_and_ops_endpoints() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r16_p2p_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. H-05 & H-06: Unsolicited inbound peer CANNOT launder itself via `register_pex_candidate`,
+        //    is NEVER persisted into `peers.json`, and reloaded `peers.json` entries are NEVER
+        //    elevated into unevictable `config.seeds` anchors on restart!
+        let seal_k = BlockSealKey::generate();
+        let mut cfg = P2pNodeConfig::default();
+        cfg.node_id = 70;
+        cfg.advertise_addr = "127.0.0.1:19170".into();
+        cfg.seeds = vec!["127.0.0.1:19171".into()];
+        cfg.cluster_seal_key = Some(seal_k.clone());
+        let mut st = P2pNodeState::new(cfg.clone(), "127.0.0.1:19170".parse().unwrap()).unwrap();
+        st.enable_persistence(dir.clone()).unwrap();
+
+        let inbound_addr = "198.51.100.55:8080".to_string();
+        let inbound_peer = PeerInfo {
+            node_id: 500,
+            addr: inbound_addr.clone(),
+            height: 1,
+            pop_score: 0,
+            qber: 0.0,
+            last_seen_secs: now_secs(),
+            healthy: false,
+        };
+        st.register_unverified_announce_candidate(inbound_peer.clone(), &[])
+            .unwrap();
+        let _ = st.upsert_peer(inbound_peer.clone());
+        st.set_peer_health(&inbound_addr, true);
+        assert!(st.peers.get(&inbound_addr).unwrap().healthy);
+        assert!(
+            !st.mesh_peers.contains_outbound(&inbound_addr),
+            "H-05: unsolicited inbound peer must stay in inbound, not outbound"
+        );
+        // Attempting to launder inbound_peer via register_pex_candidate must NOT clear its tag!
+        let _ = st.register_pex_candidate(inbound_peer.clone());
+        assert!(
+            st.unsolicited_inbound_peers.contains(&inbound_addr),
+            "H-05: register_pex_candidate must NEVER strip unsolicited tag from existing inbound peer"
+        );
+
+        // Add a genuinely verified outbound peer (non-seed).
+        let outbound_addr = "203.0.113.77:8080".to_string();
+        let outbound_peer = PeerInfo {
+            node_id: 501,
+            addr: outbound_addr.clone(),
+            height: 1,
+            pop_score: 0,
+            qber: 0.0,
+            last_seen_secs: now_secs(),
+            healthy: false,
+        };
+        st.upsert_peer(outbound_peer).unwrap();
+        st.set_peer_health(&outbound_addr, true);
+        assert!(st.mesh_peers.contains_outbound(&outbound_addr));
+
+        // Persist peers.json: ONLY outbound_addr may be written, NEVER inbound_addr!
+        st.try_persist_peers_json().unwrap();
+        let raw_peers = fs::read(dir.join("peers.json")).unwrap();
+        let decoded = st
+            .decode_mac_envelope(b"VRNM_P2P_PEERS_V2", &raw_peers, "peers.json")
+            .unwrap();
+        let persisted = parse_persisted_peers_json(&decoded).unwrap();
+        assert!(
+            persisted.iter().any(|p| p.addr == outbound_addr),
+            "H-06: verified outbound peer must be persisted"
+        );
+        assert!(
+            !persisted.iter().any(|p| p.addr == inbound_addr),
+            "H-06: unsolicited inbound peer MUST NOT be persisted to peers.json"
+        );
+
+        // Restart fresh node from `dir` with NO seeds: reloaded peer MUST NOT be appended to
+        // `config.seeds` and MUST NOT become an unevictable anchor!
+        drop(st);
+        let mut cfg_re = cfg;
+        cfg_re.seeds.clear();
+        let mut st_re = P2pNodeState::new(cfg_re, "127.0.0.1:19170".parse().unwrap()).unwrap();
+        st_re.enable_persistence(dir.clone()).unwrap();
+        assert!(
+            !st_re.config.seeds.contains(&outbound_addr),
+            "H-06: enable_persistence MUST NOT push peers.json entries into config.seeds"
+        );
+        assert!(
+            st_re.reloaded_peers.contains(&outbound_addr),
+            "H-06: reloaded peer should be tracked in non-anchor reloaded_peers"
+        );
+        st_re.set_peer_health(&outbound_addr, true);
+        assert!(
+            !st_re.mesh_peers.is_tried_anchor(&outbound_addr),
+            "H-06: reloaded peer MUST NOT be pinned as an unevictable anchor"
+        );
+
+        // 2. H-07, M-16 & Part B (/healthz, /ready, /metrics):
+        let node = P2pNode::bind(P2pNodeConfig {
+            node_id: 71,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: String::new(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(BlockSealKey::generate()),
+        })
+        .unwrap();
+        let vk = HashOtsValidatorKey::from_seed_with_height(71, [0x71; 32], 4);
+        node.set_local_validator_key(vk);
+        node.start_server().unwrap();
+        let addr = node.local_addr().to_string();
+
+        // Part B: GET /healthz -> 200 OK with status=alive + CARGO_PKG_VERSION
+        let (st_hz, body_hz) = http_get(&addr, "/healthz").unwrap();
+        assert_eq!(st_hz, 200);
+        assert!(body_hz.contains("\"status\":\"alive\""));
+        assert!(body_hz.contains(env!("CARGO_PKG_VERSION")));
+
+        // Part B: GET /ready -> 200 OK when unfrozen & not boot-sync-pending
+        let (st_rd, body_rd) = http_get(&addr, "/ready").unwrap();
+        assert_eq!(st_rd, 200);
+        assert!(body_rd.contains("\"ready\":true"));
+
+        // Part B: GET /metrics -> 200 OK with text/plain; version=0.0.4 and all 7 Prometheus gauges!
+        let (st_m, body_m) = http_get(&addr, "/metrics").unwrap();
+        assert_eq!(st_m, 200);
+        for metric in [
+            "vernam_block_height",
+            "vernam_safety_frozen",
+            "vernam_boot_sync_pending",
+            "vernam_peers_total",
+            "vernam_mempool_txs",
+            "vernam_hardened_mode",
+            "vernam_uptime_seconds",
+        ] {
+            assert!(
+                body_m.contains(metric),
+                "Part B: GET /metrics missing required Prometheus metric {metric}: {body_m}"
+            );
+        }
+        // Also verify exact Content-Type header via direct route check!
+        let metrics_req = HttpRequest {
+            method: "GET".into(),
+            path: "/metrics".into(),
+            query: None,
+            host: Some("127.0.0.1".into()),
+            origin: None,
+            sec_fetch_site: None,
+            content_type: None,
+            peer_addr_header: None,
+            peer_mac_header: None,
+            body: Vec::new(),
+        };
+        let metrics_resp = route_p2p_request(&node.state(), &node.gossip_queue, &metrics_req);
+        assert_eq!(
+            metrics_resp.content_type,
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+
+        // H-07: Fire 10 distinct handshakes (allowed), then 11th from same IP -> 429 Too Many Requests!
+        for i in 0..HANDSHAKE_MAX_PER_IP_PER_WINDOW {
+            let hs_body = format!(
+                "{{\"challenger_id_hex\":\"{}\",\"nonce_hex\":\"{}\",\"timestamp_secs\":{}}}",
+                hex_encode(&[0x33u8; 32]),
+                hex_encode(&[i as u8; 32]),
+                now_secs()
+            );
+            let (st_hs, _) = http_post_json(&addr, "/p2p/handshake", &hs_body).unwrap();
+            assert_eq!(st_hs, 200, "handshake #{i} within window should succeed");
+        }
+        let hs_11 = format!(
+            "{{\"challenger_id_hex\":\"{}\",\"nonce_hex\":\"{}\",\"timestamp_secs\":{}}}",
+            hex_encode(&[0x33u8; 32]),
+            hex_encode(&[0xFEu8; 32]),
+            now_secs()
+        );
+        let (st_11, body_11) = http_post_json(&addr, "/p2p/handshake", &hs_11).unwrap();
+        assert_eq!(
+            st_11, 429,
+            "H-07: 11th rapid handshake from single IP MUST return 429, got {st_11}: {body_11}"
+        );
+
+        // H-07: Exact challenge replay in ValidatorTransportIdentity burns ZERO additional leaves!
+        {
+            let t_arc = node.state().lock().unwrap().ensure_transport_identity().unwrap();
+            let before_leaf = t_arc.lock().unwrap().next_leaf;
+            let _ = ValidatorTransportIdentity::sign_handshake_challenge_off_lock(
+                &t_arc,
+                1,
+                b"dup-challenge-msg",
+            );
+            let mid_leaf = t_arc.lock().unwrap().next_leaf;
+            assert_eq!(mid_leaf, before_leaf + 1);
+            let _ = ValidatorTransportIdentity::sign_handshake_challenge_off_lock(
+                &t_arc,
+                1,
+                b"dup-challenge-msg",
+            );
+            assert_eq!(
+                t_arc.lock().unwrap().next_leaf,
+                mid_leaf,
+                "H-07: replaying identical handshake challenge MUST NOT burn another WOTS+ leaf"
+            );
+        }
+
+        // Part B: Latch safety freeze -> GET /ready MUST return 503 Service Unavailable!
+        {
+            let arc = node.state();
+            let mut g = arc.lock().unwrap();
+            g.finality_guard
+                .restore_safety_freeze(std::iter::empty(), Some("test freeze".into()), true);
+        }
+        let (st_frozen, body_frozen) = http_get(&addr, "/ready").unwrap();
+        assert_eq!(st_frozen, 503, "Part B: frozen node /ready MUST return 503");
+        assert!(body_frozen.contains("\"ready\":false"));
+        assert!(body_frozen.contains("\"safety_frozen\":true"));
+
+        // M-16: Banning 127.0.0.1 in `ban_manager` (with production IP-level ban mode) MUST
+        // reject inbound TCP requests immediately at accept with 403!
+        {
+            let arc = node.state();
+            let mut g = arc.lock().unwrap();
+            let now = now_secs();
+            g.ban_manager.set_allow_loopback_multi(false);
+            g.ban_manager.record_offense_with_ip(
+                "127.0.0.1:9999",
+                Some("127.0.0.1".parse().unwrap()),
+                BanReason::Equivocation,
+                now,
+            );
+            assert!(g.ban_manager.is_banned_with_ip(
+                "127.0.0.1:54321",
+                Some("127.0.0.1".parse().unwrap()),
+                now
+            ));
+        }
+        let (st_ban, body_ban) = http_get(&addr, "/healthz").unwrap();
+        assert_eq!(
+            st_ban, 403,
+            "M-16: banned IP must be rejected at TCP accept with 403, got {st_ban}: {body_ban}"
+        );
+
+        node.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5713,6 +5713,12 @@ pub struct LiveDurableKernelGuard {
     pending_commit: Option<PendingAnchorCommit>,
     /// HIGH-5: Write-ahead expected `manifest_seq` during in-flight Ring 0 manifest advance.
     pending_manifest_seq: Option<u64>,
+    /// H-16: Last known canonical Ring 0 header cached so read-only accessors (`header()`,
+    /// `height()`, `manifest_seq()`, `is_frozen()`, `Debug::fmt`) NEVER panic if a transient
+    /// filesystem error leaves `self.kernel == None` during `advance_manifest_metadata_in_place`.
+    cached_header: vernam_persist::KernelStateHeader,
+    /// H-16: Fail-closed latch set whenever a transient I/O error leaves `self.kernel == None`.
+    io_poisoned: bool,
 }
 
 impl Drop for LiveDurableKernelGuard {
@@ -5737,8 +5743,9 @@ impl fmt::Debug for LiveDurableKernelGuard {
             .field("height", &self.height())
             .field("bridge_generation", &self.bridge_generation)
             .field("next_bridge_leaf", &self.next_bridge_leaf)
-            .field("manifest_seq", &self.kernel().header().manifest_seq())
-            .field("freeze_state", &self.kernel().header().freeze_state())
+            .field("manifest_seq", &self.manifest_seq())
+            .field("freeze_state", &self.header().freeze_state())
+            .field("io_poisoned", &self.io_poisoned)
             .field("storage_dir", &self.root_kernel_dir)
             .finish()
     }
@@ -5852,6 +5859,7 @@ impl LiveDurableKernelGuard {
             }
         }
 
+        let cached_header = *kernel.header();
         let guard = Self {
             kernel: Some(kernel),
             root_kernel_dir: kernel_dir,
@@ -5874,6 +5882,8 @@ impl LiveDurableKernelGuard {
             prev_gen_manifest_hash: [0u8; 32],
             pending_commit: None,
             pending_manifest_seq: None,
+            cached_header,
+            io_poisoned: false,
         };
         guard.persist_guard_anchor()?;
         Ok(guard)
@@ -6034,6 +6044,7 @@ impl LiveDurableKernelGuard {
             anchor.next_bridge_leaf
         };
 
+        let cached_header = *kernel.header();
         let guard = Self {
             kernel: Some(kernel),
             root_kernel_dir,
@@ -6056,6 +6067,8 @@ impl LiveDurableKernelGuard {
             prev_gen_manifest_hash: anchor.prev_gen_manifest_hash,
             pending_commit: None,
             pending_manifest_seq: None,
+            cached_header,
+            io_poisoned: false,
         };
         guard.persist_guard_anchor()?;
         Ok(guard)
@@ -6235,6 +6248,7 @@ impl LiveDurableKernelGuard {
             anchor.next_bridge_leaf
         };
 
+        let cached_header = *kernel.header();
         let mut guard = Self {
             kernel: Some(kernel),
             root_kernel_dir,
@@ -6257,6 +6271,8 @@ impl LiveDurableKernelGuard {
             prev_gen_manifest_hash: anchor.prev_gen_manifest_hash,
             pending_commit: None,
             pending_manifest_seq: None,
+            cached_header,
+            io_poisoned: false,
         };
 
         // Only in explicit LocalSingleNodeTestnet opt-in mode (and ONLY when not frozen) do we
@@ -6264,7 +6280,7 @@ impl LiveDurableKernelGuard {
         // HardenedVerifiedQcBridge modes NEVER do this!
         // CRIT-1 / HIGH-5: Auto-rotate bridge generation in-place if leaves are exhausted, and
         // bump MANIFEST.current seq monotonically when burning the boot leaf.
-        if !guard.is_frozen() && !guard.kernel().boot_sync_gate().is_active() {
+        if !guard.is_frozen() && guard.is_boot_sync_pending() {
             guard.burn_bridge_boot_leaf_and_complete_sync()?;
         }
 
@@ -6273,17 +6289,37 @@ impl LiveDurableKernelGuard {
     }
 
     #[inline]
-    fn kernel(&self) -> &vernam_persist::DurableKernel {
+    fn kernel_ref(&self) -> Result<&vernam_persist::DurableKernel, String> {
+        if self.io_poisoned {
+            return Err("H-16: DurableKernel guard is IO-poisoned (fail-closed)".into());
+        }
         self.kernel
             .as_ref()
-            .expect("DurableKernel handle unexpectedly absent")
+            .ok_or_else(|| "H-16: DurableKernel handle absent (IO-poisoned fail-closed)".into())
     }
 
     #[inline]
-    fn kernel_mut(&mut self) -> &mut vernam_persist::DurableKernel {
+    fn kernel_mut_checked(&mut self) -> Result<&mut vernam_persist::DurableKernel, String> {
+        if self.io_poisoned {
+            return Err("H-16: DurableKernel guard is IO-poisoned (fail-closed)".into());
+        }
         self.kernel
             .as_mut()
-            .expect("DurableKernel handle unexpectedly absent")
+            .ok_or_else(|| "H-16: DurableKernel handle absent (IO-poisoned fail-closed)".into())
+    }
+
+    /// Returns `true` when a transient I/O error poisoned the live `DurableKernel` handle (`H-16`).
+    #[inline]
+    pub const fn is_io_poisoned(&self) -> bool {
+        self.io_poisoned
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn kernel(&self) -> &vernam_persist::DurableKernel {
+        self.kernel
+            .as_ref()
+            .expect("DurableKernel handle unexpectedly absent in test")
     }
 
     /// CRIT-1 / HIGH-5: Atomically advance Ring 0 `MANIFEST.current` metadata (`manifest_seq + 1`,
@@ -6300,12 +6336,14 @@ impl LiveDurableKernelGuard {
         use vernam_persist::{DurableKernel, KERNEL_HEADER_BYTES, KernelStateHeader, RotatingManifestKey};
         use vernam_primitives::domains::{DomainTag, ReplayContext};
 
-        if self.kernel().is_io_halted() {
+        let kernel = self.kernel_ref()?;
+        if kernel.is_io_halted() {
             return Err("DurableKernel is IO-halted".into());
         }
-        let active_dir = self.kernel().storage_dir().to_path_buf();
-        let old_seq = self.kernel().header().manifest_seq();
-        let cur_height = self.kernel().header().height();
+        let active_dir = kernel.storage_dir().to_path_buf();
+        let old_seq = kernel.header().manifest_seq();
+        let cur_height = kernel.header().height();
+        self.cached_header = *kernel.header();
         let new_seq = old_seq
             .checked_add(1)
             .ok_or_else(|| "CRIT-1/HIGH-5: MANIFEST sequence overflow".to_string())?;
@@ -6398,26 +6436,76 @@ impl LiveDurableKernelGuard {
 
         // Release exclusive DirLockGuard cleanly, rename MANIFEST.current, and reopen DurableKernel
         // (which verifies all digests/invariants and atomically advances MANIFEST.anchor).
+        // H-16: Never panic on transient I/O errors; attempt clean reopen and latch fail-closed
+        // `io_poisoned` + `persisted_safety_freeze` if the handle cannot be restored!
         let _ = self.kernel.take();
         if let Err(e) = fs::rename(&tmp_path, &manifest_path) {
             let _ = fs::remove_file(&tmp_path);
-            if let Ok(restored) =
-                DurableKernel::open_existing(&active_dir, self.chain_id, self.manifest_seed, self.boot_nonce)
-            {
-                self.kernel = Some(restored);
+            match DurableKernel::open_existing(
+                &active_dir,
+                self.chain_id,
+                self.manifest_seed,
+                self.boot_nonce,
+            ) {
+                Ok(restored) => {
+                    self.cached_header = *restored.header();
+                    self.kernel = Some(restored);
+                }
+                Err(reopen_err) => {
+                    self.io_poisoned = true;
+                    if self.persisted_safety_freeze.is_none() {
+                        self.persisted_safety_freeze = Some(format!(
+                            "H-16: DurableKernel IO-poisoned after rename+reopen failure: {reopen_err:?}"
+                        ));
+                    }
+                }
             }
             return Err(format!("CRIT-1/HIGH-5: failed to rename MANIFEST.current: {e}"));
         }
-        sync_parent_dir(&manifest_path)
-            .map_err(|e| format!("CRIT-1/HIGH-5: failed to fsync kernel dir: {e}"))?;
+        if let Err(sync_err) = sync_parent_dir(&manifest_path) {
+            match DurableKernel::open_existing(
+                &active_dir,
+                self.chain_id,
+                self.manifest_seed,
+                reopen_boot_nonce,
+            ) {
+                Ok(restored) => {
+                    self.cached_header = *restored.header();
+                    self.kernel = Some(restored);
+                    self.boot_nonce = reopen_boot_nonce;
+                }
+                Err(reopen_err) => {
+                    self.io_poisoned = true;
+                    if self.persisted_safety_freeze.is_none() {
+                        self.persisted_safety_freeze = Some(format!(
+                            "H-16: DurableKernel IO-poisoned after sync_parent_dir+reopen failure: {reopen_err:?}"
+                        ));
+                    }
+                }
+            }
+            return Err(format!("CRIT-1/HIGH-5: failed to fsync kernel dir: {sync_err}"));
+        }
 
-        let reopened = DurableKernel::open_existing(
+        let reopened = match DurableKernel::open_existing(
             &active_dir,
             self.chain_id,
             self.manifest_seed,
             reopen_boot_nonce,
-        )
-        .map_err(|e| format!("CRIT-1/HIGH-5: DurableKernel reopen after manifest advance failed: {e:?}"))?;
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                self.io_poisoned = true;
+                if self.persisted_safety_freeze.is_none() {
+                    self.persisted_safety_freeze = Some(format!(
+                        "H-16: DurableKernel IO-poisoned after manifest advance reopen failure: {e:?}"
+                    ));
+                }
+                return Err(format!(
+                    "CRIT-1/HIGH-5: DurableKernel reopen after manifest advance failed: {e:?}"
+                ));
+            }
+        };
+        self.cached_header = *reopened.header();
         self.kernel = Some(reopened);
         self.boot_nonce = reopen_boot_nonce;
         Ok(new_seq)
@@ -6466,7 +6554,7 @@ impl LiveDurableKernelGuard {
         }
 
         let was_active = !self.is_boot_sync_pending();
-        let old_header_hash = self.kernel().header().compute_header_hash();
+        let old_header_hash = self.kernel_ref()?.header().compute_header_hash();
         let reopen_nonce = if was_active {
             let mut n = [0u8; 32];
             fill_os_random(&mut n);
@@ -6476,10 +6564,26 @@ impl LiveDurableKernelGuard {
             self.boot_nonce
         };
 
-        let _new_seq = self.advance_manifest_metadata_in_place(
+        let target_seq = self
+            .manifest_seq()
+            .checked_add(1)
+            .ok_or_else(|| "CRIT-1/HIGH-5: manifest_seq overflow".to_string())?;
+        self.pending_manifest_seq = Some(target_seq);
+        self.persist_guard_anchor()?;
+        let _new_seq = match self.advance_manifest_metadata_in_place(
             ManifestMetaMutation::RotateCommitteeRoot(new_committee_root),
             reopen_nonce,
-        )?;
+        ) {
+            Ok(seq) => seq,
+            Err(e) => {
+                if self.kernel.is_some() {
+                    self.pending_manifest_seq = None;
+                    let _ = self.persist_guard_anchor();
+                }
+                return Err(e);
+            }
+        };
+        self.pending_manifest_seq = None;
         self.bridge_generation = next_gen;
         self.next_bridge_leaf = 0;
         self.prev_gen_manifest_hash = old_header_hash;
@@ -6496,8 +6600,8 @@ impl LiveDurableKernelGuard {
 
             let params = compute_bft_params(self.committee_keys.len())
                 .map_err(|e| format!("bft params: {e:?}"))?;
-            let tip_h = self.kernel().header().height();
-            let tip_hash = self.kernel().header().compute_header_hash();
+            let tip_h = self.kernel_ref()?.header().height();
+            let tip_hash = self.kernel_ref()?.header().compute_header_hash();
             let boot_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BootStatusAck);
             let signers = self
                 .local_committee_signers
@@ -6529,7 +6633,7 @@ impl LiveDurableKernelGuard {
                 .map_err(|e| format!("CRIT-1: rollover boot ack mint failed: {e:?}"))?;
                 acks.push(ack);
             }
-            self.kernel_mut()
+            self.kernel_mut_checked()?
                 .complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
                 .map_err(|e| format!("CRIT-1: rollover boot sync failed: {e:?}"))?;
         }
@@ -6560,7 +6664,7 @@ impl LiveDurableKernelGuard {
             .checked_add(1)
             .ok_or_else(|| "C-01: bridge boot leaf overflow".to_string())?;
         let target_seq = self
-            .kernel()
+            .kernel_ref()?
             .header()
             .manifest_seq()
             .checked_add(1)
@@ -6585,8 +6689,8 @@ impl LiveDurableKernelGuard {
 
         let params = compute_bft_params(self.committee_keys.len())
             .map_err(|e| format!("bft params: {e:?}"))?;
-        let kernel_h = self.kernel().header().height();
-        let tip_hash = self.kernel().header().compute_header_hash();
+        let kernel_h = self.kernel_ref()?.header().height();
+        let tip_hash = self.kernel_ref()?.header().compute_header_hash();
         let boot_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BootStatusAck);
         let signers = self
             .local_committee_signers
@@ -6618,7 +6722,7 @@ impl LiveDurableKernelGuard {
             .map_err(|e| format!("bridge boot ack mint failed: {e:?}"))?;
             acks.push(ack);
         }
-        self.kernel_mut()
+        self.kernel_mut_checked()?
             .complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
             .map(|_| ())
             .map_err(|e| format!("DurableKernel bridge boot sync failed: {e:?}"))
@@ -6634,8 +6738,8 @@ impl LiveDurableKernelGuard {
             base_height: self.base_height,
             prev_gen_manifest_hash: self.prev_gen_manifest_hash,
             pending_commit: self.pending_commit.clone(),
-            bound_manifest_seq: self.kernel().header().manifest_seq(),
-            bound_header_hash: self.kernel().header().compute_header_hash(),
+            bound_manifest_seq: self.manifest_seq(),
+            bound_header_hash: self.header().compute_header_hash(),
             pending_manifest_seq: self.pending_manifest_seq,
         }
     }
@@ -6694,7 +6798,12 @@ impl LiveDurableKernelGuard {
     /// `BootStatusAck`s via [`Self::complete_boot_sync_with_peer_acks`] before commits may proceed.
     #[inline]
     pub fn is_boot_sync_pending(&self) -> bool {
-        !self.kernel().boot_sync_gate().is_active()
+        if self.io_poisoned {
+            return true;
+        }
+        self.kernel
+            .as_ref()
+            .map_or(true, |k| !k.boot_sync_gate().is_active())
     }
 
     /// Satisfy the Ring 0 Boot Catch-Up Barrier using real externally verified peer
@@ -6708,7 +6817,7 @@ impl LiveDurableKernelGuard {
 
         let params = compute_bft_params(self.committee_keys.len())
             .map_err(|e| format!("bft params: {e:?}"))?;
-        self.kernel_mut()
+        self.kernel_mut_checked()?
             .complete_boot_sync(acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
             .map(|_| ())
             .map_err(|e| format!("DurableKernel peer boot sync failed: {e:?}"))
@@ -6762,7 +6871,7 @@ impl LiveDurableKernelGuard {
             return Err("H-01: QC bridge boot sync requires VotePhase::Commit".into());
         }
         let local_h = self.height();
-        let local_view = self.kernel().header().view();
+        let local_view = self.kernel_ref()?.header().view();
         if header.height < local_h {
             return Err(format!(
                 "H-01: peer QC height {} < local DurableKernel height {local_h}",
@@ -6791,6 +6900,14 @@ impl LiveDurableKernelGuard {
                 "H-01: peer QC header hash at local height disagrees with persisted QC anchor"
                     .into(),
             );
+        }
+        if let Some(active) = active_committee
+            && active.len() != committee_size
+        {
+            return Err(format!(
+                "L-08: committee_size {committee_size} != active_committee.len() {}",
+                active.len()
+            ));
         }
         let quorum = crate::dynamic_quorum::compute_bft_params(committee_size)
             .map_err(|e| format!("H-01: invalid committee_size {committee_size}: {e:?}"))?
@@ -6862,7 +6979,11 @@ impl LiveDurableKernelGuard {
                     "H-25: peer validator {} attested Emergency Safety Freeze during boot sync (height {})",
                     ack.validator_id, ack.tip_height
                 );
-                let _ = self.latch_safety_freeze(&reason);
+                if let Err(freeze_err) = self.latch_safety_freeze(&reason) {
+                    return Err(format!(
+                        "{reason} (latch_safety_freeze error: {freeze_err})"
+                    ));
+                }
                 return Err(reason);
             }
             valid_unfrozen_acks += 1;
@@ -6876,23 +6997,25 @@ impl LiveDurableKernelGuard {
         self.burn_bridge_boot_leaf_and_complete_sync()
     }
 
-    /// Current Ring 0 [`vernam_persist::KernelStateHeader`].
+    /// Current Ring 0 [`vernam_persist::KernelStateHeader`] (returns cached header if IO-poisoned, `H-16`).
     #[inline]
     pub fn header(&self) -> &vernam_persist::KernelStateHeader {
-        self.kernel().header()
+        self.kernel
+            .as_ref()
+            .map(|k| k.header())
+            .unwrap_or(&self.cached_header)
     }
 
     /// Current durable kernel committed cumulative height across all bridge generations (`CRIT-1`).
     #[inline]
     pub fn height(&self) -> u64 {
-        self.base_height
-            .saturating_add(self.kernel().header().height())
+        self.base_height.saturating_add(self.header().height())
     }
 
     /// Current durable kernel `MANIFEST.current` monotonic sequence number.
     #[inline]
     pub fn manifest_seq(&self) -> u64 {
-        self.kernel().header().manifest_seq()
+        self.header().manifest_seq()
     }
 
     /// Top-level backing storage directory (`<base_dir>/nest_durable_kernel`).
@@ -6901,38 +7024,76 @@ impl LiveDurableKernelGuard {
         &self.root_kernel_dir
     }
 
-    /// Returns `true` if Ring 0 or the persisted Emergency Safety Freeze latch (`H-8`, `HIGH-5`) is frozen.
+    /// Returns `true` if Ring 0, the persisted Emergency Safety Freeze latch (`H-8`, `HIGH-5`),
+    /// or `io_poisoned` (`H-16`) is active.
     #[inline]
     pub fn is_frozen(&self) -> bool {
-        self.persisted_safety_freeze.is_some()
+        self.io_poisoned
+            || self.persisted_safety_freeze.is_some()
             || !matches!(
-                self.kernel().header().freeze_state(),
+                self.header().freeze_state(),
                 vernam_persist::SafetyFreezeState::Active
             )
     }
 
-    /// H-8 / L-03 / HIGH-5: Durably latch Emergency Safety Freeze in memory AND atomically persist:
-    /// 1. Ring 0 `MANIFEST.current` + `MANIFEST.anchor` transitioned to `SafetyFreezeState::Frozen`,
-    /// 2. `safety_freeze.latch`, AND
-    /// 3. Monotonically bound `kernel_guard_anchor.bin`,
-    /// so deleting or rolling back sidecar files can NEVER silently unfreeze on restart (even at height 0).
+    /// H-8 / L-03 / HIGH-5 / H-16: Durably latch Emergency Safety Freeze in memory AND atomically persist:
+    /// 1. Write-ahead `freeze_reason` + `pending_manifest_seq` into `kernel_guard_anchor.bin`,
+    /// 2. Ring 0 `MANIFEST.current` + `MANIFEST.anchor` transitioned to `SafetyFreezeState::Frozen`,
+    /// 3. `safety_freeze.latch`, AND
+    /// 4. Final monotonically bound `kernel_guard_anchor.bin`,
+    /// so neither deleting sidecar files NOR crashing mid-freeze can unfreeze or trigger a false rollback!
     pub fn latch_safety_freeze(&mut self, reason: &str) -> Result<(), String> {
         self.persisted_safety_freeze = Some(reason.to_string());
+        if self.io_poisoned || self.kernel.is_none() {
+            let _ = save_safety_freeze_latch(
+                &self.root_kernel_dir,
+                &self.manifest_seed,
+                self.chain_id,
+                reason,
+            );
+            let _ = self.persist_guard_anchor();
+            return Err(
+                "H-16: DurableKernel guard is IO-poisoned; safety freeze latched in memory/sidecar"
+                    .into(),
+            );
+        }
         if matches!(
-            self.kernel().header().freeze_state(),
+            self.header().freeze_state(),
             vernam_persist::SafetyFreezeState::Active
         ) {
+            let next_seq = self
+                .manifest_seq()
+                .checked_add(1)
+                .ok_or_else(|| "HIGH-5/H-16: manifest_seq overflow during safety freeze".to_string())?;
+            // H-16: Write-ahead persist `freeze_reason` + `pending_manifest_seq` BEFORE advancing
+            // Ring 0 `MANIFEST.current` so a crash mid-freeze reconciles cleanly on reboot!
+            self.pending_manifest_seq = Some(next_seq);
+            self.persist_guard_anchor()?;
+
             let mut h = Sha3_256::new();
             h.update(b"VRNM_SAFETY_FREEZE_REASON_V1");
             h.update(reason.as_bytes());
             let evidence_digest = h.finalize();
-            let _ = self.advance_manifest_metadata_in_place(
+            if let Err(err) = self.advance_manifest_metadata_in_place(
                 ManifestMetaMutation::LatchFreeze {
                     reason_code: 0xF5E2,
                     evidence_digest,
                 },
                 self.boot_nonce,
-            )?;
+            ) {
+                if self.kernel.is_some() {
+                    self.pending_manifest_seq = None;
+                }
+                let _ = save_safety_freeze_latch(
+                    &self.root_kernel_dir,
+                    &self.manifest_seed,
+                    self.chain_id,
+                    reason,
+                );
+                let _ = self.persist_guard_anchor();
+                return Err(err);
+            }
+            self.pending_manifest_seq = None;
         }
         save_safety_freeze_latch(
             &self.root_kernel_dir,
@@ -6963,7 +7124,7 @@ impl LiveDurableKernelGuard {
         if self.is_boot_sync_pending() {
             return Err("DurableKernel Boot Catch-Up Barrier is active".into());
         }
-        if self.kernel().is_io_halted() {
+        if self.kernel_ref()?.is_io_halted() {
             return Err("DurableKernel is IO-halted".into());
         }
         self.check_supply_and_freeze_at_epoch(circulating_supply, epoch)?;
@@ -6995,10 +7156,10 @@ impl LiveDurableKernelGuard {
         if self.is_frozen() {
             return Err(format!(
                 "DurableKernel safety freeze active ({:?}): refusing state mutation",
-                self.kernel().header().freeze_state()
+                self.header().freeze_state()
             ));
         }
-        let baseline_epoch = self.last_verified_epoch.max(self.kernel().header().epoch());
+        let baseline_epoch = self.last_verified_epoch.max(self.header().epoch());
         if epoch < baseline_epoch {
             return Err(format!(
                 "M-07: epoch regression rejected ({epoch} < last_verified_epoch {baseline_epoch})"
@@ -7022,7 +7183,7 @@ impl LiveDurableKernelGuard {
     /// Fail closed if Ring 0 is frozen or observed circulating supply violates conservation at the
     /// guard's current verified epoch (`HIGH-06`, `M-07`).
     pub fn check_supply_and_freeze(&self, circulating_supply: u64) -> Result<(), String> {
-        let ep = self.last_verified_epoch.max(self.kernel().header().epoch());
+        let ep = self.last_verified_epoch.max(self.header().epoch());
         self.check_supply_and_freeze_at_epoch(circulating_supply, ep)
     }
 
@@ -7041,7 +7202,7 @@ impl LiveDurableKernelGuard {
         use vernam_persist::WaveProposal;
 
         let new_height = self
-            .kernel()
+            .kernel_ref()?
             .header()
             .height()
             .checked_add(1)
@@ -7069,7 +7230,7 @@ impl LiveDurableKernelGuard {
             epoch_barrier: None,
         };
         let candidate = self
-            .kernel_mut()
+            .kernel_mut_checked()?
             .preview_candidate_header(&proposal)
             .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
         Ok((candidate.compute_header_hash(), new_height))
@@ -7104,7 +7265,7 @@ impl LiveDurableKernelGuard {
         }
 
         let new_height = self
-            .kernel()
+            .kernel_ref()?
             .header()
             .height()
             .checked_add(1)
@@ -7112,7 +7273,7 @@ impl LiveDurableKernelGuard {
         let extra_accts = create_and_fund_txs.len();
         let tx_count = express_txs.len().saturating_add(extra_accts);
         if tx_count > 0 || extra_accts > 0 {
-            self.kernel_mut()
+            self.kernel_mut_checked()?
                 .try_reserve_for_wave(extra_accts, tx_count)
                 .map_err(|e| format!("DurableKernel reserve failed: {e:?}"))?;
         }
@@ -7141,7 +7302,7 @@ impl LiveDurableKernelGuard {
         };
 
         let candidate = self
-            .kernel_mut()
+            .kernel_mut_checked()?
             .preview_candidate_header(&proposal)
             .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
         proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
@@ -7168,8 +7329,6 @@ impl LiveDurableKernelGuard {
         // reconciles deterministically against `MANIFEST.current` on restart.
         let target_epoch = self.last_verified_epoch.max(epoch);
         let next_manifest_seq = self
-            .kernel()
-            .header()
             .manifest_seq()
             .checked_add(1)
             .ok_or_else(|| "HIGH-5: manifest_seq overflow".to_string())?;
@@ -7182,8 +7341,8 @@ impl LiveDurableKernelGuard {
         self.pending_manifest_seq = Some(next_manifest_seq);
         self.persist_guard_anchor()?;
 
-        let committed_ep = match self.kernel_mut().commit_wave(&proposal, &qc) {
-            Ok(committed) => committed.epoch(),
+        let committed_hdr = match self.kernel_mut_checked()?.commit_wave(&proposal, &qc) {
+            Ok(committed) => *committed,
             Err(e) => {
                 self.pending_commit = None;
                 self.pending_manifest_seq = None;
@@ -7191,6 +7350,8 @@ impl LiveDurableKernelGuard {
                 return Err(format!("DurableKernel commit_wave failed: {e:?}"));
             }
         };
+        self.cached_header = committed_hdr;
+        let committed_ep = committed_hdr.epoch();
         self.last_verified_epoch = target_epoch.max(committed_ep);
         self.pending_commit = None;
         self.pending_manifest_seq = None;
@@ -7220,7 +7381,7 @@ impl LiveDurableKernelGuard {
         }
         let epoch = mint_epoch
             .map(|(ep, _)| ep)
-            .unwrap_or_else(|| self.last_verified_epoch.max(self.kernel().header().epoch()));
+            .unwrap_or_else(|| self.last_verified_epoch.max(self.header().epoch()));
         self.commit_verified_wave_at_epoch(
             express_txs,
             create_and_fund_txs,
@@ -7409,11 +7570,11 @@ impl LiveDurableKernelGuard {
         }
 
         let s_id = self
-            .kernel()
+            .kernel_ref()?
             .lookup_addr(&sender_addr)
             .ok_or_else(|| "HIGH-06: sender account not found in Ring 0 kernel".to_string())?;
         let r_id = self
-            .kernel()
+            .kernel_ref()?
             .lookup_addr(&recipient_addr)
             .ok_or_else(|| "HIGH-06: recipient account not found in Ring 0 kernel".to_string())?;
         if s_id == r_id {
@@ -7423,7 +7584,7 @@ impl LiveDurableKernelGuard {
             .checked_add(fee)
             .ok_or_else(|| "HIGH-06: amount + fee overflow".to_string())?;
         let s_bal = self
-            .kernel()
+            .kernel_ref()?
             .balance_of(s_id)
             .ok_or_else(|| "HIGH-06: sender balance missing in Ring 0 kernel".to_string())?;
         if s_bal < total {
@@ -7491,7 +7652,7 @@ impl LiveDurableKernelGuard {
         view: u64,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
-        let epoch = self.last_verified_epoch.max(self.kernel().header().epoch());
+        let epoch = self.last_verified_epoch.max(self.header().epoch());
         self.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply_check)
     }
 
@@ -7594,6 +7755,14 @@ impl LiveDurableKernelGuard {
             );
         }
 
+        if let Some(active) = active_committee
+            && active.len() != committee_size
+        {
+            return Err(format!(
+                "L-08: committee_size {committee_size} != active_committee.len() {}",
+                active.len()
+            ));
+        }
         let quorum = crate::dynamic_quorum::compute_bft_params(committee_size)
             .map_err(|e| format!("C-2: invalid committee_size {committee_size}: {e:?}"))?
             .threshold;
@@ -7616,7 +7785,7 @@ impl LiveDurableKernelGuard {
         }
 
         let local_new_height = self
-            .kernel()
+            .kernel_ref()?
             .header()
             .height()
             .checked_add(1)
@@ -7653,7 +7822,7 @@ impl LiveDurableKernelGuard {
             epoch_barrier: None,
         };
         let candidate = self
-            .kernel_mut()
+            .kernel_mut_checked()?
             .preview_candidate_header(&proposal)
             .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
         proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
@@ -7668,8 +7837,6 @@ impl LiveDurableKernelGuard {
             .checked_add(1)
             .ok_or_else(|| "C-01: QC bridge vote leaf overflow".to_string())?;
         let next_manifest_seq = self
-            .kernel()
-            .header()
             .manifest_seq()
             .checked_add(1)
             .ok_or_else(|| "HIGH-5: manifest_seq overflow".to_string())?;
@@ -7753,8 +7920,8 @@ impl LiveDurableKernelGuard {
             )
             .map_err(|e| format!("DurableKernel QC verify failed: {e:?}"))?;
 
-        let committed_ep = match self.kernel_mut().commit_wave(&proposal, &kernel_qc) {
-            Ok(committed) => committed.epoch(),
+        let committed_hdr = match self.kernel_mut_checked()?.commit_wave(&proposal, &kernel_qc) {
+            Ok(committed) => *committed,
             Err(e) => {
                 self.pending_commit = None;
                 self.pending_manifest_seq = None;
@@ -7762,6 +7929,8 @@ impl LiveDurableKernelGuard {
                 return Err(format!("DurableKernel commit_wave failed: {e:?}"));
             }
         };
+        self.cached_header = committed_hdr;
+        let committed_ep = committed_hdr.epoch();
         self.last_verified_epoch = target_epoch.max(committed_ep);
         self.last_qc_header_hash = Some(target_qc_hash);
         self.pending_commit = None;
@@ -10675,5 +10844,133 @@ mod tests {
                 "HIGH-5: rolling back anchor after boot-sync must fail closed, got: {err_leaf}"
             );
         }
+    }
+
+    #[test]
+    fn test_r16_h16_l08_io_poison_no_panic_and_crash_during_freeze_reboots_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r16_h16_l08_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let seed = [0x61u8; 32];
+
+        // 1. H-16: Write-ahead `pending_manifest_seq` + `freeze_reason` in `latch_safety_freeze`:
+        //    Simulate a crash right after `MANIFEST.current` advanced to `Frozen` (`seq + 1`)
+        //    BEFORE the final post-freeze `persist_guard_anchor()` ran!
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis(&dir, 2, seed, &[]).unwrap();
+            let pre_seq = dk.manifest_seq();
+            dk.latch_safety_freeze("H-16 simulated crash freeze").unwrap();
+            assert!(dk.is_frozen());
+            let post_seq = dk.manifest_seq();
+            assert_eq!(post_seq, pre_seq + 1);
+
+            // Rewind `kernel_guard_anchor.bin` to the exact pre-rename write-ahead state
+            // (`bound_manifest_seq = pre_seq`, `pending_manifest_seq = Some(post_seq)`,
+            // `freeze_reason = Some(...)`) that `latch_safety_freeze` persisted BEFORE renaming
+            // `MANIFEST.current`. Reboot MUST succeed cleanly in Frozen state (NO false rollback)!
+            let mut wa_anchor = dk.current_anchor();
+            wa_anchor.bound_manifest_seq = pre_seq;
+            wa_anchor.pending_manifest_seq = Some(post_seq);
+            dk.persist_candidate_anchor(&wa_anchor).unwrap();
+        }
+        {
+            let dk_re = LiveDurableKernelGuard::open_or_genesis(&dir, 2, seed, &[])
+                .expect("H-16: crash during latch_safety_freeze MUST reboot cleanly without false rollback");
+            assert!(
+                dk_re.is_frozen(),
+                "H-16: rebooted guard after mid-freeze crash MUST remain frozen"
+            );
+        }
+
+        // 2. H-16: IO-poisoned guard (`self.kernel == None`) MUST NEVER panic on `height()`,
+        //    `manifest_seq()`, `header()`, `is_frozen()`, `is_boot_sync_pending()`, `Debug::fmt`,
+        //    or `latch_safety_freeze()`, and MUST fail closed!
+        {
+            let dir2 = std::env::temp_dir().join(format!(
+                "vernam_r16_h16_poison_{}_{}",
+                std::process::id(),
+                crate::field::random_field_elem() as u64
+            ));
+            let _ = fs::remove_dir_all(&dir2);
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis(&dir2, 2, seed, &[]).unwrap();
+            let expected_h = dk.height();
+            let expected_seq = dk.manifest_seq();
+            // Simulate transient reopen failure leaving `kernel = None` + `io_poisoned = true`.
+            dk.kernel = None;
+            dk.io_poisoned = true;
+            assert!(dk.is_io_poisoned());
+            assert!(dk.is_frozen(), "H-16: IO-poisoned guard must fail closed as frozen");
+            assert!(
+                dk.is_boot_sync_pending(),
+                "H-16: IO-poisoned guard must fail closed as boot_sync_pending"
+            );
+            assert_eq!(dk.height(), expected_h);
+            assert_eq!(dk.manifest_seq(), expected_seq);
+            let dbg = format!("{dk:?}");
+            assert!(dbg.contains("io_poisoned: true"));
+            assert!(dk.latch_safety_freeze("post-poison freeze").is_err());
+            assert!(dk.commit_block_checkpoint_at_epoch(0, 0, 0).is_err());
+            let _ = fs::remove_dir_all(&dir2);
+        }
+
+        // 3. L-08: `commit_verified_hash_ots_qc_checkpoint` rejects `committee_size != active_committee.len()`!
+        {
+            let dir3 = std::env::temp_dir().join(format!(
+                "vernam_r16_l08_{}_{}",
+                std::process::id(),
+                crate::field::random_field_elem() as u64
+            ));
+            let _ = fs::remove_dir_all(&dir3);
+            let mut dk_qc =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(&dir3, 2, seed, &[]).unwrap();
+            let reg = crate::safety_finality::ValidatorAuthRegistry::new();
+            let hdr = crate::safety_finality::BlockHeader {
+                shard_id: 0,
+                height: 1,
+                epoch: 0,
+                view: 1,
+                proposer_id: 0,
+                prev_header_hash: [0u8; 32],
+                tx_root: [0u8; 32],
+                state_root: [0u8; 32],
+                validator_set_root: [0u8; 32],
+                nullifier_root: [0u8; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1,
+            };
+            let qc = crate::safety_finality::QuorumCertificate {
+                height: 1,
+                view: 1,
+                header_hash: hdr.header_hash(),
+                phase: crate::safety_finality::VotePhase::Commit,
+                signatures: Vec::new(),
+            };
+            let active: std::collections::BTreeSet<u64> = [0, 1, 2].into_iter().collect();
+            let err = dk_qc
+                .commit_verified_hash_ots_qc_checkpoint(
+                    &hdr,
+                    &qc,
+                    4, // mismatched with active.len() == 3!
+                    Some(&active),
+                    &std::collections::BTreeSet::new(),
+                    &reg,
+                    0,
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("L-08"),
+                "L-08: mismatched committee_size vs active_committee.len() must fail closed, got: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir3);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

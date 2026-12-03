@@ -1480,15 +1480,15 @@ impl AntiEclipsePeerTable {
         self.outbound.remove(addr).is_some()
     }
 
-    /// HIGH-2: Evict a persistently unreachable non-anchor peer from `outbound`, `inbound`,
-    /// `new_table`, and `tried` so dead addresses can NEVER wedge all 12 outbound slots and halt
-    /// gossip/sync! Anchors are preserved in `tried`/`anchors`.
+    /// HIGH-2 / H-04: Evict a persistently unreachable non-anchor peer from `outbound`, `inbound`,
+    /// `new_table`, `tried`, and Kademlia `k_buckets` (via `remove_from_tried`) so dead addresses
+    /// can NEVER wedge outbound slots or leak ghost entries in `k_buckets`! Anchors are preserved.
     pub fn remove_unreachable(&mut self, addr: &str) {
         self.outbound.remove(addr);
         self.inbound.remove(addr);
         self.new_table.remove(addr);
         if !self.is_tried_anchor(addr) {
-            self.tried.remove(addr);
+            self.remove_from_tried(addr);
         }
     }
 
@@ -1594,10 +1594,13 @@ impl AntiEclipsePeerTable {
         for a in in_drop {
             self.inbound.remove(&a);
         }
+        // H-06: Always evict the explicitly banned `addr` even if it was pinned as an anchor,
+        // while still protecting unrelated honest anchors from collateral subnet eviction.
+        self.anchors.remove(addr);
         let out_drop: Vec<String> = self
             .outbound
             .iter()
-            .filter(|(a, p)| !self.anchors.contains(*a) && matches(a, p.resolved_ip))
+            .filter(|(a, p)| a.as_str() == addr || (!self.anchors.contains(*a) && matches(a, p.resolved_ip)))
             .map(|(a, _)| a.clone())
             .collect();
         for a in out_drop {
@@ -1606,7 +1609,7 @@ impl AntiEclipsePeerTable {
         let tried_drop: Vec<String> = self
             .tried
             .iter()
-            .filter(|(a, p)| !self.anchors.contains(*a) && matches(a, p.resolved_ip))
+            .filter(|(a, p)| a.as_str() == addr || (!self.anchors.contains(*a) && matches(a, p.resolved_ip)))
             .map(|(a, _)| a.clone())
             .collect();
         for a in tried_drop {
@@ -1645,6 +1648,10 @@ impl AntiEclipsePeerTable {
 
     pub fn contains_outbound(&self, addr: &str) -> bool {
         self.outbound.contains_key(addr)
+    }
+
+    pub fn contains_tried(&self, addr: &str) -> bool {
+        self.tried.contains_key(addr)
     }
 
     fn insert_into_tried_unchecked(&mut self, peer: MeshPeer) {
@@ -2446,6 +2453,99 @@ mod tests {
             t_l12.outbound.get("198.51.100.5:8080").unwrap().verified_height,
             99,
             "L-12: promote_verified_dialback must refresh outbound MeshPeer copy"
+        );
+    }
+
+    #[test]
+    fn test_r16_h04_h06_remove_unreachable_cleans_k_buckets_and_ban_evicts_anchor() {
+        let self_id = derive_node_id(b"vernam-p2p-node", 42);
+        let mut table = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        let bans = PeerBanManager::default();
+
+        // 1. H-04: Find 9 distinct node_ids hashing into the EXACT same Kademlia XOR bucket 0
+        //    (MSB differs from self_id[0]) across distinct /16 subnets!
+        let mut bucket0_ids = Vec::new();
+        let mut seed = 1u64;
+        while bucket0_ids.len() < 9 {
+            let nid = derive_node_id(b"vernam-p2p-node", seed);
+            if kademlia_bucket_index(&self_id, &nid) == 0 {
+                bucket0_ids.push((seed, nid));
+            }
+            seed += 1;
+        }
+        // Promote first 8 peers (filling KADEMLIA_BUCKET_K = 8), then remove all 8 via
+        // `remove_unreachable`. Previously this leaked 8 ghost entries in `k_buckets[0]`,
+        // permanently blocking peer #9!
+        for (idx, (_, nid)) in bucket0_ids.iter().take(8).enumerate() {
+            let addr = format!("{}.1.1.1:8080", 11 + idx);
+            let peer = MeshPeer {
+                node_id: *nid,
+                addr: addr.clone(),
+                resolved_ip: Some(format!("{}.1.1.1", 11 + idx).parse().unwrap()),
+                validator_id: None,
+                verified_height: 1,
+                verified_tip_hash: [0u8; 32],
+                last_seen_secs: 100,
+                dialback_verified: true,
+                is_anchor: false,
+            };
+            table.promote_verified_dialback(peer, &bans, 100).unwrap();
+            table.remove_unreachable(&addr);
+        }
+        assert!(
+            table.k_buckets.get(&0).map_or(0, |b| b.len()) == 0,
+            "H-04: remove_unreachable MUST purge dead peers from k_buckets (zero ghost entries!)"
+        );
+        // 9th honest peer in bucket 0 MUST now promote cleanly!
+        let ninth_peer = MeshPeer {
+            node_id: bucket0_ids[8].1,
+            addr: "50.1.1.1:8080".into(),
+            resolved_ip: Some("50.1.1.1".parse().unwrap()),
+            validator_id: None,
+            verified_height: 1,
+            verified_tip_hash: [0u8; 32],
+            last_seen_secs: 101,
+            dialback_verified: true,
+            is_anchor: false,
+        };
+        table
+            .promote_verified_dialback(ninth_peer, &bans, 101)
+            .expect("H-04: honest 9th peer in bucket 0 must NOT be blocked by unreachable ghosts");
+
+        // 2. H-06: Explicitly banning an anchor MUST evict it from anchors/outbound/tried/k_buckets,
+        //    while preserving a second unrelated anchor!
+        let a1 = MeshPeer {
+            node_id: derive_node_id(b"vernam-p2p-node", 9001),
+            addr: "198.51.100.10:8080".into(),
+            resolved_ip: Some("198.51.100.10".parse().unwrap()),
+            validator_id: Some(1),
+            verified_height: 10,
+            verified_tip_hash: [0u8; 32],
+            last_seen_secs: 100,
+            dialback_verified: true,
+            is_anchor: true,
+        };
+        let a2 = MeshPeer {
+            node_id: derive_node_id(b"vernam-p2p-node", 9002),
+            addr: "198.51.100.20:8080".into(),
+            resolved_ip: Some("198.51.100.20".parse().unwrap()),
+            validator_id: Some(2),
+            verified_height: 10,
+            verified_tip_hash: [0u8; 32],
+            last_seen_secs: 100,
+            dialback_verified: true,
+            is_anchor: true,
+        };
+        table.pin_anchor(a1);
+        table.pin_anchor(a2);
+        assert_eq!(table.anchor_count(), 2);
+        table.evict_banned("198.51.100.10:8080");
+        assert!(!table.is_tried_anchor("198.51.100.10:8080"));
+        assert!(!table.contains_outbound("198.51.100.10:8080"));
+        assert!(!table.contains_tried("198.51.100.10:8080"));
+        assert!(
+            table.is_tried_anchor("198.51.100.20:8080"),
+            "unrelated honest anchor must remain protected"
         );
     }
 }

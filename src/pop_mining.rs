@@ -1869,12 +1869,12 @@ pub struct PopReplayRegistry {
     seen_batch_commitments: BTreeMap<[u8; 32], (ValidatorId, u64)>,
     seen_beaver_commitments: BTreeMap<[u8; 32], (ValidatorId, u64)>,
     seen_receipt_macs: BTreeMap<AuditTag, (ValidatorId, u64)>,
-    /// CRIT-2: Compact set of active `(provider_id, counterparty_id, epoch)` pair contexts seen in
-    /// the sliding window so newly opened raw `(P[s], T[k])` items can be re-evaluated under prior
-    /// pair-bound digests (`sha3_page_digest_for_pair` / `sha3_triple_digest_for_pair`) against
-    /// ALL previously committed pages/triples (closing `P -> P' -> P''` and `DirectPairBound` gaps
-    /// with 100% detection across unopened prior slots!).
-    recent_pair_contexts: BTreeSet<(ValidatorId, ValidatorId, u64)>,
+    /// CRIT-2 / C-01: Compact set of active `(provider_id, counterparty_id, epoch, pairing_gamma, beaver_slots)`
+    /// pair contexts seen in the sliding window (`pairing_gamma == 0` when unsalted). Allows newly
+    /// opened raw `(P[s], T[k])` items to be re-salted with `(pairing_gamma, derive_pair_epoch_salt)`
+    /// AND re-hashed under `sha3_*_digest_for_pair` against ALL previously committed unopened slots,
+    /// closing cross-epoch raw warehouse farming and `P -> P' -> P''` chaining!
+    recent_pair_contexts: BTreeSet<(ValidatorId, ValidatorId, u64, u128, u32)>,
 }
 
 impl Default for PopReplayRegistry {
@@ -1942,7 +1942,7 @@ impl PopReplayRegistry {
             + self.seen_batch_commitments.len() * 48
             + self.seen_beaver_commitments.len() * 48
             + self.seen_receipt_macs.len() * 32
-            + self.recent_pair_contexts.len() * 24
+            + self.recent_pair_contexts.len() * 44
     }
 
     /// Prune entries strictly older than `current_epoch - max_history_epochs`.
@@ -1962,7 +1962,8 @@ impl PopReplayRegistry {
             .retain(|_, &mut (_, ep)| ep >= cutoff);
         self.seen_receipt_macs
             .retain(|_, &mut (_, ep)| ep >= cutoff);
-        self.recent_pair_contexts.retain(|&(_, _, ep)| ep >= cutoff);
+        self.recent_pair_contexts
+            .retain(|&(_, _, ep, _, _)| ep >= cutoff);
     }
 
     /// H-10 / M-09 / H-07: Enforce strict global serialized size cap (`<= Self::MAX_SERIALIZED_BYTES`)
@@ -2049,15 +2050,18 @@ impl PopReplayRegistry {
             self.seen_receipt_macs
                 .retain(|_, &mut (_, ep)| ep > evict_ep);
             self.recent_pair_contexts
-                .retain(|&(_, _, ep)| ep > evict_ep);
+                .retain(|&(_, _, ep, _, _)| ep > evict_ep);
         }
     }
 
-    /// CRIT-2: Cross-check opened raw pad samples and the sacrificed Beaver triple against ALL
-    /// prior committed digests under both canonical unbound hashing AND every active prior
-    /// `(provider_id, counterparty_id, epoch)` pair-bound context in `self.recent_pair_contexts`.
-    /// Catches cross-epoch `SaltedPairBound` chaining (`P -> P' -> P''`) AND `DirectPairBound`
-    /// unopened-item recycling with 100% probability!
+    /// CRIT-2 / C-01: Cross-check opened raw pad samples and the sacrificed Beaver triple against
+    /// ALL prior committed digests under:
+    /// 1. Canonical unbound hashing (`sha3_page_digest`),
+    /// 2. Direct pair-bound hashing (`sha3_page_digest_for_pair` / `sha3_triple_digest_for_pair`)
+    ///    catching `P -> P' -> P''` chaining and `DirectPairBound` recycling, AND
+    /// 3. Re-salting with `(p_gamma, derive_pair_epoch_salt(p_vid, p_cp, p_ep))` via
+    ///    `derive_salted_pad_page` and `derive_salted_beaver_triple` against every active prior
+    ///    `SaltedPairBound` context, catching raw static-warehouse farming across unopened slots!
     fn check_opened_items_against_prior_pairs(
         &self,
         current_epoch: u64,
@@ -2066,7 +2070,7 @@ impl PopReplayRegistry {
     ) -> Result<(), PopError> {
         let is_active = |prior_ep: u64| prior_ep >= min_retained;
 
-        // Check opened raw pad samples against canonical unbound digests AND all active prior pairs.
+        // 1. Check opened raw pad samples against canonical unbound digests first.
         for (_, sample) in &proof.audited_pad_samples {
             let unbound_d = sha3_page_digest(sample);
             if let Some(&(prior_validator_id, prior_epoch)) = self.seen_page_digests.get(&unbound_d)
@@ -2079,10 +2083,41 @@ impl PopReplayRegistry {
                     current_epoch,
                 });
             }
-            for &(p_vid, p_cp, p_ep) in &self.recent_pair_contexts {
-                if !is_active(p_ep) {
-                    continue;
+        }
+
+        // Collect epochs that still have retained unopened Beaver digests so full-slot Beaver
+        // re-salting scans skip already-pruned epochs while remaining exact for retained epochs.
+        let mut retained_beaver_epochs: BTreeSet<u64> = BTreeSet::new();
+        for &(_, ep) in self.seen_beaver_fingerprints.values() {
+            if is_active(ep) {
+                retained_beaver_epochs.insert(ep);
+            }
+        }
+
+        // 2. Check opened raw pad samples and sacrificed Beaver triple against all active prior
+        //    pair contexts (both direct pair-bound AND re-salted `SaltedPairBound` preimages).
+        for &(p_vid, p_cp, p_ep, p_gamma, p_beaver_slots) in &self.recent_pair_contexts {
+            if !is_active(p_ep) {
+                continue;
+            }
+            let pair_salt = if p_gamma != 0 {
+                Some(derive_pair_epoch_salt(p_vid, p_cp, p_ep))
+            } else {
+                None
+            };
+
+            // Precompute Toeplitz seed once per `(p_gamma, pair_salt)` for standard PAD_PAGE_BYTES.
+            let std_pad_seed = if let Some(salt) = pair_salt {
+                if !proof.audited_pad_samples.is_empty() {
+                    derive_salted_pad_page_seed(PAD_PAGE_BYTES * 8, p_gamma, salt).ok()
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+
+            for (_, sample) in &proof.audited_pad_samples {
                 let pair_d = sha3_page_digest_for_pair(p_vid, p_cp, p_ep, sample);
                 if let Some(&(prior_validator_id, prior_epoch)) = self.seen_page_digests.get(&pair_d)
                     && is_active(prior_epoch)
@@ -2094,14 +2129,36 @@ impl PopReplayRegistry {
                         current_epoch,
                     });
                 }
-            }
-        }
 
-        // Check opened raw sacrificed Beaver triple against all active prior pair contexts.
-        for &(p_vid, p_cp, p_ep) in &self.recent_pair_contexts {
-            if !is_active(p_ep) {
-                continue;
+                // C-01: Re-salt the raw opened sample under prior `(p_gamma, pair_salt)` to catch
+                // static raw-pad warehouse recycling across unopened prior SaltedPairBound slots!
+                if let Some(salt) = pair_salt {
+                    let salted_opt = if sample.len() == PAD_PAGE_BYTES {
+                        std_pad_seed
+                            .as_deref()
+                            .map(|seed| derive_salted_pad_page_with_seed(sample, seed))
+                    } else {
+                        derive_salted_pad_page(sample, p_gamma, salt).ok()
+                    };
+                    if let Some(mut salted) = salted_opt {
+                        let salted_pair_d = sha3_page_digest_for_pair(p_vid, p_cp, p_ep, &salted);
+                        zeroize_slice(&mut salted);
+                        if let Some(&(prior_validator_id, prior_epoch)) =
+                            self.seen_page_digests.get(&salted_pair_d)
+                            && is_active(prior_epoch)
+                        {
+                            return Err(PopError::CrossEpochPadReplay {
+                                validator_id: proof.validator_id,
+                                prior_validator_id,
+                                prior_epoch,
+                                current_epoch,
+                            });
+                        }
+                    }
+                }
             }
+
+            // Direct pair-bound Beaver triple check.
             let pair_td =
                 sha3_triple_digest_for_pair(p_vid, p_cp, p_ep, &proof.sacrificed_triple);
             if let Some(&(prior_validator_id, prior_epoch)) = self
@@ -2116,6 +2173,64 @@ impl PopReplayRegistry {
                     prior_epoch,
                     current_epoch,
                 });
+            }
+
+            // C-01: Re-salt the opened raw Beaver triple under prior `(p_gamma, pair_salt, slot)`!
+            // Check `proof.audited_triple_index` first (O(1) catch for unshuffled warehouses), then
+            // scan all prior committed slot indices if `p_ep` still has retained Beaver digests
+            // (catches shuffled raw Beaver triple warehouses with 100% probability).
+            if let Some(salt) = pair_salt {
+                let primary_slot = proof.audited_triple_index as u64;
+                if let Ok(salted_triple) = derive_salted_beaver_triple(
+                    &proof.sacrificed_triple,
+                    p_gamma,
+                    salt,
+                    primary_slot,
+                ) {
+                    let salted_td =
+                        sha3_triple_digest_for_pair(p_vid, p_cp, p_ep, &salted_triple);
+                    if let Some(&(prior_validator_id, prior_epoch)) = self
+                        .seen_sacrificed_beaver_fingerprints
+                        .get(&salted_td)
+                        .or_else(|| self.seen_beaver_fingerprints.get(&salted_td))
+                        && is_active(prior_epoch)
+                    {
+                        return Err(PopError::CrossEpochPadReplay {
+                            validator_id: proof.validator_id,
+                            prior_validator_id,
+                            prior_epoch,
+                            current_epoch,
+                        });
+                    }
+                }
+                if retained_beaver_epochs.contains(&p_ep) && p_beaver_slots > 0 {
+                    let max_slots = (p_beaver_slots as usize).min(MAX_POP_BEAVER_TRIPLES);
+                    for slot in 0..max_slots {
+                        if slot as u64 == primary_slot {
+                            continue;
+                        }
+                        if let Ok(salted_triple) = derive_salted_beaver_triple(
+                            &proof.sacrificed_triple,
+                            p_gamma,
+                            salt,
+                            slot as u64,
+                        ) {
+                            let salted_td =
+                                sha3_triple_digest_for_pair(p_vid, p_cp, p_ep, &salted_triple);
+                            if let Some(&(prior_validator_id, prior_epoch)) =
+                                self.seen_beaver_fingerprints.get(&salted_td)
+                                && is_active(prior_epoch)
+                            {
+                                return Err(PopError::CrossEpochPadReplay {
+                                    validator_id: proof.validator_id,
+                                    prior_validator_id,
+                                    prior_epoch,
+                                    current_epoch,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2524,12 +2639,21 @@ impl PopReplayRegistry {
         }
         self.seen_receipt_macs
             .insert(receipt.counterparty_mac, (proof.validator_id, current_epoch));
+        for (_, sample) in &proof.audited_pad_samples {
+            self.seen_page_digests
+                .insert(sha3_page_digest(sample), (proof.validator_id, current_epoch));
+        }
         for fp in new_fps {
             self.seen_pad_fingerprints
                 .insert(fp, (proof.validator_id, current_epoch));
         }
-        self.recent_pair_contexts
-            .insert((proof.validator_id, receipt.counterparty_id, current_epoch));
+        self.recent_pair_contexts.insert((
+            proof.validator_id,
+            receipt.counterparty_id,
+            current_epoch,
+            pairing_gamma.unwrap_or(0),
+            commitment.beaver_triple_digests.len() as u32,
+        ));
 
         // H-10: Enforce bounded serialized size strictly beneath MAX_SNAPSHOT_BYTES (64 MiB).
         self.prune_to_budget(current_epoch);
@@ -2537,10 +2661,10 @@ impl PopReplayRegistry {
         Ok(())
     }
 
-    /// Serialize anti-replay registry state for crash-safe persistence across restarts (M-21, C-05, H-37, H-07, CRIT-2).
+    /// Serialize anti-replay registry state for crash-safe persistence across restarts (M-21, C-05, H-37, H-07, CRIT-2, C-01).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.estimated_serialized_bytes());
-        out.extend_from_slice(b"VPOPRP05");
+        out.extend_from_slice(b"VPOPRP06");
         out.extend_from_slice(&self.max_history_epochs.to_le_bytes());
         out.extend_from_slice(&self.fingerprint_r1.to_le_bytes());
         out.extend_from_slice(&self.fingerprint_r2.to_le_bytes());
@@ -2588,21 +2712,24 @@ impl PopReplayRegistry {
             out.extend_from_slice(&ep.to_le_bytes());
         }
         out.extend_from_slice(&(self.recent_pair_contexts.len() as u32).to_le_bytes());
-        for &(vid, cp, ep) in &self.recent_pair_contexts {
+        for &(vid, cp, ep, gamma, beaver_slots) in &self.recent_pair_contexts {
             out.extend_from_slice(&vid.to_le_bytes());
             out.extend_from_slice(&cp.to_le_bytes());
             out.extend_from_slice(&ep.to_le_bytes());
+            out.extend_from_slice(&gamma.to_le_bytes());
+            out.extend_from_slice(&beaver_slots.to_le_bytes());
         }
         out
     }
 
-    /// Restore anti-replay registry state from bytes produced by [`Self::to_bytes`] (M-21, C-05, H-37, H-07, CRIT-2).
+    /// Restore anti-replay registry state from bytes produced by [`Self::to_bytes`] (M-21, C-05, H-37, H-07, CRIT-2, C-01).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let is_v6 = bytes.len() >= 80 && &bytes[0..8] == b"VPOPRP06";
         let is_v5 = bytes.len() >= 80 && &bytes[0..8] == b"VPOPRP05";
         let is_v4 = bytes.len() >= 76 && &bytes[0..8] == b"VPOPRP04";
         let is_v3 = bytes.len() >= 72 && &bytes[0..8] == b"VPOPRP03";
         let is_v2 = bytes.len() >= 68 && &bytes[0..8] == b"VPOPRP02";
-        if !is_v5 && !is_v4 && !is_v3 && !is_v2 {
+        if !is_v6 && !is_v5 && !is_v4 && !is_v3 && !is_v2 {
             return Err("invalid PopReplayRegistry header".to_string());
         }
         let mut off = 8usize;
@@ -2638,7 +2765,7 @@ impl PopReplayRegistry {
             seen_pad_fingerprints.insert((fp1, fp2), (vid, ep));
         }
         let mut seen_sacrificed_beaver_fingerprints = BTreeMap::new();
-        if is_v4 || is_v5 {
+        if is_v4 || is_v5 || is_v6 {
             if off + 4 > bytes.len() {
                 return Err("truncated PopReplayRegistry sacrificed beaver count".to_string());
             }
@@ -2657,7 +2784,7 @@ impl PopReplayRegistry {
             }
         }
         let mut seen_page_digests = BTreeMap::new();
-        if is_v3 || is_v4 || is_v5 {
+        if is_v3 || is_v4 || is_v5 || is_v6 {
             if off + 4 > bytes.len() {
                 return Err("truncated PopReplayRegistry page digest count".to_string());
             }
@@ -2745,7 +2872,29 @@ impl PopReplayRegistry {
             seen_receipt_macs.insert(tag, (vid, ep));
         }
         let mut recent_pair_contexts = BTreeSet::new();
-        if is_v5 {
+        if is_v6 {
+            if off + 4 > bytes.len() {
+                return Err("truncated PopReplayRegistry pair context count".to_string());
+            }
+            let pair_cnt = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            for _ in 0..pair_cnt {
+                if off + 44 > bytes.len() {
+                    return Err("truncated PopReplayRegistry pair context entry".to_string());
+                }
+                let vid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let cp = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                let ep = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+                let gamma = u128::from_le_bytes(bytes[off + 24..off + 40].try_into().unwrap());
+                let beaver_slots =
+                    u32::from_le_bytes(bytes[off + 40..off + 44].try_into().unwrap());
+                if gamma >= PRIME_P {
+                    return Err("non-canonical PopReplayRegistry pair context gamma".to_string());
+                }
+                off += 44;
+                recent_pair_contexts.insert((vid, cp, ep, gamma, beaver_slots));
+            }
+        } else if is_v5 {
             if off + 4 > bytes.len() {
                 return Err("truncated PopReplayRegistry pair context count".to_string());
             }
@@ -2759,7 +2908,7 @@ impl PopReplayRegistry {
                 let cp = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
                 let ep = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
                 off += 24;
-                recent_pair_contexts.insert((vid, cp, ep));
+                recent_pair_contexts.insert((vid, cp, ep, 0, 0));
             }
         }
         if off != bytes.len() {
@@ -2997,39 +3146,18 @@ fn zeroize_u64_slice(buf: &mut [u64]) {
 ///   (`T * 0 = 0`), preventing a miner from synthesizing pseudo-random entropy out of blank input.
 /// - **Deterministic bilateral agreement**: both provider and counterparty independently compute
 ///   the exact same salted page from `(raw_page, beacon_gamma, peer_salt)`.
-pub fn derive_salted_pad_page(
-    raw_page: &[u8],
+fn derive_salted_pad_page_seed(
+    raw_bits: usize,
     beacon_gamma: u128,
     peer_salt: u128,
-) -> Result<Vec<u8>, PopError> {
-    if raw_page.is_empty() {
-        return Err(PopError::InvalidParameter("raw_page must not be empty"));
-    }
+) -> Result<Vec<u64>, PopError> {
     validate_beacon_gamma(beacon_gamma)?;
     if peer_salt == 0 || peer_salt >= PRIME_P {
         return Err(PopError::InvalidParameter(
             "peer_salt must satisfy 0 < peer_salt < PRIME_P",
         ));
     }
-
-    let raw_bits = raw_page
-        .len()
-        .checked_mul(8)
-        .ok_or(PopError::InvalidParameter("raw_page bit count overflow"))?;
-    let raw_word_count = raw_bits.div_ceil(64);
     let seed_word_count = toeplitz_seed_words_turbo(raw_bits, raw_bits);
-
-    // Pack raw_page into little-endian u64 words.
-    let mut raw_words = vec![0u64; raw_word_count];
-    for (i, chunk) in raw_page.chunks(8).enumerate() {
-        let mut buf = [0u8; 8];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        raw_words[i] = u64::from_le_bytes(buf);
-        zeroize_slice(&mut buf);
-    }
-
-    // Deterministically derive a uniform Toeplitz seed over F_(2^127 - 1) bound to both
-    // `beacon_gamma` and `peer_salt` (two 64-bit chunks / folded bijective x^5 steps per word).
     let salt_lo = peer_salt as u64;
     let salt_hi = (peer_salt >> 64) as u64;
     let bound_domain = add_mod(
@@ -3044,13 +3172,23 @@ pub fn derive_salted_pad_page(
             salt_lo ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             idx as u64,
         );
-        // Fold upper 63 bits with lower 64 bits so every bit of the field element participates.
         let word = (mixed as u64) ^ ((mixed >> 63) as u64).rotate_left(17);
         seed_words.push(word);
     }
+    Ok(seed_words)
+}
 
-    let mut out_words = toeplitz_hash_turbo(&raw_words, raw_bits, &seed_words, raw_bits);
-
+fn derive_salted_pad_page_with_seed(raw_page: &[u8], seed_words: &[u64]) -> Vec<u8> {
+    let raw_bits = raw_page.len() * 8;
+    let raw_word_count = raw_bits.div_ceil(64);
+    let mut raw_words = vec![0u64; raw_word_count];
+    for (i, chunk) in raw_page.chunks(8).enumerate() {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        raw_words[i] = u64::from_le_bytes(buf);
+        zeroize_slice(&mut buf);
+    }
+    let mut out_words = toeplitz_hash_turbo(&raw_words, raw_bits, seed_words, raw_bits);
     let mut salted = Vec::with_capacity(raw_page.len());
     for (i, &w) in out_words.iter().enumerate() {
         let bytes = w.to_le_bytes();
@@ -3058,11 +3196,26 @@ pub fn derive_salted_pad_page(
         let take = remaining.min(8);
         salted.extend_from_slice(&bytes[..take]);
     }
-
     zeroize_u64_slice(&mut raw_words);
-    zeroize_u64_slice(&mut seed_words);
     zeroize_u64_slice(&mut out_words);
+    salted
+}
 
+pub fn derive_salted_pad_page(
+    raw_page: &[u8],
+    beacon_gamma: u128,
+    peer_salt: u128,
+) -> Result<Vec<u8>, PopError> {
+    if raw_page.is_empty() {
+        return Err(PopError::InvalidParameter("raw_page must not be empty"));
+    }
+    let raw_bits = raw_page
+        .len()
+        .checked_mul(8)
+        .ok_or(PopError::InvalidParameter("raw_page bit count overflow"))?;
+    let mut seed_words = derive_salted_pad_page_seed(raw_bits, beacon_gamma, peer_salt)?;
+    let salted = derive_salted_pad_page_with_seed(raw_page, &seed_words);
+    zeroize_u64_slice(&mut seed_words);
     Ok(salted)
 }
 
@@ -4726,8 +4879,16 @@ impl PopAuditor {
         )?;
 
         // 8. Enforce cross-epoch & cross-validator anti-replay sliding window when recording.
+        // C-01: Pass `pairing_gamma` so `SaltedPairBound` pair context + derived fingerprints are
+        // ALWAYS persisted into `PopReplayRegistry`.
         if let Some(reg) = replay_registry {
-            reg.check_and_record(proof.epoch, commitment, proof, receipt)?;
+            reg.check_and_record_with_salted_context(
+                proof.epoch,
+                commitment,
+                proof,
+                receipt,
+                pairing_gamma,
+            )?;
         }
 
         verified.counterparty_id = Some(receipt.counterparty_id);
@@ -5935,12 +6096,23 @@ impl PopEpochCoordinator {
             });
         }
 
-        for b_sum in &verified_summaries {
-            for a_sum in &verified_summaries {
+        for a_sum in &verified_summaries {
+            let salt_a = derive_pair_epoch_salt(
+                a_sum.validator_id,
+                a_sum.counterparty_id,
+                current_epoch,
+            );
+            let std_seed_a = if a_sum.is_salted_pair_bound {
+                derive_salted_pad_page_seed(PAD_PAGE_BYTES * 8, pairing_gamma, salt_a).ok()
+            } else {
+                None
+            };
+            for b_sum in &verified_summaries {
                 if a_sum.validator_id == b_sum.validator_id {
                     continue;
                 }
                 let mut b_stole_from_a = false;
+                let mut shared_raw_pad_d: Option<[u8; 32]> = None;
                 for (_, b_sample) in &b_sum.sub.submission.proof.audited_pad_samples {
                     let d_under_a = sha3_page_digest_for_pair(
                         a_sum.validator_id,
@@ -5954,7 +6126,33 @@ impl PopEpochCoordinator {
                         b_stole_from_a = true;
                         break;
                     }
+                    // C-01: Also re-salt `b_sample` under `A`'s `(pairing_gamma, salt_a)` so two
+                    // validators sharing a raw warehouse in `SaltedPairBound` mode are caught even
+                    // when challenged on completely disjoint pad slots!
+                    if a_sum.is_salted_pair_bound {
+                        let salted_opt = if b_sample.len() == PAD_PAGE_BYTES {
+                            std_seed_a
+                                .as_deref()
+                                .map(|seed| derive_salted_pad_page_with_seed(b_sample, seed))
+                        } else {
+                            derive_salted_pad_page(b_sample, pairing_gamma, salt_a).ok()
+                        };
+                        if let Some(mut salted_a) = salted_opt {
+                            let d_salted_a = sha3_page_digest_for_pair(
+                                a_sum.validator_id,
+                                a_sum.counterparty_id,
+                                current_epoch,
+                                &salted_a,
+                            );
+                            zeroize_slice(&mut salted_a);
+                            if a_sum.page_digests.contains(&d_salted_a) {
+                                shared_raw_pad_d = Some(sha3_page_digest(b_sample));
+                                break;
+                            }
+                        }
+                    }
                 }
+                let mut shared_raw_beaver_d: Option<[u8; 32]> = None;
                 if !b_stole_from_a {
                     let b_triple = &b_sum.sub.submission.proof.sacrificed_triple;
                     let td_under_a = sha3_triple_digest_for_pair(
@@ -5967,6 +6165,57 @@ impl PopEpochCoordinator {
                         || a_sum.beaver_digests.contains(&sha3_triple_digest(b_triple))
                     {
                         b_stole_from_a = true;
+                    } else if a_sum.is_salted_pair_bound {
+                        // C-01: Also re-salt `b_triple` under `A`'s `(pairing_gamma, salt_a, slot)`
+                        // across `A`'s committed Beaver triple slots!
+                        let primary_slot = b_sum.sub.submission.proof.audited_triple_index;
+                        let max_slots = a_sum.beaver_digests.len().min(MAX_POP_BEAVER_TRIPLES);
+                        let mut matched_salted_beaver = false;
+                        if primary_slot < max_slots
+                            && let Ok(st) = derive_salted_beaver_triple(
+                                b_triple,
+                                pairing_gamma,
+                                salt_a,
+                                primary_slot as u64,
+                            )
+                        {
+                            let d = sha3_triple_digest_for_pair(
+                                a_sum.validator_id,
+                                a_sum.counterparty_id,
+                                current_epoch,
+                                &st,
+                            );
+                            if a_sum.beaver_digests.contains(&d) {
+                                matched_salted_beaver = true;
+                            }
+                        }
+                        if !matched_salted_beaver {
+                            for slot in 0..max_slots {
+                                if slot == primary_slot {
+                                    continue;
+                                }
+                                if let Ok(st) = derive_salted_beaver_triple(
+                                    b_triple,
+                                    pairing_gamma,
+                                    salt_a,
+                                    slot as u64,
+                                ) {
+                                    let d = sha3_triple_digest_for_pair(
+                                        a_sum.validator_id,
+                                        a_sum.counterparty_id,
+                                        current_epoch,
+                                        &st,
+                                    );
+                                    if a_sum.beaver_digests.contains(&d) {
+                                        matched_salted_beaver = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if matched_salted_beaver {
+                            shared_raw_beaver_d = Some(sha3_triple_digest(b_triple));
+                        }
                     }
                 }
                 if b_stole_from_a {
@@ -5988,6 +6237,18 @@ impl PopEpochCoordinator {
                             .or_default()
                             .extend([a_sum.validator_id, b_sum.validator_id]);
                     }
+                }
+                if let Some(raw_pd) = shared_raw_pad_d {
+                    raw_opened_page_owners
+                        .entry(raw_pd)
+                        .or_default()
+                        .extend([a_sum.validator_id, b_sum.validator_id]);
+                }
+                if let Some(raw_td) = shared_raw_beaver_d {
+                    raw_opened_beaver_owners
+                        .entry(raw_td)
+                        .or_default()
+                        .extend([a_sum.validator_id, b_sum.validator_id]);
                 }
             }
         }
@@ -10289,6 +10550,330 @@ mod tests {
         assert!(
             !rep2.accepted.iter().any(|r| r.validator_id == c_id),
             "HIGH-6: unsalted DirectPairBound fallback MUST be rejected under require_salted_pair_bound"
+        );
+    }
+
+    #[test]
+    fn test_r16_c01_salted_pair_bound_warehouse_farming_caught_cross_and_intra_epoch() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig};
+        use crate::tokenomics::TokenomicsConfig;
+
+        let sign_ac = |commitment: PopCommitment, key: &HashOtsValidatorKey| {
+            let mut ac = AuthenticatedPopCommitment {
+                commitment,
+                validator_sig: ValidatorVoteSig {
+                    validator_id: key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            };
+            ac.validator_sig = key.sign_message(&ac.canonical_sign_bytes());
+            ac
+        };
+        let sign_sub = |ac: AuthenticatedPopCommitment,
+                        proof: PopProof,
+                        peer_receipt: BilateralDeliveryReceipt,
+                        prov_key: &HashOtsValidatorKey,
+                        cp_key: &HashOtsValidatorKey| {
+            let mut sub = AuthenticatedPopSubmission {
+                authenticated_commitment: ac,
+                proof,
+                proof_sig: ValidatorVoteSig {
+                    validator_id: prov_key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+                peer_receipt,
+                counterparty_sig: ValidatorVoteSig {
+                    validator_id: cp_key.validator_id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+                provenance: PopTransportProvenance::Tier1EtsiQkd,
+            };
+            sub.proof_sig = prov_key.sign_message(&sub.proof_sign_bytes());
+            sub.counterparty_sig = cp_key.sign_message(&sub.receipt_sign_bytes());
+            sub
+        };
+
+        let validators: Vec<u64> = (0..5).collect();
+        let mut vkeys: BTreeMap<u64, HashOtsValidatorKey> = BTreeMap::new();
+        let mut auth = ValidatorAuthRegistry::new();
+        for &vid in &validators {
+            let vk = HashOtsValidatorKey::from_seed_with_height(vid, [0x90 + vid as u8; 32], 6);
+            auth.register_public_key(vk.public_key());
+            vkeys.insert(vid, vk);
+        }
+
+        let mut policy = PopAuditPolicy::default();
+        policy.require_salted_pair_bound = true;
+
+        // 1. Cross-epoch static raw warehouse farming in SaltedPairBound mode:
+        //    Epoch 1: V0 mines a 32-page / 16-triple raw warehouse, commits SaltedPairBound under
+        //    gamma_1, and opens only the 4 challenged pages + 1 challenged triple.
+        //    Epoch 2: V0 replaces ONLY the 4 opened pages and 1 opened triple, keeps ALL 28
+        //    unopened raw pages and 15 unopened raw triples intact, and re-salts under gamma_2!
+        //    Even after VPOPRP06 serialization roundtrip, C-01 MUST catch it with 100% probability!
+        let ep1 = 1u64;
+        let gamma1 = 0x1234_5678_9ABC_DEF1_u128;
+        let chal_gamma1 = 0x2234_5678_9ABC_DEF2_u128;
+        let sched1 = BeaconPairingSchedule::derive(ep1, &validators, gamma1).unwrap();
+        let cp1 = sched1.expected_counterparty(0).unwrap();
+        let pk1 = PeerReceiptKey::generate();
+
+        let mut ch_bb84 = Bb84Channel::default_channel();
+        let (raw_batch_ep1, commit_ep1, rcpt_ep1) = PopMiner::mine_bilateral_pad_batch_salted(
+            0,
+            cp1,
+            ep1,
+            gamma1,
+            32,
+            16,
+            &pk1,
+            &mut ch_bb84,
+            None,
+            None,
+        )
+        .unwrap();
+        // Snapshot the static raw warehouse BEFORE answering the epoch-1 challenge!
+        let mut warehouse_pages = raw_batch_ep1.pad_pages.clone();
+        let mut warehouse_triples = raw_batch_ep1.beaver_triples.clone();
+        let mut batch_ep1 = raw_batch_ep1;
+
+        let ac1 = sign_ac(commit_ep1.clone(), &vkeys[&0]);
+        let mut win1 = PopPreBeaconCommitWindow::open(ep1, gamma1).unwrap();
+        win1.register_commitment(ac1.clone(), &auth).unwrap();
+        win1.seal_with_challenge_beacon(chal_gamma1).unwrap();
+        let c1 = win1.issue_challenge_for(0).unwrap();
+        let proof1 = PopMiner::answer_challenge(&mut batch_ep1, &c1);
+
+        let mut replay = PopReplayRegistry::default();
+        PopAuditor::verify_beacon_bilateral_proof_with_policy(
+            &commit_ep1,
+            &c1,
+            &proof1,
+            Some(&rcpt_ep1),
+            Some(&pk1),
+            &sched1,
+            chal_gamma1,
+            &mut replay,
+            &policy,
+        )
+        .expect("epoch-1 honest SaltedPairBound submission must pass");
+
+        // Persist & reload through VPOPRP06 roundtrip to prove pairing_gamma survives restart!
+        let encoded = replay.to_bytes();
+        assert_eq!(&encoded[..8], b"VPOPRP06");
+        assert_eq!(encoded.len(), replay.estimated_serialized_bytes());
+        let mut replay_reloaded = PopReplayRegistry::from_bytes(&encoded).unwrap();
+
+        // Replace ONLY the 4 opened pages and 1 opened triple from epoch 1 with fresh material!
+        let (fresh_repl, _, _) = PopMiner::mine_bilateral_pad_batch_salted(
+            0,
+            cp1,
+            ep1,
+            gamma1,
+            8,
+            4,
+            &pk1,
+            &mut ch_bb84,
+            None,
+            None,
+        )
+        .unwrap();
+        for (i, &(slot, _)) in proof1.audited_pad_samples.iter().enumerate() {
+            warehouse_pages[slot] = fresh_repl.pad_pages[i].clone();
+        }
+        warehouse_triples[proof1.audited_triple_index] = fresh_repl.beaver_triples[0].clone();
+
+        // Epoch 2: Re-salt the exact same recycled warehouse under gamma_2 and new counterparty!
+        let ep2 = 2u64;
+        let gamma2 = 0x7777_8888_9999_AAAA_u128;
+        let chal_gamma2 = 0x6666_5555_4444_3333_u128;
+        let sched2 = BeaconPairingSchedule::derive(ep2, &validators, gamma2).unwrap();
+        let cp2 = sched2.expected_counterparty(0).unwrap();
+        let pk2 = PeerReceiptKey::generate();
+        let salt2 = derive_pair_epoch_salt(0, cp2, ep2);
+        let mut salted_pages_2: Vec<Vec<u8>> = warehouse_pages
+            .iter()
+            .map(|p| derive_salted_pad_page(p, gamma2, salt2).unwrap())
+            .collect();
+        let salted_triples_2: Vec<BeaverTriple> = warehouse_triples
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| derive_salted_beaver_triple(t, gamma2, salt2, idx as u64).unwrap())
+            .collect();
+        let salted_batch_2 = MinedPadBatch::from_raw_parts(
+            0,
+            salted_pages_2.clone(),
+            salted_triples_2.clone(),
+            fresh_repl.qkd_telemetry,
+        );
+        let commit_ep2 = PopMiner::commit_batch_for_pair(&salted_batch_2, cp2, ep2);
+        let rcpt_ep2 = BilateralDeliveryReceipt::issue_from_peer_batch_for_pair(
+            0,
+            cp2,
+            ep2,
+            &salted_pages_2,
+            &salted_triples_2,
+            fresh_repl.qkd_telemetry,
+            &pk2,
+        )
+        .unwrap();
+        for p in &mut salted_pages_2 {
+            zeroize_slice(p);
+        }
+        let mut batch_ep2 = MinedPadBatch::from_raw_parts(
+            0,
+            warehouse_pages.clone(),
+            warehouse_triples.clone(),
+            fresh_repl.qkd_telemetry,
+        );
+        let ac2 = sign_ac(commit_ep2.clone(), &vkeys[&0]);
+        let mut win2 = PopPreBeaconCommitWindow::open(ep2, gamma2).unwrap();
+        win2.register_commitment(ac2, &auth).unwrap();
+        win2.seal_with_challenge_beacon(chal_gamma2).unwrap();
+        let c2 = win2.issue_challenge_for(0).unwrap();
+        let proof2 = PopMiner::answer_challenge(&mut batch_ep2, &c2);
+
+        let err = PopAuditor::verify_beacon_bilateral_proof_with_policy(
+            &commit_ep2,
+            &c2,
+            &proof2,
+            Some(&rcpt_ep2),
+            Some(&pk2),
+            &sched2,
+            chal_gamma2,
+            &mut replay_reloaded,
+            &policy,
+        )
+        .expect_err("C-01: cross-epoch SaltedPairBound raw warehouse farming MUST be caught");
+        assert!(
+            matches!(err, PopError::CrossEpochPadReplay { .. }),
+            "C-01: expected CrossEpochPadReplay, got {err:?}"
+        );
+
+        // 2. Intra-epoch shared static raw warehouse across two non-adjacent validators in
+        //    SaltedPairBound mode opening disjoint slots -> PopEpochCoordinator MUST reject BOTH!
+        let ep3 = 1u64;
+        let gamma3 = 0x3333_4444_5555_6666_u128;
+        let chal_gamma3 = 0x1111_2222_3333_4444_u128;
+        let sched3 = BeaconPairingSchedule::derive(ep3, &validators, gamma3).unwrap();
+        let va = 0u64;
+        let cpa = sched3.expected_counterparty(va).unwrap();
+        let vb = validators
+            .iter()
+            .copied()
+            .find(|&v| {
+                v != va
+                    && sched3.expected_counterparty(va) != Some(v)
+                    && sched3.expected_counterparty(v) != Some(va)
+            })
+            .unwrap();
+        let cpb = sched3.expected_counterparty(vb).unwrap();
+        let mut peer_keys3 = BTreeMap::new();
+        for &v in &validators {
+            let cp = sched3.expected_counterparty(v).unwrap();
+            peer_keys3.insert((v, cp), PeerReceiptKey::generate());
+        }
+
+        let (shared_raw, commit_a, rcpt_a) = PopMiner::mine_bilateral_pad_batch_salted(
+            va,
+            cpa,
+            ep3,
+            gamma3,
+            32,
+            16,
+            peer_keys3.get(&(va, cpa)).unwrap(),
+            &mut ch_bb84,
+            None,
+            None,
+        )
+        .unwrap();
+        let salt_b = derive_pair_epoch_salt(vb, cpb, ep3);
+        let salted_pages_b: Vec<Vec<u8>> = shared_raw
+            .pad_pages
+            .iter()
+            .map(|p| derive_salted_pad_page(p, gamma3, salt_b).unwrap())
+            .collect();
+        let salted_triples_b: Vec<BeaverTriple> = shared_raw
+            .beaver_triples
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| derive_salted_beaver_triple(t, gamma3, salt_b, idx as u64).unwrap())
+            .collect();
+        let salted_batch_b = MinedPadBatch::from_raw_parts(
+            vb,
+            salted_pages_b.clone(),
+            salted_triples_b.clone(),
+            shared_raw.qkd_telemetry,
+        );
+        let commit_b = PopMiner::commit_batch_for_pair(&salted_batch_b, cpb, ep3);
+        let rcpt_b = BilateralDeliveryReceipt::issue_from_peer_batch_for_pair(
+            vb,
+            cpb,
+            ep3,
+            &salted_pages_b,
+            &salted_triples_b,
+            shared_raw.qkd_telemetry,
+            peer_keys3.get(&(vb, cpb)).unwrap(),
+        )
+        .unwrap();
+
+        let mut batch_b = MinedPadBatch::from_raw_parts(
+            vb,
+            shared_raw.pad_pages.clone(),
+            shared_raw.beaver_triples.clone(),
+            shared_raw.qkd_telemetry,
+        );
+        let mut batch_a = shared_raw;
+        let ac_a = sign_ac(commit_a, &vkeys[&va]);
+        let ac_b = sign_ac(commit_b, &vkeys[&vb]);
+        let mut win3 = PopPreBeaconCommitWindow::open(ep3, gamma3).unwrap();
+        win3.register_commitment(ac_a.clone(), &auth).unwrap();
+        win3.register_commitment(ac_b.clone(), &auth).unwrap();
+        win3.seal_with_challenge_beacon(chal_gamma3).unwrap();
+        let ch_a = win3.issue_challenge_for(va).unwrap();
+        let ch_b = win3.issue_challenge_for(vb).unwrap();
+        let prf_a = PopMiner::answer_challenge(&mut batch_a, &ch_a);
+        let prf_b = PopMiner::answer_challenge(&mut batch_b, &ch_b);
+        let sub_a = sign_sub(ac_a, prf_a, rcpt_a, &vkeys[&va], &vkeys[&cpa]);
+        let sub_b = sign_sub(ac_b, prf_b, rcpt_b, &vkeys[&vb], &vkeys[&cpb]);
+
+        let mut tok = TokenomicsEngine::new(TokenomicsConfig::default()).unwrap();
+        for &v in &validators {
+            tok.register_genesis_validator(v).unwrap();
+        }
+        let _ = tok.settle_epoch();
+        let mut reg3 = PopReplayRegistry::default();
+        let mut liveness3 = BTreeMap::new();
+        liveness3.insert(va, (10u64, 1u64));
+        liveness3.insert(vb, (10u64, 1u64));
+        let rep3 = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch_with_policy(
+            &win3,
+            &validators,
+            &peer_keys3,
+            &liveness3,
+            &mut tok,
+            &mut reg3,
+            &[
+                AuthenticatedBeaconPopSubmission {
+                    challenge: ch_a,
+                    submission: sub_a,
+                },
+                AuthenticatedBeaconPopSubmission {
+                    challenge: ch_b,
+                    submission: sub_b,
+                },
+            ],
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap();
+        assert!(
+            rep3.accepted.is_empty(),
+            "C-01: intra-epoch shared raw warehouse colluders MUST NOT be accepted"
         );
     }
 }
