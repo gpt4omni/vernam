@@ -95,12 +95,14 @@ use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
 #[cfg(test)]
 use vernam_rs::pop_mining::{DEFAULT_CHALLENGE_SLOT_COUNT, PopAuditor};
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::pop_mining::{
     AuthenticatedBeaconPopSubmission, AuthenticatedPopCommitment, AuthenticatedPopSubmission,
-    BeaconPairingSchedule, BilateralDeliveryReceipt, PeerReceiptKey, PopAuditPolicy, PopChallenge,
-    PopCommitment, PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof,
-    PopReplayRegistry, PopTransportProvenance, audit_pad_entropy_extended,
+    BeaconPairingSchedule, BilateralDeliveryReceipt, PeerReceiptKey, PopChallenge, PopCommitment,
+    PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof, PopReplayRegistry,
+    PopTransportProvenance,
 };
+use vernam_rs::pop_mining::{PopAuditPolicy, audit_pad_entropy_extended};
 #[cfg(feature = "mpc-vm")]
 use vernam_rs::privacy_mpc::split_secret as split_mpc_secret;
 use vernam_rs::privacy_mpc::{BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger};
@@ -127,10 +129,11 @@ use vernam_rs::storage::{
 };
 #[cfg(feature = "testnet-http")]
 use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
+#[cfg(not(feature = "mainnet"))]
+use vernam_rs::testnet_server::{parse_hex_32, parse_json_u64_array};
 use vernam_rs::testnet_server::{
     devnet_genesis_validator_pubkeys, format_validator_pubkeys_json, load_checkpoints_file,
-    load_validator_pubkeys_file, parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64,
-    parse_json_u64_array,
+    load_validator_pubkeys_file, parse_hex_u128, parse_json_str, parse_json_u64,
 };
 use vernam_rs::tokenomics::{
     DEFAULT_EXPRESS_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
@@ -150,7 +153,10 @@ use vernam_rs::validator_daemon::{
 use vernam_rs::vault_recovery::{
     compute_blinded_helper_share, prepare_recovery_blinding, recover_single_share_at_x,
 };
-use vernam_rs::wallet::{DEFAULT_NODE_URL, VernamWallet, WalletRpcClient, validate_wallet_name};
+use vernam_rs::wallet::{
+    DEFAULT_NODE_URL, VernamWallet, WalletConfig, WalletMetadata, WalletRpcClient,
+    validate_wallet_name,
+};
 
 fn fmt_vrnm(verns: u64) -> String {
     format!("{:.4} VRNM", verns as f64 / VERN_PER_VRNM as f64)
@@ -158,7 +164,7 @@ fn fmt_vrnm(verns: u64) -> String {
 
 fn print_help() {
     println!(
-        r#"Vernam (VRNM) v4.0 — Zero-Dependency 1B+ TPS AVX-512IFMA Sharded OTP Coin, Dishonest-Majority IT-MPC & Adaptive AGI Runtime
+        r#"Vernam (VRNM) v4.0 - Zero-Dependency 1B+ TPS AVX-512IFMA Sharded OTP Coin, Dishonest-Majority IT-MPC & Adaptive AGI Runtime
 
 USAGE:
   vrnm [COMMAND] [OPTIONS]
@@ -679,8 +685,9 @@ fn next_free_account_id(base: &Path) -> u32 {
     let mut used = std::collections::BTreeSet::new();
     if let Ok(entries) = fs::read_dir(base) {
         for entry in entries.flatten() {
-            if let Ok(w) = VernamWallet::open(&entry.path()) {
-                used.insert(w.metadata().account_id);
+            let meta_path = VernamWallet::metadata_path(&entry.path());
+            if let Ok(m) = WalletMetadata::load(&meta_path) {
+                used.insert(m.account_id);
             }
         }
     }
@@ -715,13 +722,12 @@ fn resolve_recipient(to_arg: &str) -> Result<(u32, usize, usize), String> {
     }
     let valid_name = validate_wallet_name(to_arg).map_err(|e| format!("invalid recipient '{to_arg}': {e}"))?;
     let target_dir = wallet_base_dir().join(valid_name);
-    let w = VernamWallet::open(&target_dir).map_err(|e| {
+    let m = WalletMetadata::load(&VernamWallet::metadata_path(&target_dir)).map_err(|e| {
         format!(
-            "could not parse recipient '{to_arg}' as account_id or open local wallet at {}: {e}",
+            "could not parse recipient '{to_arg}' as account_id or load local wallet metadata at {}: {e}",
             target_dir.display()
         )
     })?;
-    let m = w.metadata();
     Ok((m.account_id, m.bucket_id, m.slot_in_bucket))
 }
 
@@ -802,7 +808,7 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
 
 fn cmd_security_check() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 — LIVE 10-PILLAR SECURITY SELF-AUDIT");
+    println!("  VERNAM (VRNM) v4.0 - LIVE 10-PILLAR SECURITY SELF-AUDIT");
     println!("  Zero External Crates | Pure-IT (P=NP-Proof) + PQ Minicrypt + 1-of-N Glass-Break");
     println!("========================================================================\n");
 
@@ -855,7 +861,7 @@ fn cmd_security_check() -> Result<(), String> {
     );
 
     // Pillar 2: Pure-IT (P=NP-Proof) Split-Verifier USS against 99-of-100 Colluding Verifiers
-    println!("[2/10] Pure-IT (P=NP-Proof) Split-Verifier USS over F_(2^127-1) — 99/100 Collusion");
+    println!("[2/10] Pure-IT (P=NP-Proof) Split-Verifier USS over F_(2^127-1) - 99/100 Collusion");
     let uss_params = UssParams::full_dishonest_majority(100)
         .map_err(|e| format!("uss_params: {e}"))?;
     let uss_path = base_tmp.join("uss_100.bin");
@@ -937,7 +943,7 @@ fn cmd_security_check() -> Result<(), String> {
     );
 
     // Pillar 4: User-as-Party-0 ClientBlindedVault against 100% Colluding Validators
-    println!("[4/10] User-as-Party-0 ClientBlindedVault — 100% Colluding Validators (N=16)");
+    println!("[4/10] User-as-Party-0 ClientBlindedVault - 100% Colluding Validators (N=16)");
     let mut vault = ClientBlindedVault::open_vault(*watch.address.as_bytes(), 16, 52, 42_000_000)
         .map_err(|e| format!("open_vault: {e}"))?;
     let v_sum = vault.validators.colluding_validator_value_sum();
@@ -1326,7 +1332,7 @@ fn cmd_security_check() -> Result<(), String> {
 #[cfg(feature = "bench-sim")]
 fn cmd_localnet_chaos() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 — LIVE MULTI-NODE TCP CHAOS & ADVERSARIAL FUZZING");
+    println!("  VERNAM (VRNM) v4.0 - LIVE MULTI-NODE TCP CHAOS & ADVERSARIAL FUZZING");
     println!("  Zero External Crates | VRM3 Binary Wire | Glass-Break Recovery");
     println!("========================================================================\n");
 
@@ -1362,7 +1368,7 @@ fn cmd_localnet_chaos() -> Result<(), String> {
 #[cfg(feature = "agi")]
 fn cmd_agi_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 — ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
+    println!("  VERNAM (VRNM) v4.0 - ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
     println!("  .vca v2 Express+SPDZ VM | Atomic Intents | Agent Caps | ItStreamChannel | BlindEscrow");
     println!("========================================================================\n");
 
@@ -1371,7 +1377,7 @@ fn cmd_agi_demo() -> Result<(), String> {
     // 1. .vca v2 Express + Confidential SPDZ AgiProgram + Atomic AgiIntentBundle Rollback
     println!("[1/5] Sandboxed .vca v2 AgiProgram VM (Express + Confidential SPDZ) & Atomic Intents");
     let chain_id = Network::Mainnet.chain_id();
-    let treasury_seed = OtsSecretSeed::from_parts([0x01u8; 32], [0x02u8; 32]);
+    let treasury_seed = OtsSecretSeed::from_master_seed(&[0x01u8; 32]);
     let treasury_tree =
         OtsMerkleTree::from_seed(&treasury_seed, treasury_seed.derive_pub_seed(), 4).unwrap();
     let treasury = treasury_tree.public_key().root;
@@ -1517,9 +1523,9 @@ fn cmd_agi_demo() -> Result<(), String> {
 
     // 2. Prompt-Injection-Blocked DelegatedAgentWallet
     println!("[2/5] Capability-Scoped AI Agent Sub-Wallet (Prompt-Injection Containment)");
-    let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
+    let owner_seed = OtsSecretSeed::from_master_seed(&[0x11u8; 32]);
     let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
-    let agent_seed = OtsSecretSeed::from_parts([0x33u8; 32], [0x44u8; 32]);
+    let agent_seed = OtsSecretSeed::from_master_seed(&[0x33u8; 32]);
     let agent_tree = OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
     let vendor = [0xAAu8; 32];
     let attacker = [0xEEu8; 32];
@@ -1646,6 +1652,52 @@ fn cmd_agi_demo() -> Result<(), String> {
     Ok(())
 }
 
+/// HIGH-16: Resolve hardened mode for `vrnm node`.
+///
+/// Hardened mode is ON by default (requiring explicit `--validator-keys`, disabling `/faucet`
+/// and publicly derivable devnet genesis keys). Devnet mode requires explicit `--devnet`
+/// (loopback binds only) or `--unsafe-devnet` / `--devnet-insecure` (non-loopback binds), and is
+/// unconditionally forbidden in `mainnet` builds.
+fn resolve_node_hardened_mode(args: &[String], bind_addr: &str) -> Result<bool, String> {
+    let devnet = has_flag(args, "--devnet");
+    let unsafe_devnet = has_flag(args, "--unsafe-devnet") || has_flag(args, "--devnet-insecure");
+    let any_devnet = devnet || unsafe_devnet;
+    let explicit_hardened = has_flag(args, "--hardened");
+    if any_devnet && explicit_hardened {
+        return Err(
+            "HIGH-16: cannot combine --hardened with --devnet / --unsafe-devnet".to_string(),
+        );
+    }
+    if any_devnet {
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = bind_addr;
+            return Err(
+                "HIGH-16: --devnet / --unsafe-devnet is disabled in mainnet builds; vrnm node runs strictly in hardened mode"
+                    .to_string(),
+            );
+        }
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let host = bind_addr
+                .split_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(bind_addr)
+                .trim_matches(|c| c == '[' || c == ']');
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1";
+            if !is_loopback && !unsafe_devnet {
+                return Err(format!(
+                    "HIGH-16: refusing --devnet on non-loopback bind '{bind_addr}' (exposes public devnet keys and /faucet); bind loopback or pass --unsafe-devnet explicitly"
+                ));
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn cmd_node(args: &[String]) -> Result<(), String> {
     let node_id: u64 = match get_flag(args, "--id") {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --id <u64>")?,
@@ -1655,7 +1707,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         .or_else(|| env::var("VRNM_BIND").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let advertise_addr = get_flag(args, "--advertise").unwrap_or_else(|| bind_addr.clone());
-    let hardened = has_flag(args, "--hardened");
+    let hardened = resolve_node_hardened_mode(args, &bind_addr)?;
     let data_dir = get_flag(args, "--data-dir")
         .or_else(|| env::var("VRNM_DATA_DIR").ok().filter(|s| !s.is_empty()))
         .map(PathBuf::from);
@@ -1710,7 +1762,11 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     println!("========================================================================");
     println!(
         "  VERNAM (VRNM) v4.5 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
-        if hardened { " [HARDENED]" } else { "" }
+        if hardened {
+            " [HARDENED]"
+        } else {
+            " [UNSAFE DEVNET]"
+        }
     );
     println!("  Node ID         : {node_id}");
     println!("  Listen Address  : http://{}/", node.local_addr());
@@ -1721,7 +1777,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         if explicit_keys {
             "explicit --validator-keys"
         } else {
-            "deterministic devnet genesis keys - pass --validator-keys for production"
+            "deterministic devnet genesis keys - UNSAFE DEVNET ONLY"
         }
     );
     println!(
@@ -1732,14 +1788,33 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
             seeds.join(", ")
         }
     );
-    println!("  Endpoints       : / (Explorer), /health, /status, /p2p/peers, /p2p/announce, /p2p/tx, /faucet");
+    if hardened {
+        println!("  Endpoints       : / (Explorer), /health, /status, /p2p/peers, /p2p/announce, /p2p/tx, /tx/signed (/faucet DISABLED)");
+    } else {
+        println!("  Endpoints       : / (Explorer), /health, /status, /p2p/peers, /p2p/announce, /p2p/tx, /faucet [DEVNET]");
+    }
     println!("========================================================================");
     node.serve_forever()
         .map_err(|e| format!("P2P node server error: {e}"))
 }
 
-fn cmd_pop_mine() -> Result<(), String> {
-    println!("=== Vernam (VRNM) Beacon-Paired Bilateral Proof-of-Pad (PoP) Audit ===");
+#[cfg(feature = "mainnet")]
+fn cmd_pop_mine(_args: &[String]) -> Result<(), String> {
+    Err(
+        "HIGH-17: local software-simulated BB84 `vrnm pop-mine` is disabled in mainnet builds; use hardware ETSI GS QKD 014 transport"
+            .to_string(),
+    )
+}
+
+#[cfg(not(feature = "mainnet"))]
+fn cmd_pop_mine(args: &[String]) -> Result<(), String> {
+    if !has_flag(args, "--dev-simulate") {
+        return Err(
+            "HIGH-17: `vrnm pop-mine` uses local software-simulated BB84 (PopTransportProvenance::SimulatedDevnet, 0 bps mainnet weight); pass --dev-simulate explicitly for local devnet simulation"
+                .to_string(),
+        );
+    }
+    println!("=== Vernam (VRNM) Beacon-Paired Bilateral Proof-of-Pad (PoP) Audit [SIMULATED DEVNET BB84] ===");
     let mut tok = TokenomicsEngine::with_defaults();
     tok.mint_genesis_supply(10_000 * VERN_PER_VRNM)
         .map_err(|e| format!("{e}"))?;
@@ -1884,7 +1959,9 @@ fn cmd_pop_mine() -> Result<(), String> {
             proof_sig: placeholder.clone(),
             peer_receipt,
             counterparty_sig: placeholder,
-            provenance: PopTransportProvenance::Tier1EtsiQkd,
+            // HIGH-17: Software-simulated BB84 MUST be tagged SimulatedDevnet (0 bps mainnet weight),
+            // NEVER hardcoded as Tier1EtsiQkd!
+            provenance: PopTransportProvenance::SimulatedDevnet,
         };
         auth_sub.proof_sig = val_keys[&vid].sign_message(&auth_sub.proof_sign_bytes());
         auth_sub.counterparty_sig =
@@ -1903,7 +1980,7 @@ fn cmd_pop_mine() -> Result<(), String> {
         &mut replay,
         &submissions,
         &auth_reg,
-        false,
+        true,
     )
     .map_err(|e| format!("{e}"))?;
     for rcpt in &report.accepted {
@@ -1974,6 +2051,7 @@ fn parse_registered_auth_keys(body: &str) -> Result<Vec<(u64, u128, u128)>, Stri
     Ok(keys)
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str>) -> String {
     let mut digests_json = String::from("[");
     for (i, d) in commit.page_digests.iter().enumerate() {
@@ -2013,12 +2091,14 @@ fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str
     )
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn format_pop_submit_json(
     proof: &PopProof,
     receipt: &BilateralDeliveryReceipt,
     payout_addr_opt: Option<&str>,
     difficulty_nonce: u64,
     validator_sig_hex: Option<&str>,
+    provenance: PopTransportProvenance,
 ) -> String {
     let mut samples_json = String::from("[");
     for (i, (_, sample)) in proof.audited_pad_samples.iter().enumerate() {
@@ -2040,11 +2120,16 @@ fn format_pop_submit_json(
     }
     digests_json.push(']');
 
+    let prov_label = format!("{provenance:?}");
     let mut extra = match payout_addr_opt {
         Some(addr) => {
-            format!(",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{difficulty_nonce}")
+            format!(
+                ",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{difficulty_nonce},\"transport_provenance\":\"{prov_label}\""
+            )
         }
-        None => format!(",\"difficulty_nonce\":{difficulty_nonce}"),
+        None => format!(
+            ",\"difficulty_nonce\":{difficulty_nonce},\"transport_provenance\":\"{prov_label}\""
+        ),
     };
     if let Some(hex) = validator_sig_hex {
         extra.push_str(&format!(",\"validator_sig_hex\":\"{hex}\""));
@@ -2109,6 +2194,7 @@ fn format_pop_submit_json(
 
 /// Grind a valid LWMA-1 `difficulty_nonce` across `cores` OS threads using `sha3_256`.
 /// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
+#[cfg(not(feature = "mainnet"))]
 fn grind_difficulty_multithreaded(
     challenge_r: u128,
     pad_commitment: [u8; 32],
@@ -2246,18 +2332,462 @@ fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`, `H-31`, `M-32`).
+const MINER_WAL_MAGIC: &[u8; 8] = b"VRNMMW01";
+const MINER_WAL_OP_BURN: u8 = 0xD1;
+const MINER_WAL_REC_LEN: usize = 1 + 4 + 4 + 4 + 32 + 32; // 77 bytes
+const MINER_HWM_MAGIC: &[u8; 8] = b"VRNMMH01";
+const MINER_HWM_LEN: usize = 8 + 8 + 32 + 4 + 4 + 4 + 4 + 32; // 96 bytes
+
+/// CRIT-05: Exclusively `flock`-locked, MAC-authenticated burn-before-sign WAL + companion
+/// monotonic HWM anchor for CLI validator PoP signing (`vrnm miner` / `vrnm wallet pop-mine`).
 ///
-/// Strict fail-closed persistence & key-hygiene rules (H-31, M-32):
-/// - Raw `--validator-key-seed` CLI argument is REJECTED fail-closed because CLI argv leaks into
-///   `/proc/<pid>/cmdline` and shell history; use `--validator-keystore <0600-file>` instead.
-/// - Every validator signing mode MUST have an explicit persistent leaf WAL file (`<keystore>.leaf`
-///   or `--validator-leaf-wal <path>`) so restarting can NEVER reset to leaf 0.
-/// - Heap buffers holding hex seeds are volatile-zeroized immediately after decoding.
+/// Guarantees:
+/// - Acquires kernel-managed exclusive `File::try_lock()` (`flock`) on `<wal>.lock` so concurrent
+///   miner processes fail closed immediately instead of racing on the same WOTS+ leaf.
+/// - Binds every WAL record and HWM anchor via `SHA3-256` MAC keyed from `(validator_id,
+///   pubkey_root, seed)` so moving, rolling back, or forging `.leaf` files fails closed.
+/// - Strictly FAILS CLOSED when the WAL or `.hwm` anchor is missing for an existing keystore
+///   (refusing to silently reset to leaf 0); brand-new initialization requires explicit
+///   `--init-validator-leaf-wal` and refuses to overwrite any existing WAL or HWM file.
+#[allow(dead_code)]
+struct MinerValidatorSigner {
+    key: vernam_rs::safety_finality::HashOtsValidatorKey,
+    validator_id: u64,
+    pubkey_root: [u8; 32],
+    wal_mac_key: [u8; 32],
+    _lock_file: fs::File,
+    wal_file: fs::File,
+    hwm_path: PathBuf,
+    next_leaf: u32,
+    next_seq: u32,
+}
+
+impl Drop for MinerValidatorSigner {
+    fn drop(&mut self) {
+        vernam_rs::field::zeroize_slice(&mut self.wal_mac_key);
+    }
+}
+
+impl std::fmt::Debug for MinerValidatorSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinerValidatorSigner")
+            .field("validator_id", &self.validator_id)
+            .field("next_leaf", &self.next_leaf)
+            .field("next_seq", &self.next_seq)
+            .field("wal_mac_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn miner_wal_lock_path(wal_path: &Path) -> PathBuf {
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn miner_wal_hwm_path(wal_path: &Path) -> PathBuf {
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(".hwm");
+    PathBuf::from(os)
+}
+
+fn derive_miner_wal_mac_key(
+    validator_id: u64,
+    pubkey_root: &[u8; 32],
+    seed: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MINER_VAL_WAL_MAC_V1");
+    h.update(&validator_id.to_be_bytes());
+    h.update(pubkey_root);
+    h.update(seed);
+    h.finalize()
+}
+
+#[allow(dead_code)]
+fn encode_miner_wal_record(
+    leaf_idx: u32,
+    seq: u32,
+    msg_hash: &[u8; 32],
+    validator_id: u64,
+    pubkey_root: &[u8; 32],
+    mac_key: &[u8; 32],
+) -> [u8; MINER_WAL_REC_LEN] {
+    let mut rec = [0u8; MINER_WAL_REC_LEN];
+    rec[0] = MINER_WAL_OP_BURN;
+    rec[1..5].copy_from_slice(&leaf_idx.to_be_bytes());
+    rec[5..9].copy_from_slice(&(!leaf_idx).to_be_bytes());
+    rec[9..13].copy_from_slice(&seq.to_be_bytes());
+    rec[13..45].copy_from_slice(msg_hash);
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MINER_WAL_REC_V1");
+    h.update(mac_key);
+    h.update(&validator_id.to_be_bytes());
+    h.update(pubkey_root);
+    h.update(&rec[..45]);
+    rec[45..77].copy_from_slice(&h.finalize());
+    rec
+}
+
+fn encode_miner_hwm(
+    validator_id: u64,
+    pubkey_root: &[u8; 32],
+    next_leaf: u32,
+    next_seq: u32,
+    mac_key: &[u8; 32],
+) -> [u8; MINER_HWM_LEN] {
+    let mut buf = [0u8; MINER_HWM_LEN];
+    buf[0..8].copy_from_slice(MINER_HWM_MAGIC);
+    buf[8..16].copy_from_slice(&validator_id.to_be_bytes());
+    buf[16..48].copy_from_slice(pubkey_root);
+    buf[48..52].copy_from_slice(&next_leaf.to_be_bytes());
+    buf[52..56].copy_from_slice(&(!next_leaf).to_be_bytes());
+    buf[56..60].copy_from_slice(&next_seq.to_be_bytes());
+    buf[60..64].copy_from_slice(&(!next_seq).to_be_bytes());
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MINER_HWM_V1");
+    h.update(mac_key);
+    h.update(&buf[..64]);
+    buf[64..96].copy_from_slice(&h.finalize());
+    buf
+}
+
+fn parse_and_verify_miner_hwm(
+    raw: &[u8],
+    expected_validator_id: u64,
+    expected_pubkey_root: &[u8; 32],
+    mac_key: &[u8; 32],
+) -> Result<(u32, u32), String> {
+    if raw.len() != MINER_HWM_LEN || &raw[0..8] != MINER_HWM_MAGIC {
+        return Err("CRIT-05: invalid validator HWM anchor magic or length".to_string());
+    }
+    let vid = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    if vid != expected_validator_id {
+        return Err(format!(
+            "CRIT-05: validator HWM validator_id {vid} != expected {expected_validator_id}"
+        ));
+    }
+    if !vernam_rs::keccak::ct_eq_32(&raw[16..48].try_into().unwrap(), expected_pubkey_root) {
+        return Err("CRIT-05: validator HWM pubkey_root mismatch".to_string());
+    }
+    let next_leaf = u32::from_be_bytes(raw[48..52].try_into().unwrap());
+    let next_leaf_inv = u32::from_be_bytes(raw[52..56].try_into().unwrap());
+    if next_leaf_inv != !next_leaf {
+        return Err("CRIT-05: validator HWM next_leaf complement mismatch".to_string());
+    }
+    let next_seq = u32::from_be_bytes(raw[56..60].try_into().unwrap());
+    let next_seq_inv = u32::from_be_bytes(raw[60..64].try_into().unwrap());
+    if next_seq_inv != !next_seq {
+        return Err("CRIT-05: validator HWM next_seq complement mismatch".to_string());
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MINER_HWM_V1");
+    h.update(mac_key);
+    h.update(&raw[..64]);
+    let expected_mac = h.finalize();
+    let stored_mac: [u8; 32] = raw[64..96].try_into().unwrap();
+    if !vernam_rs::keccak::ct_eq_32(&expected_mac, &stored_mac) {
+        return Err("CRIT-05: validator HWM MAC verification failed (tampered or wrong key)".to_string());
+    }
+    Ok((next_leaf, next_seq))
+}
+
+impl MinerValidatorSigner {
+    fn open_or_init(
+        wal_path: &Path,
+        validator_id: u64,
+        seed: &[u8; 32],
+        init_new: bool,
+    ) -> Result<Self, String> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let key = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+            validator_id,
+            *seed,
+            10,
+        );
+        let pubkey_root = key.public_key().key_root();
+        let wal_mac_key = derive_miner_wal_mac_key(validator_id, &pubkey_root, seed);
+
+        let parent = wal_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create WAL dir '{}': {e}", parent.display()))?;
+
+        // 1. Acquire kernel-managed exclusive advisory lock (`flock`) before reading/modifying WAL.
+        let lock_path = miner_wal_lock_path(wal_path);
+        let lock_file = {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&lock_path)
+                .map_err(|e| format!("open validator WAL lock '{}': {e}", lock_path.display()))?
+        };
+        lock_file.try_lock().map_err(|_| {
+            format!(
+                "CRIT-05: validator leaf WAL '{}' is exclusively locked by another active miner process (refusing concurrent WOTS+ signing)",
+                wal_path.display()
+            )
+        })?;
+
+        let hwm_path = miner_wal_hwm_path(wal_path);
+        let wal_exists = wal_path.exists();
+        let hwm_exists = hwm_path.exists();
+
+        if init_new {
+            if wal_exists || hwm_exists {
+                return Err(format!(
+                    "CRIT-05: --init-validator-leaf-wal refused because '{}' or '{}' already exists (refusing to reset WOTS+ leaf to 0)",
+                    wal_path.display(),
+                    hwm_path.display()
+                ));
+            }
+            let mut wal_file = {
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(wal_path)
+                    .map_err(|e| format!("create validator leaf WAL '{}': {e}", wal_path.display()))?
+            };
+            wal_file
+                .write_all(MINER_WAL_MAGIC)
+                .and_then(|_| wal_file.sync_all())
+                .map_err(|e| format!("init validator leaf WAL header: {e}"))?;
+            let hwm_bytes = encode_miner_hwm(validator_id, &pubkey_root, 0, 0, &wal_mac_key);
+            write_file_atomic_0600(&hwm_path, &hwm_bytes)?;
+            return Ok(Self {
+                key,
+                validator_id,
+                pubkey_root,
+                wal_mac_key,
+                _lock_file: lock_file,
+                wal_file,
+                hwm_path,
+                next_leaf: 0,
+                next_seq: 0,
+            });
+        }
+
+        // Fail closed if EITHER WAL or HWM anchor is missing (NEVER silently reset to leaf 0!).
+        if !wal_exists {
+            return Err(format!(
+                "CRIT-05: refusing to reset WOTS+ leaf to 0; validator leaf WAL '{}' is missing (pass --init-validator-leaf-wal ONLY once for a brand-new never-used key)",
+                wal_path.display()
+            ));
+        }
+        if !hwm_exists {
+            return Err(format!(
+                "CRIT-05: refusing to reset WOTS+ leaf to 0; companion HWM anchor '{}' is missing (possible WAL truncation/rollback)",
+                hwm_path.display()
+            ));
+        }
+
+        let hwm_raw = fs::read(&hwm_path)
+            .map_err(|e| format!("CRIT-05: failed to read '{}': {e}", hwm_path.display()))?;
+        let (anchor_next_leaf, anchor_next_seq) =
+            parse_and_verify_miner_hwm(&hwm_raw, validator_id, &pubkey_root, &wal_mac_key)?;
+
+        let mut wal_file = {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(wal_path)
+                .map_err(|e| format!("CRIT-05: failed to open '{}': {e}", wal_path.display()))?
+        };
+        let wal_len = wal_file
+            .metadata()
+            .map_err(|e| format!("stat validator WAL: {e}"))?
+            .len();
+        if wal_len < MINER_WAL_MAGIC.len() as u64 {
+            return Err(format!(
+                "CRIT-05: refusing to reset WOTS+ leaf to 0; corrupted/legacy leaf WAL '{}' shorter than header",
+                wal_path.display()
+            ));
+        }
+        let mut hdr = [0u8; 8];
+        wal_file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| wal_file.read_exact(&mut hdr))
+            .map_err(|e| format!("CRIT-05: read WAL header: {e}"))?;
+        if &hdr != MINER_WAL_MAGIC {
+            return Err(format!(
+                "CRIT-05: refusing to reset WOTS+ leaf to 0; unauthenticated or corrupt leaf WAL '{}' (expected VRNMMW01 binary WAL)",
+                wal_path.display()
+            ));
+        }
+
+        let body_len = wal_len - 8;
+        let num_recs = body_len / MINER_WAL_REC_LEN as u64;
+        let mut next_leaf = 0u32;
+        let mut next_seq = 0u32;
+        let mut rec = [0u8; MINER_WAL_REC_LEN];
+        let max_leaves = 1u32 << 10;
+        for i in 0..num_recs {
+            wal_file
+                .read_exact(&mut rec)
+                .map_err(|e| format!("CRIT-05: read WAL record #{i}: {e}"))?;
+            if rec[0] != MINER_WAL_OP_BURN {
+                return Err(format!(
+                    "CRIT-05: refusing to reset WOTS+ leaf to 0; corrupt WAL opcode at record #{i}"
+                ));
+            }
+            let leaf_idx = u32::from_be_bytes(rec[1..5].try_into().unwrap());
+            let leaf_inv = u32::from_be_bytes(rec[5..9].try_into().unwrap());
+            let seq = u32::from_be_bytes(rec[9..13].try_into().unwrap());
+            if leaf_inv != !leaf_idx || seq != next_seq || leaf_idx >= max_leaves {
+                return Err(format!(
+                    "CRIT-05: refusing to reset WOTS+ leaf to 0; corrupt WAL record #{i}"
+                ));
+            }
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_MINER_WAL_REC_V1");
+            h.update(&wal_mac_key);
+            h.update(&validator_id.to_be_bytes());
+            h.update(&pubkey_root);
+            h.update(&rec[..45]);
+            let expected_mac = h.finalize();
+            let stored_mac: [u8; 32] = rec[45..77].try_into().unwrap();
+            if !vernam_rs::keccak::ct_eq_32(&expected_mac, &stored_mac) {
+                return Err(format!(
+                    "CRIT-05: refusing to reset WOTS+ leaf to 0; WAL record #{i} MAC mismatch"
+                ));
+            }
+            next_leaf = next_leaf.max(leaf_idx.saturating_add(1));
+            next_seq = next_seq.saturating_add(1);
+        }
+
+        // Truncate strictly partial trailing EOF bytes after all full records verify.
+        let valid_end = 8 + num_recs * MINER_WAL_REC_LEN as u64;
+        if valid_end != wal_len {
+            wal_file
+                .set_len(valid_end)
+                .and_then(|_| wal_file.sync_all())
+                .map_err(|e| format!("truncate torn validator WAL tail: {e}"))?;
+        }
+
+        // Cross-check against MAC-authenticated HWM anchor to detect WAL truncation/rollback.
+        if next_leaf < anchor_next_leaf || next_seq < anchor_next_seq {
+            return Err(format!(
+                "CRIT-05: validator WAL truncation/rollback detected: WAL (next_leaf={next_leaf}, seq={next_seq}) lags HWM anchor (next_leaf={anchor_next_leaf}, seq={anchor_next_seq})"
+            ));
+        }
+        if next_leaf > anchor_next_leaf || next_seq > anchor_next_seq {
+            let hwm_bytes = encode_miner_hwm(
+                validator_id,
+                &pubkey_root,
+                next_leaf,
+                next_seq,
+                &wal_mac_key,
+            );
+            write_file_atomic_0600(&hwm_path, &hwm_bytes)?;
+        }
+
+        key.advance_next_leaf_to(next_leaf);
+        Ok(Self {
+            key,
+            validator_id,
+            pubkey_root,
+            wal_mac_key,
+            _lock_file: lock_file,
+            wal_file,
+            hwm_path,
+            next_leaf,
+            next_seq,
+        })
+    }
+
+    #[allow(dead_code)]
+    fn next_leaf_index(&self) -> u32 {
+        self.next_leaf
+    }
+
+    /// Atomically burn the next WOTS+ leaf in the `flock`-locked MAC-authenticated WAL + HWM
+    /// anchor (`sync_all` + atomic rename + dir `sync_all`) STRICTLY BEFORE computing any WOTS+
+    /// chain preimages (`CRIT-05`).
+    #[allow(dead_code)]
+    fn sign_message_crash_safe(
+        &mut self,
+        msg: &[u8],
+    ) -> Result<vernam_rs::safety_finality::ValidatorVoteSig, String> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let max_leaves = 1u32 << 10;
+        if self.next_leaf >= max_leaves {
+            return Err("validator WOTS+ Merkle tree exhausted (rotate validator key)".to_string());
+        }
+        let leaf = self.next_leaf;
+        let seq = self.next_seq;
+        let mut mh = Sha3_256::new();
+        mh.update(b"VRNM_MINER_VAL_MSG_V1");
+        mh.update(&self.validator_id.to_be_bytes());
+        mh.update(&self.pubkey_root);
+        mh.update(msg);
+        let msg_hash = mh.finalize();
+
+        let rec = encode_miner_wal_record(
+            leaf,
+            seq,
+            &msg_hash,
+            self.validator_id,
+            &self.pubkey_root,
+            &self.wal_mac_key,
+        );
+        let prev_len = self
+            .wal_file
+            .metadata()
+            .map_err(|e| format!("stat validator WAL: {e}"))?
+            .len();
+        let write_res = self
+            .wal_file
+            .seek(SeekFrom::End(0))
+            .and_then(|_| self.wal_file.write_all(&rec))
+            .and_then(|_| self.wal_file.sync_all());
+        if let Err(e) = write_res {
+            let _ = self.wal_file.set_len(prev_len);
+            let _ = self.wal_file.sync_all();
+            return Err(format!("CRIT-05: failed to fsync validator leaf WAL: {e}"));
+        }
+        self.next_leaf = leaf.checked_add(1).ok_or("validator leaf overflow")?;
+        self.next_seq = seq.checked_add(1).ok_or("validator WAL seq overflow")?;
+
+        let hwm_bytes = encode_miner_hwm(
+            self.validator_id,
+            &self.pubkey_root,
+            self.next_leaf,
+            self.next_seq,
+            &self.wal_mac_key,
+        );
+        write_file_atomic_0600(&self.hwm_path, &hwm_bytes)?;
+
+        if self.key.next_leaf_index() < leaf {
+            self.key.advance_next_leaf_to(leaf);
+        }
+        self.key
+            .try_sign_message(msg)
+            .map_err(|e| format!("validator WOTS+ signing failed: {e}"))
+    }
+}
+
+/// Load an optional persistent, exclusively `flock`-locked `MinerValidatorSigner` for authenticated
+/// PoP mining (`CRIT-05`, `H-29`, `H-31`, `M-32`).
 fn load_miner_validator_key(
     args: &[String],
     validator_id: u64,
-) -> Result<(Option<vernam_rs::safety_finality::HashOtsValidatorKey>, Option<PathBuf>), String> {
+) -> Result<Option<MinerValidatorSigner>, String> {
     if get_flag(args, "--validator-key-seed").is_some() {
         return Err(
             "M-32: --validator-key-seed is disabled because CLI arguments expose raw validator master seeds in /proc/<pid>/cmdline; store the hex seed in a 0600 file and pass --validator-keystore <path>"
@@ -2266,6 +2796,7 @@ fn load_miner_validator_key(
     }
     let keystore_path = get_flag(args, "--validator-keystore").map(PathBuf::from);
     let explicit_leaf_wal = get_flag(args, "--validator-leaf-wal").map(PathBuf::from);
+    let init_new_wal = has_flag(args, "--init-validator-leaf-wal") || has_flag(args, "--init-leaf-wal");
     let seed_hex_opt: Option<Vec<u8>> = if let Some(ref kp) = keystore_path {
         #[cfg(unix)]
         {
@@ -2326,7 +2857,7 @@ fn load_miner_validator_key(
             .filter(|b| !b.is_empty())
     };
     let Some(mut seed_hex_bytes) = seed_hex_opt else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let clean_slice: &[u8] = if seed_hex_bytes.starts_with(b"0x")
         || seed_hex_bytes.starts_with(b"0X")
@@ -2360,11 +2891,11 @@ fn load_miner_validator_key(
         vernam_rs::field::zeroize_slice(&mut seed);
         return Err(err.to_string());
     }
-    let leaf_file = match (explicit_leaf_wal, keystore_path) {
+    let leaf_wal_path = match (explicit_leaf_wal, keystore_path) {
         (Some(lf), _) => lf,
         (None, Some(kp)) => {
             let mut os = kp.into_os_string();
-            os.push(".leaf");
+            os.push(".wal");
             PathBuf::from(os)
         }
         (None, None) => {
@@ -2375,57 +2906,100 @@ fn load_miner_validator_key(
             );
         }
     };
-    let key = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+    let signer_res = MinerValidatorSigner::open_or_init(
+        &leaf_wal_path,
         validator_id,
-        seed,
-        10,
+        &seed,
+        init_new_wal,
     );
     vernam_rs::field::zeroize_slice(&mut seed);
-    if leaf_file.exists() {
-        let txt = fs::read_to_string(&leaf_file).map_err(|e| {
-            format!(
-                "H-31: refusing to reset WOTS+ leaf to 0; failed to read '{}': {e}",
-                leaf_file.display()
-            )
-        })?;
-        let min_leaf = txt.trim().parse::<u32>().map_err(|e| {
-            format!(
-                "H-31: refusing to reset WOTS+ leaf to 0; corrupted leaf WAL '{}': {e}",
-                leaf_file.display()
-            )
-        })?;
-        key.advance_next_leaf_to(min_leaf);
-    }
-    Ok((Some(key), Some(leaf_file)))
+    signer_res.map(Some)
 }
 
-/// Atomically reserve/burn the next WOTS+ leaf on disk (`0600` write + `sync_all` + atomic
-/// `rename` + parent-dir `fsync`) STRICTLY BEFORE signing or broadcasting (H-31).
-fn reserve_miner_validator_leaf_before_sign(
-    key: &vernam_rs::safety_finality::HashOtsValidatorKey,
-    leaf_file: Option<&Path>,
-) -> Result<(), String> {
-    let Some(lf) = leaf_file else {
+/// HIGH-17: Explicit PoP QKD transport mode for CLI miners (`vrnm miner`, `vrnm wallet pop-mine`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PopMinerTransport {
+    /// Hardware ETSI GS QKD 014 KME endpoint (`--etsi-qkd-url <url>` / `VRNM_ETSI_QKD_URL`).
+    EtsiQkd014 { kme_url: String, peer_id: String },
+    /// Explicitly opted-in local software-simulated BB84 (`--dev-simulate`, disabled on mainnet,
+    /// strictly tagged `PopTransportProvenance::SimulatedDevnet` with `0 bps` mainnet weight).
+    DevSimulatedBb84,
+}
+
+fn resolve_pop_miner_transport(args: &[String]) -> Result<PopMinerTransport, String> {
+    let etsi_url = get_flag(args, "--etsi-qkd-url").or_else(|| {
+        env::var("VRNM_ETSI_QKD_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let dev_sim = has_flag(args, "--dev-simulate");
+
+    if etsi_url.is_some() && dev_sim {
         return Err(
-            "H-31: refusing to sign validator PoP message without persistent leaf WAL".to_string(),
+            "HIGH-17: cannot combine --etsi-qkd-url with --dev-simulate".to_string(),
         );
-    };
-    let next_after_sign = key
-        .next_leaf_index()
-        .checked_add(1)
-        .ok_or_else(|| "validator WOTS+ leaf index overflow".to_string())?;
-    write_file_atomic_0600(lf, format!("{next_after_sign}\n").as_bytes())
+    }
+    if let Some(kme_url) = etsi_url {
+        let peer_id = get_flag(args, "--etsi-peer-id")
+            .or_else(|| env::var("VRNM_ETSI_PEER_ID").ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                "HIGH-17: --etsi-qkd-url requires --etsi-peer-id <sae_id> (or VRNM_ETSI_PEER_ID)"
+                    .to_string()
+            })?;
+        return Ok(PopMinerTransport::EtsiQkd014 { kme_url, peer_id });
+    }
+    if dev_sim {
+        #[cfg(feature = "mainnet")]
+        return Err(
+            "HIGH-17: --dev-simulate software BB84 mining is disabled in mainnet builds; configure a hardware ETSI GS QKD 014 KME via --etsi-qkd-url"
+                .to_string(),
+        );
+        #[cfg(not(feature = "mainnet"))]
+        return Ok(PopMinerTransport::DevSimulatedBb84);
+    }
+    Err(
+        "HIGH-17: refusing software-simulated BB84 QKD mining by default; configure hardware ETSI GS QKD 014 (--etsi-qkd-url <url> --etsi-peer-id <sae_id>) or pass --dev-simulate explicitly for devnet-only simulation (PopTransportProvenance::SimulatedDevnet)"
+            .to_string(),
+    )
 }
 
-/// Execute a real interactive remote Proof-of-Pad round against a Vernam testnet node:
-/// 1. Mine fresh OTP pages + Beaver triples locally (`PopMiner::mine_pad_batch`).
-/// 2. Pre-commit page & Beaver digests to `POST /pop/commit` (signed with `validator_key` when
-///    provided, H-29) and read `network_difficulty`.
-/// 3. Deliver pad pages to counterparty `POST /pop/cosign` to obtain a `BilateralDeliveryReceipt`
-///    (zero secret `peer_key_r`/`peer_key_s` exposure, C-12 / L-18).
-/// 4. ALWAYS grind LWMA-1 `difficulty_nonce` across `cores` threads (even when payout is omitted!).
-/// 5. Open ONLY the challenged slots + sacrificed Beaver triple and submit to `POST /pop/submit`
-///    (signed with `validator_key` binding `payout_address`, `difficulty_nonce`, and all proof fields).
+#[cfg(feature = "mainnet")]
+#[allow(clippy::too_many_arguments)]
+fn submit_remote_pop_round(
+    _rpc: &WalletRpcClient,
+    _cosign_url: &str,
+    _validator_id: u64,
+    pages: usize,
+    _triples: usize,
+    _cores: usize,
+    _payout_address: Option<&str>,
+    _validator_signer: Option<&mut MinerValidatorSigner>,
+    transport: &PopMinerTransport,
+) -> Result<RemotePopRoundResult, String> {
+    match transport {
+        PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
+            let path = format!("/api/v1/keys/{peer_id}/enc_keys");
+            let req_body = format!("{{\"number\":{},\"size\":{}}}", pages, FRAME_BYTES * 8);
+            let _kme_resp = http_post_json_checked(kme_url, &path, &req_body, true).map_err(|e| {
+                format!(
+                    "HIGH-17: ETSI GS QKD 014 KME request to '{kme_url}{path}' failed (refusing fallback to software BB84): {e}"
+                )
+            })?;
+            Err(format!(
+                "HIGH-17: ETSI GS QKD 014 KME '{kme_url}' responded without verified hardware key attestation; configure a verified hardware KME adapter before submitting Tier1EtsiQkd proofs"
+            ))
+        }
+        PopMinerTransport::DevSimulatedBb84 => Err(
+            "HIGH-17: software-simulated BB84 is disabled in mainnet builds".to_string(),
+        ),
+    }
+}
+
+/// Execute a real interactive remote Proof-of-Pad round against a Vernam node (`CRIT-05`, `HIGH-17`).
+#[cfg(not(feature = "mainnet"))]
 #[allow(clippy::too_many_arguments)]
 fn submit_remote_pop_round(
     rpc: &WalletRpcClient,
@@ -2435,11 +3009,34 @@ fn submit_remote_pop_round(
     triples: usize,
     cores: usize,
     payout_address: Option<&str>,
-    validator_key: Option<&vernam_rs::safety_finality::HashOtsValidatorKey>,
-    leaf_file: Option<&Path>,
+    mut validator_signer: Option<&mut MinerValidatorSigner>,
+    transport: &PopMinerTransport,
 ) -> Result<RemotePopRoundResult, String> {
-    let mut batch = PopMiner::mine_pad_batch(validator_id, pages, triples)
-        .map_err(|e| format!("local PoP mine failed: {e}"))?;
+    let (mut batch, provenance) = match transport {
+        PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
+            // Query configured ETSI GS QKD 014 KME sidecar endpoint; fail closed if unreachable
+            // or malformed (NEVER silently fall back to local software BB84!).
+            let path = format!("/api/v1/keys/{peer_id}/enc_keys");
+            let req_body = format!(
+                "{{\"number\":{},\"size\":{}}}",
+                pages,
+                FRAME_BYTES * 8
+            );
+            let _kme_resp = http_post_json_checked(kme_url, &path, &req_body, true).map_err(|e| {
+                format!(
+                    "HIGH-17: ETSI GS QKD 014 KME request to '{kme_url}{path}' failed (refusing fallback to software BB84): {e}"
+                )
+            })?;
+            return Err(format!(
+                "HIGH-17: ETSI GS QKD 014 KME '{kme_url}' responded without verified hardware key attestation; configure a verified hardware KME adapter before submitting Tier1EtsiQkd proofs"
+            ));
+        }
+        PopMinerTransport::DevSimulatedBb84 => {
+            let b = PopMiner::mine_pad_batch(validator_id, pages, triples)
+                .map_err(|e| format!("local simulated BB84 PoP mine failed: {e}"))?;
+            (b, PopTransportProvenance::SimulatedDevnet)
+        }
+    };
     let qber = batch.qkd_telemetry.qber;
     // M-32: Fail closed on RPC /status error or missing tokenomics_epoch (NEVER default to 0,
     // which causes epoch-boundary ChallengeMismatch self-slashing!).
@@ -2455,7 +3052,7 @@ fn submit_remote_pop_round(
     })?;
     let commit = PopMiner::commit_batch_for_epoch(&batch, active_epoch);
 
-    let commit_sig_hex: Option<String> = if let Some(vk) = validator_key {
+    let commit_sig_hex: Option<String> = if let Some(signer) = validator_signer.as_deref_mut() {
         let commit_msg = vernam_rs::testnet_server::pop_http_commit_sign_bytes(
             validator_id,
             active_epoch,
@@ -2466,11 +3063,8 @@ fn submit_remote_pop_round(
             &commit.beaver_triple_digests,
             &commit.beaver_commitment,
         );
-        // H-31: Burn/persist next WOTS+ leaf atomically BEFORE signing or broadcasting!
-        reserve_miner_validator_leaf_before_sign(vk, leaf_file)?;
-        let sig = vk
-            .try_sign_message(&commit_msg)
-            .map_err(|e| format!("validator commit signing failed: {e}"))?;
+        // CRIT-05: Exclusively flock-locked, MAC-authenticated burn-before-sign WAL + HWM!
+        let sig = signer.sign_message_crash_safe(&commit_msg)?;
         Some(hex_encode_bytes(&sig.ots_sig_bytes))
     } else {
         None
@@ -2591,8 +3185,8 @@ fn submit_remote_pop_round(
     );
     let hashrate_hps = hashes_tried as f64 / secs;
 
-    // H-29 & H-31: Burn/persist next WOTS+ leaf atomically BEFORE signing `/pop/submit`!
-    let submit_sig_hex: Option<String> = if let Some(vk) = validator_key {
+    // CRIT-05 & H-29: Exclusively flock-locked, MAC-authenticated burn-before-sign BEFORE `/pop/submit`!
+    let submit_sig_hex: Option<String> = if let Some(signer) = validator_signer.as_deref_mut() {
         let raw_samples: Vec<Vec<u8>> = proof
             .audited_pad_samples
             .iter()
@@ -2626,10 +3220,7 @@ fn submit_remote_pop_round(
             payout_bind,
             Some(nonce),
         );
-        reserve_miner_validator_leaf_before_sign(vk, leaf_file)?;
-        let sig = vk
-            .try_sign_message(&submit_msg)
-            .map_err(|e| format!("validator submit signing failed: {e}"))?;
+        let sig = signer.sign_message_crash_safe(&submit_msg)?;
         Some(hex_encode_bytes(&sig.ots_sig_bytes))
     } else {
         None
@@ -2641,6 +3232,7 @@ fn submit_remote_pop_round(
         payout_address,
         nonce,
         submit_sig_hex.as_deref(),
+        provenance,
     );
     let submit_resp = rpc
         .pop_submit(&submit_body)
@@ -2696,17 +3288,26 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
+    let transport = resolve_pop_miner_transport(args)?;
     let node_url = resolve_node_url(args, None);
     let cosign_url = get_flag(args, "--counterparty-url").unwrap_or_else(|| node_url.clone());
-    let (validator_key, leaf_file) = load_miner_validator_key(args, validator_id)?;
+    let mut validator_signer = load_miner_validator_key(args, validator_id)?;
     let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
 
     println!("========================================================================");
     println!("  VERNAM (VRNM) v4.3 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
     println!("  Validator ID : V{validator_id} | Worker Cores : {cores}");
     println!("  Target Node  : {node_url} (POST /pop/commit -> /pop/cosign -> /pop/submit)");
-    if validator_key.is_some() {
-        println!("  Validator Sig: ENABLED (HashOtsValidatorKey WOTS+ bound to payout + proof)");
+    match &transport {
+        PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
+            println!("  QKD Transport: ETSI GS QKD 014 hardware KME ({kme_url}, peer={peer_id})");
+        }
+        PopMinerTransport::DevSimulatedBb84 => {
+            println!("  QKD Transport: [DEV-SIMULATE] Software BB84 (SimulatedDevnet, 0 bps mainnet weight)");
+        }
+    }
+    if validator_signer.is_some() {
+        println!("  Validator Sig: ENABLED (flock-locked MAC-WAL HashOtsValidatorKey WOTS+)");
     } else {
         println!("  Validator Sig: UNSIGNED (devnet only; pass --validator-keystore <path> on hardened nodes)");
     }
@@ -2731,8 +3332,8 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
             triples,
             cores,
             payout_address.as_deref(),
-            validator_key.as_ref(),
-            leaf_file.as_deref(),
+            validator_signer.as_mut(),
+            &transport,
         );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let pads_per_sec = pages as f64 / (elapsed_ms / 1_000.0).max(1e-6);
@@ -3288,8 +3889,27 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 None => 16,
             };
             let node_url = resolve_node_url(rest, None);
-            let mut w = VernamWallet::create(&dir, &name, account_id, 4, pages, &node_url)
-                .map_err(|e| format!("wallet create failed: {e}"))?;
+            // MED-08: Wire resolve_passphrase into VernamWallet::create_with_passphrase so
+            // auth_keys.bin AND every validator WalPadBook are Balloon-KDF encrypted!
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            if pass_bytes.is_none() && !has_flag(rest, "--allow-unencrypted") {
+                return Err(
+                    "MED-08: refusing plaintext wallet storage without --passphrase-file <path> / VRNM_WALLET_PASSPHRASE (or explicit --allow-unencrypted for devnet only)"
+                        .to_string(),
+                );
+            }
+            let mut w = VernamWallet::create_with_passphrase(
+                &dir,
+                &name,
+                account_id,
+                4,
+                pages,
+                &node_url,
+                WalletConfig::default(),
+                pass_bytes,
+            )
+            .map_err(|e| format!("wallet create failed: {e}"))?;
             if let Ok(rpc) = WalletRpcClient::new(&node_url)
                 && let Ok(resp) = rpc.register_account_auth(account_id, 16)
                 && let Ok(keys) = parse_registered_auth_keys(&resp)
@@ -3310,7 +3930,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         }
         "register" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let count: usize = match get_flag(rest, "--count") {
                 Some(s) => s.parse::<usize>().map_err(|_| "invalid --count <usize>")?,
                 None => 16,
@@ -3334,7 +3957,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         "status" => {
             if get_flag(rest, "--name").is_some() || get_flag(rest, "--dir").is_some() {
                 let dir = resolve_wallet_dir(rest, "--name")?;
-                let w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+                let pass_owned = resolve_passphrase(rest)?;
+                let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+                let w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                    .map_err(|e| format!("open wallet: {e}"))?;
                 println!("{}", w.status_report());
                 let node_url = resolve_node_url(rest, Some(&w));
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
@@ -3353,7 +3979,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         }
         "faucet" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let express = match get_flag(rest, "--express") {
                 Some(s) => s.parse::<u64>().map_err(|_| "invalid --express")?,
                 None => 1_000,
@@ -3378,7 +4007,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         }
         "balance" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let node_url = resolve_node_url(rest, Some(&w));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let bal_json = if w.remaining_auth_keys() > 0 {
@@ -3462,11 +4094,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     nonce,
                     0,
                 );
-                // M-32: Fail closed when --hybrid is requested without uss_slots.bin (NEVER silently
-                // downgrade to OTS-only!).
+                // M-32 & MED-08: Fail closed when --hybrid is requested without uss_slots.bin AND
+                // pass `pass_bytes` into `UssWalBook::open_encrypted` so encrypted HybridDual
+                // wallets spend cleanly!
                 let signed = if has_flag(rest, "--hybrid") {
                     let uss_path = require_uss_book_for_hybrid(&dir)?;
-                    let mut uss = UssWalBook::open(uss_path)
+                    let mut uss = UssWalBook::open_encrypted(uss_path, pass_bytes)
                         .map_err(|e| format!("open USS book: {e}"))?;
                     ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
                         .map_err(|e| format!("sign hybrid tx: {e}"))?
@@ -3487,23 +4120,70 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
 
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let (to_id, _, _) = resolve_recipient(&to_arg)?;
+            let fee: u64 = match get_flag(rest, "--fee") {
+                Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
+                None => 0,
+            };
+            let expiry_height: u64 = match get_flag(rest, "--expiry") {
+                Some(s) => s.parse().map_err(|_| "invalid --expiry <u64>")?,
+                None => 0,
+            };
+            let chain_id = match get_flag(rest, "--network").as_deref() {
+                Some("mainnet") => Network::Mainnet.chain_id(),
+                _ => Network::Testnet.chain_id(),
+            };
 
-            if w.remaining_pages() == 0 {
-                println!("OTP pad book empty; attempting QKD pad replenishment...");
-                w.replenish_pads_via_qkd(8)
-                    .map_err(|e| format!("QKD refill failed: {e}"))?;
+            // MED-09: Pre-check auth keys, balance, and OTP pad availability BEFORE burning ANY
+            // auth key or pad page, and use context-bound CW-MAC + transmit sealed validator frames!
+            if w.remaining_auth_keys() == 0 {
+                return Err(format!(
+                    "MED-09: 0 remaining CW-MAC auth keys; refusing to burn OTP pads (run `vrnm wallet register --name {}`)",
+                    w.metadata().name
+                ));
             }
-            let (auth_pad_id, auth_tag) = w.sign_express_auth(to_id, amount).map_err(|e| {
-                format!("sign express CW-MAC auth failed ({e}); run `vrnm wallet register --name {}`", w.metadata().name)
-            })?;
+            let total_cost = amount
+                .checked_add(fee)
+                .ok_or_else(|| "express amount + fee overflow".to_string())?;
+            if total_cost > w.metadata().local_express_balance {
+                return Err(format!(
+                    "MED-09: insufficient cached express balance ({} < {}); refusing to burn auth key or OTP pads",
+                    w.metadata().local_express_balance,
+                    total_cost
+                ));
+            }
+            if w.remaining_pages() == 0 {
+                return Err(
+                    "MED-09: OTP pad book empty; replenish via hardware ETSI GS QKD 014 provider before sending"
+                        .to_string(),
+                );
+            }
+
             let bundle = w
-                .prepare_express_transfer(to_id, amount)
+                .prepare_express_transfer_v2(chain_id, to_id, amount, fee, expiry_height)
                 .map_err(|e| format!("sign express tx: {e}"))?;
             if bundle.validator_frames.is_empty() {
-                return Err("prepare_express_transfer produced 0 authenticated validator frames".to_string());
+                return Err("prepare_express_transfer_v2 produced 0 authenticated validator frames".to_string());
             }
+            let (auth_pad_id, auth_tag) = w
+                .sign_express_auth_bound(
+                    chain_id,
+                    to_id,
+                    amount,
+                    fee,
+                    bundle.nonce,
+                    bundle.expiry_height,
+                )
+                .map_err(|e| {
+                    format!(
+                        "sign bound express CW-MAC auth failed ({e}); run `vrnm wallet register --name {}`",
+                        w.metadata().name
+                    )
+                })?;
             let mut frame_hasher = Sha3_256::new();
             frame_hasher.update(b"VRNM_LEGACY_EXPRESS_FRAMES_V1");
             for vf in &bundle.validator_frames {
@@ -3513,21 +4193,17 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 frame_hasher.update(&vf.tag);
             }
             let frames_digest = frame_hasher.finalize();
+            let frames_digest_hex = hex_encode_bytes(&frames_digest);
             let node_url = resolve_node_url(rest, Some(&w));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let resp = rpc
-                .send_express_authenticated(
-                    bundle.sender_id,
-                    bundle.recipient_id,
-                    bundle.amount,
-                    auth_pad_id,
-                    &auth_tag,
-                )
-                .map_err(|e| format!("send express RPC failed: {e}"))?;
+                .send_express_bound_with_frames(&bundle, &frames_digest_hex, auth_pad_id, &auth_tag)
+                .map_err(|e| format!("send bound express RPC failed: {e}"))?;
             println!(
-                "Sent {amount} VRNM (Express Lane, {} sealed validator frames digest={}, WAL page #{} + auth pad #{auth_pad_id} burned) -> account #{to_id}:",
+                "Sent {amount} VRNM (Express Lane bound chain_id={chain_id} nonce={} fee={fee}, {} sealed validator frames digest={}, WAL page #{} + auth pad #{auth_pad_id} burned) -> account #{to_id}:",
+                bundle.nonce,
                 bundle.validator_frames.len(),
-                hex_encode_bytes(&frames_digest[..8]),
+                &frames_digest_hex[..16],
                 bundle.page_id
             );
             println!("{resp}");
@@ -3551,7 +4227,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 );
             }
 
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let (to_id, bucket, slot) = resolve_recipient(&to_arg)?;
 
             let node_url = resolve_node_url(rest, Some(&w));
@@ -3568,6 +4247,22 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             {
                 let _ = w.sync_balances(eb, sb);
             }
+            if w.remaining_auth_keys() == 0 {
+                return Err(format!(
+                    "MED-09: 0 remaining CW-MAC auth keys; run `vrnm wallet register --name {}`",
+                    w.metadata().name
+                ));
+            }
+            if amount > w.metadata().local_shielded_balance {
+                return Err(format!(
+                    "MED-09: insufficient cached shielded balance ({} < {}); refusing to burn auth key",
+                    w.metadata().local_shielded_balance,
+                    amount
+                ));
+            }
+            let local_req = w
+                .prepare_shielded_transfer(bucket, slot, amount)
+                .map_err(|e| format!("prepare shielded tx: {e}"))?;
             let (auth_pad_id, auth_tag) =
                 w.sign_shielded_auth(bucket, slot, amount).map_err(|e| {
                     format!(
@@ -3575,9 +4270,6 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                         w.metadata().name
                     )
                 })?;
-            let local_req = w
-                .prepare_shielded_transfer(bucket, slot, amount)
-                .map_err(|e| format!("prepare shielded tx: {e}"))?;
             // Commit the prepared IT-MPC secret shares so they are verified & never silently discarded.
             let mut req_hasher = Sha3_256::new();
             req_hasher.update(b"VRNM_LEGACY_SHIELDED_REQ_V1");
@@ -3605,7 +4297,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         }
         "refill" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
-            let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
+            let pass_owned = resolve_passphrase(rest)?;
+            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                .map_err(|e| format!("open wallet: {e}"))?;
             let pages = match get_flag(rest, "--pages") {
                 Some(s) => s.parse::<usize>().map_err(|_| "invalid --pages")?,
                 None => 8,
@@ -3614,7 +4309,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 .replenish_pads_via_qkd(pages)
                 .map_err(|e| format!("QKD refill failed: {e}"))?;
             println!(
-                "Replenished {} fresh BB84 QKD OTP pages per validator (remaining: {}).",
+                "Replenished {} fresh QKD OTP pages per validator (remaining: {}).",
                 added,
                 w.remaining_pages()
             );
@@ -3663,11 +4358,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
+            let transport = resolve_pop_miner_transport(rest)?;
             let node_url = resolve_node_url(rest, None);
             let cosign_url =
                 get_flag(rest, "--counterparty-url").unwrap_or_else(|| node_url.clone());
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-            let (validator_key, leaf_file) = load_miner_validator_key(rest, validator_id)?;
+            let mut validator_signer = load_miner_validator_key(rest, validator_id)?;
             let out = submit_remote_pop_round(
                 &rpc,
                 &cosign_url,
@@ -3676,8 +4372,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 triples,
                 1,
                 payout_address.as_deref(),
-                validator_key.as_ref(),
-                leaf_file.as_deref(),
+                validator_signer.as_mut(),
+                &transport,
             )?;
             println!(
                 "Verified Remote Proof-of-Pad (PoP) Epoch Mined @ {node_url} (V{validator_id}, diff={}, QBER={:.2}%):",
@@ -3823,21 +4519,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         println!("========================================================================\n");
 
         let dag_wan = run_wan_sol_tcp_proof()?;
-        println!("[1/2] Mysticeti Pipelined DAG Over Real TCP (0 ms Loopback vs 100 ms Delay Pipe):");
+        println!("[1/2] Emulated Loopback Delay-Queue Pipelined TCP DAG Microbench (Fresh Per-Wave CW Keys + RAM Execution; 0 ms vs 100 ms):");
         println!(
-            "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx | avg wave={:.3} ms",
+            "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx full wire | avg wave={:.3} ms",
             dag_wan.local_0ms_bench.real_tcp_tps,
             dag_wan.local_0ms_bench.bytes_per_tx_wire,
             dag_wan.local_0ms_bench.avg_wave_latency_ms
         );
         println!(
-            "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx | 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard, {:.2} Mbps beacon)\n",
+            "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx full wire | analytical 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard 3x+RS(8,12), {:.2} Mbps 176B beacon)",
             dag_wan.wan_100ms_bench.real_tcp_tps,
             dag_wan.wan_100ms_bench.bytes_per_tx_wire,
             dag_wan.projected_1024_shard_wan_tps / 1e9,
             dag_wan.per_shard_1m_tps_raw_mbps,
             dag_wan.global_1024_shard_beacon_mbps
         );
+        println!("  Scope                 : {}\n", dag_wan.scope_disclaimer);
 
         let (lb, wan) = run_wan_sol_benchmark();
         println!("[2/2] 4-Thread Single-Process 1-Hop Pipelined TCP Replication (Online Framing+MAC; NOT 2-Phase BFT):");
@@ -3899,7 +4596,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 #[cfg(feature = "mpc-vm")]
 fn cmd_circuits_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v2.1 — CONFIDENTIAL IT-MPC ARITHMETIC CIRCUITS SUITE");
+    println!("  VERNAM (VRNM) v2.1 - CONFIDENTIAL IT-MPC ARITHMETIC CIRCUITS SUITE");
     println!("  Zero Reentrancy | MEV-Proof Dark Pool | Vickrey Auction | Auto-Tuner");
     println!("========================================================================\n");
 
@@ -4056,7 +4753,7 @@ fn cmd_circuits_demo() -> Result<(), String> {
 
 fn cmd_v2_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v2.0 — FULL ANTI-ASI INFORMATION-THEORETIC SUITE");
+    println!("  VERNAM (VRNM) v2.0 - FULL ANTI-ASI INFORMATION-THEORETIC SUITE");
     println!("  Multi-Source Extractor | Global Oblivious Shuffle | Herzberg Recovery");
     println!("========================================================================\n");
 
@@ -4244,7 +4941,7 @@ fn cmd_v2_demo() -> Result<(), String> {
 
 fn cmd_v1_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v1.0 — ZERO-ADMIN 100% DECENTRALIZED ARCHITECTURE DEMO");
+    println!("  VERNAM (VRNM) v1.0 - ZERO-ADMIN 100% DECENTRALIZED ARCHITECTURE DEMO");
     println!("  Unbiasable Threshold Beacon | 4-Daemon TCP MPC | 4->7 Resharing");
     println!("========================================================================\n");
 
@@ -4368,7 +5065,7 @@ fn cmd_v1_demo() -> Result<(), String> {
 
 fn cmd_demo() {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v0.3 — Information-Theoretically Secure OTP Coin (Rust)");
+    println!("  VERNAM (VRNM) v0.3 - Information-Theoretically Secure OTP Coin (Rust)");
     println!("  Zero external crates | Zero SHA-256 / RSA / ECDSA / AES / zk-SNARKs");
     println!("  Immune to Quantum Computers AND P = NP (pure Shannon + Quantum physics)");
     println!("========================================================================\n");
@@ -4382,9 +5079,12 @@ fn cmd_demo() {
     ));
     fs::create_dir_all(&demo_dir).expect("create unique demo temp dir");
     let wal_path = demo_dir.join("vernam_demo_pad.bin");
+    let mut demo_kek = [0u8; 32];
+    vernam_rs::field::fill_os_random(&mut demo_kek);
     {
         let pages: Vec<PadPage> = (0..4).map(|i| PadPage::generate(i, FRAME_BYTES)).collect();
-        let mut wal = WalPadBook::create(&wal_path, FRAME_BYTES, pages).expect("create WAL");
+        let mut wal =
+            WalPadBook::create_encrypted(&wal_path, FRAME_BYTES, pages, &demo_kek).expect("create WAL");
         let p0 = wal.pop_next().expect("pop page 0");
         let (ct, tag) = seal_frame(&p0, b"VRNM:alice->bob:250").expect("seal");
         let pt = open_frame(&p0, &ct, &tag).expect("open");
@@ -4392,13 +5092,15 @@ fn cmd_demo() {
         drop(p0);
     }
     {
-        let reloaded = WalPadBook::open(&wal_path).expect("reload WAL after crash");
+        let reloaded =
+            WalPadBook::open_encrypted(&wal_path, &demo_kek).expect("reload WAL after crash");
         assert!(reloaded.is_burned(0));
         println!(
             "  WAL crash-reload check : OK (page 0 burned & zeroed on disk, {} pages remaining)\n",
             reloaded.remaining()
         );
     }
+    vernam_rs::field::zeroize_slice(&mut demo_kek);
     let _ = fs::remove_dir_all(&demo_dir);
 
     // 2. Express 2-Phase Batched BFT + Offline Catch-up
@@ -4593,7 +5295,7 @@ fn main() {
         "validator" => cmd_validator(rest),
         "validator-keys-export" => cmd_validator_keys_export(rest),
         "node" => cmd_node(rest),
-        "pop-mine" => cmd_pop_mine(),
+        "pop-mine" => cmd_pop_mine(rest),
         "miner" => cmd_miner(rest),
         "install-gui" => cmd_install_gui(rest),
         "hw-entropy" => cmd_hw_entropy(),
@@ -4691,11 +5393,19 @@ mod cli_tests {
             &PeerReceiptKey::generate(),
         )
         .unwrap();
-        let sj = format_pop_submit_json(&proof, &rcpt, None, 42, None);
+        let sj = format_pop_submit_json(
+            &proof,
+            &rcpt,
+            None,
+            42,
+            None,
+            PopTransportProvenance::SimulatedDevnet,
+        );
         assert!(
             sj.contains("\"difficulty_nonce\":42"),
             "difficulty_nonce must always be emitted even when payout_address is omitted"
         );
+        assert!(sj.contains("\"transport_provenance\":\"SimulatedDevnet\""));
         assert!(sj.contains("\"pages_commitment_root\":"));
         assert!(sj.contains("\"beaver_commitment_root\":"));
 
@@ -4724,10 +5434,11 @@ mod cli_tests {
                 .unwrap_err()
                 .contains("M-32")
         );
-        // M-32 & H-31: --validator-keystore 0600 file with corrupted leaf WAL MUST fail closed!
+        // CRIT-05 & M-32 & H-31: --validator-keystore 0600 file with corrupted/plaintext OR
+        // missing leaf WAL MUST fail closed (never silently resetting to leaf 0)!
         let ks_file = dir.join("validator.key");
         write_file_atomic_0600(&ks_file, seed_hex.as_bytes()).unwrap();
-        let bad_leaf_wal = dir.join("corrupt.leaf");
+        let bad_leaf_wal = dir.join("corrupt.wal");
         fs::write(&bad_leaf_wal, "not-a-number\n").unwrap();
         let bad_wal_args = vec![
             "--validator-keystore".to_string(),
@@ -4740,17 +5451,74 @@ mod cli_tests {
                 .unwrap_err()
                 .contains("refusing to reset WOTS+ leaf to 0")
         );
-        let good_leaf_wal = dir.join("good.leaf");
+        let good_leaf_wal = dir.join("good.wal");
         let good_wal_args = vec![
             "--validator-keystore".to_string(),
             ks_file.to_string_lossy().into_owned(),
             "--validator-leaf-wal".to_string(),
             good_leaf_wal.to_string_lossy().into_owned(),
         ];
-        let (vk_opt, lf_opt) = load_miner_validator_key(&good_wal_args, 0).unwrap();
-        let vk = vk_opt.unwrap();
-        reserve_miner_validator_leaf_before_sign(&vk, lf_opt.as_deref()).unwrap();
-        assert_eq!(fs::read_to_string(&good_leaf_wal).unwrap().trim(), "1");
+        // CRIT-05: Missing WAL WITHOUT --init-validator-leaf-wal MUST fail closed!
+        assert!(
+            load_miner_validator_key(&good_wal_args, 0)
+                .unwrap_err()
+                .contains("CRIT-05")
+        );
+        // Initialize brand-new WAL explicitly with --init-validator-leaf-wal:
+        let mut init_wal_args = good_wal_args.clone();
+        init_wal_args.push("--init-validator-leaf-wal".to_string());
+        {
+            let mut signer = load_miner_validator_key(&init_wal_args, 0)
+                .expect("init new validator WAL")
+                .expect("signer present");
+            // CRIT-05: Concurrent open MUST fail closed via exclusive flock!
+            assert!(
+                load_miner_validator_key(&good_wal_args, 0)
+                    .unwrap_err()
+                    .contains("exclusively locked")
+            );
+            assert_eq!(signer.next_leaf_index(), 0);
+            let _sig = signer.sign_message_crash_safe(b"pop-commit-msg").unwrap();
+            assert_eq!(signer.next_leaf_index(), 1);
+        }
+        // Reopen recovers next_leaf == 1 cleanly; deleting .hwm or truncating WAL fails closed!
+        {
+            let reopened = load_miner_validator_key(&good_wal_args, 0)
+                .expect("reopen validator WAL")
+                .expect("signer present");
+            assert_eq!(reopened.next_leaf_index(), 1);
+        }
+        // Wrong validator_id against bound WAL MUST fail closed!
+        assert!(
+            load_miner_validator_key(&good_wal_args, 1)
+                .unwrap_err()
+                .contains("CRIT-05")
+        );
+        let hwm_p = miner_wal_hwm_path(&good_leaf_wal);
+        let saved_hwm = fs::read(&hwm_p).unwrap();
+        let saved_wal = fs::read(&good_leaf_wal).unwrap();
+        // Truncate WAL back to header only while HWM says next_leaf=1 -> MUST fail closed!
+        fs::write(&good_leaf_wal, &saved_wal[..MINER_WAL_MAGIC.len()]).unwrap();
+        assert!(
+            load_miner_validator_key(&good_wal_args, 0)
+                .unwrap_err()
+                .contains("truncation/rollback")
+        );
+        fs::write(&good_leaf_wal, &saved_wal).unwrap();
+        // Delete companion HWM -> MUST fail closed!
+        fs::remove_file(&hwm_p).unwrap();
+        assert!(
+            load_miner_validator_key(&good_wal_args, 0)
+                .unwrap_err()
+                .contains("CRIT-05")
+        );
+        fs::write(&hwm_p, &saved_hwm).unwrap();
+        // --init-validator-leaf-wal on existing WAL MUST fail closed!
+        assert!(
+            load_miner_validator_key(&init_wal_args, 0)
+                .unwrap_err()
+                .contains("CRIT-05")
+        );
 
         // M-17 regression: cap automatic RPC min_unused_leaf fast-forwards to <= 16 unless --min-leaf!
         let malicious_rpc = "{\"min_unused_leaf\":1022}";
@@ -4918,12 +5686,64 @@ mod cli_tests {
             1,
             None,
             None,
-            None,
+            &PopMinerTransport::DevSimulatedBb84,
         )
         .unwrap_err();
         assert!(
             err_status.contains("M-32"),
             "M-32: unreachable /status must fail closed instead of defaulting epoch=0: {err_status}"
+        );
+
+        // HIGH-16 regression: vrnm node MUST default to hardened=true, reject --devnet on
+        // non-loopback binds without --unsafe-devnet, and allow explicit --devnet on loopback!
+        assert_eq!(resolve_node_hardened_mode(&[], "127.0.0.1:8080").unwrap(), true);
+        assert_eq!(resolve_node_hardened_mode(&[], "0.0.0.0:8080").unwrap(), true);
+        assert!(
+            resolve_node_hardened_mode(&["--devnet".to_string()], "0.0.0.0:8080")
+                .unwrap_err()
+                .contains("HIGH-16")
+        );
+        #[cfg(not(feature = "mainnet"))]
+        {
+            assert_eq!(
+                resolve_node_hardened_mode(&["--devnet".to_string()], "127.0.0.1:8080").unwrap(),
+                false
+            );
+            assert_eq!(
+                resolve_node_hardened_mode(&["--unsafe-devnet".to_string()], "0.0.0.0:8080")
+                    .unwrap(),
+                false
+            );
+        }
+
+        // HIGH-17 regression: CLI miners MUST fail closed without --etsi-qkd-url or --dev-simulate!
+        assert!(
+            resolve_pop_miner_transport(&[])
+                .unwrap_err()
+                .contains("HIGH-17")
+        );
+        assert!(
+            cmd_pop_mine(&[])
+                .unwrap_err()
+                .contains("HIGH-17")
+        );
+        #[cfg(not(feature = "mainnet"))]
+        assert_eq!(
+            resolve_pop_miner_transport(&["--dev-simulate".to_string()]).unwrap(),
+            PopMinerTransport::DevSimulatedBb84
+        );
+        assert_eq!(
+            resolve_pop_miner_transport(&[
+                "--etsi-qkd-url".to_string(),
+                "http://127.0.0.1:9443".to_string(),
+                "--etsi-peer-id".to_string(),
+                "SAE-01".to_string(),
+            ])
+            .unwrap(),
+            PopMinerTransport::EtsiQkd014 {
+                kme_url: "http://127.0.0.1:9443".to_string(),
+                peer_id: "SAE-01".to_string(),
+            }
         );
 
         // 3. L-12: validate_install_script_path rejects world-writable scripts and symlinks!

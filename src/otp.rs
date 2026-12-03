@@ -975,7 +975,7 @@ impl WalPadBook {
     }
 
     /// Create a crash-safe authenticated + encrypted `WalPadBook` protected by an external
-    /// 32-byte Key Encryption Key (`kek`) with mandatory companion HWM anchor (`MED-10`).
+    /// 32-byte Key Encryption Key (`kek`) with mandatory companion HWM anchor (`MED-10` / `HIGH-05`).
     pub fn create_encrypted(
         path: impl AsRef<Path>,
         enc_key_bytes: usize,
@@ -985,15 +985,35 @@ impl WalPadBook {
         Self::create_inner(path, enc_key_bytes, initial_pages, Some(kek))
     }
 
+    /// Alias for [`Self::create_encrypted`] requiring an external 32-byte KEK (`HIGH-05`).
+    pub fn create_with_kek(
+        path: impl AsRef<Path>,
+        enc_key_bytes: usize,
+        initial_pages: Vec<PadPage>,
+        kek: &[u8; 32],
+    ) -> Result<Self, OtpError> {
+        Self::create_encrypted(path, enc_key_bytes, initial_pages, kek)
+    }
+
     /// Create a crash-safe `WalPadBook` on disk with `initial_pages`.
     ///
-    /// Slots are encrypted and MAC-authenticated on disk using a per-book key; for production
-    /// deployments with an external KMS/passphrase KEK, prefer [`Self::create_encrypted`].
+    /// On `mainnet` builds (`HIGH-05`), self-keyed storage without an external KEK FAILS CLOSED;
+    /// callers MUST supply a passphrase/KMS-derived KEK via [`Self::create_encrypted`] /
+    /// [`Self::create_with_kek`].
     pub fn create(
         path: impl AsRef<Path>,
         enc_key_bytes: usize,
         initial_pages: Vec<PadPage>,
     ) -> Result<Self, OtpError> {
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = (path, enc_key_bytes, initial_pages);
+            return Err(OtpError::CorruptStorage(
+                "HIGH-05: mainnet builds forbid self-keyed plaintext WalPadBook; use create_encrypted / create_with_kek with an external KEK"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "mainnet"))]
         Self::create_inner(path, enc_key_bytes, initial_pages, None)
     }
 
@@ -1017,6 +1037,17 @@ impl WalPadBook {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+        }
+
+        if hwm_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "companion HWM anchor already exists at {} (refusing to overwrite)",
+                    hwm_path.display()
+                ),
+            )
+            .into());
         }
 
         // H-02 / M-06 / M-15: Atomically create exclusive new files (`create_new(true)` +
@@ -1121,17 +1152,47 @@ impl WalPadBook {
     }
 
     /// Open and crash-recover a KEK-encrypted `WalPadBook`, strictly requiring the companion
-    /// MAC-authenticated `<path>.hwm` anchor to exist and verifying every slot/WAL MAC (`MED-10`).
+    /// MAC-authenticated `<path>.hwm` anchor to exist and verifying every slot/WAL MAC (`MED-10` / `HIGH-05`).
     pub fn open_encrypted(path: impl AsRef<Path>, kek: &[u8; 32]) -> Result<Self, OtpError> {
         Self::open_inner(path, Some(kek), true)
     }
 
+    /// Alias for [`Self::open_encrypted`] requiring an external 32-byte KEK and `.hwm` anchor (`HIGH-05`).
+    pub fn open_with_kek(path: impl AsRef<Path>, kek: &[u8; 32]) -> Result<Self, OtpError> {
+        Self::open_encrypted(path, kek)
+    }
+
+    /// Open and crash-recover an unencrypted dev/test `WalPadBook` while strictly requiring
+    /// `<path>.hwm` presence (failing closed on missing `.hwm` rollback attempts, `HIGH-05`).
+    /// Fails closed on `mainnet` builds (which require an external KEK via [`Self::open_encrypted`]).
+    pub fn open_strict(path: impl AsRef<Path>) -> Result<Self, OtpError> {
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = path;
+            return Err(OtpError::CorruptStorage(
+                "HIGH-05: mainnet builds forbid self-keyed plaintext WalPadBook; use open_encrypted / open_with_kek with an external KEK"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "mainnet"))]
+        Self::open_inner(path, None, true)
+    }
+
     /// Open and crash-recover an existing `WalPadBook` from disk.
     ///
-    /// Verifies header MAC, replays MAC-chained `<path>.wal`, checks companion `<path>.hwm`
-    /// anchor (failing closed on rollback/truncation), verifies per-slot MACs, decrypts active
-    /// slots, wipes any WAL-burned slots, and truncates only incomplete trailing bytes.
+    /// On `mainnet` builds (`HIGH-05`), fails closed requiring an external KEK via
+    /// [`Self::open_encrypted`]. On non-mainnet dev/test builds, replays MAC-chained `<path>.wal`,
+    /// checks companion `<path>.hwm` anchor when present, and verifies all slot MACs.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OtpError> {
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = path;
+            return Err(OtpError::CorruptStorage(
+                "HIGH-05: mainnet builds forbid self-keyed plaintext WalPadBook; use open_encrypted / open_with_kek with an external KEK"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "mainnet"))]
         Self::open_inner(path, None, false)
     }
 
@@ -2610,5 +2671,30 @@ mod tests {
         assert_eq!(ok_book.remaining(), 1);
         drop(ok_book);
         cleanup_wal_files(&enc_path);
+
+        // HIGH-05 regression: open_strict MUST fail closed when .hwm is deleted even on dev books,
+        // and create_with_kek / open_with_kek reject wrong KEK and missing .hwm!
+        let strict_path = unique_temp_path("high05_strict");
+        cleanup_wal_files(&strict_path);
+        {
+            let _b = WalPadBook::create(
+                &strict_path,
+                FRAME_BYTES,
+                vec![PadPage::generate(0, FRAME_BYTES)],
+            )
+            .unwrap();
+        }
+        let strict_hwm = WalPadBook::hwm_path_for(&strict_path);
+        let saved_hwm = fs::read(&strict_hwm).unwrap();
+        fs::remove_file(&strict_hwm).unwrap();
+        assert!(
+            WalPadBook::open_strict(&strict_path).is_err(),
+            "HIGH-05: open_strict must fail closed when .hwm is deleted"
+        );
+        fs::write(&strict_hwm, &saved_hwm).unwrap();
+        let ok_strict = WalPadBook::open_strict(&strict_path).unwrap();
+        assert_eq!(ok_strict.remaining(), 1);
+        drop(ok_strict);
+        cleanup_wal_files(&strict_path);
     }
 }

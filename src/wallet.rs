@@ -108,7 +108,7 @@ pub const AUTH_DOMAIN_BALANCE: u64 = 3;
 /// `testnet_server::AUTH_DOMAIN_REGISTER = 4`).
 pub const AUTH_DOMAIN_REGISTER: u64 = 4;
 
-/// Domain separator for P2P transaction sender Carter-Wegman authentication tags (`5` — strictly
+/// Domain separator for P2P transaction sender Carter-Wegman authentication tags (`5` - strictly
 /// disjoint from `AUTH_DOMAIN_REGISTER = 4` to prevent cross-domain tag collisions!).
 pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
 
@@ -602,12 +602,17 @@ pub struct WalletMetadata {
     pub local_shielded_balance: u64,
     pub burned_pages: u64,
     pub node_url: String,
+    /// HIGH-05: Persistent 32-byte Balloon-KDF salt for deriving per-validator `WalPadBook` KEKs
+    /// when the wallet is passphrase-protected (`None` for devnet-only unencrypted wallets).
+    pub pad_kek_salt: Option<[u8; 32]>,
+    /// HIGH-05: Balloon-KDF rounds used for deriving `WalPadBook` KEKs (`MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS`).
+    pub pad_kdf_rounds: Option<u32>,
 }
 
 impl WalletMetadata {
     /// Serialize metadata to a deterministic `key=value` text representation.
     pub fn to_kv_string(&self) -> String {
-        format!(
+        let mut s = format!(
             "name={}\naccount_id={}\nbucket_id={}\nslot_in_bucket={}\nnum_validators={}\nnext_nonce={}\nlocal_express_balance={}\nlocal_shielded_balance={}\nburned_pages={}\nnode_url={}\n",
             self.name,
             self.account_id,
@@ -619,7 +624,16 @@ impl WalletMetadata {
             self.local_shielded_balance,
             self.burned_pages,
             self.node_url,
-        )
+        );
+        if let Some(salt) = self.pad_kek_salt {
+            s.push_str("pad_kek_salt=");
+            s.push_str(&bytes_to_hex(&salt));
+            s.push('\n');
+        }
+        if let Some(rounds) = self.pad_kdf_rounds {
+            s.push_str(&format!("pad_kdf_rounds={rounds}\n"));
+        }
+        s
     }
 
     /// Parse metadata from the `key=value` text representation.
@@ -634,6 +648,8 @@ impl WalletMetadata {
         let mut local_shielded_balance: Option<u64> = None;
         let mut burned_pages: Option<u64> = None;
         let mut node_url: Option<String> = None;
+        let mut pad_kek_salt: Option<[u8; 32]> = None;
+        let mut pad_kdf_rounds: Option<u32> = None;
 
         for (line_no, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
@@ -660,6 +676,16 @@ impl WalletMetadata {
                 "local_shielded_balance" => local_shielded_balance = Some(parse_field(key, val)?),
                 "burned_pages" => burned_pages = Some(parse_field(key, val)?),
                 "node_url" => node_url = Some(val.to_string()),
+                "pad_kek_salt" => {
+                    let bytes = hex_to_bytes(val).map_err(|_| {
+                        WalletError::CorruptMetadata("invalid hex for pad_kek_salt".into())
+                    })?;
+                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                        WalletError::CorruptMetadata("pad_kek_salt must be exactly 32 bytes".into())
+                    })?;
+                    pad_kek_salt = Some(arr);
+                }
+                "pad_kdf_rounds" => pad_kdf_rounds = Some(parse_field(key, val)?),
                 _ => {
                     // Ignore unknown future keys for forward compatibility.
                 }
@@ -702,6 +728,8 @@ impl WalletMetadata {
             burned_pages: burned_pages
                 .ok_or_else(|| WalletError::CorruptMetadata("missing key: burned_pages".into()))?,
             node_url,
+            pad_kek_salt,
+            pad_kdf_rounds,
         })
     }
 
@@ -1226,9 +1254,39 @@ impl VernamWallet {
             None,
         )
     }
+}
 
-    /// H-05: Create a new crash-safe `VernamWallet` with optional passphrase Balloon-KDF encryption
-    /// for `auth_keys.bin` and monotonic burned `pad_id` tracking.
+/// HIGH-05: Derive a memory-hard Balloon-KDF master KEK for encrypting all validator `WalPadBook`
+/// files inside a passphrase-protected `VernamWallet`.
+fn derive_wallet_pad_master_kek(
+    passphrase: &[u8],
+    salt: &[u8; 32],
+    kdf_rounds: u32,
+) -> [u8; 32] {
+    let (mut enc, mut mac) = derive_keystore_keys(Some(passphrase), salt, kdf_rounds);
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WALLET_PAD_MASTER_KEK_V1");
+    h.update(salt);
+    h.update(&enc);
+    h.update(&mac);
+    let out = h.finalize();
+    zeroize_slice(&mut enc);
+    zeroize_slice(&mut mac);
+    out
+}
+
+/// HIGH-05: Domain-separate per-validator 32-byte `WalPadBook` KEK from the master pad KEK.
+fn derive_validator_pad_kek(master_kek: &[u8; 32], validator_idx: usize) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WALLET_PAD_KEK_V1");
+    h.update(master_kek);
+    h.update(&(validator_idx as u64).to_be_bytes());
+    h.finalize()
+}
+
+impl VernamWallet {
+    /// H-05 / HIGH-05: Create a new crash-safe `VernamWallet` with optional passphrase Balloon-KDF
+    /// encryption for `auth_keys.bin` AND all validator `WalPadBook`s (mandatory on `mainnet` builds).
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_passphrase(
         dir: &Path,
@@ -1240,6 +1298,19 @@ impl VernamWallet {
         config: WalletConfig,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, WalletError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(WalletError::InvalidConfig(
+                "HIGH-05: mainnet builds require a non-empty passphrase for VernamWallet".into(),
+            ));
+        }
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(WalletError::InvalidConfig(
+                "passphrase must not be empty".into(),
+            ));
+        }
         let trimmed_name = validate_wallet_name(name.trim())?;
 
         if num_validators == 0 {
@@ -1272,7 +1343,7 @@ impl VernamWallet {
         }
         let lock = acquire_wallet_lock(dir)?;
 
-        // M-06: Fail closed if wallet.meta, auth_keys.bin, or any pad_v*.bin already exists in dir
+        // M-06: Fail closed if wallet.meta, auth_keys.bin, or any pad_v*.bin/.wal/.hwm already exists in dir
         // so recreating a wallet can NEVER overwrite existing pad books or mix stale auth keys.
         if Self::metadata_path(dir).exists() || Self::auth_keys_path(dir).exists() {
             return Err(WalletError::Io(io::Error::new(
@@ -1287,7 +1358,9 @@ impl VernamWallet {
             let entry = entry?;
             let fname = entry.file_name();
             let s = fname.to_string_lossy();
-            if s.starts_with("pad_v") && (s.ends_with(".bin") || s.ends_with(".bin.wal")) {
+            if s.starts_with("pad_v")
+                && (s.ends_with(".bin") || s.ends_with(".bin.wal") || s.ends_with(".bin.hwm"))
+            {
                 return Err(WalletError::Io(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!(
@@ -1299,15 +1372,41 @@ impl VernamWallet {
             }
         }
 
+        // HIGH-05: When passphrase is provided, derive a Balloon-KDF master KEK and encrypt
+        // EVERY validator's WalPadBook with a unique external KEK + mandatory HWM anchor!
+        let (pad_kek_salt, pad_kdf_rounds, mut master_pad_kek) = if let Some(pw) = passphrase {
+            let mut salt = [0u8; 32];
+            fill_os_random(&mut salt);
+            let rounds = DEFAULT_KDF_ROUNDS;
+            let mk = derive_wallet_pad_master_kek(pw, &salt, rounds);
+            (Some(salt), Some(rounds), Some(mk))
+        } else {
+            (None, None, None)
+        };
+
         let mut pad_books = Vec::with_capacity(num_validators);
-        for v in 0..num_validators {
-            let pages: Vec<PadPage> = (0..initial_pages)
-                .map(|idx| PadPage::generate(idx as u64, FRAME_BYTES))
-                .collect();
-            let path = Self::pad_book_path(dir, v);
-            let book = WalPadBook::create(path, FRAME_BYTES, pages)?;
-            pad_books.push(book);
+        let pad_init_res: Result<(), WalletError> = (|| {
+            for v in 0..num_validators {
+                let pages: Vec<PadPage> = (0..initial_pages)
+                    .map(|idx| PadPage::generate(idx as u64, FRAME_BYTES))
+                    .collect();
+                let path = Self::pad_book_path(dir, v);
+                let book = if let Some(ref mk) = master_pad_kek {
+                    let mut kek_v = derive_validator_pad_kek(mk, v);
+                    let res = WalPadBook::create_with_kek(path, FRAME_BYTES, pages, &kek_v);
+                    zeroize_slice(&mut kek_v);
+                    res?
+                } else {
+                    WalPadBook::create(path, FRAME_BYTES, pages)?
+                };
+                pad_books.push(book);
+            }
+            Ok(())
+        })();
+        if let Some(ref mut mk) = master_pad_kek {
+            zeroize_slice(mk);
         }
+        pad_init_res?;
 
         let account_usize = account_id as usize;
         let metadata = WalletMetadata {
@@ -1321,6 +1420,8 @@ impl VernamWallet {
             local_shielded_balance: 0,
             burned_pages: 0,
             node_url: resolved_url,
+            pad_kek_salt,
+            pad_kdf_rounds,
         };
 
         let auth_keys = VecDeque::new();
@@ -1359,31 +1460,78 @@ impl VernamWallet {
         Self::open_with_passphrase(dir, config, None)
     }
 
-    /// H-05: Reopen an existing (optionally passphrase-encrypted) `VernamWallet` from disk,
-    /// failing closed if `auth_keys.bin` is missing, tampered, or decrypted with a wrong passphrase.
+    /// H-05 / HIGH-05: Reopen an existing (optionally passphrase-encrypted) `VernamWallet` from
+    /// disk, failing closed if `auth_keys.bin` is missing/tampered, if any validator `.hwm` anchor
+    /// is missing/rolled back, or if the passphrase is missing/wrong.
     pub fn open_with_passphrase(
         dir: &Path,
         config: WalletConfig,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, WalletError> {
+        #[cfg(feature = "mainnet")]
+        if passphrase.is_none() {
+            return Err(WalletError::InvalidConfig(
+                "HIGH-05: mainnet builds require a non-empty passphrase for VernamWallet".into(),
+            ));
+        }
         let lock = acquire_wallet_lock(dir)?;
         let metadata = WalletMetadata::load(&Self::metadata_path(dir))?;
-        let mut pad_books = Vec::with_capacity(metadata.num_validators);
-
-        for v in 0..metadata.num_validators {
-            let path = Self::pad_book_path(dir, v);
-            let book = WalPadBook::open(&path)?;
-            if book.enc_key_bytes() != FRAME_BYTES {
-                return Err(WalletError::CorruptMetadata(format!(
-                    "validator {v} pad book enc_key_bytes={} != expected {FRAME_BYTES}",
-                    book.enc_key_bytes()
-                )));
-            }
-            pad_books.push(book);
-        }
-
         let (auth_keys, burned_auth_pad_ids) =
             load_auth_keys(&Self::auth_keys_path(dir), passphrase)?;
+
+        let mut master_pad_kek = if let Some(pw) = passphrase {
+            let salt = metadata.pad_kek_salt.ok_or_else(|| {
+                WalletError::CorruptMetadata(
+                    "HIGH-05: missing pad_kek_salt in wallet.meta for encrypted wallet".into(),
+                )
+            })?;
+            let rounds = metadata.pad_kdf_rounds.ok_or_else(|| {
+                WalletError::CorruptMetadata(
+                    "HIGH-05: missing pad_kdf_rounds in wallet.meta for encrypted wallet".into(),
+                )
+            })?;
+            if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds) {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "HIGH-05: pad_kdf_rounds {rounds} outside [{MIN_KDF_ROUNDS}, {MAX_KDF_ROUNDS}]"
+                )));
+            }
+            Some(derive_wallet_pad_master_kek(pw, &salt, rounds))
+        } else {
+            if metadata.pad_kek_salt.is_some() || metadata.pad_kdf_rounds.is_some() {
+                return Err(WalletError::CorruptMetadata(
+                    "HIGH-05: passphrase required to unlock encrypted wallet pad books".into(),
+                ));
+            }
+            None
+        };
+
+        let mut pad_books = Vec::with_capacity(metadata.num_validators);
+        let open_res: Result<(), WalletError> = (|| {
+            for v in 0..metadata.num_validators {
+                let path = Self::pad_book_path(dir, v);
+                let book = if let Some(ref mk) = master_pad_kek {
+                    let mut kek_v = derive_validator_pad_kek(mk, v);
+                    let res = WalPadBook::open_with_kek(&path, &kek_v);
+                    zeroize_slice(&mut kek_v);
+                    res?
+                } else {
+                    // HIGH-05: Strictly require companion .hwm anchor on every wallet reopen!
+                    WalPadBook::open_strict(&path)?
+                };
+                if book.enc_key_bytes() != FRAME_BYTES {
+                    return Err(WalletError::CorruptMetadata(format!(
+                        "validator {v} pad book enc_key_bytes={} != expected {FRAME_BYTES}",
+                        book.enc_key_bytes()
+                    )));
+                }
+                pad_books.push(book);
+            }
+            Ok(())
+        })();
+        if let Some(ref mut mk) = master_pad_kek {
+            zeroize_slice(mk);
+        }
+        open_res?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -2299,7 +2447,7 @@ impl WalletRpcClient {
         self.request("GET", &format!("/balance/{account_id}"), None)
     }
 
-    /// `POST /tx/express`
+    /// `POST /tx/express` (legacy plaintext HTTP; loopback-only enforced, `MED-09`).
     #[allow(clippy::too_many_arguments)]
     pub fn send_express(
         &self,
@@ -2316,7 +2464,7 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"sender\":{sender},\"recipient\":{recipient},\"amount\":{amount},\"page_id\":{page_id},\"nonce\":{nonce},\"frame_hex\":\"{escaped_frame}\",\"tag_hex\":\"{escaped_tag}\"}}"
         );
-        self.request("POST", "/tx/express", Some(&body))
+        self.request_with_loopback_check("POST", "/tx/express", Some(&body), true)
     }
 
     /// `POST /tx/shielded` (legacy plaintext route; strictly restricted to loopback `http://`
@@ -2347,6 +2495,8 @@ impl WalletRpcClient {
     }
 
     /// `POST /tx/express` with mandatory one-time Carter-Wegman authentication (`auth_pad_id`, `auth_tag`).
+    /// Strictly enforces loopback-only transport (`MED-09`) so legacy CW-MAC auth tags never traverse
+    /// non-loopback plaintext HTTP.
     pub fn send_express_authenticated(
         &self,
         sender: u32,
@@ -2359,11 +2509,12 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"sender\":{sender},\"recipient\":{recipient},\"amount\":{amount},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
         );
-        self.request("POST", "/tx/express", Some(&body))
+        self.request_with_loopback_check("POST", "/tx/express", Some(&body), true)
     }
 
-    /// H-14: Context-bound `POST /tx/express` binding `(chain_id, fee, nonce, expiry_height,
-    /// proof_commitment)` with a bound Carter-Wegman tag from [`VernamWallet::sign_express_auth_bound`].
+    /// H-14 / MED-09: Context-bound `POST /tx/express` binding `(chain_id, fee, nonce, expiry_height)`
+    /// with a bound Carter-Wegman tag from [`VernamWallet::sign_express_auth_bound`].
+    /// Strictly enforces loopback-only transport over plaintext HTTP.
     #[allow(clippy::too_many_arguments)]
     pub fn send_express_bound(
         &self,
@@ -2381,7 +2532,52 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"chain_id\":{chain_id},\"sender\":{sender},\"recipient\":{recipient},\"amount\":{amount},\"fee\":{fee},\"nonce\":{nonce},\"expiry_height\":{expiry_height},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
         );
-        self.request("POST", "/tx/express", Some(&body))
+        self.request_with_loopback_check("POST", "/tx/express", Some(&body), true)
+    }
+
+    /// MED-09: Context-bound `POST /tx/express` transmitting the full sealed validator OTP frames
+    /// (`validator_frames`) and `frames_digest` alongside `(chain_id, fee, nonce, expiry_height,
+    /// auth_pad_id, auth_tag)` over loopback-checked HTTP so sealed OTP frames are never discarded.
+    pub fn send_express_bound_with_frames(
+        &self,
+        bundle: &SignedExpressBundle,
+        frames_digest_hex: &str,
+        auth_pad_id: u64,
+        auth_tag_hex: &str,
+    ) -> Result<String, WalletError> {
+        let escaped_tag = escape_json_str(auth_tag_hex);
+        let escaped_digest = escape_json_str(frames_digest_hex);
+        let mut frames_json = String::from("[");
+        for (i, vf) in bundle.validator_frames.iter().enumerate() {
+            if i > 0 {
+                frames_json.push(',');
+            }
+            frames_json.push_str(&format!(
+                "{{\"validator_id\":{},\"page_id\":{},\"frame_hex\":\"{}\",\"tag_hex\":\"{}\"}}",
+                vf.validator_id,
+                vf.page_id,
+                bytes_to_hex(&vf.frame),
+                bytes_to_hex(&vf.tag),
+            ));
+        }
+        frames_json.push(']');
+        let body = format!(
+            "{{\"chain_id\":{},\"sender\":{},\"recipient\":{},\"amount\":{},\"fee\":{},\"nonce\":{},\"expiry_height\":{},\"page_id\":{},\"frames_digest\":\"{}\",\"validator_frames\":{},\"auth_pad_id\":{},\"auth_tag\":\"{}\",\"auth_tag_hex\":\"{}\"}}",
+            bundle.chain_id,
+            bundle.sender_id,
+            bundle.recipient_id,
+            bundle.amount,
+            bundle.fee,
+            bundle.nonce,
+            bundle.expiry_height,
+            bundle.page_id,
+            escaped_digest,
+            frames_json,
+            auth_pad_id,
+            escaped_tag,
+            escaped_tag,
+        );
+        self.request_with_loopback_check("POST", "/tx/express", Some(&body), true)
     }
 
     /// `POST /tx/shielded` with mandatory one-time Carter-Wegman authentication (`auth_pad_id`, `auth_tag`).
@@ -2457,7 +2653,7 @@ impl WalletRpcClient {
         self.request_with_loopback_check("POST", "/balance/private", Some(&body), true)
     }
 
-    /// `POST /tx/signed` — broadcast a self-authenticating offline-signed [`SignedTx`]
+    /// `POST /tx/signed` - broadcast a self-authenticating offline-signed [`SignedTx`]
     /// (`AuthTier::ItUss`, `AuthTier::OtsHash`, or `AuthTier::HybridDual`) through any untrusted node.
     pub fn submit_signed_tx(&self, signed: &SignedTx) -> Result<String, WalletError> {
         let hex = bytes_to_hex(&signed.to_bytes());
@@ -2471,7 +2667,7 @@ impl WalletRpcClient {
         self.request("POST", "/tx/signed", Some(&body))
     }
 
-    /// `GET /account/<bech32m_addr>` — query public balance, nonce, and `min_unused_leaf` high-water
+    /// `GET /account/<bech32m_addr>` - query public balance, nonce, and `min_unused_leaf` high-water
     /// mark for a deterministic offline [`VernamAddress`] without holding any spend secret.
     pub fn get_account_state(
         &self,
@@ -2482,7 +2678,7 @@ impl WalletRpcClient {
         self.request("GET", &format!("/account/{encoded}"), None)
     }
 
-    /// `POST /uss/share` — deliver ONE verifier's independent Pure-IT [`UssVerifierShare`] directly
+    /// `POST /uss/share` - deliver ONE verifier's independent Pure-IT [`UssVerifierShare`] directly
     /// pairwise to that specific validator, authenticated by the account owner's OTS signature
     /// (`owner_pubkey` + `owner_sig` over `uss_share_enrollment_message`).
     ///
@@ -2506,12 +2702,12 @@ impl WalletRpcClient {
         self.request_with_loopback_check("POST", "/uss/share", Some(&body), true)
     }
 
-    /// `POST /pop/commit` — submit a Proof-of-Pad (PoP) miner commitment to receive a challenge.
+    /// `POST /pop/commit` - submit a Proof-of-Pad (PoP) miner commitment to receive a challenge.
     pub fn pop_commit(&self, commit_json: &str) -> Result<String, WalletError> {
         self.request("POST", "/pop/commit", Some(commit_json))
     }
 
-    /// `POST /pop/submit` — submit a Proof-of-Pad (PoP) challenge response proof.
+    /// `POST /pop/submit` - submit a Proof-of-Pad (PoP) challenge response proof.
     pub fn pop_submit(&self, submit_json: &str) -> Result<String, WalletError> {
         self.request("POST", "/pop/submit", Some(submit_json))
     }
@@ -2521,12 +2717,12 @@ impl WalletRpcClient {
         self.request("POST", "/epoch/refresh", Some("{}"))
     }
 
-    /// `POST /pop/mine` — trigger a verified Proof-of-Pad (PoP) entropy & Beaver-triple audit epoch.
+    /// `POST /pop/mine` - trigger a verified Proof-of-Pad (PoP) entropy & Beaver-triple audit epoch.
     pub fn mine_pop_epoch(&self) -> Result<String, WalletError> {
         self.request("POST", "/pop/mine", Some("{}"))
     }
 
-    /// `GET /p2p/peers` — auto-discover all active peer node addresses from a single seed node.
+    /// `GET /p2p/peers` - auto-discover all active peer node addresses from a single seed node.
     pub fn discover_peers(&self) -> Result<Vec<String>, WalletError> {
         let raw = self.request("GET", "/p2p/peers", None)?;
         Ok(extract_peer_addrs_from_json(&raw))
@@ -3886,7 +4082,7 @@ mod tests {
         let mut reopened = VernamWallet::open(tmp.path()).expect("reopen wallet");
         assert_eq!(reopened.remaining_auth_keys(), 2);
 
-        // 2. Shielded auth burns k2 (pad_id=102) — never replays pad_id=101.
+        // 2. Shielded auth burns k2 (pad_id=102) - never replays pad_id=101.
         let (sh_pad, sh_tag) = reopened
             .sign_shielded_auth(1, 5, 300)
             .expect("sign_shielded_auth");
@@ -4308,14 +4504,42 @@ mod tests {
         assert_eq!(p1_compat.amount, 900);
         assert_eq!(reopened.metadata().local_express_balance, 50);
 
-        // H-14 regression: private RPC calls MUST reject non-loopback plaintext HTTP!
+        // H-14 / MED-09 regression: legacy CW-MAC express & private RPC calls MUST reject non-loopback plaintext HTTP!
         let remote_rpc = WalletRpcClient::new("http://192.0.2.10:8080").unwrap();
+        assert!(remote_rpc.send_express(0, 1, 100, 0, 0, "aa", "bb").is_err());
+        assert!(remote_rpc.send_express_authenticated(0, 1, 100, 1, "aa").is_err());
+        assert!(remote_rpc.send_express_bound(1, 0, 1, 100, 0, 0, 0, 1, "aa").is_err());
+        assert!(remote_rpc.send_express_bound_with_frames(&b2, "deadbeef", 1, "aa").is_err());
         assert!(remote_rpc.send_shielded(0, 0, 1, 100).is_err());
         assert!(remote_rpc.send_shielded_authenticated(0, 0, 1, 100, 1, "aa").is_err());
         assert!(remote_rpc.get_private_balance(0, 1, "aa").is_err());
         assert!(remote_rpc.get_private_balance_bound(1, 0, 1, 100, 1, "aa").is_err());
 
         drop(reopened);
+
+        // HIGH-05 regression: passphrase-encrypted VernamWallet MUST encrypt pad_v*.bin with
+        // external KEK (opening pad_v0.bin without KEK via WalPadBook::open MUST fail closed,
+        // and deleting pad_v0.bin.hwm MUST fail closed on VernamWallet::open_with_passphrase!).
+        let pad0_path = VernamWallet::pad_book_path(tmp.path(), 0);
+        assert!(
+            WalPadBook::open(&pad0_path).is_err(),
+            "HIGH-05: encrypted wallet pad_v0.bin must NOT open without external KEK"
+        );
+        let pad0_hwm = WalPadBook::hwm_path_for(&pad0_path);
+        let saved_hwm = fs::read(&pad0_hwm).unwrap();
+        fs::remove_file(&pad0_hwm).unwrap();
+        assert!(
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .is_err(),
+            "HIGH-05: missing pad_v0.bin.hwm must fail closed on wallet reopen"
+        );
+        fs::write(&pad0_hwm, &saved_hwm).unwrap();
+        // Restoring .hwm allows clean reopen with the right passphrase!
+        let ok_again =
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .expect("restoring hwm permits clean reopen");
+        drop(ok_again);
+
         // Deleting auth_keys.bin MUST fail closed on reopen!
         fs::remove_file(VernamWallet::auth_keys_path(tmp.path())).unwrap();
         assert!(VernamWallet::open_with_passphrase(

@@ -560,9 +560,11 @@ impl OtsPublicKey {
 
 /// Air-gapped master secret seed (`sk_seed` + `sk_prf`) for deterministic `VOTS-MT` key derivation.
 ///
-/// Redacted in `Debug` and volatile-zeroized on `Drop`. Also derives a cryptographically isolated
-/// [`Self::view_key`] so watch-only wallets can scan/query shielded state without burning spend leaves.
-#[derive(Clone)]
+/// Redacted in `Debug`, volatile-zeroized on `Drop`, and non-`Clone` in production/`mainnet` builds
+/// (`HIGH-03`) so callers cannot duplicate secret signing material across independent leaf counters.
+/// Also derives a cryptographically isolated [`Self::view_key`] so watch-only wallets can scan/query
+/// shielded state without burning spend leaves.
+#[cfg_attr(all(feature = "bench-sim", not(feature = "mainnet")), derive(Clone))]
 pub struct OtsSecretSeed {
     sk_seed: [u8; 32],
     sk_prf: [u8; 32],
@@ -600,20 +602,28 @@ impl OtsSecretSeed {
         Self { sk_seed, sk_prf }
     }
 
-    /// Construct from explicit `(sk_seed, sk_prf)` (e.g., decrypted from `OtsKeystoreWal`).
+    /// Construct from explicit `(sk_seed, sk_prf)` (restricted to test/bench-sim externally;
+    /// mainnet builds restrict construction to `pub(crate)` for `OtsKeystoreWal`, `HIGH-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub const fn from_parts(sk_seed: [u8; 32], sk_prf: [u8; 32]) -> Self {
         Self { sk_seed, sk_prf }
     }
 
-    /// Borrow `sk_seed` (for keystore persistence only).
+    /// Crate-internal constructor for `OtsKeystoreWal` decryption on mainnet builds (`HIGH-03`).
+    #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+    pub(crate) const fn from_parts(sk_seed: [u8; 32], sk_prf: [u8; 32]) -> Self {
+        Self { sk_seed, sk_prf }
+    }
+
+    /// Borrow `sk_seed` (crate-internal for `OtsKeystoreWal` persistence only, `HIGH-03`).
     #[inline]
-    pub fn sk_seed(&self) -> &[u8; 32] {
+    pub(crate) fn sk_seed(&self) -> &[u8; 32] {
         &self.sk_seed
     }
 
-    /// Borrow `sk_prf` (for keystore persistence only).
+    /// Borrow `sk_prf` (crate-internal for `OtsKeystoreWal` persistence only, `HIGH-03`).
     #[inline]
-    pub fn sk_prf(&self) -> &[u8; 32] {
+    pub(crate) fn sk_prf(&self) -> &[u8; 32] {
         &self.sk_prf
     }
 
@@ -787,6 +797,20 @@ impl OtsMerkleTree {
             let leaf_index = u32::try_from(leaf_index_u64).map_err(|_| OtsError::TreeExhausted)?;
             self.sign_leaf_inner(seed, leaf_index, domain, chain_id, msg)
         })
+    }
+
+    /// Idempotent crash-retry signing exclusively for `OtsKeystoreWal` when re-deriving the
+    /// exact bit-identical deterministic signature for the immediately preceding WAL-burned
+    /// `(leaf_index, tier-bound wal_digest)` pair (`HIGH-03`).
+    pub(crate) fn sign_idempotent_wal_retry(
+        &self,
+        seed: &OtsSecretSeed,
+        prev_burned_leaf: u32,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        self.sign_leaf_inner(seed, prev_burned_leaf, domain, chain_id, msg)
     }
 
     /// Sign `msg` using raw `leaf_index` (restricted to test/bench-sim builds externally;
@@ -2514,7 +2538,7 @@ mod tests {
 
     #[test]
     fn test_domain_separation_and_key_rotate_tx() {
-        // Confirm RegisterLegacy (4) != P2pTx (5) — historical collision permanently eliminated!
+        // Confirm RegisterLegacy (4) != P2pTx (5) - historical collision permanently eliminated!
         assert_ne!(TxDomain::RegisterLegacy.to_u8(), TxDomain::P2pTx.to_u8());
 
         let old_seed = OtsSecretSeed::from_master_seed(&[0x01u8; 32]);
