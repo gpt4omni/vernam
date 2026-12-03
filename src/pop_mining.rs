@@ -81,6 +81,13 @@ pub const DEFAULT_CHALLENGE_SLOT_COUNT: usize = 4;
 /// cross-epoch pad recycling and cross-validator pad theft with bounded memory.
 pub const DEFAULT_REPLAY_WINDOW_EPOCHS: u64 = 64;
 
+/// Protocol upper bound on mined OTP pad pages per PoP batch (MED-07: prevents RAM and
+/// snapshot-size DoS across `PopPreBeaconCommitWindow`, `PopAuditor`, and `PopReplayRegistry`).
+pub const MAX_POP_PAD_PAGES: usize = 1_024;
+
+/// Protocol upper bound on mined MPC Beaver triples per PoP batch (MED-07).
+pub const MAX_POP_BEAVER_TRIPLES: usize = 4_096;
+
 /// Default lower bound for 255-df byte chi-square (catches unnaturally flat counters / 8-bit LCGs).
 pub const DEFAULT_MIN_CHI_SQUARE_255: f64 = 110.0;
 
@@ -215,6 +222,13 @@ pub enum PopError {
         provider_id: ValidatorId,
         counterparty_id: ValidatorId,
     },
+    /// Authenticated counterparty signed a delivery receipt with an invalid Carter-Wegman MAC
+    /// (CRIT-06). Because `PeerReceiptKey` is withheld from the provider, fault is attributed
+    /// strictly to `counterparty_id`, slashing `counterparty_id` instead of framing `provider_id`.
+    CounterpartyReceiptMacFraud {
+        provider_id: ValidatorId,
+        counterparty_id: ValidatorId,
+    },
     /// Pad sample, batch commitment, or peer receipt was replayed from an earlier epoch or another validator.
     CrossEpochPadReplay {
         validator_id: ValidatorId,
@@ -258,6 +272,7 @@ impl PopError {
             | Self::SelfCoSignForbidden(_)
             | Self::UnauthorizedCounterparty { .. }
             | Self::InvalidPeerReceiptMac { .. }
+            | Self::CounterpartyReceiptMacFraud { .. }
             | Self::CrossEpochPadReplay { .. }
             | Self::SimulatedProvenanceForbidden => Some(SlashingOffense::InconsistentMpcShare),
             Self::QkdQberExceeded { .. }
@@ -268,6 +283,19 @@ impl PopError {
             | Self::UnauthenticatedSubmission(_)
             | Self::CoordinatorRejected(_)
             | Self::InvalidParameter(_) => None,
+        }
+    }
+
+    /// Resolve which validator is cryptographically at fault for a slashable PoP error (CRIT-06).
+    ///
+    /// When a beacon-assigned counterparty signs a `BilateralDeliveryReceipt` carrying a corrupt
+    /// `counterparty_mac`, the honest provider cannot verify `counterparty_mac` (since
+    /// `PeerReceiptKey` is secret to counterparty + auditor). Fault is therefore attributed to
+    /// `counterparty_id` rather than `submitter_id`.
+    pub const fn slashed_validator_id(&self, submitter_id: ValidatorId) -> ValidatorId {
+        match self {
+            Self::CounterpartyReceiptMacFraud { counterparty_id, .. } => *counterparty_id,
+            _ => submitter_id,
         }
     }
 }
@@ -346,6 +374,13 @@ impl fmt::Display for PopError {
             } => write!(
                 f,
                 "invalid counterparty Carter-Wegman receipt MAC for provider {provider_id} / counterparty {counterparty_id}"
+            ),
+            Self::CounterpartyReceiptMacFraud {
+                provider_id,
+                counterparty_id,
+            } => write!(
+                f,
+                "counterparty {counterparty_id} signed a bilateral delivery receipt with an invalid Carter-Wegman MAC for honest provider {provider_id}"
             ),
             Self::CrossEpochPadReplay {
                 validator_id,
@@ -1685,6 +1720,24 @@ impl PopReplayRegistry {
                 prior_epoch,
                 current_epoch,
             });
+        }
+
+        // MED-07: Enforce strict upper bounds before iterating or inserting digests into the
+        // sliding-window replay registry (prevents unbounded RAM and MAX_SNAPSHOT_BYTES DoS).
+        if commitment.pad_pages_mined > MAX_POP_PAD_PAGES
+            || commitment.page_digests.len() > MAX_POP_PAD_PAGES
+            || proof.audited_pad_samples.len() > MAX_POP_PAD_PAGES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: pad_pages_mined exceeds MAX_POP_PAD_PAGES",
+            ));
+        }
+        if commitment.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || commitment.beaver_triple_digests.len() > MAX_POP_BEAVER_TRIPLES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: beaver_triples_mined exceeds MAX_POP_BEAVER_TRIPLES",
+            ));
         }
 
         // H-37: Check EVERY committed pad page digest (including unopened pages!) against history.
@@ -3184,6 +3237,24 @@ impl PopAuditor {
         if proof.beaver_triples_mined == 0 || commitment.beaver_triples_mined == 0 {
             return Err(PopError::EmptyBatch("proof claims 0 mined Beaver triples"));
         }
+        // MED-07: Enforce strict upper bounds on PoP batch dimensions.
+        if proof.pad_pages_mined > MAX_POP_PAD_PAGES
+            || commitment.pad_pages_mined > MAX_POP_PAD_PAGES
+            || commitment.page_digests.len() > MAX_POP_PAD_PAGES
+            || proof.page_digests.len() > MAX_POP_PAD_PAGES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: pad_pages_mined exceeds MAX_POP_PAD_PAGES",
+            ));
+        }
+        if proof.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || commitment.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || commitment.beaver_triple_digests.len() > MAX_POP_BEAVER_TRIPLES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: beaver_triples_mined exceeds MAX_POP_BEAVER_TRIPLES",
+            ));
+        }
         if commitment.pad_pages_mined != proof.pad_pages_mined
             || commitment.beaver_triples_mined != proof.beaver_triples_mined
         {
@@ -3808,6 +3879,42 @@ impl PopAuditor {
             )));
         };
 
+        // 7b. CRIT-06: Distinguish counterparty MAC sabotage from provider-verifiable receipt
+        //     mismatches. Because `counterparty_sig` already verified over `receipt_sign_bytes()`
+        //     (committing to `counterparty_mac`), and `registered_peer_key` is withheld from `vid`,
+        //     first verify all fields that `vid` CAN check publicly (assignment, counts, SHA3 roots).
+        //     If all provider-verifiable fields match but `peer_receipt.verify_mac` fails, fault
+        //     belongs exclusively to `cp` (`CounterpartyReceiptMacFraud`), slashing `cp` rather
+        //     than framing honest provider `vid`.
+        let commitment = &submission.authenticated_commitment.commitment;
+        let receipt = &submission.peer_receipt;
+        if receipt.provider_id == vid
+            && receipt.epoch == canonical_challenge.epoch
+            && receipt.pad_pages_delivered == commitment.pad_pages_mined
+            && receipt.beaver_triples_delivered == commitment.beaver_triples_mined
+            && pairing_schedule.verify_assignment(vid, cp).is_ok()
+        {
+            let expected_pages_root = compute_pages_sha3_root(
+                commitment.validator_id,
+                canonical_challenge.epoch,
+                &commitment.page_digests,
+            );
+            let expected_beaver_root = compute_beaver_sha3_root(
+                commitment.validator_id,
+                canonical_challenge.epoch,
+                &commitment.beaver_triple_digests,
+            );
+            if ct_eq_32(&expected_pages_root, &receipt.pages_commitment_root)
+                && ct_eq_32(&expected_beaver_root, &receipt.beaver_commitment_root)
+                && !receipt.verify_mac(registered_peer_key)
+            {
+                return Err(PopError::CounterpartyReceiptMacFraud {
+                    provider_id: vid,
+                    counterparty_id: cp,
+                });
+            }
+        }
+
         // 8. Delegate to full beacon-paired bilateral PoP verification.
         let mut verified = Self::verify_beacon_bilateral_proof_with_policy(
             &submission.authenticated_commitment.commitment,
@@ -3910,6 +4017,19 @@ impl PopPreBeaconCommitWindow {
         if c.pad_pages_mined == 0 || c.beaver_triples_mined == 0 {
             return Err(PopError::EmptyBatch(
                 "pre-beacon commitment must contain > 0 pad pages and > 0 Beaver triples",
+            ));
+        }
+        // MED-07: Enforce strict protocol upper bounds before hashing/verifying digests.
+        if c.pad_pages_mined > MAX_POP_PAD_PAGES || c.page_digests.len() > MAX_POP_PAD_PAGES {
+            return Err(PopError::InvalidParameter(
+                "MED-07: pre-beacon commitment pad_pages_mined exceeds MAX_POP_PAD_PAGES",
+            ));
+        }
+        if c.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || c.beaver_triple_digests.len() > MAX_POP_BEAVER_TRIPLES
+        {
+            return Err(PopError::InvalidParameter(
+                "MED-07: pre-beacon commitment beaver_triples_mined exceeds MAX_POP_BEAVER_TRIPLES",
             ));
         }
         if c.page_digests.len() != c.pad_pages_mined
@@ -4394,15 +4514,18 @@ impl PopEpochCoordinator {
                     }
                 }
                 Err(err) => {
+                    // CRIT-06: Attribute slashing to the cryptographically proven guilty validator
+                    // (counterparty_id on CounterpartyReceiptMacFraud, submitter otherwise).
+                    let blamed_validator = err.slashed_validator_id(validator_id);
                     let slashing = err.slashing_offense().and_then(|offense| {
-                        tokenomics.slash_validator(validator_id, offense).ok()
+                        tokenomics.slash_validator(blamed_validator, offense).ok()
                     });
                     outcomes.push(PopAuditOutcome::Rejected {
-                        validator_id,
+                        validator_id: blamed_validator,
                         error: err.clone(),
                         slashing: slashing.clone(),
                     });
-                    rejected.push((validator_id, err, slashing));
+                    rejected.push((blamed_validator, err, slashing));
                 }
             }
         }
@@ -4507,15 +4630,18 @@ impl PopEpochCoordinator {
                     }
                 }
                 Err(err) => {
+                    // CRIT-06: Attribute slashing to the cryptographically proven guilty validator
+                    // (counterparty_id on CounterpartyReceiptMacFraud, submitter otherwise).
+                    let blamed_validator = err.slashed_validator_id(validator_id);
                     let slashing = err.slashing_offense().and_then(|offense| {
-                        tokenomics.slash_validator(validator_id, offense).ok()
+                        tokenomics.slash_validator(blamed_validator, offense).ok()
                     });
                     outcomes.push(PopAuditOutcome::Rejected {
-                        validator_id,
+                        validator_id: blamed_validator,
                         error: err.clone(),
                         slashing: slashing.clone(),
                     });
-                    rejected.push((validator_id, err, slashing));
+                    rejected.push((blamed_validator, err, slashing));
                 }
             }
         }
@@ -4608,15 +4734,18 @@ impl PopEpochCoordinator {
                     }
                 }
                 Err(err) => {
+                    // CRIT-06: Attribute slashing to the cryptographically proven guilty validator
+                    // (counterparty_id on CounterpartyReceiptMacFraud, submitter otherwise).
+                    let blamed_validator = err.slashed_validator_id(validator_id);
                     let slashing = err.slashing_offense().and_then(|offense| {
-                        tokenomics.slash_validator(validator_id, offense).ok()
+                        tokenomics.slash_validator(blamed_validator, offense).ok()
                     });
                     outcomes.push(PopAuditOutcome::Rejected {
-                        validator_id,
+                        validator_id: blamed_validator,
                         error: err.clone(),
                         slashing: slashing.clone(),
                     });
-                    rejected.push((validator_id, err, slashing));
+                    rejected.push((blamed_validator, err, slashing));
                 }
             }
         }
@@ -4693,15 +4822,18 @@ impl PopEpochCoordinator {
                     }
                 }
                 Err(err) => {
+                    // CRIT-06: Attribute slashing to the cryptographically proven guilty validator
+                    // (counterparty_id on CounterpartyReceiptMacFraud, submitter otherwise).
+                    let blamed_validator = err.slashed_validator_id(validator_id);
                     let slashing = err.slashing_offense().and_then(|offense| {
-                        tokenomics.slash_validator(validator_id, offense).ok()
+                        tokenomics.slash_validator(blamed_validator, offense).ok()
                     });
                     outcomes.push(PopAuditOutcome::Rejected {
-                        validator_id,
+                        validator_id: blamed_validator,
                         error: err.clone(),
                         slashing: slashing.clone(),
                     });
-                    rejected.push((validator_id, err, slashing));
+                    rejected.push((blamed_validator, err, slashing));
                 }
             }
         }
@@ -7065,6 +7197,130 @@ mod tests {
         assert!(matches!(
             audit_pad_entropy_extended(&short_page, &PopAuditPolicy::default()),
             Err(PopError::EntropyAuditFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_r9_crit06_counterparty_mac_sabotage_slashes_counterparty_and_med07_bounds() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+
+        let mut engine = TokenomicsEngine::with_defaults();
+        for vid in 0..4u64 {
+            engine.register_genesis_validator(vid).unwrap();
+        }
+        let _ = engine.settle_epoch();
+        let epoch = engine.current_epoch();
+
+        let keys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x61 + vid as u8; 32], 4))
+            .collect();
+        let mut auth = ValidatorAuthRegistry::new();
+        for k in &keys {
+            auth.register_public_key(k.public_key());
+        }
+        let active: Vec<u64> = vec![0, 1, 2, 3];
+        let pairing_gamma = 0xCAFE_BABE_1234_5678u128;
+        let challenge_gamma = 0xDEAD_BEEF_8765_4321u128;
+        let schedule = BeaconPairingSchedule::derive(epoch, &active, pairing_gamma).unwrap();
+        let cp0 = schedule.expected_counterparty(0).unwrap();
+
+        let mut peer_keys = BTreeMap::new();
+        let pk0 = PeerReceiptKey::generate();
+        peer_keys.insert((0u64, cp0), pk0.clone());
+
+        let (mut batch0, commit0, mut rcpt0) =
+            PopMiner::mine_bilateral_pad_batch(0, cp0, epoch, 8, 8, &pk0).unwrap();
+        // Byzantine counterparty flips 1 bit in `counterparty_mac` and signs receipt_sign_bytes()!
+        rcpt0.counterparty_mac[0] ^= 0x01;
+
+        let mut win = PopPreBeaconCommitWindow::open(epoch, pairing_gamma).unwrap();
+        let mut ac0 = AuthenticatedPopCommitment {
+            commitment: commit0.clone(),
+            validator_sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        ac0.validator_sig = keys[0].sign_message(&ac0.canonical_sign_bytes());
+        win.register_commitment(ac0.clone(), &auth).unwrap();
+        win.seal_with_challenge_beacon(challenge_gamma).unwrap();
+
+        let ch0 = win.issue_challenge_for(0).unwrap();
+        let proof0 = PopMiner::answer_challenge(&mut batch0, &ch0);
+        let mut sub0 = AuthenticatedPopSubmission {
+            authenticated_commitment: ac0,
+            proof: proof0,
+            proof_sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+            peer_receipt: rcpt0,
+            counterparty_sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: cp0,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+            provenance: PopTransportProvenance::Tier1EtsiQkd,
+        };
+        sub0.proof_sig = keys[0].sign_message(&sub0.proof_sign_bytes());
+        sub0.counterparty_sig = keys[cp0 as usize].sign_message(&sub0.receipt_sign_bytes());
+
+        let bond_provider_before = engine.vault(0).unwrap().bond;
+        let bond_cp_before = engine.vault(cp0).unwrap().bond;
+        let mut replay = PopReplayRegistry::default();
+        let mut liveness = BTreeMap::new();
+        liveness.insert(0u64, (1u64, 1u64));
+
+        let report = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch(
+            &win,
+            &active,
+            &peer_keys,
+            &liveness,
+            &mut engine,
+            &mut replay,
+            &[AuthenticatedBeaconPopSubmission {
+                submission: sub0,
+                challenge: ch0,
+            }],
+            &auth,
+            false,
+        )
+        .unwrap();
+
+        assert!(report.accepted.is_empty());
+        assert_eq!(report.rejected.len(), 1);
+        let (blamed_id, err, slash_opt) = &report.rejected[0];
+        assert_eq!(*blamed_id, cp0, "CRIT-06: Byzantine counterparty must be blamed, not provider");
+        assert_eq!(
+            err,
+            &PopError::CounterpartyReceiptMacFraud {
+                provider_id: 0,
+                counterparty_id: cp0,
+            }
+        );
+        let slash = slash_opt.as_ref().expect("CRIT-06: counterparty must be slashed 50%");
+        assert_eq!(slash.validator_id, cp0);
+        assert_eq!(engine.vault(0).unwrap().bond, bond_provider_before, "honest provider bond must stay untouched");
+        assert!(engine.vault(cp0).unwrap().bond < bond_cp_before, "Byzantine counterparty bond must be slashed");
+
+        // MED-07: Oversized pad_pages_mined / beaver_triples_mined must be rejected!
+        let mut oversized_win = PopPreBeaconCommitWindow::open(epoch + 1, pairing_gamma).unwrap();
+        let mut bad_commit = commit0.clone();
+        bad_commit.epoch = epoch + 1;
+        bad_commit.pad_pages_mined = MAX_POP_PAD_PAGES + 1;
+        let bad_ac = AuthenticatedPopCommitment {
+            commitment: bad_commit,
+            validator_sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        assert!(matches!(
+            oversized_win.register_commitment(bad_ac, &auth),
+            Err(PopError::InvalidParameter(_))
         ));
     }
 }
