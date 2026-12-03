@@ -815,7 +815,7 @@ impl HomomorphicDeltaNetter {
         )
     }
 
-    /// Verify a validator quorum (`>= quorum` unique committee members) signed `header`.
+    /// Verify a validator quorum (`>= quorum` unique committee members) signed `header` (M-16).
     pub fn verify_checkpoint_quorum(
         header: &ShardCheckpointHeader,
         votes: &[(ValidatorId, ValidatorVoteSig)],
@@ -827,23 +827,32 @@ impl HomomorphicDeltaNetter {
                 "validator committee must contain >= 4 distinct validators",
             ));
         }
+        // M-16: Cap vote slice length and deduplicate `vid` BEFORE expensive WOTS+ verification,
+        // short-circuiting immediately once quorum is reached!
+        let max_votes = committee.len().saturating_mul(2);
+        if votes.len() > max_votes {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "vote slice exceeds committee bound (M-16)",
+            ));
+        }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = header.signing_bytes();
+        let mut seen_vids: BTreeSet<ValidatorId> = BTreeSet::new();
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in votes {
-            if !committee.contains(vid) {
+            if !committee.contains(vid) || !seen_vids.insert(*vid) {
                 continue;
             }
             if verifier.verify_validator_vote(*vid, &msg, sig) {
                 valid_signers.insert(*vid);
+                if valid_signers.len() >= quorum {
+                    return Ok(());
+                }
             }
         }
-        if valid_signers.len() < quorum {
-            return Err(FractalMeshError::InvalidCheckpointHeader(
-                "insufficient valid validator quorum signatures on ShardCheckpointHeader",
-            ));
-        }
-        Ok(())
+        Err(FractalMeshError::InvalidCheckpointHeader(
+            "insufficient valid validator quorum signatures on ShardCheckpointHeader",
+        ))
     }
 }
 
@@ -1081,6 +1090,11 @@ impl RsErasureDa {
                 need: self.k,
             });
         }
+        if shreds.len() > self.n {
+            return Err(FractalMeshError::InvalidDaProof(
+                "too many DA shreds provided (> n)",
+            ));
+        }
         let cols = shreds[0].symbols.len();
         // M-13: Reject cols == 0 (eliminates dual empty encoding!) and bound total_symbols upfront.
         if cols == 0 {
@@ -1260,6 +1274,49 @@ impl RsErasureDa {
         shreds: &[RsDaShred],
         expected_da_root: &[u8; 32],
     ) -> Result<Vec<u8>, FractalMeshError> {
+        // M-16: Enforce `self.k <= shreds.len() <= self.n`, deduplicate `sh.index`, and bound
+        // symbol dimensions STRICTLY BEFORE calling `verify_shred_inclusion` (prevents O(M) heap +
+        // SHA3-256 DoS from duplicate or oversized untrusted shreds!).
+        if shreds.len() < self.k {
+            return Err(FractalMeshError::InsufficientDaShreds {
+                have: shreds.len(),
+                need: self.k,
+            });
+        }
+        if shreds.len() > self.n {
+            return Err(FractalMeshError::InvalidDaProof(
+                "too many DA shreds provided (> n)",
+            ));
+        }
+        let cols = shreds[0].symbols.len();
+        if cols == 0 {
+            return Err(FractalMeshError::InvalidDaProof(
+                "shred symbols cannot be empty (cols == 0)",
+            ));
+        }
+        let total_symbols = cols
+            .checked_mul(self.k)
+            .ok_or(FractalMeshError::InvalidParameters("symbol count overflow"))?;
+        let max_allowed_symbols = (MAX_DA_PAYLOAD_BYTES / 15) + self.k + 2;
+        if total_symbols > max_allowed_symbols {
+            return Err(FractalMeshError::InvalidDaProof(
+                "shred symbol count exceeds MAX_DA_PAYLOAD_BYTES bound",
+            ));
+        }
+        let mut seen = HashSet::with_capacity(shreds.len());
+        for sh in shreds {
+            if sh.index == 0 || sh.index > self.n {
+                return Err(FractalMeshError::InvalidShredIndex(sh.index));
+            }
+            if sh.symbols.len() != cols {
+                return Err(FractalMeshError::InvalidParameters(
+                    "mismatched shred symbol column count",
+                ));
+            }
+            if !seen.insert(sh.index) {
+                return Err(FractalMeshError::DuplicateShredIndex(sh.index));
+            }
+        }
         for sh in shreds {
             if !self.verify_shred_inclusion(sh, expected_da_root) {
                 return Err(FractalMeshError::InvalidDaProof(
@@ -1705,9 +1762,14 @@ impl ShardDeltaFraudProof {
                 "missing SDFP/SDFM magic",
             ));
         }
-        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        // L-14: Checked usize conversion and multiplication to prevent 32-bit wrap -> OOM panic.
+        let count = usize::try_from(u32::from_le_bytes(bytes[4..8].try_into().unwrap()))
+            .map_err(|_| FractalMeshError::InvalidCheckpointHeader("count exceeds usize"))?;
+        let payload_bytes = count
+            .checked_mul(ACCOUNT_NET_DELTA_WIRE_LEN)
+            .ok_or(FractalMeshError::InvalidCheckpointHeader("count overflow"))?;
         let expected_len = min_len
-            .checked_add(count * ACCOUNT_NET_DELTA_WIRE_LEN)
+            .checked_add(payload_bytes)
             .ok_or(FractalMeshError::InvalidCheckpointHeader("count overflow"))?;
         if bytes.len() != expected_len {
             return Err(FractalMeshError::InvalidCheckpointHeader(
@@ -2451,16 +2513,24 @@ impl AtomicShardTeleportNode {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
 
-        // 4. Verify `>= quorum` distinct source-shard committee signatures over the receipt.
+        // 4. Verify `>= quorum` distinct source-shard committee signatures over the receipt (M-16).
+        let max_votes = src_committee.len().saturating_mul(2);
+        if receipt.source_quorum_sigs.len() > max_votes {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
         let quorum = crate::safety_finality::bft_quorum_size(src_committee.len());
         let q_msg = receipt.quorum_signing_bytes(&cp.new_root);
+        let mut seen_vids: BTreeSet<ValidatorId> = BTreeSet::new();
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in &receipt.source_quorum_sigs {
-            if !src_committee.contains(vid) {
+            if !src_committee.contains(vid) || !seen_vids.insert(*vid) {
                 continue;
             }
             if verifier.verify_validator_vote(*vid, &q_msg, sig) {
                 valid_signers.insert(*vid);
+                if valid_signers.len() >= quorum {
+                    break;
+                }
             }
         }
         if valid_signers.len() < quorum {
@@ -2518,14 +2588,22 @@ impl AtomicShardTeleportNode {
             pending.expiry_epoch,
             dst_epoch,
         );
+        let max_votes = dst_committee.len().saturating_mul(2);
+        if dst_non_claim_sigs.len() > max_votes {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
         let quorum = crate::safety_finality::bft_quorum_size(dst_committee.len());
+        let mut seen_vids: BTreeSet<ValidatorId> = BTreeSet::new();
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in dst_non_claim_sigs {
-            if !dst_committee.contains(vid) {
+            if !dst_committee.contains(vid) || !seen_vids.insert(*vid) {
                 continue;
             }
             if verifier.verify_validator_vote(*vid, &msg, sig) {
                 valid_signers.insert(*vid);
+                if valid_signers.len() >= quorum {
+                    break;
+                }
             }
         }
         if valid_signers.len() < quorum {
@@ -2595,14 +2673,22 @@ impl AtomicShardTeleportNode {
             &nullifier,
             dst_claim_epoch,
         );
+        let max_votes = dst_committee.len().saturating_mul(2);
+        if dst_claim_sigs.len() > max_votes {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
         let quorum = crate::safety_finality::bft_quorum_size(dst_committee.len());
+        let mut seen_vids: BTreeSet<ValidatorId> = BTreeSet::new();
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in dst_claim_sigs {
-            if !dst_committee.contains(vid) {
+            if !dst_committee.contains(vid) || !seen_vids.insert(*vid) {
                 continue;
             }
             if verifier.verify_validator_vote(*vid, &msg, sig) {
                 valid_signers.insert(*vid);
+                if valid_signers.len() >= quorum {
+                    break;
+                }
             }
         }
         if valid_signers.len() < quorum {

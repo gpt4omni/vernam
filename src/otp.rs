@@ -1082,7 +1082,9 @@ impl WalPadBook {
 
         let mut book_salt = [0u8; 32];
         fill_os_random(&mut book_salt);
-        let (slot_enc_key, auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
+        let (raw_slot_enc_key, raw_auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
+        let slot_enc_key_guard = crate::ct_hardening::ZeroizeBuf::new(raw_slot_enc_key);
+        let auth_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(raw_auth_mac_key);
         let flags = if kek.is_some() { PAD_FLAG_EXTERNAL_KEK } else { 0 };
 
         // Write authenticated 88-byte v2 data header.
@@ -1093,7 +1095,7 @@ impl WalPadBook {
         header[16..20].copy_from_slice(&flags.to_be_bytes());
         header[20..24].copy_from_slice(&0u32.to_be_bytes());
         header[24..56].copy_from_slice(&book_salt);
-        let hdr_mac = pad_header_mac(&auth_mac_key, &header[0..56]);
+        let hdr_mac = pad_header_mac(auth_mac_key_guard.as_bytes(), &header[0..56]);
         header[56..88].copy_from_slice(&hdr_mac);
         data_file.write_all(&header)?;
         data_file.sync_all()?;
@@ -1102,11 +1104,16 @@ impl WalPadBook {
         wal_file.write_all(WAL_MAGIC)?;
         wal_file.sync_all()?;
 
-        let wal_chain_tip = pad_wal_genesis_tip(&auth_mac_key, &book_salt);
-        persist_pad_hwm(&hwm_path, 0, &wal_chain_tip, &auth_mac_key)?;
+        let wal_chain_tip = pad_wal_genesis_tip(auth_mac_key_guard.as_bytes(), &book_salt);
+        persist_pad_hwm(&hwm_path, 0, &wal_chain_tip, auth_mac_key_guard.as_bytes())?;
 
         // Persist directory entries for newly created pad & WAL files on Unix.
         sync_parent_dir(&data_path)?;
+
+        let slot_enc_key = *slot_enc_key_guard.as_bytes();
+        let auth_mac_key = *auth_mac_key_guard.as_bytes();
+        drop(slot_enc_key_guard);
+        drop(auth_mac_key_guard);
 
         let mut book = Self {
             data_path,
@@ -1257,11 +1264,11 @@ impl WalPadBook {
         let mut stored_hdr_mac = [0u8; 32];
         stored_hdr_mac.copy_from_slice(&header[56..88]);
 
-        let (mut slot_enc_key, mut auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
-        let expected_hdr_mac = pad_header_mac(&auth_mac_key, &header[0..56]);
+        let (raw_slot_enc_key, raw_auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
+        let slot_enc_key_guard = crate::ct_hardening::ZeroizeBuf::new(raw_slot_enc_key);
+        let auth_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(raw_auth_mac_key);
+        let expected_hdr_mac = pad_header_mac(auth_mac_key_guard.as_bytes(), &header[0..56]);
         if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
-            zeroize_slice(&mut slot_enc_key);
-            zeroize_slice(&mut auth_mac_key);
             return Err(OtpError::CorruptStorage(
                 "pad file header MAC verification failed (wrong KEK or corrupted header)".into(),
             ));
@@ -1274,10 +1281,8 @@ impl WalPadBook {
 
         // Read companion HWM anchor BEFORE WAL replay so truncation/rollback fails closed!
         let hwm_state = if hwm_path.exists() {
-            Some(read_and_verify_pad_hwm(&hwm_path, &auth_mac_key)?)
+            Some(read_and_verify_pad_hwm(&hwm_path, auth_mac_key_guard.as_bytes())?)
         } else if require_hwm_file {
-            zeroize_slice(&mut slot_enc_key);
-            zeroize_slice(&mut auth_mac_key);
             return Err(OtpError::CorruptStorage(
                 "missing companion pad book HWM anchor (refusing WAL rollback risk)".into(),
             ));
@@ -1298,8 +1303,6 @@ impl WalPadBook {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if total_slots > 0 || hwm_state.is_some() {
-                    zeroize_slice(&mut slot_enc_key);
-                    zeroize_slice(&mut auth_mac_key);
                     return Err(OtpError::CorruptStorage(
                         "companion WAL file missing for non-empty pad book (refusing to risk pad reuse)"
                             .into(),
@@ -1318,8 +1321,6 @@ impl WalPadBook {
                 f
             }
             Err(e) => {
-                zeroize_slice(&mut slot_enc_key);
-                zeroize_slice(&mut auth_mac_key);
                 return Err(e.into());
             }
         };
@@ -1327,12 +1328,10 @@ impl WalPadBook {
         let wal_len = wal_file.metadata()?.len();
         let mut wal_burned = BTreeSet::new();
         let mut wal_seq: u64 = 0;
-        let mut wal_chain_tip = pad_wal_genesis_tip(&auth_mac_key, &book_salt);
+        let mut wal_chain_tip = pad_wal_genesis_tip(auth_mac_key_guard.as_bytes(), &book_salt);
 
         if wal_len == 0 {
             if total_slots > 0 || hwm_state.is_some() {
-                zeroize_slice(&mut slot_enc_key);
-                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage(
                     "companion WAL file is empty for non-empty pad book".into(),
                 ));
@@ -1341,8 +1340,6 @@ impl WalPadBook {
             wal_file.sync_all()?;
         } else {
             if wal_len < WAL_HEADER_LEN {
-                zeroize_slice(&mut slot_enc_key);
-                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage(
                     "WAL file shorter than magic header".into(),
                 ));
@@ -1351,8 +1348,6 @@ impl WalPadBook {
             wal_file.seek(SeekFrom::Start(0))?;
             wal_file.read_exact(&mut wal_hdr)?;
             if &wal_hdr != WAL_MAGIC {
-                zeroize_slice(&mut slot_enc_key);
-                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage("invalid WAL magic header".into()));
             }
 
@@ -1369,8 +1364,14 @@ impl WalPadBook {
                 let pid_inv = u64::from_be_bytes(wal_rec[17..25].try_into().unwrap());
                 let mut rec_mac = [0u8; 32];
                 rec_mac.copy_from_slice(&wal_rec[25..57]);
-                let expected_mac =
-                    pad_wal_chain_mac(&auth_mac_key, &wal_chain_tip, op, seq, pid, pid_inv);
+                let expected_mac = pad_wal_chain_mac(
+                    auth_mac_key_guard.as_bytes(),
+                    &wal_chain_tip,
+                    op,
+                    seq,
+                    pid,
+                    pid_inv,
+                );
                 if op == WAL_OP_BURN
                     && seq == wal_seq
                     && pid_inv == !pid
@@ -1381,8 +1382,6 @@ impl WalPadBook {
                     wal_seq = wal_seq.saturating_add(1);
                     valid_wal_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
                 } else {
-                    zeroize_slice(&mut slot_enc_key);
-                    zeroize_slice(&mut auth_mac_key);
                     // Fail closed on ANY corrupted full-length WAL record; silently truncating
                     // a full record could un-burn a spent pad page and cause a two-time-pad.
                     return Err(OtpError::CorruptStorage(format!(
@@ -1401,17 +1400,15 @@ impl WalPadBook {
         // Cross-check replayed WAL chain against companion authenticated HWM anchor (MED-10).
         if let Some((hwm_burns, hwm_tip)) = hwm_state {
             if wal_seq < hwm_burns || (wal_seq == hwm_burns && !ct_eq_32(&wal_chain_tip, &hwm_tip)) {
-                zeroize_slice(&mut slot_enc_key);
-                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage(format!(
                     "pad WAL truncation/rollback detected: WAL seq={wal_seq} lags authenticated HWM anchor burns={hwm_burns}"
                 )));
             }
             if wal_seq > hwm_burns {
-                persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, &auth_mac_key)?;
+                persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, auth_mac_key_guard.as_bytes())?;
             }
         } else {
-            persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, &auth_mac_key)?;
+            persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, auth_mac_key_guard.as_bytes())?;
         }
 
         let mut needs_data_sync = false;
@@ -1493,14 +1490,14 @@ impl WalPadBook {
                     let mut stored_slot_mac = [0u8; PAGE_SLOT_MAC_BYTES];
                     stored_slot_mac.copy_from_slice(&rec_buf[9 + ct_len..9 + ct_len + PAGE_SLOT_MAC_BYTES]);
                     let expected_slot_mac =
-                        pad_slot_mac(&auth_mac_key, page_id, slot_idx, state, ct);
+                        pad_slot_mac(auth_mac_key_guard.as_bytes(), page_id, slot_idx, state, ct);
                     if !ct_eq_32(&stored_slot_mac, &expected_slot_mac) {
                         return Err(OtpError::CorruptStorage(format!(
                             "slot MAC authentication failed at slot {slot_idx}"
                         )));
                     }
                     let mut pt = ZeroizeBuf(ct.to_vec());
-                    pad_slot_xor_stream(&slot_enc_key, page_id, slot_idx, &mut pt.0);
+                    pad_slot_xor_stream(slot_enc_key_guard.as_bytes(), page_id, slot_idx, &mut pt.0);
                     let mac_r = u128::from_be_bytes(pt.0[0..16].try_into().unwrap());
                     let mac_s = u128::from_be_bytes(pt.0[16..32].try_into().unwrap());
                     if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
@@ -1550,6 +1547,11 @@ impl WalPadBook {
         if needs_data_sync {
             data_file.sync_all()?;
         }
+
+        let slot_enc_key = *slot_enc_key_guard.as_bytes();
+        let auth_mac_key = *auth_mac_key_guard.as_bytes();
+        drop(slot_enc_key_guard);
+        drop(auth_mac_key_guard);
 
         Ok(Self {
             data_path,

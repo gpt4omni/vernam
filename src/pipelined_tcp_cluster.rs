@@ -304,7 +304,42 @@ pub fn compute_pairwise_wave_vote_tag(
     tag
 }
 
-/// Read and Carter-Wegman-MAC-verify ONE `VRM3` frame from a buffered TCP reader into `buf`.
+/// M-15: Hard overall wall-clock read deadline per `VRM3` frame (header + payload + MAC) to
+/// defeat pre-MAC Slowloris trickle attacks (e.g., 1 byte every 9 seconds).
+pub const MAX_VRM3_FRAME_READ_DURATION: Duration = Duration::from_secs(10);
+
+fn read_exact_with_frame_deadline<R: Read>(
+    reader: &mut R,
+    mut dest: &mut [u8],
+    frame_start: Instant,
+    max_frame_duration: Duration,
+    eof_err: PipelinedTcpError,
+) -> Result<(), PipelinedTcpError> {
+    while !dest.is_empty() {
+        if frame_start.elapsed() > max_frame_duration {
+            return Err(PipelinedTcpError::Io(
+                "M-15: VRM3 frame wall-clock read deadline exceeded".into(),
+            ));
+        }
+        match reader.read(dest) {
+            Ok(0) => return Err(eof_err),
+            Ok(n) => {
+                dest = &mut dest[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
+        }
+    }
+    if frame_start.elapsed() > max_frame_duration {
+        return Err(PipelinedTcpError::Io(
+            "M-15: VRM3 frame wall-clock read deadline exceeded".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read and Carter-Wegman-MAC-verify ONE `VRM3` frame from a buffered TCP reader into `buf`,
+/// enforcing a hard overall wall-clock deadline (`MAX_VRM3_FRAME_READ_DURATION`, M-15).
 ///
 /// H-08: Enforces `expected_sender_id`, `seq_no > *last_rx_seq`, `allowed_kinds`, and kind-specific
 /// payload length bounds immediately after reading the 24-byte header (BEFORE reading or allocating
@@ -320,6 +355,32 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
     max_payload_bytes: usize,
     buf: &mut Vec<u8>,
 ) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
+    read_and_verify_vrm3_frame_with_deadline(
+        reader,
+        r_root,
+        s_root,
+        expected_sender_id,
+        last_rx_seq,
+        allowed_kinds,
+        max_payload_bytes,
+        MAX_VRM3_FRAME_READ_DURATION,
+        buf,
+    )
+}
+
+/// Read and Carter-Wegman-MAC-verify ONE `VRM3` frame with an explicit wall-clock deadline (M-15).
+#[allow(clippy::too_many_arguments)]
+pub fn read_and_verify_vrm3_frame_with_deadline<R: Read>(
+    reader: &mut R,
+    r_root: u128,
+    s_root: u128,
+    expected_sender_id: u32,
+    last_rx_seq: &mut u64,
+    allowed_kinds: &[u8],
+    max_payload_bytes: usize,
+    max_frame_duration: Duration,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
     let mut hdr = [0u8; VRM3_HEADER_LEN];
     // M-12: Read byte 0 first so clean EOF (0 bytes) returns Ok(None), while a truncated
     // partial header (1..23 bytes) returns Err(InvalidFrame) instead of silent Ok(None)!
@@ -333,13 +394,15 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
             Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
         }
     }
-    match reader.read_exact(&mut hdr[1..]) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(PipelinedTcpError::InvalidFrame("truncated VRM3 header"));
-        }
-        Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
-    }
+    // M-15: Start hard per-frame wall-clock timer as soon as byte 0 arrives!
+    let frame_start = Instant::now();
+    read_exact_with_frame_deadline(
+        reader,
+        &mut hdr[1..],
+        frame_start,
+        max_frame_duration,
+        PipelinedTcpError::InvalidFrame("truncated VRM3 header"),
+    )?;
 
     if hdr[0..4] != VRM3_MAGIC || hdr[4] != VRM3_VERSION {
         return Err(PipelinedTcpError::InvalidFrame("bad VRM3 magic/version"));
@@ -398,7 +461,13 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
     let mut chunk = [0u8; 64 * 1024];
     while remaining > 0 {
         let to_read = remaining.min(chunk.len());
-        reader.read_exact(&mut chunk[..to_read])?;
+        read_exact_with_frame_deadline(
+            reader,
+            &mut chunk[..to_read],
+            frame_start,
+            max_frame_duration,
+            PipelinedTcpError::InvalidFrame("truncated VRM3 payload/MAC"),
+        )?;
         buf.extend_from_slice(&chunk[..to_read]);
         remaining -= to_read;
     }
@@ -1533,11 +1602,11 @@ pub struct FollowerConsensusState {
     /// at `MAX_OVERRIDE_CANDIDATES_PER_WAVE` per wave so a bogus bad-MAC batch cannot shadow a
     /// real split-tag batch awaiting H-20 3-of-4 quorum commit-override.
     quorum_override_candidates: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
-    /// H-28: Bounded buffer of future pipelined `KIND_DAG_BATCH` payloads (`wave > next_stage_wave`)
-    /// replayed sequentially once an earlier wave commits via H-20 quorum override.
-    pending_batches: BTreeMap<u64, Vec<u8>>,
-    /// Auth context captured only while `pending_batches` is non-empty (zero steady-path overhead).
-    pending_batch_auth_ctx: Option<(Vec<[u8; 32]>, u128, u128)>,
+    /// H-28 / L-13: Multi-candidate bounded buffer of future pipelined `KIND_DAG_BATCH` payloads
+    /// keyed by `(wave_id -> batch_digest -> (payload, sender_verifier_keys, r_batch, s_batch))`,
+    /// capped at `MAX_OVERRIDE_CANDIDATES_PER_WAVE` per wave so neither a spoofed candidate nor a
+    /// stale auth context can poison future pipelined waves!
+    pending_batches: BTreeMap<u64, BTreeMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>, u128, u128)>>,
     /// H-27: Multi-candidate out-of-order PrepareQC buffer (sorted descending by voter count).
     pending_precommits: BTreeMap<u64, Vec<Vec<u8>>>,
     /// H-27: Multi-candidate out-of-order CommitQC buffer (sorted descending by voter count).
@@ -1592,7 +1661,6 @@ impl FollowerConsensusState {
             staged_waves: BTreeMap::new(),
             quorum_override_candidates: BTreeMap::new(),
             pending_batches: BTreeMap::new(),
-            pending_batch_auth_ctx: None,
             pending_precommits: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             next_stage_wave: 0,
@@ -1709,33 +1777,33 @@ impl FollowerConsensusState {
             .retain(|&w, _| w >= self.next_stage_wave);
         while self.staged_waves.len() < self.max_staged_waves {
             let next_w = self.next_stage_wave;
-            let Some(payload) = self.pending_batches.remove(&next_w) else {
+            let Some(candidates) = self.pending_batches.remove(&next_w) else {
                 break;
             };
-            let Some((ref keys, r_batch, s_batch)) = self.pending_batch_auth_ctx else {
-                break;
-            };
-            let keys_cloned = keys.clone();
-            if self
-                .try_stage_single_batch(&payload, &keys_cloned, r_batch, s_batch, out)
-                .is_ok()
-            {
-                progressed = true;
-            } else {
-                // Next buffered wave also failed local auth (stashed for H-20 override); wait for its CommitQC.
+            let mut staged_this_wave = false;
+            for (_digest, (payload, keys, r_batch, s_batch)) in candidates {
+                if self
+                    .try_stage_single_batch(&payload, &keys, r_batch, s_batch, out)
+                    .is_ok()
+                {
+                    staged_this_wave = true;
+                    progressed = true;
+                    break;
+                }
+            }
+            if !staged_this_wave {
+                // Next buffered wave's candidates failed local auth (each stashed in
+                // quorum_override_candidates for H-20 override); wait for its CommitQC.
                 break;
             }
-        }
-        if self.pending_batches.is_empty() {
-            self.pending_batch_auth_ctx = None;
         }
         progressed
     }
 
     /// Stage an incoming `KIND_DAG_BATCH` onto `speculative_accounts` (leaving `committed_accounts`
     /// untouched), storing ONLY the compact account diff (M-13), enforcing `max_staged_waves`,
-    /// buffering future pipelined waves within window during H-20 overrides (H-28), and draining
-    /// buffered out-of-order PreCommit/Commit QCs without ever dropping emitted votes (C-20, H-22).
+    /// buffering future pipelined waves within window during H-20 overrides (H-28, L-13), and
+    /// draining buffered out-of-order PreCommit/Commit QCs without ever dropping emitted votes (C-20, H-22).
     pub fn on_batch(
         &mut self,
         payload: &[u8],
@@ -1755,23 +1823,32 @@ impl FollowerConsensusState {
             ));
         }
         if peeked_wave > self.next_stage_wave {
-            // H-28: Under pipelining (W > 1), future waves w+1..w+W-1 arrive while wave w awaits
-            // H-20 quorum commit-override. Buffer within `max_staged_waves` window instead of
-            // permanently dropping them!
+            // H-28 / L-13: Under pipelining (W > 1), future waves w+1..w+W-1 arrive while wave w
+            // awaits H-20 quorum commit-override. Buffer multi-candidate `(wave, batch_digest)`
+            // entries with each batch's own live auth context!
             if peeked_wave >= self.next_commit_wave.saturating_add(self.max_staged_waves as u64) {
                 return Err(PipelinedTcpError::InvalidFrame(
                     "non-sequential KIND_DAG_BATCH wave_id",
                 ));
             }
-            // Validate SoA payload framing before buffering.
-            let _ = compute_soa_batch_content_digest(payload)?;
-            if !self.pending_batches.contains_key(&peeked_wave)
-                && self.pending_batches.len() < self.max_staged_waves
+            // Validate SoA payload framing and compute digest before buffering.
+            let content_digest = compute_soa_batch_content_digest(payload)?;
+            if self.pending_batches.contains_key(&peeked_wave)
+                || self.pending_batches.len() < self.max_staged_waves
             {
-                self.pending_batches.insert(peeked_wave, payload.to_vec());
-                if self.pending_batch_auth_ctx.is_none() {
-                    self.pending_batch_auth_ctx =
-                        Some((sender_verifier_keys.to_vec(), r_batch, s_batch));
+                let wave_map = self.pending_batches.entry(peeked_wave).or_default();
+                if wave_map.contains_key(&content_digest)
+                    || wave_map.len() < MAX_OVERRIDE_CANDIDATES_PER_WAVE
+                {
+                    wave_map.insert(
+                        content_digest,
+                        (
+                            payload.to_vec(),
+                            sender_verifier_keys.to_vec(),
+                            r_batch,
+                            s_batch,
+                        ),
+                    );
                 }
             }
             return Ok(FollowerStepOutput::default());
@@ -2178,6 +2255,9 @@ struct ClusterCleanupGuard {
     peer_senders: Vec<Arc<FiberDelaySender>>,
     follower_handles: Vec<JoinHandle<()>>,
     vote_addrs: Vec<SocketAddr>,
+    /// M-15: Retain cloned accepted `vstream` handles so drop() can call `shutdown(Shutdown::Both)`
+    /// to unblock `vote_readers` immediately without waiting for `SO_RCVTIMEO`.
+    vote_streams: Vec<TcpStream>,
     vote_readers: Vec<JoinHandle<()>>,
 }
 
@@ -2186,6 +2266,9 @@ impl Drop for ClusterCleanupGuard {
         self.shutdown.store(true, Ordering::Release);
         for peer in &self.peer_senders {
             peer.close();
+        }
+        for vs in self.vote_streams.drain(..) {
+            let _ = vs.shutdown(Shutdown::Both);
         }
         for va in &self.vote_addrs {
             let _ = TcpStream::connect(va).map(|s| s.shutdown(Shutdown::Both));
@@ -2331,6 +2414,7 @@ pub fn run_pipelined_tcp_consensus(
         peer_senders: Vec::with_capacity(3),
         follower_handles: Vec::with_capacity(3),
         vote_addrs: vote_addrs.clone(),
+        vote_streams: Vec::with_capacity(3),
         vote_readers: Vec::with_capacity(3),
     };
 
@@ -2539,6 +2623,10 @@ pub fn run_pipelined_tcp_consensus(
         let vstream = accept_with_timeout(&vl, Duration::from_secs(10), &shutdown)?;
         let _ = vstream.set_nodelay(true);
         let _ = vstream.set_read_timeout(Some(Duration::from_secs(10)));
+        // M-15: Retain cloned stream handle in ClusterCleanupGuard for immediate Shutdown::Both on drop.
+        if let Ok(vs_clone) = vstream.try_clone() {
+            cleanup.vote_streams.push(vs_clone);
+        }
         let pm = Arc::clone(&prepare_masks);
         let ppt = Arc::clone(&prepare_peer_tags);
         let cm = Arc::clone(&commit_masks);
@@ -2579,7 +2667,12 @@ pub fn run_pipelined_tcp_consensus(
                         ) {
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_VOTE => {
                                 let p = &buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + DAG_VOTE_PAYLOAD_LEN];
-                                let wave_id = u64::from_le_bytes(p[0..8].try_into().unwrap()) as usize;
+                                // L-13: Checked conversion from u64 -> usize (prevents 32-bit truncation).
+                                let Ok(wave_id) =
+                                    usize::try_from(u64::from_le_bytes(p[0..8].try_into().unwrap()))
+                                else {
+                                    break;
+                                };
                                 let mut vote_digest = [0u8; 32];
                                 vote_digest.copy_from_slice(&p[8..40]);
                                 let mut tag_a = [0u8; 16];
@@ -2648,7 +2741,12 @@ pub fn run_pipelined_tcp_consensus(
                             }
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_COMMIT_VOTE => {
                                 let p = &buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + DAG_VOTE_PAYLOAD_LEN];
-                                let wave_id = u64::from_le_bytes(p[0..8].try_into().unwrap()) as usize;
+                                // L-13: Checked conversion from u64 -> usize (prevents 32-bit truncation).
+                                let Ok(wave_id) =
+                                    usize::try_from(u64::from_le_bytes(p[0..8].try_into().unwrap()))
+                                else {
+                                    break;
+                                };
                                 let mut vote_digest = [0u8; 32];
                                 vote_digest.copy_from_slice(&p[8..40]);
                                 let mut tag_a = [0u8; 16];
@@ -2728,7 +2826,12 @@ pub fn run_pipelined_tcp_consensus(
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_COMMIT_ACK => {
                                 let p = &buf
                                     [VRM3_HEADER_LEN..VRM3_HEADER_LEN + DAG_COMMIT_ACK_PAYLOAD_LEN];
-                                let wave_id = u64::from_le_bytes(p[0..8].try_into().unwrap()) as usize;
+                                // L-13: Checked conversion from u64 -> usize (prevents 32-bit truncation).
+                                let Ok(wave_id) =
+                                    usize::try_from(u64::from_le_bytes(p[0..8].try_into().unwrap()))
+                                else {
+                                    break;
+                                };
                                 let mut ack_digest = [0u8; 32];
                                 ack_digest.copy_from_slice(&p[8..40]);
                                 if wave_id >= total_w {

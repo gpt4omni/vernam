@@ -1393,16 +1393,24 @@ impl TxAuthProof {
         let mut cursor = 1usize;
 
         let read_len_prefixed = |cursor: &mut usize| -> Result<&[u8], OtsError> {
-            if *cursor + 4 > bytes.len() {
+            let hdr_end = cursor
+                .checked_add(4)
+                .ok_or_else(|| OtsError::InvalidEncoding("proof length cursor overflow".into()))?;
+            if hdr_end > bytes.len() {
                 return Err(OtsError::InvalidEncoding("truncated proof length".into()));
             }
-            let len = u32::from_be_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap()) as usize;
-            *cursor += 4;
-            if *cursor + len > bytes.len() {
+            let len_u32 = u32::from_be_bytes(bytes[*cursor..hdr_end].try_into().unwrap());
+            let len = usize::try_from(len_u32)
+                .map_err(|_| OtsError::InvalidEncoding("proof length exceeds usize".into()))?;
+            *cursor = hdr_end;
+            let payload_end = cursor
+                .checked_add(len)
+                .ok_or_else(|| OtsError::InvalidEncoding("proof payload length overflow".into()))?;
+            if payload_end > bytes.len() {
                 return Err(OtsError::InvalidEncoding("truncated proof payload".into()));
             }
-            let slice = &bytes[*cursor..*cursor + len];
-            *cursor += len;
+            let slice = &bytes[*cursor..payload_end];
+            *cursor = payload_end;
             Ok(slice)
         };
 
@@ -1413,12 +1421,14 @@ impl TxAuthProof {
                 Self::ItUss { sig }
             }
             AuthTier::OtsHash => {
-                if cursor + OTS_PUBKEY_BYTES > bytes.len() {
+                let pk_end = cursor
+                    .checked_add(OTS_PUBKEY_BYTES)
+                    .ok_or_else(|| OtsError::InvalidEncoding("OtsPublicKey offset overflow".into()))?;
+                if pk_end > bytes.len() {
                     return Err(OtsError::InvalidEncoding("truncated OtsPublicKey".into()));
                 }
-                let sender_pubkey =
-                    OtsPublicKey::from_bytes(&bytes[cursor..cursor + OTS_PUBKEY_BYTES])?;
-                cursor += OTS_PUBKEY_BYTES;
+                let sender_pubkey = OtsPublicKey::from_bytes(&bytes[cursor..pk_end])?;
+                cursor = pk_end;
                 let ob = read_len_prefixed(&mut cursor)?;
                 let sig = OtsSignature::from_bytes(ob)?;
                 Self::OtsHash { sender_pubkey, sig }
@@ -1426,12 +1436,14 @@ impl TxAuthProof {
             AuthTier::HybridDual => {
                 let ub = read_len_prefixed(&mut cursor)?;
                 let uss_sig = UssSignature::from_bytes(ub)?;
-                if cursor + OTS_PUBKEY_BYTES > bytes.len() {
+                let pk_end = cursor
+                    .checked_add(OTS_PUBKEY_BYTES)
+                    .ok_or_else(|| OtsError::InvalidEncoding("OtsPublicKey offset overflow".into()))?;
+                if pk_end > bytes.len() {
                     return Err(OtsError::InvalidEncoding("truncated OtsPublicKey".into()));
                 }
-                let sender_pubkey =
-                    OtsPublicKey::from_bytes(&bytes[cursor..cursor + OTS_PUBKEY_BYTES])?;
-                cursor += OTS_PUBKEY_BYTES;
+                let sender_pubkey = OtsPublicKey::from_bytes(&bytes[cursor..pk_end])?;
+                cursor = pk_end;
                 let ob = read_len_prefixed(&mut cursor)?;
                 let ots_sig = OtsSignature::from_bytes(ob)?;
                 Self::HybridDual {

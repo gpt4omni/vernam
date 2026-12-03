@@ -2,6 +2,7 @@
 //! Stateless RPC Gateway, Decentralized P2P Node, Dishonest-Majority Security Self-Check,
 //! Testnet Server, and Multi-Core Speed Benchmarks.
 
+#[cfg(not(feature = "mainnet"))]
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -9,37 +10,40 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::adaptive_tuner::{AdaptiveProtocolController, EpochTelemetryInput};
 use vernam_rs::address::{Network, VernamAddress};
-#[cfg(any(feature = "agi", feature = "bench-sim"))]
+#[cfg(any(all(feature = "agi", not(feature = "mainnet")), all(feature = "bench-sim", not(feature = "mainnet"))))]
 use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader as AgentSessionHeader};
-#[cfg(feature = "agi")]
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::agent_capability::{
     AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker, DelegatedAgentWallet,
 };
-#[cfg(feature = "agi")]
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::agi_runtime::{
     AgiIntentBundle, AgiOp, AgiProgram, AgiRuntime, AgiRuntimeError, AgiSchema, BundleAuth,
     IntentLeg, ObjectOwner, PrincipalBundleSig,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::bft::{BftCluster, BftConfig, BinaryTx};
-#[cfg(feature = "agi")]
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::blind_compute_escrow::{BlindComputeEscrow, EscrowState};
 use vernam_rs::client_shield::{ClientBlindedVault, VaultError};
 use vernam_rs::cold_wallet::{
-    SignedTxFile, UnsignedTxFile, WatchOnlyWallet, airgapped_keygen_hybrid, airgapped_keygen_ots,
-    airgapped_sign_hybrid_tx_file, airgapped_sign_tx_file, online_prepare_unsigned_tx,
+    MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD, SignedTxFile, UnsignedTxFile, WatchOnlyWallet,
+    airgapped_keygen_hybrid, airgapped_keygen_ots, airgapped_sign_hybrid_tx_in_memory,
+    airgapped_sign_tx_file, airgapped_sign_tx_in_memory, online_prepare_unsigned_tx,
+    online_prepare_unsigned_tx_with_uss_hwm, validate_watch_wallet_name,
 };
 use vernam_rs::ct_hardening::ZeroizeBuf;
 use vernam_rs::epoch_ratchet::EpochRatchetEngine;
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::hyper_bench::{run_hyper_benchmark, run_wan_sol_benchmark};
-#[cfg(any(feature = "agi", feature = "bench-sim"))]
+#[cfg(any(all(feature = "agi", not(feature = "mainnet")), all(feature = "bench-sim", not(feature = "mainnet"))))]
 use vernam_rs::it_stream_channel::ItStreamChannel;
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::it_stream_channel::benchmark_l2_stream_ticks_per_sec;
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::localnet_harness::{
     LocalnetController, run_adversarial_parser_fuzz_suite, run_wan_sol_tcp_proof,
 };
@@ -48,48 +52,57 @@ use vernam_rs::ots_session::{
     SessionCapTracker, SessionDelegationCert, SessionDelegationHeader, SessionLane,
     bisect_invalid_tx, derive_batch_gamma,
 };
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::spdz_simd_batch::{SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend};
 use vernam_rs::spdz_simd_batch::{AntiMevDarkPoolBatch, OrderSide};
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::distributed_mpc::run_distributed_mpc_bench;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::dynamic_quorum::{
     CoreBondPolicy, QuorumDiversityProfile, compute_bft_params, reconstruct_secret,
     redistribute_ledger_accounts, split_secret, validate_committee_diversity,
     verify_committee_shares,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::entropy_beacon::{AutonomousEpochClock, BeaconConfig, OtpChannelKey, VernamBeacon};
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::entropy_harvester::default_commodity_extractor;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::fast_engine::run_speed_benchmarks;
 use vernam_rs::field::{add_mod, random_field_elem, random_nonzero_field_elem};
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::geo_triangulation::{
     DistanceProbeKey, respond_probe, verify_probe_response,
 };
 use vernam_rs::hw_entropy::{ContinuousHealthMonitor, discover_best_entropy_source};
 use vernam_rs::keccak::Sha3_256;
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::mpc_bytecode::{
     BytecodeMacKey, compile_vca, decode_authenticated, encode_authenticated, estimate_cost,
 };
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::mpc_defi::{
     AuctionMode, ConfidentialBallot, ConfidentialBallotBox, ConfidentialBid,
     ConfidentialDarkPoolAmm, ConfidentialSealedBidAuction, ConfidentialSwapRequest,
     DEFAULT_AMM_BIT_WIDTH, DEFAULT_AMM_FEE_BPS, DEFAULT_AUCTION_BIT_WIDTH,
 };
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::mpc_vm::{
     ESCROW_KEY_AMOUNT, ESCROW_KEY_BUYER_BAL, ESCROW_KEY_SELLER_BAL, ESCROW_KEY_SETTLED,
     MpcVmEngine, build_private_escrow_circuit,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::oblivious_shuffle::{
     AuthenticatedLedgerState, DealerShuffleSecret, ObliviousEpochMixer, ShuffleMaskCorrelation,
     TurboBeaverBank,
 };
-use vernam_rs::otp::{FRAME_BYTES, PadPage, WalPadBook, open_frame, seal_frame};
-#[cfg(feature = "agi")]
+use vernam_rs::otp::FRAME_BYTES;
+#[cfg(not(feature = "mainnet"))]
+use vernam_rs::otp::{PadPage, WalPadBook, open_frame, seal_frame};
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::ots_sig::OtsMerkleTree;
 use vernam_rs::ots_sig::{
-    MultiTierAuthVerifier, OtsSecretSeed, TxAuthProof, UnsignedTx, VernamAuthVerifier,
+    MultiTierAuthVerifier, OtsSecretSeed, TxAuthProof, TxDomain, UnsignedTx, VernamAuthVerifier,
 };
 use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
@@ -102,9 +115,11 @@ use vernam_rs::pop_mining::{
     PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof, PopReplayRegistry,
     PopTransportProvenance,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::pop_mining::{PopAuditPolicy, audit_pad_entropy_extended};
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::privacy_mpc::split_secret as split_mpc_secret;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD,
     ShardedPrivateLedger,
@@ -113,9 +128,11 @@ use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
     bridge_state_fraud_to_safety_fraud,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::qkd::{
-    AttackProfile, Bb84Channel, BufferedQkdPool, EntropySource, PoolConfig, QkdKeyProvider,
+    AttackProfile, Bb84Channel, BufferedQkdPool, PoolConfig, QkdKeyProvider,
 };
+use vernam_rs::qkd::EntropySource;
 use vernam_rs::rpc_gateway::{RpcGatewayConfig, StatelessRpcGateway};
 use vernam_rs::safety_finality::{
     BlockHeader, EquivocationProof, FraudAction, FraudProof, HashOtsPublicKey, LightClient,
@@ -130,7 +147,7 @@ use vernam_rs::state_validity::{
 use vernam_rs::storage::{
     run_prod_l1_durable_kernel_bench, run_prod_l1_durable_kernel_bench_in_dir,
 };
-#[cfg(feature = "testnet-http")]
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::testnet_server::{parse_hex_32, parse_json_u64_array};
@@ -138,14 +155,21 @@ use vernam_rs::testnet_server::{
     devnet_genesis_validator_pubkeys, format_validator_pubkeys_json, load_checkpoints_file,
     load_validator_pubkeys_file, parse_hex_u128, parse_json_str, parse_json_u64,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::tokenomics::{
-    DEFAULT_EXPRESS_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
-    OneTimeAuditKey, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket, SlashingOffense,
-    TokenomicsEngine, VERN_PER_VRNM,
+    EpochContribution, OneTimeAuditKey, SlashingOffense, TokenomicsEngine,
 };
+use vernam_rs::tokenomics::{
+    DEFAULT_EXPRESS_FEE, FeeLane, MAX_SUPPLY, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket,
+    VERN_PER_VRNM,
+};
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::simd_field::Field8x;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::turbo_crypto::run_turbo_crypto_bench;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::turbo_express::run_turbo_express_bench;
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::turbo_spdz::{
     SpdzBeaverReservoir, SpdzTransferGroup8x, TurboSpdzCommittee, execute_parallel_spdz_transfers,
 };
@@ -153,6 +177,7 @@ use vernam_rs::uss_it::{UssMessageLimbs, UssParams, UssVerifierKeyStore, UssWalB
 use vernam_rs::validator_daemon::{
     ValidatorDaemonConfig, run_standalone_daemon_cli_with_max_epochs,
 };
+#[cfg(not(feature = "mainnet"))]
 use vernam_rs::vault_recovery::{
     compute_blinded_helper_share, prepare_recovery_blinding, recover_single_share_at_x,
 };
@@ -161,6 +186,7 @@ use vernam_rs::wallet::{
     validate_wallet_name,
 };
 
+#[cfg(not(feature = "mainnet"))]
 fn fmt_vrnm(verns: u64) -> String {
     format!("{:.4} VRNM", verns as f64 / VERN_PER_VRNM as f64)
 }
@@ -250,24 +276,116 @@ fn parse_network_flag(args: &[String]) -> Result<Network, String> {
     }
 }
 
-fn parse_address_arg(raw: &str) -> Result<VernamAddress, String> {
-    if let Ok((_, addr)) = VernamAddress::from_bech32m(raw) {
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// M-12: Zeroizing heap passphrase buffer scrubbed via volatile writes on Drop.
+struct ZeroizePassphrase(Vec<u8>);
+
+impl ZeroizePassphrase {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+}
+
+impl Drop for ZeroizePassphrase {
+    fn drop(&mut self) {
+        vernam_rs::field::zeroize_slice(&mut self.0);
+    }
+}
+
+/// H-16: Strictly validate Bech32m network HRP (`vrnm` vs `tvrnm`) and local `watch_only.json`
+/// network against `expected_network` so cross-network transfers fail closed!
+fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddress, String> {
+    let trimmed = raw.trim();
+    if let Ok((addr_net, addr)) = VernamAddress::from_bech32m(trimmed) {
+        if addr_net != expected_network {
+            return Err(format!(
+                "H-16: Bech32m address '{trimmed}' belongs to {addr_net}, expected {expected_network} (HRP mismatch; refusing cross-network fund loss)"
+            ));
+        }
         return Ok(addr);
     }
-    if let Ok(addr) = VernamAddress::from_hex(raw) {
+    // If input looks like a malformed Bech32m vrnm/tvrnm address, fail immediately with a clear error.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("vrnm1") || lower.starts_with("tvrnm1") {
+        return Err(format!(
+            "invalid Bech32m Vernam address '{trimmed}' (checksum or encoding failed)"
+        ));
+    }
+    if let Ok(addr) = VernamAddress::from_hex(trimmed) {
         return Ok(addr);
     }
-    // Also allow passing a local wallet name whose directory contains watch_only.json.
-    if let Ok(valid) = validate_wallet_name(raw) {
+    // Also allow passing a local wallet name whose directory contains watch_only.json,
+    // strictly validating that its network matches `expected_network`.
+    if let Ok(valid) = validate_wallet_name(trimmed) {
         let wp = wallet_base_dir().join(valid).join("watch_only.json");
         if wp.exists() {
             let w = WatchOnlyWallet::load_json(&wp)
-                .map_err(|e| format!("failed to load watch_only.json for '{raw}': {e}"))?;
+                .map_err(|e| format!("failed to load watch_only.json for '{trimmed}': {e}"))?;
+            if w.network != expected_network {
+                return Err(format!(
+                    "H-16: local watch wallet '{trimmed}' is on {}, expected {expected_network} (refusing cross-network fund loss)",
+                    w.network
+                ));
+            }
             return Ok(w.address);
         }
     }
     Err(format!(
-        "invalid Vernam address '{raw}' (expected vrnm1.../tvrnm1... Bech32m, 64-char hex, or local OTS wallet name)"
+        "invalid Vernam address '{trimmed}' (expected {} Bech32m, 64-char hex, or local {expected_network} OTS wallet name)",
+        match expected_network {
+            Network::Mainnet => "vrnm1...",
+            Network::Testnet => "tvrnm1...",
+        }
     ))
 }
 
@@ -304,28 +422,90 @@ fn resolve_watch_wallet_with_dir(
     Ok((w, Some(wdir)))
 }
 
-/// L-18: Resolve optional wallet passphrase safely from `--passphrase-file <path>`,
-/// `VRNM_WALLET_PASSPHRASE` env var, or (deprecated, warns to stderr) `--passphrase <pw>`.
-fn resolve_passphrase(args: &[String]) -> Result<Option<String>, String> {
+/// M-12 / L-18: Resolve optional wallet passphrase safely into a zeroizing heap guard from
+/// `--passphrase-file <0600 path>` (`O_NOFOLLOW` + `fstat` regular-file + `mode & 0o077 == 0` +
+/// 4 KiB cap), `VRNM_WALLET_PASSPHRASE` env var, or (non-mainnet only, deprecated) `--passphrase`.
+/// Rejects empty passphrases across all sources and hard-disables `--passphrase` on mainnet!
+fn resolve_passphrase(args: &[String]) -> Result<Option<ZeroizePassphrase>, String> {
+    const MAX_PASSPHRASE_FILE_BYTES: usize = 4096;
     if let Some(path) = get_flag(args, "--passphrase-file") {
-        let raw = fs::read_to_string(&path)
+        use std::io::Read;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("M-12: failed to open --passphrase-file '{path}' (O_NOFOLLOW): {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("M-12: failed to fstat --passphrase-file '{path}': {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "M-12: --passphrase-file '{path}' must be a regular file (symlinks/FIFOs rejected)"
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "M-12: --passphrase-file '{path}' has overly permissive mode {mode:o}; chmod 0600 required"
+                ));
+            }
+        }
+        let mut buf = ZeroizePassphrase(Vec::new());
+        file.take((MAX_PASSPHRASE_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf.0)
             .map_err(|e| format!("failed to read --passphrase-file '{path}': {e}"))?;
-        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
+        if buf.0.len() > MAX_PASSPHRASE_FILE_BYTES {
+            return Err(format!(
+                "M-12: --passphrase-file '{path}' exceeds maximum allowed size of {MAX_PASSPHRASE_FILE_BYTES} bytes"
+            ));
+        }
+        while matches!(buf.0.last(), Some(b'\r' | b'\n')) {
+            if let Some(last) = buf.0.last_mut() {
+                vernam_rs::field::zeroize_slice(std::slice::from_mut(last));
+            }
+            buf.0.pop();
+        }
+        if buf.0.is_empty() {
             return Err(format!("--passphrase-file '{path}' is empty"));
         }
-        return Ok(Some(trimmed));
+        return Ok(Some(buf));
     }
-    if let Ok(env_pw) = env::var("VRNM_WALLET_PASSPHRASE")
-        && !env_pw.is_empty()
-    {
-        return Ok(Some(env_pw));
+    if let Ok(env_pw) = env::var("VRNM_WALLET_PASSPHRASE") {
+        let buf = ZeroizePassphrase(env_pw.into_bytes());
+        if !buf.0.is_empty() {
+            return Ok(Some(buf));
+        }
     }
     if let Some(cli_pw) = get_flag(args, "--passphrase") {
-        eprintln!(
-            "WARNING: --passphrase exposes secrets via process arguments (/proc/cmdline) and shell history; prefer --passphrase-file <path> or VRNM_WALLET_PASSPHRASE."
-        );
-        return Ok(Some(cli_pw));
+        let buf = ZeroizePassphrase(cli_pw.into_bytes());
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = buf;
+            return Err(
+                "M-12: --passphrase is disabled in mainnet builds because CLI arguments expose secrets via /proc/<pid>/cmdline; use --passphrase-file <0600 path> or VRNM_WALLET_PASSPHRASE"
+                    .to_string(),
+            );
+        }
+        #[cfg(not(feature = "mainnet"))]
+        {
+            if buf.0.is_empty() {
+                return Err("M-12: --passphrase must not be empty".to_string());
+            }
+            eprintln!(
+                "WARNING: --passphrase exposes secrets via process arguments (/proc/cmdline) and shell history; prefer --passphrase-file <path> or VRNM_WALLET_PASSPHRASE."
+            );
+            return Ok(Some(buf));
+        }
     }
     Ok(None)
 }
@@ -421,6 +601,37 @@ fn resolve_prepare_tx_min_leaf(
     Ok((resolved, seq_path))
 }
 
+/// H-13: Resolve safe `min_unused_uss_slot` for `HybridDual` backup-restore fast-forward,
+/// bounding untrusted RPC jumps to `local_next_uss + MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD` unless
+/// `--min-uss-slot <u64>` is explicitly supplied.
+fn resolve_safe_min_uss_slot(
+    args: &[String],
+    local_next_uss: u64,
+    acct_json: Option<&str>,
+) -> Result<Option<u64>, String> {
+    if let Some(explicit_str) = get_flag(args, "--min-uss-slot") {
+        let explicit = explicit_str
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --min-uss-slot '{explicit_str}' (expected u64)"))?;
+        return Ok(Some(explicit));
+    }
+    match acct_json.and_then(|j| {
+        parse_json_u64(j, "min_unused_uss_slot")
+            .or_else(|| parse_json_u64(j, "uss_slots_burned"))
+    }) {
+        Some(rpc_slot) => {
+            let max_allowed = local_next_uss.saturating_add(MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD);
+            if rpc_slot > max_allowed {
+                return Err(format!(
+                    "H-13: untrusted RPC requested min_unused_uss_slot={rpc_slot} exceeding local_next_uss ({local_next_uss}) + {MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD}; pass --min-uss-slot {rpc_slot} explicitly if recovering from backup"
+                ));
+            }
+            Ok(Some(rpc_slot))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Require `uss_slots.bin` to exist when `--hybrid` is requested, failing closed rather than
 /// silently downgrading to OTS-only (M-32).
 fn require_uss_book_for_hybrid(wallet_dir: &Path) -> Result<PathBuf, String> {
@@ -501,6 +712,7 @@ fn resolve_server_validator_keys(
     Ok((keys, is_explicit))
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn cmd_validator_keys_export(args: &[String]) -> Result<(), String> {
     let count: usize = match get_flag(args, "--validators") {
         Some(s) => s.parse().map_err(|_| "invalid --validators <usize>")?,
@@ -557,11 +769,49 @@ fn persist_blinded_deposit_note_0600(
     Ok(dest)
 }
 
-/// Minimal zero-dependency HTTP/1.1 JSON POST helper with strict H-31 transport hardening:
+/// M-13: Strictly validate an ETSI GS QKD 014 peer/SAE ID (`[A-Za-z0-9_-]{1,64}`) before
+/// interpolating it into `/api/v1/keys/{peer_id}/enc_keys` to prevent HTTP path traversal and
+/// request-line injection.
+fn validate_etsi_peer_id(peer_id: &str) -> Result<(), String> {
+    if peer_id.is_empty()
+        || peer_id.len() > 64
+        || !peer_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "M-13: invalid ETSI peer_id '{peer_id}' (must match [A-Za-z0-9_-]{{1,64}})"
+        ));
+    }
+    Ok(())
+}
+
+/// Check if a host literal (without port) is syntactically a loopback IP or `localhost`.
+fn is_literal_loopback_or_localhost(host: &str) -> bool {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Extract host portion from `host:port` or `[ipv6]:port`.
+fn extract_host_from_host_port(host_port: &str) -> &str {
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((v6, _)) = rest.split_once(']')
+    {
+        return v6;
+    }
+    host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port)
+}
+
+/// Minimal zero-dependency HTTP/1.1 JSON POST helper with strict H-31 & M-13 transport hardening:
 /// - Rejects `https://` URLs fail-closed (NEVER silently downgrades HTTPS to plaintext HTTP).
-/// - Rejects CR/LF/NUL injection in `base_url` or `path`.
-/// - Requires the resolved target socket address to be loopback when `require_loopback` is true
-///   (mandatory for raw OTP pad delivery in devnet `/pop/cosign`, H-31).
+/// - Rejects whitespace, control chars, `..`, `?`, and `#` in `base_url` or `path`.
+/// - Pre-DNS rejects external hosts and verifies ALL resolved socket addresses are loopback when
+///   `require_loopback` is true.
+/// - Enforces an overall wall-clock response deadline and 16 MiB size cap.
 fn http_post_json_checked(
     base_url: &str,
     path: &str,
@@ -569,18 +819,21 @@ fn http_post_json_checked(
     require_loopback: bool,
 ) -> Result<String, String> {
     use std::io::{Read, Write};
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 
     let trimmed = base_url.trim();
-    if trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-        || path.contains('\r')
-        || path.contains('\n')
-        || path.contains('\0')
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
         || !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('?')
+        || path.contains('#')
     {
-        return Err("invalid URL or path (CR/LF/NUL control bytes rejected)".to_string());
+        return Err(
+            "invalid URL or path (CR/LF/NUL/whitespace/control bytes or path traversal rejected)"
+                .to_string(),
+        );
     }
     if trimmed.to_ascii_lowercase().starts_with("https://") {
         return Err(
@@ -593,22 +846,30 @@ fn http_post_json_checked(
         .or_else(|| trimmed.strip_prefix("HTTP://"))
         .unwrap_or(trimmed);
     let host_port = stripped.split('/').next().unwrap_or(stripped);
-    let mut addrs = host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host_port} for {path} failed: {e}"))?;
-    let target_sa = addrs
-        .next()
-        .ok_or_else(|| format!("no socket address resolved for {host_port}"))?;
-    if require_loopback && !target_sa.ip().is_loopback() {
+    let host_only = extract_host_from_host_port(host_port);
+    if require_loopback && !is_literal_loopback_or_localhost(host_only) {
         return Err(format!(
-            "refusing plaintext HTTP transmission of sensitive OTP material to non-loopback host {host_port} ({}) (H-31)",
+            "refusing plaintext HTTP transmission of sensitive OTP material to non-loopback host {host_port} (M-13/H-31)"
+        ));
+    }
+    let addrs: Vec<SocketAddr> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_port} for {path} failed: {e}"))?
+        .collect();
+    let target_sa = *addrs
+        .first()
+        .ok_or_else(|| format!("no socket address resolved for {host_port}"))?;
+    if require_loopback && !addrs.iter().all(|sa| sa.ip().is_loopback()) {
+        return Err(format!(
+            "refusing plaintext HTTP transmission of sensitive OTP material to non-loopback host {host_port} ({}) (M-13/H-31)",
             target_sa.ip()
         ));
     }
     let mut stream = TcpStream::connect_timeout(&target_sa, Duration::from_secs(10))
         .map_err(|e| format!("connect {host_port} for {path} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let total_deadline = Duration::from_secs(15);
+    let _ = stream.set_read_timeout(Some(total_deadline));
+    let _ = stream.set_write_timeout(Some(total_deadline));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -617,12 +878,32 @@ fn http_post_json_checked(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write {path} failed: {e}"))?;
-    // L-10: Bound HTTP response read to 16 MiB so a malicious peer cannot OOM the CLI.
-    let mut raw = Vec::new();
-    stream
-        .take(16 * 1024 * 1024)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read {path} response failed: {e}"))?;
+    // L-10 / M-13: Bound HTTP response read to 16 MiB AND a hard 15s overall wall-clock deadline!
+    const MAX_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let deadline = Instant::now() + total_deadline;
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!("read {path} response wall-clock deadline exceeded"));
+        };
+        if remaining.is_zero() {
+            return Err(format!("read {path} response wall-clock deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read {path} response failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_RESP_BYTES {
+            return Err(format!(
+                "read {path} response exceeded maximum size ({MAX_RESP_BYTES} bytes)"
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
     let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
         return Err(format!("malformed HTTP response from {path}"));
@@ -826,7 +1107,8 @@ fn cmd_security_check() -> Result<(), String> {
     // Pillar 1: Air-Gapped Offline OTS Keygen + WAL Burn-Before-Sign + Tamper/Replay Rejection
     println!("[1/10] Air-Gapped Offline OTS Keygen (vrnm1...) + WAL Burn + Anti-Tamper/Replay");
     let ots_dir = base_tmp.join("alice_ots");
-    let (watch, _wp) = airgapped_keygen_ots(&ots_dir, "alice", Network::Mainnet, 4, None, false)
+    let check_pw: &[u8] = b"vernam-security-check-ephemeral";
+    let (watch, _wp) = airgapped_keygen_ots(&ots_dir, "alice", Network::Mainnet, 4, Some(check_pw), false)
         .map_err(|e| format!("keygen_ots: {e}"))?;
     let addr_str = watch.address.to_bech32m(watch.network);
     let recip = VernamAddress::from_bytes([0x55u8; 32]);
@@ -834,7 +1116,7 @@ fn cmd_security_check() -> Result<(), String> {
     let s_path = base_tmp.join("s.json");
     online_prepare_unsigned_tx(&watch, recip, 1_000, 100, 0, 10_000, 0, None, &u_path)
         .map_err(|e| format!("prepare: {e}"))?;
-    let signed_file = airgapped_sign_tx_file(&ots_dir, None, &u_path, &s_path)
+    let signed_file = airgapped_sign_tx_file(&ots_dir, Some(check_pw), &u_path, &s_path)
         .map_err(|e| format!("sign_offline: {e}"))?;
     let mut verifier = MultiTierAuthVerifier::public_ots_only();
     verifier
@@ -1170,7 +1452,7 @@ fn cmd_security_check() -> Result<(), String> {
 
     // Pillar 7: Glass-Break Honest-Minority Recovery (Live Chaos + <= 4 KB UniversalFraudCert)
     println!("[7/10] Glass-Break Honest-Minority Recovery & <= 4 KB UniversalFraudCert");
-    #[cfg(feature = "bench-sim")]
+    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
     {
         let chaos = LocalnetController::run_chaos_fault_injection()
             .map_err(|e| format!("glass-break chaos: {e}"))?;
@@ -1188,7 +1470,7 @@ fn cmd_security_check() -> Result<(), String> {
             chaos.reconstituted_committee
         );
     }
-    #[cfg(not(feature = "bench-sim"))]
+    #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
     {
         let prod = run_prod_l1_durable_kernel_bench(4, 32)
             .map_err(|e| format!("durable kernel self-check: {e}"))?;
@@ -1332,7 +1614,7 @@ fn cmd_security_check() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "bench-sim")]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 fn cmd_localnet_chaos() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v4.0 - LIVE MULTI-NODE TCP CHAOS & ADVERSARIAL FUZZING");
@@ -1368,7 +1650,7 @@ fn cmd_localnet_chaos() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "agi")]
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 fn cmd_agi_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v4.0 - ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
@@ -1682,18 +1964,25 @@ fn resolve_node_hardened_mode(args: &[String], bind_addr: &str) -> Result<bool, 
         }
         #[cfg(not(feature = "mainnet"))]
         {
-            let host = bind_addr
-                .split_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(bind_addr)
-                .trim_matches(|c| c == '[' || c == ']');
-            let is_loopback = host.eq_ignore_ascii_case("localhost")
-                || host == "127.0.0.1"
-                || host == "::1";
-            if !is_loopback && !unsafe_devnet {
-                return Err(format!(
-                    "HIGH-16: refusing --devnet on non-loopback bind '{bind_addr}' (exposes public devnet keys and /faucet); bind loopback or pass --unsafe-devnet explicitly"
-                ));
+            use std::net::{SocketAddr, ToSocketAddrs};
+            if !unsafe_devnet {
+                let host = extract_host_from_host_port(bind_addr);
+                if !is_literal_loopback_or_localhost(host) {
+                    return Err(format!(
+                        "HIGH-16: refusing --devnet on non-loopback bind '{bind_addr}' (exposes public devnet keys and /faucet); bind loopback or pass --unsafe-devnet explicitly"
+                    ));
+                }
+                // L-12: Always perform post-resolution loopback verification so poisoned /etc/hosts
+                // or DNS for `localhost` cannot bind a non-loopback interface in --devnet mode!
+                let resolved: Vec<SocketAddr> = bind_addr
+                    .to_socket_addrs()
+                    .map_err(|e| format!("HIGH-16: failed to resolve --bind '{bind_addr}': {e}"))?
+                    .collect();
+                if resolved.is_empty() || !resolved.iter().all(|sa| sa.ip().is_loopback()) {
+                    return Err(format!(
+                        "HIGH-16: refusing --devnet on '{bind_addr}' because resolved address is not loopback; bind 127.0.0.1/::1 or pass --unsafe-devnet explicitly"
+                    ));
+                }
             }
             return Ok(false);
         }
@@ -2801,18 +3090,32 @@ fn load_miner_validator_key(
     let explicit_leaf_wal = get_flag(args, "--validator-leaf-wal").map(PathBuf::from);
     let init_new_wal = has_flag(args, "--init-validator-leaf-wal") || has_flag(args, "--init-leaf-wal");
     let seed_hex_opt: Option<Vec<u8>> = if let Some(ref kp) = keystore_path {
+        use std::io::Read;
+        // L-12: Open once with O_NOFOLLOW + fstat on the open FD to eliminate path TOCTOU!
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        let file = opts.open(kp).map_err(|e| {
+            format!("M-32: failed to open --validator-keystore '{}' (O_NOFOLLOW): {e}", kp.display())
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            format!("failed to fstat --validator-keystore '{}': {e}", kp.display())
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "M-32: --validator-keystore '{}' must be a regular file (not a symlink)",
+                kp.display()
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(kp).map_err(|e| {
-                format!("failed to stat --validator-keystore '{}': {e}", kp.display())
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "M-32: --validator-keystore '{}' must be a regular file (not a symlink)",
-                    kp.display()
-                ));
-            }
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(format!(
                     "M-32: --validator-keystore '{}' has overly permissive mode {:o}; chmod 0600 required",
@@ -2821,8 +3124,18 @@ fn load_miner_validator_key(
                 ));
             }
         }
-        let mut raw = fs::read(kp)
+        const MAX_KEYSTORE_SEED_BYTES: usize = 4096;
+        let mut raw = Vec::new();
+        file.take((MAX_KEYSTORE_SEED_BYTES as u64) + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| format!("failed to read --validator-keystore '{}': {e}", kp.display()))?;
+        if raw.len() > MAX_KEYSTORE_SEED_BYTES {
+            vernam_rs::field::zeroize_slice(&mut raw);
+            return Err(format!(
+                "M-32: --validator-keystore '{}' exceeds {MAX_KEYSTORE_SEED_BYTES} bytes",
+                kp.display()
+            ));
+        }
         let trimmed = raw
             .iter()
             .copied()
@@ -2947,11 +3260,13 @@ fn resolve_pop_miner_transport(args: &[String]) -> Result<PopMinerTransport, Str
     if let Some(kme_url) = etsi_url {
         let peer_id = get_flag(args, "--etsi-peer-id")
             .or_else(|| env::var("VRNM_ETSI_PEER_ID").ok())
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 "HIGH-17: --etsi-qkd-url requires --etsi-peer-id <sae_id> (or VRNM_ETSI_PEER_ID)"
                     .to_string()
             })?;
+        validate_etsi_peer_id(&peer_id)?;
         return Ok(PopMinerTransport::EtsiQkd014 { kme_url, peer_id });
     }
     if dev_sim {
@@ -2984,6 +3299,7 @@ fn submit_remote_pop_round(
 ) -> Result<RemotePopRoundResult, String> {
     match transport {
         PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
+            validate_etsi_peer_id(peer_id)?;
             let path = format!("/api/v1/keys/{peer_id}/enc_keys");
             let req_body = format!("{{\"number\":{},\"size\":{}}}", pages, FRAME_BYTES * 8);
             let _kme_resp = http_post_json_checked(kme_url, &path, &req_body, true).map_err(|e| {
@@ -3017,6 +3333,7 @@ fn submit_remote_pop_round(
 ) -> Result<RemotePopRoundResult, String> {
     let (mut batch, provenance) = match transport {
         PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
+            validate_etsi_peer_id(peer_id)?;
             // Query configured ETSI GS QKD 014 KME sidecar endpoint; fail closed if unreachable
             // or malformed (NEVER silently fall back to local software BB84!).
             let path = format!("/api/v1/keys/{peer_id}/enc_keys");
@@ -3089,7 +3406,13 @@ fn submit_remote_pop_round(
     }
     let expected_counterparty = parse_json_u64(&commit_resp, "expected_counterparty")
         .ok_or_else(|| "missing 'expected_counterparty' in /pop/commit response".to_string())?;
+    const MAX_CLIENT_POP_DIFFICULTY: u64 = 1_000_000;
     let network_difficulty = parse_json_u64(&commit_resp, "network_difficulty").unwrap_or(1);
+    if network_difficulty == 0 || network_difficulty > MAX_CLIENT_POP_DIFFICULTY {
+        return Err(format!(
+            "L-12: untrusted node returned out-of-range network_difficulty={network_difficulty} (allowed 1..={MAX_CLIENT_POP_DIFFICULTY}); refusing PoW hang"
+        ));
+    }
     let challenge_r = parse_json_str(&commit_resp, "challenge_r")
         .and_then(|s| parse_hex_u128(&s))
         .ok_or_else(|| "missing/invalid 'challenge_r'".to_string())?;
@@ -3317,9 +3640,11 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
     if let Some(ref addr) = payout_address {
         println!("  Payout Addr  : {addr} (Bech32m verified)");
     }
+    let total_page_bytes = pages
+        .checked_mul(FRAME_BYTES)
+        .ok_or_else(|| "L-12: invalid --pages (byte size overflow)".to_string())?;
     println!(
-        "  Batch Size   : {pages} OTP pages ({} B) + {triples} Beaver triples / round",
-        pages * FRAME_BYTES
+        "  Batch Size   : {pages} OTP pages ({total_page_bytes} B) + {triples} Beaver triples / round",
     );
     println!("========================================================================");
 
@@ -3374,66 +3699,186 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify that a GUI installer script path is a regular non-symlink file owned by the current user
-/// (or root) and that neither the script nor its parent directories are world-writable (L-12).
-fn validate_install_script_path(script_path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(script_path).map_err(|e| {
+/// Resolve the current process's effective UID fail-closed on Unix without relying exclusively
+/// on `/proc/self` (M-14: falls back to creating a fresh `0600` probe file in temp_dir if `/proc`
+/// is unavailable, and fails closed if UID cannot be determined).
+#[cfg(unix)]
+fn current_unix_uid_strict() -> Result<u32, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    let mut nonce = [0u8; 8];
+    vernam_rs::field::fill_os_random(&mut nonce);
+    let probe = env::temp_dir().join(format!(
+        ".vrnm_uid_probe_{}_{:016x}",
+        process::id(),
+        u64::from_le_bytes(nonce)
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&probe)
+        .map_err(|e| format!("M-14: unable to determine current process UID (fail closed): {e}"))?;
+    let uid_res = file
+        .metadata()
+        .map(|m| m.uid())
+        .map_err(|e| format!("M-14: failed to fstat UID probe: {e}"));
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    uid_res
+}
+
+/// Validate a GUI installer script via an `O_NOFOLLOW` descriptor + `fstat` + full ancestor
+/// walk to `/` (`mode & 0o022 == 0` and trusted UIDs) and return the verified script contents
+/// to eliminate check-then-execute TOCTOU (M-14, L-12).
+fn validate_and_read_install_script(script_path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    // Pre-check symlink_metadata so symlink errors explicitly report "symlink".
+    let lmeta = fs::symlink_metadata(script_path).map_err(|e| {
         format!(
             "L-12: failed to stat GUI installer '{}': {e}",
             script_path.display()
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(format!(
             "L-12: GUI installer '{}' must be a regular file (symlinks rejected)",
             script_path.display()
         ));
     }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let file = opts.open(script_path).map_err(|e| {
+        format!(
+            "M-14: failed to open GUI installer '{}' (O_NOFOLLOW): {e}",
+            script_path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "M-14: failed to fstat GUI installer '{}': {e}",
+            script_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "L-12: GUI installer '{}' must be a regular file (symlinks rejected)",
+            script_path.display()
+        ));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.permissions().mode() & 0o002 != 0 {
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o002 != 0 {
             return Err(format!(
                 "L-12: refusing to execute world-writable GUI installer '{}'",
                 script_path.display()
             ));
         }
-        let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
-        if let Some(uid) = current_uid
-            && meta.uid() != 0
-            && meta.uid() != uid
-        {
+        if mode & 0o020 != 0 {
+            return Err(format!(
+                "M-14: refusing to execute group-writable GUI installer '{}' (mode {:o})",
+                script_path.display(),
+                mode & 0o777
+            ));
+        }
+        let current_uid = current_unix_uid_strict()?;
+        if meta.uid() != 0 && meta.uid() != current_uid {
             return Err(format!(
                 "L-12: refusing to execute GUI installer '{}' owned by unexpected uid {} (expected {} or root)",
                 script_path.display(),
                 meta.uid(),
-                uid
+                current_uid
             ));
         }
-        if let Some(bin_dir) = script_path.parent() {
-            for check_dir in [Some(bin_dir), bin_dir.parent()].into_iter().flatten() {
-                if let Ok(dmeta) = fs::symlink_metadata(check_dir) {
-                    if dmeta.permissions().mode() & 0o002 != 0 {
-                        return Err(format!(
-                            "L-12: refusing to execute GUI installer inside world-writable directory '{}'",
-                            check_dir.display()
-                        ));
-                    }
-                    if let Some(uid) = current_uid
-                        && dmeta.uid() != 0
-                        && dmeta.uid() != uid
-                    {
-                        return Err(format!(
-                            "L-12: refusing to execute GUI installer inside directory '{}' owned by unexpected uid {}",
-                            check_dir.display(),
-                            dmeta.uid()
-                        ));
-                    }
+        // M-14: Walk ALL ancestor directories up to `/` verifying trusted ownership and `mode & 0o022 == 0`
+        // (permitting root-owned sticky shared dirs such as `/tmp` only above the immediate parent).
+        let canonical_parent = script_path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .or_else(|| script_path.parent().map(Path::to_path_buf));
+        if let Some(start_dir) = canonical_parent {
+            let mut cur: Option<&Path> = Some(start_dir.as_path());
+            let mut depth = 0usize;
+            while let Some(check_dir) = cur {
+                let dmeta = fs::symlink_metadata(check_dir).map_err(|e| {
+                    format!(
+                        "M-14: failed to stat ancestor directory '{}': {e}",
+                        check_dir.display()
+                    )
+                })?;
+                if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+                    return Err(format!(
+                        "M-14: ancestor '{}' is not a real directory (symlink rejected)",
+                        check_dir.display()
+                    ));
                 }
+                let dmode = dmeta.permissions().mode() & 0o7777;
+                let is_root_sticky = dmeta.uid() == 0 && (dmode & 0o1000) != 0;
+                if dmeta.uid() != 0 && dmeta.uid() != current_uid {
+                    return Err(format!(
+                        "L-12: refusing to execute GUI installer inside directory '{}' owned by unexpected uid {}",
+                        check_dir.display(),
+                        dmeta.uid()
+                    ));
+                }
+                if dmode & 0o002 != 0 && !(depth > 0 && is_root_sticky) {
+                    return Err(format!(
+                        "L-12: refusing to execute GUI installer inside world-writable directory '{}'",
+                        check_dir.display()
+                    ));
+                }
+                if dmode & 0o020 != 0 && !(depth > 0 && is_root_sticky) {
+                    return Err(format!(
+                        "M-14: refusing to execute GUI installer inside group-writable directory '{}' (mode {:o})",
+                        check_dir.display(),
+                        dmode & 0o777
+                    ));
+                }
+                depth += 1;
+                cur = check_dir.parent();
             }
         }
     }
-    Ok(())
+
+    const MAX_INSTALL_SCRIPT_BYTES: usize = 1024 * 1024; // 1 MiB
+    let mut raw = Vec::new();
+    file.take((MAX_INSTALL_SCRIPT_BYTES as u64) + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("M-14: failed to read GUI installer '{}': {e}", script_path.display()))?;
+    if raw.len() > MAX_INSTALL_SCRIPT_BYTES {
+        return Err(format!(
+            "M-14: GUI installer '{}' exceeds {MAX_INSTALL_SCRIPT_BYTES} bytes",
+            script_path.display()
+        ));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        format!(
+            "M-14: GUI installer '{}' is not valid UTF-8",
+            script_path.display()
+        )
+    })
+}
+
+/// Verify that a GUI installer script path is a regular non-symlink file owned by the current user
+/// (or root) and that neither the script nor any ancestor directory is group/world-writable (M-14 / L-12).
+#[cfg(test)]
+fn validate_install_script_path(script_path: &Path) -> Result<(), String> {
+    validate_and_read_install_script(script_path).map(|_| ())
 }
 
 fn cmd_install_gui(args: &[String]) -> Result<(), String> {
@@ -3471,7 +3916,9 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
         })?;
 
     let script_path = gui_dir.join("bin").join(script_name);
-    validate_install_script_path(&script_path)?;
+    // M-14: Validate & read via O_NOFOLLOW descriptor ONCE, then invoke `/bin/sh` by absolute path
+    // with the already-verified script contents (zero $PATH hijack, zero path TOCTOU!).
+    let script_body = validate_and_read_install_script(&script_path)?;
     let current_exe = env::current_exe()
         .map_err(|e| format!("failed to resolve current vernam-rs binary path: {e}"))?;
 
@@ -3479,13 +3926,13 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
     println!("  Backend binary : {}", current_exe.display());
     println!("  Installer      : {}", script_path.display());
 
-    // L-12: Pass `--` before the positional script path so leading-dash paths are never parsed as flags.
-    let status = process::Command::new("sh")
-        .arg("--")
+    let status = process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script_body)
         .arg(&script_path)
         .env("VERNAM_RS_BIN", &current_exe)
         .status()
-        .map_err(|e| format!("failed to launch {}: {e}", script_path.display()))?;
+        .map_err(|e| format!("failed to launch /bin/sh for {}: {e}", script_path.display()))?;
 
     if !status.success() {
         return Err(format!(
@@ -3560,8 +4007,9 @@ fn cmd_hw_entropy() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "testnet-http")]
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 fn cmd_testnet(args: &[String]) -> Result<(), String> {
+    use std::net::{SocketAddr, ToSocketAddrs};
     let mut cfg = TestnetConfig::default();
     if let Some(bind) = get_flag(args, "--bind") {
         cfg.bind_addr = bind;
@@ -3570,6 +4018,28 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         cfg.data_dir = Some(PathBuf::from(data_dir));
     }
     let hardened = has_flag(args, "--hardened");
+    // H-17: Enforce loopback-only binding on non-hardened `vrnm testnet` so unauthenticated
+    // `/faucet` and public devnet genesis keys can NEVER be accidentally exposed on `0.0.0.0`.
+    if !hardened {
+        let host = extract_host_from_host_port(&cfg.bind_addr);
+        if !is_literal_loopback_or_localhost(host) {
+            return Err(format!(
+                "H-17: refusing non-hardened `vrnm testnet` on non-loopback bind '{}' (exposes /faucet and devnet keys); bind 127.0.0.1/::1 or pass --hardened --validator-keys <path>",
+                cfg.bind_addr
+            ));
+        }
+        let resolved: Vec<SocketAddr> = cfg
+            .bind_addr
+            .to_socket_addrs()
+            .map_err(|e| format!("H-17: failed to resolve --bind '{}': {e}", cfg.bind_addr))?
+            .collect();
+        if resolved.is_empty() || !resolved.iter().all(|sa| sa.ip().is_loopback()) {
+            return Err(format!(
+                "H-17: refusing non-hardened `vrnm testnet` on '{}' because resolved address is not loopback",
+                cfg.bind_addr
+            ));
+        }
+    }
     let (validator_keys, explicit_keys) =
         resolve_server_validator_keys(args, hardened, 4, "vrnm testnet")?;
     let server = TestnetServer::bind(cfg.clone())
@@ -3645,7 +4115,24 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 None => 10, // 2^10 = 1,024 one-time signatures by default
             };
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
+            // H-14: Require passphrase encryption by default on cold-wallet keygen; mainnet
+            // builds forbid plaintext cold wallets unconditionally, and non-mainnet builds
+            // require explicit `--allow-unencrypted`.
+            if pass_bytes.is_none() {
+                #[cfg(feature = "mainnet")]
+                return Err(
+                    "H-14: mainnet builds require passphrase encryption for cold-wallet keygen (--passphrase-file <0600 path> or VRNM_WALLET_PASSPHRASE); plaintext cold wallets are forbidden on mainnet"
+                        .to_string(),
+                );
+                #[cfg(not(feature = "mainnet"))]
+                if !has_flag(rest, "--allow-unencrypted") {
+                    return Err(
+                        "H-14: refusing unencrypted cold-wallet keygen without --passphrase-file <0600 path> / VRNM_WALLET_PASSPHRASE (or explicit --allow-unencrypted for devnet only)"
+                            .to_string(),
+                    );
+                }
+            }
             let want_hybrid = has_flag(rest, "--hybrid") || has_flag(rest, "--uss");
             let include_view_key = has_flag(rest, "--export-view-key");
 
@@ -3715,6 +4202,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 watch.node_url = url;
             }
             let dir = if let Some(d) = get_flag(rest, "--dir") {
+                validate_watch_wallet_name(&watch.name)
+                    .map_err(|e| format!("L-10: invalid watch wallet name: {e}"))?;
                 PathBuf::from(d)
             } else {
                 let valid = validate_wallet_name(&watch.name).map_err(|e| format!("{e}"))?;
@@ -3734,7 +4223,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         "prepare-tx" => {
             let (watch, watch_dir) = resolve_watch_wallet_with_dir(rest, "--from")?;
             let to_arg = get_flag(rest, "--to").ok_or("missing --to <vrnm1...|hex|wallet_name>")?;
-            let recipient = parse_address_arg(&to_arg)?;
+            let recipient = parse_address_arg(&to_arg, watch.network)?;
             let amount: u64 = get_flag(rest, "--amount")
                 .ok_or("missing --amount <u64>")?
                 .parse()
@@ -3762,6 +4251,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &watch.address,
                 account_json.as_deref(),
             )?;
+            // H-13: Carry on-chain `min_unused_uss_slot` for HybridDual backup-restore safety!
+            let min_unused_uss_slot = resolve_safe_min_uss_slot(
+                rest,
+                min_unused_leaf as u64,
+                account_json.as_deref(),
+            )?;
             let onchain_next_nonce = account_json.as_deref().and_then(|json| {
                 parse_json_u64(json, "next_nonce")
                     .or_else(|| parse_json_u64(json, "spent_leaves"))
@@ -3775,7 +4270,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             )?;
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "unsigned_tx.json".to_string());
             let note = get_flag(rest, "--note");
-            let env = online_prepare_unsigned_tx(
+            let env = online_prepare_unsigned_tx_with_uss_hwm(
                 &watch,
                 recipient,
                 amount,
@@ -3783,6 +4278,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 nonce,
                 expiry_height,
                 min_unused_leaf,
+                min_unused_uss_slot,
                 note,
                 &out_path,
             )
@@ -3793,6 +4289,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "sign-offline" => {
+            use std::io::Write;
             let dir = if let Some(d) = get_flag(rest, "--dir") {
                 PathBuf::from(d)
             } else {
@@ -3803,19 +4300,60 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let in_path = get_flag(rest, "--in").ok_or("missing --in <unsigned_tx.json>")?;
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "signed_tx.json".to_string());
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let want_hybrid = has_flag(rest, "--hybrid") || has_flag(rest, "--uss");
+            let allow_large_leaf_jump = has_flag(rest, "--allow-large-leaf-jump");
 
-            let preview = UnsignedTxFile::load_json(&in_path)
+            // H-15: Read & parse unsigned_tx.json ONCE into memory (zero double-read TOCTOU!).
+            let unsigned = UnsignedTxFile::load_json(&in_path)
                 .map_err(|e| format!("failed to load '{in_path}': {e}"))?;
-            println!("{}", preview.human_summary());
+            println!("{}", unsigned.human_summary());
 
+            // H-15: Require explicit opt-in flag for TxDomain::KeyRotate (account takeover / emergency leaf)!
+            if unsigned.tx.domain == TxDomain::KeyRotate && !has_flag(rest, "--allow-key-rotate") {
+                return Err(
+                    "H-15: unsigned transaction requests TxDomain::KeyRotate (key rotation / emergency leaf unlock); pass --allow-key-rotate explicitly to authorize"
+                        .to_string(),
+                );
+            }
+
+            // H-15: Require explicit interactive confirmation on the displayed in-memory tx unless --yes is passed!
+            if !has_flag(rest, "--yes") {
+                print!("Type 'YES' to burn one-time signing material and sign this exact transaction: ");
+                std::io::stdout()
+                    .flush()
+                    .map_err(|e| format!("stdout flush failed: {e}"))?;
+                let mut answer = String::new();
+                std::io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(|e| format!("failed to read confirmation from stdin: {e}"))?;
+                if answer.trim() != "YES" {
+                    return Err(
+                        "H-15: offline signing aborted (confirmation did not match 'YES'); zero leaves burned"
+                            .to_string(),
+                    );
+                }
+            }
+
+            // H-15: Sign the EXACT already-parsed in-memory `unsigned` struct without re-reading disk!
             let signed_file = if want_hybrid {
-                airgapped_sign_hybrid_tx_file(&dir, pass_bytes, &in_path, &out_path)
-                    .map_err(|e| format!("air-gapped hybrid signing failed: {e}"))?
+                airgapped_sign_hybrid_tx_in_memory(
+                    &dir,
+                    pass_bytes,
+                    &unsigned,
+                    &out_path,
+                    allow_large_leaf_jump,
+                )
+                .map_err(|e| format!("air-gapped hybrid signing failed: {e}"))?
             } else {
-                airgapped_sign_tx_file(&dir, pass_bytes, &in_path, &out_path)
-                    .map_err(|e| format!("air-gapped OTS signing failed: {e}"))?
+                airgapped_sign_tx_in_memory(
+                    &dir,
+                    pass_bytes,
+                    &unsigned,
+                    &out_path,
+                    allow_large_leaf_jump,
+                )
+                .map_err(|e| format!("air-gapped OTS signing failed: {e}"))?
             };
             let tx_id = signed_file.signed_tx.tx.tx_hash();
             println!(
@@ -3895,7 +4433,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             // MED-08: Wire resolve_passphrase into VernamWallet::create_with_passphrase so
             // auth_keys.bin AND every validator WalPadBook are Balloon-KDF encrypted!
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             if pass_bytes.is_none() && !has_flag(rest, "--allow-unencrypted") {
                 return Err(
                     "MED-08: refusing plaintext wallet storage without --passphrase-file <path> / VRNM_WALLET_PASSPHRASE (or explicit --allow-unencrypted for devnet only)"
@@ -3934,7 +4472,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         "register" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let count: usize = match get_flag(rest, "--count") {
@@ -3961,7 +4499,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             if get_flag(rest, "--name").is_some() || get_flag(rest, "--dir").is_some() {
                 let dir = resolve_wallet_dir(rest, "--name")?;
                 let pass_owned = resolve_passphrase(rest)?;
-                let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+                let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
                 let w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                     .map_err(|e| format!("open wallet: {e}"))?;
                 println!("{}", w.status_report());
@@ -3980,10 +4518,15 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "faucet" => Err(
+            "H-17: `wallet faucet` is disabled in mainnet builds".to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "faucet" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let express = match get_flag(rest, "--express") {
@@ -4011,7 +4554,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         "balance" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let node_url = resolve_node_url(rest, Some(&w));
@@ -4060,9 +4603,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
 
             // v3.0 OTS/Hybrid wallet path (when ots_keystore.bin is present in wallet dir)
             if dir.join("ots_keystore.bin").exists() {
-                let recipient = parse_address_arg(&to_arg)?;
                 let pass_owned = resolve_passphrase(rest)?;
-                let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+                let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
                 let fee: u64 = match get_flag(rest, "--fee") {
                     Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
                     None => 10_000,
@@ -4071,8 +4613,15 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
                     None => None,
                 };
+                // L-12: Wire --expiry into OTS/Hybrid wallet send instead of hardcoding 0!
+                let expiry_height: u64 = match get_flag(rest, "--expiry") {
+                    Some(s) => s.parse().map_err(|_| "invalid --expiry <u64>")?,
+                    None => 0,
+                };
                 let mut ks = OtsKeystoreWal::open(&dir, pass_bytes)
                     .map_err(|e| format!("open OTS wallet: {e}"))?;
+                // H-16: Validate recipient Bech32m HRP / watch wallet network against ks.network()!
+                let recipient = parse_address_arg(&to_arg, ks.network())?;
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
                 let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
@@ -4095,17 +4644,29 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     amount,
                     fee,
                     nonce,
-                    0,
+                    expiry_height,
                 );
-                // M-32 & MED-08: Fail closed when --hybrid is requested without uss_slots.bin AND
-                // pass `pass_bytes` into `UssWalBook::open_encrypted` so encrypted HybridDual
-                // wallets spend cleanly!
+                // M-32, MED-08 & H-13: Fail closed when --hybrid is requested without uss_slots.bin,
+                // pass `pass_bytes` into `UssWalBook::open_encrypted`, and fast-forward USS slots!
                 let signed = if has_flag(rest, "--hybrid") {
                     let uss_path = require_uss_book_for_hybrid(&dir)?;
                     let mut uss = UssWalBook::open_encrypted(uss_path, pass_bytes)
                         .map_err(|e| format!("open USS book: {e}"))?;
-                    ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
-                        .map_err(|e| format!("sign hybrid tx: {e}"))?
+                    let local_next_uss = uss
+                        .peek_next_slot_id()
+                        .unwrap_or_else(|| uss.next_slot_id());
+                    let min_uss = resolve_safe_min_uss_slot(
+                        rest,
+                        local_next_uss,
+                        acct_json.as_deref(),
+                    )?;
+                    ks.sign_hybrid_tx_crash_safe_with_uss_hwm(
+                        &unsigned,
+                        &mut uss,
+                        min_leaf,
+                        min_uss,
+                    )
+                    .map_err(|e| format!("sign hybrid tx: {e}"))?
                 } else {
                     ks.sign_tx_crash_safe(&unsigned, min_leaf)
                         .map_err(|e| format!("sign OTS tx: {e}"))?
@@ -4124,7 +4685,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             }
 
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let (to_id, _, _) = resolve_recipient(&to_arg)?;
@@ -4136,9 +4697,11 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse().map_err(|_| "invalid --expiry <u64>")?,
                 None => 0,
             };
-            let chain_id = match get_flag(rest, "--network").as_deref() {
-                Some("mainnet") => Network::Mainnet.chain_id(),
-                _ => Network::Testnet.chain_id(),
+            // L-12: Use parse_network_flag when --network is provided instead of silently falling back to Testnet!
+            let chain_id = if get_flag(rest, "--network").is_some() {
+                parse_network_flag(rest)?.chain_id()
+            } else {
+                Network::Testnet.chain_id()
             };
 
             // MED-09: Pre-check auth keys, balance, and OTP pad availability BEFORE burning ANY
@@ -4231,7 +4794,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             }
 
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let (to_id, bucket, slot) = resolve_recipient(&to_arg)?;
@@ -4301,7 +4864,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         "refill" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
-            let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
+            let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
             let pages = match get_flag(rest, "--pages") {
@@ -4424,7 +4987,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(feature = "bench-sim")]
+    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
     if has_flag(args, "--hyper") {
         let report = run_hyper_benchmark();
         println!("{}", report.format_summary());
@@ -4506,15 +5069,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(not(feature = "bench-sim"))]
+    #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
     if has_flag(args, "--hyper") || has_flag(args, "--wan-sol") {
         return Err(
-            "bench --hyper / --wan-sol require feature `bench-sim` (mainnet builds expose `bench --prod-l1`)"
+            "H-17: bench --hyper / --wan-sol are disabled in mainnet builds (mainnet builds expose `bench --prod-l1`)"
                 .to_string(),
         );
     }
 
-    #[cfg(feature = "bench-sim")]
+    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
     if has_flag(args, "--wan-sol") {
         println!("========================================================================");
         println!("  VERNAM (VRNM) v4.2 - EMPIRICAL 100ms DELAY-PIPE TCP BENCHMARK");
@@ -4552,51 +5115,62 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.2 - TURBO SIMD & ALGEBRAIC IT-MPC BENCHMARKS");
-    println!("  (Tip: pass `--hyper` for honest multi-track suite or `--wan-sol` for 100ms delay-pipe TCP)");
-    println!("  Zero external crates | Zero SHA-256 / RSA / ECDSA / AES / zk-SNARKs");
-    println!("========================================================================\n");
+    #[cfg(feature = "mainnet")]
+    {
+        return Err(
+            "H-17: simulation benchmarks are disabled in mainnet builds; run `vrnm bench --prod-l1`"
+                .to_string(),
+        );
+    }
 
-    let tc = run_turbo_crypto_bench();
-    println!("=== 1. Turbo SIMD Crypto Primitives ===");
-    println!("  OTP XOR ({:<10})    : {:>8.2} GB/s", tc.xor_backend, tc.xor_gb_per_sec);
-    println!(
-        "  CW MAC 4-Way (256B)    : {:>12.0} ops/s ({:.2} GB/s streaming)",
-        tc.cw_mac_ops_per_sec, tc.cw_mac_gb_per_sec
-    );
-    println!(
-        "  Toeplitz PA ({:<15}): {:>7.2} Mbps purified QKD output\n",
-        tc.toeplitz_backend, tc.toeplitz_mbps
-    );
+    #[cfg(not(feature = "mainnet"))]
+    {
+        println!("========================================================================");
+        println!("  VERNAM (VRNM) v4.2 - TURBO SIMD & ALGEBRAIC IT-MPC BENCHMARKS");
+        println!("  (Tip: pass `--hyper` for honest multi-track suite or `--wan-sol` for 100ms delay-pipe TCP)");
+        println!("  Zero external crates | Zero SHA-256 / RSA / ECDSA / AES / zk-SNARKs");
+        println!("========================================================================\n");
 
-    let te = run_turbo_express_bench();
-    println!("=== 2. Turbo Express Lane (Persistent 4-Validator 2-Phase BFT) ===");
-    println!(
-        "  Express 4-Val BFT TPS  : {:>12.0} tx/s ({} txs / {} blocks in {:.4}s, {:.3} ms/block)\n",
-        te.express_tps, te.total_txs, te.blocks, te.elapsed_secs, te.ms_per_block
-    );
+        let tc = run_turbo_crypto_bench();
+        println!("=== 1. Turbo SIMD Crypto Primitives ===");
+        println!("  OTP XOR ({:<10})    : {:>8.2} GB/s", tc.xor_backend, tc.xor_gb_per_sec);
+        println!(
+            "  CW MAC 4-Way (256B)    : {:>12.0} ops/s ({:.2} GB/s streaming)",
+            tc.cw_mac_ops_per_sec, tc.cw_mac_gb_per_sec
+        );
+        println!(
+            "  Toeplitz PA ({:<15}): {:>7.2} Mbps purified QKD output\n",
+            tc.toeplitz_backend, tc.toeplitz_mbps
+        );
 
-    let dm = run_distributed_mpc_bench(100).expect("4-daemon real-TCP MPC bench");
-    println!("=== 3. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
-    println!(
-        "  4-Daemon TCP Shielded  : {:>9.0} tx/s (avg={:.3} ms, p50={:.3} ms, p99={:.3} ms, PSS={:.3} ms, {} B/tx)\n",
-        dm.tps,
-        dm.avg_latency_ms,
-        dm.p50_latency_ms,
-        dm.p99_latency_ms,
-        dm.pss_refresh_ms,
-        dm.inter_validator_wire_bytes_per_tx
-    );
+        let te = run_turbo_express_bench();
+        println!("=== 2. Turbo Express Lane (Persistent 4-Validator 2-Phase BFT) ===");
+        println!(
+            "  Express 4-Val BFT TPS  : {:>12.0} tx/s ({} txs / {} blocks in {:.4}s, {:.3} ms/block)\n",
+            te.express_tps, te.total_txs, te.blocks, te.elapsed_secs, te.ms_per_block
+        );
 
-    let report = run_speed_benchmarks();
-    println!("=== 4. Baseline Fast Engine Comparison (v0.3 BIP-152 Compact Relay) ===");
-    println!("{report}");
-    println!("Note: Dishonest-majority (N-1)-of-N SPDZ Track B benchmark is available via `vrnm hyper-bench`.");
-    Ok(())
+        let dm = run_distributed_mpc_bench(100).expect("4-daemon real-TCP MPC bench");
+        println!("=== 3. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
+        println!(
+            "  4-Daemon TCP Shielded  : {:>9.0} tx/s (avg={:.3} ms, p50={:.3} ms, p99={:.3} ms, PSS={:.3} ms, {} B/tx)\n",
+            dm.tps,
+            dm.avg_latency_ms,
+            dm.p50_latency_ms,
+            dm.p99_latency_ms,
+            dm.pss_refresh_ms,
+            dm.inter_validator_wire_bytes_per_tx
+        );
+
+        let report = run_speed_benchmarks();
+        println!("=== 4. Baseline Fast Engine Comparison (v0.3 BIP-152 Compact Relay) ===");
+        println!("{report}");
+        println!("Note: Dishonest-majority (N-1)-of-N SPDZ Track B benchmark is available via `vrnm hyper-bench`.");
+        Ok(())
+    }
 }
 
-#[cfg(feature = "mpc-vm")]
+#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 fn cmd_circuits_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v2.1 - CONFIDENTIAL IT-MPC ARITHMETIC CIRCUITS SUITE");
@@ -4808,6 +5382,7 @@ fn cmd_circuits_demo() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn cmd_v2_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v2.0 - FULL ANTI-ASI INFORMATION-THEORETIC SUITE");
@@ -4996,6 +5571,7 @@ fn cmd_v2_demo() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn cmd_v1_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v1.0 - ZERO-ADMIN 100% DECENTRALIZED ARCHITECTURE DEMO");
@@ -5120,6 +5696,7 @@ fn cmd_v1_demo() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn cmd_demo() {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v0.3 - Information-Theoretically Secure OTP Coin (Rust)");
@@ -5334,37 +5911,68 @@ fn cmd_demo() {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("demo");
+    #[cfg(feature = "mainnet")]
+    let default_cmd = "help";
+    #[cfg(not(feature = "mainnet"))]
+    let default_cmd = "demo";
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or(default_cmd);
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
     let res = match cmd {
+        #[cfg(not(feature = "mainnet"))]
         "demo" => {
             cmd_demo();
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "demo" => Err("H-17: `demo` is disabled in mainnet builds".to_string()),
+        #[cfg(not(feature = "mainnet"))]
         "v1-demo" => cmd_v1_demo(),
+        #[cfg(feature = "mainnet")]
+        "v1-demo" => Err("H-17: `v1-demo` is disabled in mainnet builds".to_string()),
+        #[cfg(not(feature = "mainnet"))]
         "v2-demo" => cmd_v2_demo(),
-        #[cfg(feature = "mpc-vm")]
+        #[cfg(feature = "mainnet")]
+        "v2-demo" => Err("H-17: `v2-demo` is disabled in mainnet builds".to_string()),
+        #[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
         "circuits-demo" => cmd_circuits_demo(),
-        #[cfg(not(feature = "mpc-vm"))]
-        "circuits-demo" => Err("`circuits-demo` requires feature `mpc-vm`".to_string()),
+        #[cfg(not(all(feature = "mpc-vm", not(feature = "mainnet"))))]
+        "circuits-demo" => Err(
+            "H-17: `circuits-demo` is disabled in mainnet builds (requires feature `mpc-vm` without `mainnet`)"
+                .to_string(),
+        ),
         "bench" => cmd_bench(rest),
-        #[cfg(feature = "agi")]
+        #[cfg(all(feature = "agi", not(feature = "mainnet")))]
         "agi-demo" => cmd_agi_demo(),
-        #[cfg(not(feature = "agi"))]
-        "agi-demo" => Err("`agi-demo` requires feature `agi`".to_string()),
-        #[cfg(feature = "bench-sim")]
+        #[cfg(not(all(feature = "agi", not(feature = "mainnet"))))]
+        "agi-demo" => Err(
+            "H-17: `agi-demo` is disabled in mainnet builds (requires feature `agi` without `mainnet`)"
+                .to_string(),
+        ),
+        #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
         "localnet-chaos" => cmd_localnet_chaos(),
-        #[cfg(not(feature = "bench-sim"))]
-        "localnet-chaos" => Err("`localnet-chaos` requires feature `bench-sim`".to_string()),
+        #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
+        "localnet-chaos" => Err(
+            "H-17: `localnet-chaos` is disabled in mainnet builds (requires feature `bench-sim` without `mainnet`)"
+                .to_string(),
+        ),
         "gateway" => cmd_gateway(rest),
         "security-check" => cmd_security_check(),
-        #[cfg(feature = "testnet-http")]
+        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
         "testnet" => cmd_testnet(rest),
-        #[cfg(not(feature = "testnet-http"))]
-        "testnet" => Err("`testnet` server is disabled in mainnet builds (requires feature `testnet-http`)".to_string()),
+        #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
+        "testnet" => Err(
+            "H-17: `testnet` server is disabled in mainnet builds (requires feature `testnet-http` without `mainnet`)"
+                .to_string(),
+        ),
         "validator" => cmd_validator(rest),
+        #[cfg(not(feature = "mainnet"))]
         "validator-keys-export" => cmd_validator_keys_export(rest),
+        #[cfg(feature = "mainnet")]
+        "validator-keys-export" => Err(
+            "H-17: `validator-keys-export` exports deterministic devnet genesis keys and is disabled in mainnet builds"
+                .to_string(),
+        ),
         "node" => cmd_node(rest),
         "pop-mine" => cmd_pop_mine(rest),
         "miner" => cmd_miner(rest),
@@ -5434,13 +6042,28 @@ mod cli_tests {
         fs::create_dir_all(&dir).unwrap();
         let pw_file = dir.join("wallet.pass");
         fs::write(&pw_file, "super-secret-pass\n").unwrap();
-
         let args = vec![
             "--passphrase-file".to_string(),
             pw_file.to_string_lossy().into_owned(),
         ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // M-12: World/group-readable passphrase file MUST be rejected fail-closed!
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                resolve_passphrase(&args)
+                    .err()
+                    .is_some_and(|e| e.contains("M-12")),
+                "M-12: 0644 passphrase file must be rejected"
+            );
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(
-            resolve_passphrase(&args).unwrap().as_deref(),
+            resolve_passphrase(&args)
+                .unwrap()
+                .as_ref()
+                .and_then(ZeroizePassphrase::as_str),
             Some("super-secret-pass")
         );
 
@@ -5825,6 +6448,7 @@ mod cli_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(&gui_bin, fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(dir.join("gui"), fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5850,6 +6474,33 @@ mod cli_tests {
                 "L-12: symlink install script must be rejected"
             );
         }
+
+        // H-16 regression: parse_address_arg strictly validates Bech32m network HRP!
+        let sample_addr = VernamAddress::from_bytes([0x42; 32]);
+        let mainnet_b32 = sample_addr.to_bech32m(Network::Mainnet);
+        let testnet_b32 = sample_addr.to_bech32m(Network::Testnet);
+        assert_eq!(parse_address_arg(&mainnet_b32, Network::Mainnet).unwrap(), sample_addr);
+        assert_eq!(parse_address_arg(&testnet_b32, Network::Testnet).unwrap(), sample_addr);
+        assert!(
+            parse_address_arg(&testnet_b32, Network::Mainnet)
+                .unwrap_err()
+                .contains("H-16"),
+            "H-16: testnet tvrnm1... must be rejected on mainnet"
+        );
+        assert!(
+            parse_address_arg(&mainnet_b32, Network::Testnet)
+                .unwrap_err()
+                .contains("H-16"),
+            "H-16: mainnet vrnm1... must be rejected on testnet"
+        );
+
+        // M-13 regression: validate_etsi_peer_id rejects path traversal and whitespace/control injection!
+        assert!(validate_etsi_peer_id("SAE-01_primary").is_ok());
+        assert!(validate_etsi_peer_id("../admin").is_err());
+        assert!(validate_etsi_peer_id("SAE 01").is_err());
+        assert!(validate_etsi_peer_id("SAE\r\nX-Inject: 1").is_err());
+        assert!(http_post_json_checked("http://127.0.0.1:8080", "/api/../secret", "{}", true).is_err());
+        assert!(http_post_json_checked("http://127.0.0.1:8080", "/api/foo bar", "{}", true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

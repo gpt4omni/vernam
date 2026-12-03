@@ -434,9 +434,15 @@ impl SessionDelegationCert {
         let header = SessionDelegationHeader::from_bytes(&bytes[..SESSION_HEADER_BYTES])?;
         let pk_end = SESSION_HEADER_BYTES + OTS_PUBKEY_BYTES;
         let owner_pubkey = OtsPublicKey::from_bytes(&bytes[SESSION_HEADER_BYTES..pk_end])?;
-        let sig_len = u32::from_be_bytes(bytes[pk_end..pk_end + 4].try_into().unwrap()) as usize;
+        let sig_len_u32 = u32::from_be_bytes(bytes[pk_end..pk_end + 4].try_into().unwrap());
+        let sig_len = usize::try_from(sig_len_u32).map_err(|_| {
+            SessionError::InvalidEncoding("SessionDelegationCert sig_len exceeds usize".into())
+        })?;
         let sig_start = pk_end + 4;
-        if bytes.len() != sig_start + sig_len {
+        let expected_len = sig_start.checked_add(sig_len).ok_or_else(|| {
+            SessionError::InvalidEncoding("SessionDelegationCert length overflow".into())
+        })?;
+        if bytes.len() != expected_len {
             return Err(SessionError::InvalidEncoding(
                 "SessionDelegationCert trailing/truncated sig bytes".into(),
             ));

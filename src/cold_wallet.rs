@@ -22,11 +22,127 @@
 //!      recipient/amount/fee/nonce, replay the leaf, or steal future funds.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Maximum JSON transfer envelope size (`watch_only.json`, `unsigned_tx.json`, `signed_tx.json`,
+/// `session_delegation.json`) to prevent OOM on untrusted files (M-9).
+const MAX_TRANSFER_JSON_BYTES: usize = 1024 * 1024; // 1 MiB
+
+/// Maximum encrypted per-verifier USS share export file size (`uss_vk_v*.bin`) (M-9).
+const MAX_USS_VERIFIER_EXPORT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+/// Bounded regular-file read refusing symlinks (`O_NOFOLLOW`) and files exceeding `max_bytes` (M-9).
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, OtsError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(OtsError::InvalidEncoding(format!(
+            "transfer file {} must be a regular file",
+            path.display()
+        )));
+    }
+    let limit_u64 = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit_u64).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(OtsError::InvalidEncoding(format!(
+            "transfer file {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_string_bounded(path: &Path, max_bytes: usize) -> Result<String, OtsError> {
+    let bytes = read_file_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|_| OtsError::InvalidEncoding("transfer file is not valid UTF-8".into()))
+}
+
+/// Returns `true` if `ch` is a Unicode control character (including ASCII C0, DEL, C1 CSI `\u009b`)
+/// or a BiDi override/isolate control character that can spoof terminal displays (L-10).
+#[inline]
+fn is_forbidden_control_or_bidi(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Validate a displayable watch-only wallet name (L-10).
+pub fn validate_watch_wallet_name(name: &str) -> Result<(), OtsError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(OtsError::InvalidEncoding(
+            "watch-only wallet 'name' must be 1..=128 bytes".into(),
+        ));
+    }
+    if name.chars().any(is_forbidden_control_or_bidi) {
+        return Err(OtsError::InvalidEncoding(
+            "watch-only wallet 'name' contains forbidden control or BiDi characters".into(),
+        ));
+    }
+    Ok(())
+}
 
 use crate::address::{Network, VernamAddress};
 use crate::ots_session::{SessionDelegationCert, SessionDelegationHeader, SessionLane};
@@ -162,13 +278,20 @@ fn parse_json_object(json: &str) -> Result<std::collections::BTreeMap<String, Js
                             .map_err(|_| OtsError::InvalidEncoding("invalid hex in \\u".into()))?;
                         let ch = char::from_u32(code)
                             .ok_or_else(|| OtsError::InvalidEncoding("invalid unicode scalar".into()))?;
+                        // L-10: Reject control chars (including \u001b ESC, \u009b CSI) and BiDi overrides.
+                        if is_forbidden_control_or_bidi(ch) {
+                            return Err(OtsError::InvalidEncoding(format!(
+                                "forbidden control or BiDi character U+{:04X} in JSON \\u escape",
+                                ch as u32
+                            )));
+                        }
                         out.push(ch);
                         *p += 5;
                     }
                     _ => return Err(OtsError::InvalidEncoding("unknown JSON escape".into())),
                 }
             } else {
-                // M-10: Reject raw ASCII control characters (< 0x20, e.g. ANSI ESC/newline spoofing)
+                // M-10 / L-10: Reject raw ASCII/C1 control characters and BiDi overrides
                 // and slice `json[*p..]` directly in O(1) per char instead of O(N^2) UTF-8 re-scan!
                 if b < 0x20 {
                     return Err(OtsError::InvalidEncoding(format!(
@@ -178,6 +301,12 @@ fn parse_json_object(json: &str) -> Result<std::collections::BTreeMap<String, Js
                 let ch = json[*p..].chars().next().ok_or_else(|| {
                     OtsError::InvalidEncoding("invalid UTF-8 boundary in JSON".into())
                 })?;
+                if is_forbidden_control_or_bidi(ch) {
+                    return Err(OtsError::InvalidEncoding(format!(
+                        "forbidden control or BiDi character U+{:04X} in JSON string",
+                        ch as u32
+                    )));
+                }
                 out.push(ch);
                 *p += ch.len_utf8();
             }
@@ -289,6 +418,20 @@ fn json_opt_u64_strict(
         Some(JsonVal::U64(n)) => Ok(Some(*n)),
         Some(_) => Err(OtsError::InvalidEncoding(format!(
             "JSON field '{key}' has wrong type (expected unsigned integer)"
+        ))),
+    }
+}
+
+/// M-02 / H-13: Strict type-checked optional nullable `u64` extractor (unsigned integer or `null`).
+fn json_opt_nullable_u64_strict(
+    map: &std::collections::BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<u64>, OtsError> {
+    match map.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::U64(n)) => Ok(Some(*n)),
+        Some(_) => Err(OtsError::InvalidEncoding(format!(
+            "JSON field '{key}' has wrong type (expected unsigned integer or null)"
         ))),
     }
 }
@@ -422,6 +565,7 @@ impl WatchOnlyWallet {
         let map = parse_json_object(json)?;
         let name = json_opt_str_strict(&map, "name")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'name'".into()))?;
+        validate_watch_wallet_name(&name)?;
         let addr_str = json_opt_str_strict(&map, "address")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'address'".into()))?;
         let (network, address) = VernamAddress::from_bech32m(&addr_str)?;
@@ -497,9 +641,9 @@ impl WatchOnlyWallet {
         write_file_atomic(path.as_ref(), self.to_json_string().as_bytes(), owner_only)
     }
 
-    /// Load and verify watch-only wallet JSON from disk.
+    /// Load and verify watch-only wallet JSON from disk (bounded + O_NOFOLLOW, M-9).
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
-        let content = fs::read_to_string(path)?;
+        let content = read_string_bounded(path.as_ref(), MAX_TRANSFER_JSON_BYTES)?;
         Self::from_json_str(&content)
     }
 }
@@ -517,6 +661,9 @@ pub struct UnsignedTxFile {
     pub auth_tier: AuthTier,
     /// On-chain `min_unused_leaf` observed by the online watch node (backup-restore safety guard).
     pub min_unused_leaf: u32,
+    /// On-chain `min_unused_uss_slot` observed by the online watch node for `HybridDual`
+    /// backup-restore fast-forward (prevents two-time Pure-IT USS slot reuse, H-13).
+    pub min_unused_uss_slot: Option<u64>,
     pub note: Option<String>,
 }
 
@@ -524,6 +671,10 @@ impl UnsignedTxFile {
     pub fn to_json_string(&self) -> String {
         let note_json = match &self.note {
             Some(n) => format!("\"{}\"", escape_json(n)),
+            None => "null".to_string(),
+        };
+        let min_uss_json = match self.min_unused_uss_slot {
+            Some(s) => s.to_string(),
             None => "null".to_string(),
         };
         let net = if self.tx.chain_id == Network::Mainnet.chain_id() {
@@ -545,6 +696,7 @@ impl UnsignedTxFile {
                 "  \"nonce\": {},\n",
                 "  \"expiry_height\": {},\n",
                 "  \"min_unused_leaf\": {},\n",
+                "  \"min_unused_uss_slot\": {},\n",
                 "  \"tx_hex\": \"{}\",\n",
                 "  \"note\": {}\n",
                 "}}\n"
@@ -559,6 +711,7 @@ impl UnsignedTxFile {
             self.tx.nonce,
             self.tx.expiry_height,
             self.min_unused_leaf,
+            min_uss_json,
             bytes_to_hex(&self.tx.canonical_signing_bytes()),
             note_json,
         )
@@ -644,11 +797,13 @@ impl UnsignedTxFile {
             }
         }
 
+        let min_unused_uss_slot = json_opt_nullable_u64_strict(&map, "min_unused_uss_slot")?;
         let note = json_opt_nullable_str_strict(&map, "note")?;
         Ok(Self {
             tx,
             auth_tier,
             min_unused_leaf,
+            min_unused_uss_slot,
             note,
         })
     }
@@ -658,7 +813,7 @@ impl UnsignedTxFile {
     }
 
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
-        let content = fs::read_to_string(path)?;
+        let content = read_string_bounded(path.as_ref(), MAX_TRANSFER_JSON_BYTES)?;
         Self::from_json_str(&content)
     }
 
@@ -669,9 +824,14 @@ impl UnsignedTxFile {
         } else {
             Network::Testnet
         };
+        let min_uss_str = match self.min_unused_uss_slot {
+            Some(s) => s.to_string(),
+            None => "none".to_string(),
+        };
         format!(
             "=== Vernam Air-Gapped Signing Review ===\n\
              Chain ID        : {} ({})\n\
+             Auth Tier       : {:?} ({})\n\
              Domain          : {:?}\n\
              From            : {}\n\
              To              : {}\n\
@@ -680,10 +840,13 @@ impl UnsignedTxFile {
              Nonce           : {}\n\
              Expiry Height   : {}\n\
              Min OnChain Leaf: {}\n\
+             Min OnChain USS : {}\n\
              Payload Hash    : {}\n\
              Tx Hash         : {}\n",
             self.tx.chain_id,
             net,
+            self.auth_tier,
+            self.auth_tier.threat_model_label(),
             self.tx.domain,
             self.tx.sender.to_bech32m(net),
             self.tx.recipient.to_bech32m(net),
@@ -692,6 +855,7 @@ impl UnsignedTxFile {
             self.tx.nonce,
             self.tx.expiry_height,
             self.min_unused_leaf,
+            min_uss_str,
             bytes_to_hex(&self.tx.payload_hash),
             bytes_to_hex(&self.tx.tx_hash()),
         )
@@ -795,7 +959,7 @@ impl SignedTxFile {
     }
 
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
-        let content = fs::read_to_string(path)?;
+        let content = read_string_bounded(path.as_ref(), MAX_TRANSFER_JSON_BYTES)?;
         Self::from_json_str(&content)
     }
 }
@@ -998,7 +1162,10 @@ impl UssVerifierExportBundle {
         verifier_key: &[u8; 32],
         passphrase: Option<&[u8]>,
     ) -> Result<(VernamAddress, Vec<UssVerifierShare>), OtsError> {
-        let raw = crate::ct_hardening::ZeroizeBytes::new(fs::read(path)?);
+        let raw = crate::ct_hardening::ZeroizeBytes::new(read_file_bounded(
+            path.as_ref(),
+            MAX_USS_VERIFIER_EXPORT_BYTES,
+        )?);
         let raw_slice = raw.as_slice();
         const HEADER_LEN: usize = 9 + 4 + 16 + 4;
         if raw_slice.len() < HEADER_LEN + 36 + 32 {
@@ -1107,23 +1274,60 @@ impl UssVerifierExportBundle {
         Ok((VernamAddress::from_bytes(acct_bytes), shares))
     }
 
-    /// Overwrite every exported encrypted verifier file on disk with zeros, `fsync`, remove it,
-    /// and zeroize all in-memory per-verifier transport keys.
+    /// Overwrite every exported encrypted verifier file on disk with zeros (bounded 64 KiB chunks,
+    /// `O_NOFOLLOW` + regular-file `fstat` verification, M-9), `fsync`, remove it, propagate I/O
+    /// errors, and unconditionally zeroize all in-memory per-verifier transport keys.
     pub fn wipe_files(&mut self) -> Result<(), OtsError> {
+        const WIPE_CHUNK_BYTES: usize = 64 * 1024;
+        let zeros = [0u8; WIPE_CHUNK_BYTES];
+        let mut first_err: Option<OtsError> = None;
+
         for (_, path) in &self.verifier_files {
-            if let Ok(meta) = fs::metadata(path) {
-                let zeros = vec![0u8; meta.len() as usize];
-                if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
-                    let _ = f.write_all(&zeros);
-                    let _ = f.sync_all();
+            let wipe_one = (|| -> Result<(), OtsError> {
+                let mut opts = OpenOptions::new();
+                opts.write(true);
+                #[cfg(unix)]
+                if UNIX_O_NOFOLLOW != 0 {
+                    opts.custom_flags(UNIX_O_NOFOLLOW);
                 }
-                let _ = fs::remove_file(path);
+                let mut f = match opts.open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                let meta = f.metadata()?;
+                if !meta.file_type().is_file() {
+                    return Err(OtsError::InvalidEncoding(format!(
+                        "refusing to wipe non-regular file {}",
+                        path.display()
+                    )));
+                }
+                let mut remaining = meta.len();
+                f.seek(SeekFrom::Start(0))?;
+                while remaining > 0 {
+                    let chunk = usize::try_from(remaining.min(WIPE_CHUNK_BYTES as u64))
+                        .unwrap_or(WIPE_CHUNK_BYTES);
+                    f.write_all(&zeros[..chunk])?;
+                    remaining -= chunk as u64;
+                }
+                f.sync_all()?;
+                drop(f);
+                fs::remove_file(path)?;
+                Ok(())
+            })();
+            if let Err(e) = wipe_one
+                && first_err.is_none()
+            {
+                first_err = Some(e);
             }
         }
         for (_, key) in &mut self.per_verifier_keys {
             crate::field::zeroize_slice(key);
         }
         self.per_verifier_keys.clear();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -1133,6 +1337,8 @@ impl UssVerifierExportBundle {
 // ============================================================================
 
 /// Step 1A (Air-Gapped): Generate a zero-setup offline `AuthTier::OtsHash` cold wallet + watch-only file.
+///
+/// H-14: Mainnet builds fail closed if `passphrase` is `None`, and all builds reject empty passphrases.
 pub fn airgapped_keygen_ots(
     cold_dir: impl AsRef<Path>,
     name: &str,
@@ -1141,6 +1347,21 @@ pub fn airgapped_keygen_ots(
     passphrase: Option<&[u8]>,
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf), OtsError> {
+    #[cfg(feature = "mainnet")]
+    if passphrase.is_none() {
+        return Err(OtsError::InvalidEncoding(
+            "H-14: mainnet builds require a non-empty passphrase for airgapped_keygen_ots; plaintext cold wallets are forbidden on mainnet"
+                .into(),
+        ));
+    }
+    if let Some(pw) = passphrase
+        && pw.is_empty()
+    {
+        return Err(OtsError::InvalidEncoding(
+            "cold-wallet passphrase must not be empty".into(),
+        ));
+    }
+    validate_watch_wallet_name(name)?;
     let cold_dir = cold_dir.as_ref();
     let ks = OtsKeystoreWal::create_offline_with_tier(
         cold_dir,
@@ -1166,6 +1387,8 @@ pub fn airgapped_keygen_ots(
 
 /// Step 1B (Air-Gapped): Generate a defense-in-depth `AuthTier::HybridDual` cold wallet
 /// (Pure-IT `P = NP`-proof `ItUss` + Zero-Setup PQ `OtsHash`) + split per-verifier share files.
+///
+/// H-14: Mainnet builds fail closed if `passphrase` is `None`, and all builds reject empty passphrases.
 #[allow(clippy::too_many_arguments)]
 pub fn airgapped_keygen_hybrid(
     cold_dir: impl AsRef<Path>,
@@ -1177,6 +1400,21 @@ pub fn airgapped_keygen_hybrid(
     passphrase: Option<&[u8]>,
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf, UssVerifierExportBundle), OtsError> {
+    #[cfg(feature = "mainnet")]
+    if passphrase.is_none() {
+        return Err(OtsError::InvalidEncoding(
+            "H-14: mainnet builds require a non-empty passphrase for airgapped_keygen_hybrid; plaintext cold wallets are forbidden on mainnet"
+                .into(),
+        ));
+    }
+    if let Some(pw) = passphrase
+        && pw.is_empty()
+    {
+        return Err(OtsError::InvalidEncoding(
+            "cold-wallet passphrase must not be empty".into(),
+        ));
+    }
+    validate_watch_wallet_name(name)?;
     let cold_dir = cold_dir.as_ref();
     // H-02: Persist `AuthTier::HybridDual` inside the MAC-authenticated header of `ots_keystore.bin`
     // so even a restored backup missing `uss_slots.bin` can NEVER silently downgrade to `OtsHash`!
@@ -1235,6 +1473,35 @@ pub fn online_prepare_unsigned_tx(
     note: Option<String>,
     out_path: impl AsRef<Path>,
 ) -> Result<UnsignedTxFile, OtsError> {
+    online_prepare_unsigned_tx_with_uss_hwm(
+        watch,
+        recipient,
+        amount,
+        fee,
+        nonce,
+        expiry_height,
+        min_unused_leaf,
+        None,
+        note,
+        out_path,
+    )
+}
+
+/// Step 2 (Online Watch-Only, H-13): Prepare an unsigned transaction file carrying both
+/// on-chain `min_unused_leaf` AND `min_unused_uss_slot` for backup-restore fast-forward safety.
+#[allow(clippy::too_many_arguments)]
+pub fn online_prepare_unsigned_tx_with_uss_hwm(
+    watch: &WatchOnlyWallet,
+    recipient: VernamAddress,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    expiry_height: u64,
+    min_unused_leaf: u32,
+    min_unused_uss_slot: Option<u64>,
+    note: Option<String>,
+    out_path: impl AsRef<Path>,
+) -> Result<UnsignedTxFile, OtsError> {
     let tx = UnsignedTx::express(
         watch.network,
         watch.address,
@@ -1248,53 +1515,27 @@ pub fn online_prepare_unsigned_tx(
         tx,
         auth_tier: watch.auth_tier,
         min_unused_leaf,
+        min_unused_uss_slot,
         note,
     };
     env.save_json(out_path)?;
     Ok(env)
 }
 
-/// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`) with WAL burn-before-sign.
-///
-/// Fails closed with `AuthTierDowngrade` if:
-/// - `cold_dir` contains `uss_slots.bin`, OR
-/// - `ots_keystore.bin`'s MAC-authenticated header declares `AuthTier::HybridDual` (even if
-///   `uss_slots.bin` is missing after backup restore, closing H-02), OR
-/// - `UnsignedTxFile.auth_tier` requests `AuthTier::HybridDual` (closing H-02).
 /// Maximum automatic leaf fast-forward allowed from an untrusted `unsigned_tx.json` file before
 /// requiring an explicit operator override (`airgapped_sign_tx_file_with_leaf_override`, H-06).
 pub const MAX_AUTO_RPC_LEAF_FAST_FORWARD: u32 = 16;
 
-/// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`, WAL burn-before-sign).
-///
-/// Enforces strict downgrade protection (M-09) and bounds untrusted RPC `min_unused_leaf` jumps to
-/// `<= MAX_AUTO_RPC_LEAF_FAST_FORWARD` (`16`) so a malicious RPC cannot burn an entire cold wallet
-/// in one signature (H-06). Use [`airgapped_sign_tx_file_with_leaf_override`] for deliberate
-/// backup-restore jumps exceeding 16 leaves.
-pub fn airgapped_sign_tx_file(
-    cold_dir: impl AsRef<Path>,
-    passphrase: Option<&[u8]>,
-    unsigned_path: impl AsRef<Path>,
-    signed_out_path: impl AsRef<Path>,
-) -> Result<SignedTxFile, OtsError> {
-    airgapped_sign_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, false)
-}
+/// Maximum automatic Pure-IT USS slot fast-forward allowed from an untrusted `unsigned_tx.json`
+/// before requiring an explicit operator override (H-13).
+pub const MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD: u64 = 16;
 
-/// Step 3A (Air-Gapped, explicit operator leaf-jump override): Same as [`airgapped_sign_tx_file`]
-/// but explicitly permits `unsigned.min_unused_leaf` jumps exceeding `MAX_AUTO_RPC_LEAF_FAST_FORWARD`.
-pub fn airgapped_sign_tx_file_with_leaf_override(
+/// Step 3A (Air-Gapped, TOCTOU-free in-memory signer, H-15): Sign an already-parsed
+/// [`UnsignedTxFile`] offline (`AuthTier::OtsHash`) without re-reading disk.
+pub fn airgapped_sign_tx_in_memory(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
-    unsigned_path: impl AsRef<Path>,
-    signed_out_path: impl AsRef<Path>,
-) -> Result<SignedTxFile, OtsError> {
-    airgapped_sign_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, true)
-}
-
-fn airgapped_sign_tx_file_inner(
-    cold_dir: impl AsRef<Path>,
-    passphrase: Option<&[u8]>,
-    unsigned_path: impl AsRef<Path>,
+    unsigned: &UnsignedTxFile,
     signed_out_path: impl AsRef<Path>,
     allow_large_leaf_jump: bool,
 ) -> Result<SignedTxFile, OtsError> {
@@ -1305,7 +1546,6 @@ fn airgapped_sign_tx_file_inner(
             provided: AuthTier::OtsHash,
         });
     }
-    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     // M-09: Reject ANY non-OtsHash tier (`ItUss` or `HybridDual`)!
     if unsigned.auth_tier != AuthTier::OtsHash {
         return Err(OtsError::AuthTierDowngrade {
@@ -1339,35 +1579,46 @@ fn airgapped_sign_tx_file_inner(
     Ok(file)
 }
 
-/// Step 3B (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::HybridDual`: Pure-IT USS + PQ OTS).
-pub fn airgapped_sign_hybrid_tx_file(
+/// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`, WAL burn-before-sign).
+///
+/// Enforces strict downgrade protection (M-09) and bounds untrusted RPC `min_unused_leaf` jumps to
+/// `<= MAX_AUTO_RPC_LEAF_FAST_FORWARD` (`16`) so a malicious RPC cannot burn an entire cold wallet
+/// in one signature (H-06). Use [`airgapped_sign_tx_file_with_leaf_override`] for deliberate
+/// backup-restore jumps exceeding 16 leaves.
+pub fn airgapped_sign_tx_file(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
-    airgapped_sign_hybrid_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, false)
+    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    airgapped_sign_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, false)
 }
 
-/// Step 3B (Air-Gapped, explicit operator leaf-jump override) for `AuthTier::HybridDual`.
-pub fn airgapped_sign_hybrid_tx_file_with_leaf_override(
+/// Step 3A (Air-Gapped, explicit operator leaf-jump override): Same as [`airgapped_sign_tx_file`]
+/// but explicitly permits `unsigned.min_unused_leaf` jumps exceeding `MAX_AUTO_RPC_LEAF_FAST_FORWARD`.
+pub fn airgapped_sign_tx_file_with_leaf_override(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
-    airgapped_sign_hybrid_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, true)
+    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    airgapped_sign_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, true)
 }
 
-fn airgapped_sign_hybrid_tx_file_inner(
+/// Step 3B (Air-Gapped, TOCTOU-free in-memory signer, H-13 + H-15): Sign an already-parsed
+/// [`UnsignedTxFile`] offline (`AuthTier::HybridDual`: Pure-IT USS + PQ OTS), enforcing BOTH
+/// `min_unused_leaf` AND `min_unused_uss_slot` fast-forward guards so restored backups can NEVER
+/// reuse Pure-IT USS polynomial slots.
+pub fn airgapped_sign_hybrid_tx_in_memory(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
-    unsigned_path: impl AsRef<Path>,
+    unsigned: &UnsignedTxFile,
     signed_out_path: impl AsRef<Path>,
     allow_large_leaf_jump: bool,
 ) -> Result<SignedTxFile, OtsError> {
     let cold_dir = cold_dir.as_ref();
-    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     if unsigned.auth_tier == AuthTier::ItUss {
         return Err(OtsError::AuthTierDowngrade {
             required: unsigned.auth_tier,
@@ -1388,11 +1639,49 @@ fn airgapped_sign_hybrid_tx_file_inner(
         )));
     }
     let mut uss_book = UssWalBook::open_encrypted(cold_dir.join("uss_slots.bin"), passphrase)?;
-    let signed_tx =
-        ks.sign_hybrid_tx_crash_safe(&unsigned.tx, &mut uss_book, Some(unsigned.min_unused_leaf))?;
+    if let Some(min_uss) = unsigned.min_unused_uss_slot {
+        let local_next_uss = uss_book
+            .peek_next_slot_id()
+            .unwrap_or_else(|| uss_book.next_slot_id());
+        if !allow_large_leaf_jump
+            && min_uss > local_next_uss.saturating_add(MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD)
+        {
+            return Err(OtsError::InvalidEncoding(format!(
+                "untrusted min_unused_uss_slot {min_uss} exceeds local next_uss_slot {local_next_uss} + MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD ({MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD}); use explicit operator override"
+            )));
+        }
+    }
+    let signed_tx = ks.sign_hybrid_tx_crash_safe_with_uss_hwm(
+        &unsigned.tx,
+        &mut uss_book,
+        Some(unsigned.min_unused_leaf),
+        unsigned.min_unused_uss_slot,
+    )?;
     let file = SignedTxFile { signed_tx };
     file.save_json(signed_out_path)?;
     Ok(file)
+}
+
+/// Step 3B (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::HybridDual`: Pure-IT USS + PQ OTS).
+pub fn airgapped_sign_hybrid_tx_file(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+) -> Result<SignedTxFile, OtsError> {
+    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    airgapped_sign_hybrid_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, false)
+}
+
+/// Step 3B (Air-Gapped, explicit operator leaf-jump override) for `AuthTier::HybridDual`.
+pub fn airgapped_sign_hybrid_tx_file_with_leaf_override(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+) -> Result<SignedTxFile, OtsError> {
+    let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    airgapped_sign_hybrid_tx_in_memory(cold_dir, passphrase, &unsigned, signed_out_path, true)
 }
 
 /// Portable JSON envelope carrying an air-gapped offline-signed [`SessionDelegationCert`].
@@ -1517,7 +1806,7 @@ impl SessionDelegationFile {
     }
 
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
-        let content = fs::read_to_string(path)?;
+        let content = read_string_bounded(path.as_ref(), MAX_TRANSFER_JSON_BYTES)?;
         Self::from_json_str(&content)
     }
 }
@@ -2022,5 +2311,97 @@ mod tests {
                 provided: AuthTier::ItUss,
             })
         ));
+    }
+
+    #[test]
+    fn test_r10_h13_h14_m9_l10_cold_wallet_regressions() {
+        let cold = TempDir::new("r10_h13_hybrid");
+        let xfer = TempDir::new("r10_h13_xfer");
+        let pw = b"r10-hybrid-passphrase";
+        let params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+
+        // H-14: Empty passphrase must be rejected across all builds.
+        assert!(airgapped_keygen_ots(cold.path(), "empty_pw", Network::Mainnet, 4, Some(b""), false).is_err());
+        assert!(airgapped_keygen_hybrid(cold.path(), "empty_pw", Network::Mainnet, 4, params, 4, Some(b""), false).is_err());
+
+        // H-13: HybridDual backup-restore MUST fast-forward USS slots via `min_unused_uss_slot`!
+        let (watch, _wp, mut bundle) = airgapped_keygen_hybrid(
+            cold.path(),
+            "r10_hyb",
+            Network::Mainnet,
+            4,
+            params,
+            6,
+            Some(pw),
+            false,
+        )
+        .expect("keygen hybrid");
+        let recip = VernamAddress::from_bytes([0x99u8; 32]);
+        let uns_path = xfer.path().join("u_h13.json");
+        let sig_path = xfer.path().join("s_h13.json");
+        let env = online_prepare_unsigned_tx_with_uss_hwm(
+            &watch,
+            recip,
+            500,
+            10,
+            3,
+            1000,
+            3,
+            Some(3),
+            None,
+            &uns_path,
+        )
+        .expect("prepare with min_unused_uss_slot=3");
+        assert_eq!(env.min_unused_uss_slot, Some(3));
+        let loaded = UnsignedTxFile::load_json(&uns_path).expect("reload unsigned tx");
+        assert_eq!(loaded.min_unused_uss_slot, Some(3));
+
+        // Sign in-memory (H-15 TOCTOU-free API) -> must fast-forward BOTH OTS leaf to 3 AND USS slot to 3!
+        let signed = airgapped_sign_hybrid_tx_in_memory(
+            cold.path(),
+            Some(pw),
+            &loaded,
+            &sig_path,
+            false,
+        )
+        .expect("sign hybrid with fast-forward");
+        match &signed.signed_tx.auth {
+            crate::ots_sig::TxAuthProof::HybridDual { uss_sig, ots_sig, .. } => {
+                assert_eq!(ots_sig.leaf_index, 3, "OTS leaf must fast-forward to 3");
+                assert_eq!(uss_sig.slot_id, 3, "H-13: USS slot must fast-forward to 3 (never reuse 0..2)");
+            }
+            other => panic!("expected HybridDual proof, got {other:?}"),
+        }
+        // Verify slots 0..=3 are all burned in uss_slots.bin!
+        let uss_check = UssWalBook::open_encrypted(cold.path().join("uss_slots.bin"), Some(pw)).unwrap();
+        for sid in 0..=3 {
+            assert!(uss_check.is_burned(sid), "H-13: USS slot {sid} must be burned");
+        }
+        assert_eq!(uss_check.peek_next_slot_id(), Some(4));
+
+        // L-10: Escaped control chars (\u001b, \u009b) and BiDi override (\u202e) MUST be rejected!
+        assert!(parse_json_object("{\"name\":\"evil\\u001b[31m\"}").is_err());
+        assert!(parse_json_object("{\"name\":\"evil\\u009b31m\"}").is_err());
+        assert!(parse_json_object("{\"name\":\"evil\\u202etest\"}").is_err());
+
+        // M-9: Symlink replacing a verifier export file MUST fail wipe_files without destroying target!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = xfer.path().join("precious_victim.txt");
+            fs::write(&victim, b"DO NOT WIPE ME").unwrap();
+            let v0_path = bundle.verifier_files[0].1.clone();
+            fs::remove_file(&v0_path).unwrap();
+            symlink(&victim, &v0_path).unwrap();
+            assert!(
+                bundle.wipe_files().is_err(),
+                "M-9: wipe_files must fail closed on symlink"
+            );
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                b"DO NOT WIPE ME",
+                "M-9: symlink target must remain untouched"
+            );
+        }
     }
 }

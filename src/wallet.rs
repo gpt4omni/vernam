@@ -16,7 +16,60 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Maximum validators permitted in a single `VernamWallet` metadata file (M-11).
+pub const MAX_WALLET_VALIDATORS: usize = 1024;
+
+/// Maximum serialized `wallet.meta` file size (64 KiB) (M-11).
+const MAX_WALLET_META_BYTES: usize = 64 * 1024;
+
+/// Maximum peers extracted from `GET /p2p/peers` for failover (L-11).
+const MAX_DISCOVERED_FAILOVER_PEERS: usize = 16;
 
 use crate::address::{Network, VernamAddress};
 use crate::field::{
@@ -125,7 +178,7 @@ pub fn compute_wallet_auth_tag_checked(
     r: u128,
     s: u128,
 ) -> Result<[u8; 16], WalletError> {
-    let r = reduce(r);
+    // L-11: Check canonical range BEFORE reducing so non-canonical r >= PRIME_P fails closed!
     if r == 0 || r >= PRIME_P || s >= PRIME_P {
         return Err(WalletError::InvalidConfig(
             "invalid Carter-Wegman auth key (r must be in (0, PRIME_P), s in [0, PRIME_P))".into(),
@@ -137,7 +190,7 @@ pub fn compute_wallet_auth_tag_checked(
     acc = mul_mod(add_mod(acc, reduce(arg2 as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(arg3 as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(pad_id as u128)), r);
-    Ok(add_mod(acc, reduce(s)).to_le_bytes())
+    Ok(add_mod(acc, s).to_le_bytes())
 }
 
 /// Compute the canonical 127-bit Carter-Wegman wallet authentication tag over `F_(2^127 - 1)`
@@ -636,8 +689,22 @@ impl WalletMetadata {
         s
     }
 
-    /// Parse metadata from the `key=value` text representation.
-    pub fn from_kv_str(text: &str) -> Result<Self, WalletError> {
+    /// Compute the SHA3-256 authentication tag over canonical `wallet.meta` fields (M-11).
+    pub fn compute_meta_mac(&self, mac_key: Option<&[u8; 32]>) -> [u8; 32] {
+        let canonical = self.to_kv_string();
+        let mut h = Sha3_256::new();
+        if let Some(k) = mac_key {
+            h.update(b"VRNM_WALLET_META_TAG_KEK_V1");
+            h.update(k);
+        } else {
+            h.update(b"VRNM_WALLET_META_TAG_DEVNET_V1");
+        }
+        h.update(canonical.as_bytes());
+        h.finalize()
+    }
+
+    /// Parse metadata and any trailing `meta_mac` tag from `key=value` text (M-11).
+    pub fn from_kv_str_with_mac(text: &str) -> Result<(Self, Option<[u8; 32]>), WalletError> {
         let mut name: Option<String> = None;
         let mut account_id: Option<u32> = None;
         let mut bucket_id: Option<usize> = None;
@@ -650,6 +717,7 @@ impl WalletMetadata {
         let mut node_url: Option<String> = None;
         let mut pad_kek_salt: Option<[u8; 32]> = None;
         let mut pad_kdf_rounds: Option<u32> = None;
+        let mut meta_mac: Option<[u8; 32]> = None;
 
         for (line_no, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
@@ -686,6 +754,15 @@ impl WalletMetadata {
                     pad_kek_salt = Some(arr);
                 }
                 "pad_kdf_rounds" => pad_kdf_rounds = Some(parse_field(key, val)?),
+                "meta_mac" => {
+                    let bytes = hex_to_bytes(val).map_err(|_| {
+                        WalletError::CorruptMetadata("invalid hex for meta_mac".into())
+                    })?;
+                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                        WalletError::CorruptMetadata("meta_mac must be exactly 32 bytes".into())
+                    })?;
+                    meta_mac = Some(arr);
+                }
                 _ => {
                     // Ignore unknown future keys for forward compatibility.
                 }
@@ -697,52 +774,81 @@ impl WalletMetadata {
             .map_err(|e| WalletError::CorruptMetadata(format!("invalid wallet name: {e}")))?;
         let num_validators = num_validators
             .ok_or_else(|| WalletError::CorruptMetadata("missing key: num_validators".into()))?;
-        if num_validators == 0 {
-            return Err(WalletError::CorruptMetadata(
-                "num_validators must be >= 1".into(),
-            ));
+        if num_validators == 0 || num_validators > MAX_WALLET_VALIDATORS {
+            return Err(WalletError::CorruptMetadata(format!(
+                "num_validators {num_validators} outside 1..={MAX_WALLET_VALIDATORS}"
+            )));
+        }
+        if let Some(rounds) = pad_kdf_rounds
+            && !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds)
+        {
+            return Err(WalletError::CorruptMetadata(format!(
+                "pad_kdf_rounds {rounds} outside {MIN_KDF_ROUNDS}..={MAX_KDF_ROUNDS}"
+            )));
         }
 
         let node_url = node_url
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| DEFAULT_NODE_URL.to_string());
 
-        Ok(Self {
-            name,
-            account_id: account_id
-                .ok_or_else(|| WalletError::CorruptMetadata("missing key: account_id".into()))?,
-            bucket_id: bucket_id
-                .ok_or_else(|| WalletError::CorruptMetadata("missing key: bucket_id".into()))?,
-            slot_in_bucket: slot_in_bucket.ok_or_else(|| {
-                WalletError::CorruptMetadata("missing key: slot_in_bucket".into())
-            })?,
-            num_validators,
-            next_nonce: next_nonce
-                .ok_or_else(|| WalletError::CorruptMetadata("missing key: next_nonce".into()))?,
-            local_express_balance: local_express_balance.ok_or_else(|| {
-                WalletError::CorruptMetadata("missing key: local_express_balance".into())
-            })?,
-            local_shielded_balance: local_shielded_balance.ok_or_else(|| {
-                WalletError::CorruptMetadata("missing key: local_shielded_balance".into())
-            })?,
-            burned_pages: burned_pages
-                .ok_or_else(|| WalletError::CorruptMetadata("missing key: burned_pages".into()))?,
-            node_url,
-            pad_kek_salt,
-            pad_kdf_rounds,
-        })
+        Ok((
+            Self {
+                name,
+                account_id: account_id.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: account_id".into())
+                })?,
+                bucket_id: bucket_id.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: bucket_id".into())
+                })?,
+                slot_in_bucket: slot_in_bucket.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: slot_in_bucket".into())
+                })?,
+                num_validators,
+                next_nonce: next_nonce.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: next_nonce".into())
+                })?,
+                local_express_balance: local_express_balance.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: local_express_balance".into())
+                })?,
+                local_shielded_balance: local_shielded_balance.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: local_shielded_balance".into())
+                })?,
+                burned_pages: burned_pages.ok_or_else(|| {
+                    WalletError::CorruptMetadata("missing key: burned_pages".into())
+                })?,
+                node_url,
+                pad_kek_salt,
+                pad_kdf_rounds,
+            },
+            meta_mac,
+        ))
     }
 
-    /// Atomically write metadata with `0600` permissions (Unix) via unique temp file + `fsync` + `rename` + parent dir `fsync`.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), WalletError> {
+    /// Parse metadata from the `key=value` text representation.
+    pub fn from_kv_str(text: &str) -> Result<Self, WalletError> {
+        let (meta, _) = Self::from_kv_str_with_mac(text)?;
+        Ok(meta)
+    }
+
+    /// Atomically write authenticated metadata with `0600` permissions (Unix) via unique
+    /// `create_new` + `O_NOFOLLOW` temp file + `fsync` + `rename` + parent dir `fsync` (M-10, M-11).
+    pub fn save_atomic_authenticated(
+        &self,
+        path: &Path,
+        mac_key: Option<&[u8; 32]>,
+    ) -> Result<(), WalletError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            create_owner_dir_all(parent)?;
         }
 
         let tmp_path = temp_metadata_path(path);
-        let serialized = self.to_kv_string();
+        let mut serialized = self.to_kv_string();
+        let tag = self.compute_meta_mac(mac_key);
+        serialized.push_str("meta_mac=");
+        serialized.push_str(&bytes_to_hex(&tag));
+        serialized.push('\n');
 
         let write_res: io::Result<()> = (|| {
             let mut file = open_owner_only_write(&tmp_path)?;
@@ -766,10 +872,55 @@ impl WalletMetadata {
         Ok(())
     }
 
+    /// Atomically write metadata with `0600` permissions (Unix) via unique temp file + `fsync` + `rename` + parent dir `fsync`.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), WalletError> {
+        self.save_atomic_authenticated(path, None)
+    }
+
+    /// Bounded regular-file (`O_NOFOLLOW`) load of metadata and its stored `meta_mac` (M-11).
+    pub fn load_with_mac(path: &Path) -> Result<(Self, Option<[u8; 32]>), WalletError> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(WalletError::CorruptMetadata(
+                "wallet.meta must be a regular file".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take((MAX_WALLET_META_BYTES as u64) + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_WALLET_META_BYTES {
+            return Err(WalletError::CorruptMetadata(format!(
+                "wallet.meta exceeds maximum size of {MAX_WALLET_META_BYTES} bytes"
+            )));
+        }
+        let content = String::from_utf8(raw).map_err(|_| {
+            WalletError::CorruptMetadata("wallet.meta is not valid UTF-8".into())
+        })?;
+        Self::from_kv_str_with_mac(&content)
+    }
+
     /// Load and parse metadata from `<wallet_dir>/wallet.meta`.
     pub fn load(path: &Path) -> Result<Self, WalletError> {
-        let content = fs::read_to_string(path)?;
-        Self::from_kv_str(&content)
+        let (meta, stored_mac) = Self::load_with_mac(path)?;
+        if let Some(mac) = stored_mac {
+            // If unencrypted (no pad_kek_salt), verify devnet integrity MAC automatically.
+            if meta.pad_kek_salt.is_none() {
+                let expected = meta.compute_meta_mac(None);
+                if !ct_eq_32(&mac, &expected) {
+                    return Err(WalletError::CorruptMetadata(
+                        "wallet.meta integrity MAC verification failed".into(),
+                    ));
+                }
+            }
+        }
+        Ok(meta)
     }
 }
 
@@ -800,14 +951,34 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn create_owner_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    Ok(())
+}
+
 fn open_owner_only_write(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // M-10: Use create_new(true) + O_NOFOLLOW to prevent symlink-following or pre-created temp races.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
     }
     let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "temp wallet file must be a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -937,14 +1108,27 @@ fn save_auth_keys_atomic(
     buf.extend_from_slice(&tag);
 
     let tmp_path = temp_metadata_path(path);
-    // H-09: Hold a write descriptor to any existing `auth_keys.bin` inode BEFORE atomic rename so
-    // we can physically zero-overwrite the old unlinked inode's disk blocks after swap.
-    let old_inode = OpenOptions::new().write(true).open(path).ok();
-    let old_len = old_inode
-        .as_ref()
-        .and_then(|f| f.metadata().ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    // H-09 / M-10: Hold a write descriptor to any existing regular `auth_keys.bin` inode using
+    // O_NOFOLLOW + regular-file (dev, ino) verification BEFORE atomic rename so a symlink can
+    // NEVER cause zero-overwrite of an arbitrary target file.
+    let old_inode_info: Option<(File, u64, Option<(u64, u64)>)> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let f = opts.open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let dev_ino = Some((meta.dev(), meta.ino()));
+        #[cfg(not(unix))]
+        let dev_ino = None;
+        Some((f, meta.len(), dev_ino))
+    })();
 
     let write_res: io::Result<()> = (|| {
         let mut file = open_owner_only_write(&tmp_path)?;
@@ -970,21 +1154,40 @@ fn save_auth_keys_atomic(
         sync_parent_dir(path)?;
     }
 
-    if let Some(mut old_f) = old_inode
+    if let Some((mut old_f, old_len, old_dev_ino)) = old_inode_info
         && old_len > 0
     {
-        use std::io::{Seek, SeekFrom};
-        let zeros = vec![0u8; (old_len as usize).min(1024 * 1024)];
-        if old_f.seek(SeekFrom::Start(0)).is_ok() {
-            let mut rem = old_len as usize;
-            while rem > 0 {
-                let n = rem.min(zeros.len());
-                if old_f.write_all(&zeros[..n]).is_err() {
-                    break;
+        // M-10: Verify the renamed target path now points to a different (dev, ino) before wiping.
+        let safe_to_wipe = {
+            #[cfg(unix)]
+            {
+                match (old_dev_ino, fs::symlink_metadata(path).ok()) {
+                    (Some((od, oi)), Some(new_m)) => {
+                        new_m.file_type().is_file() && (new_m.dev() != od || new_m.ino() != oi)
+                    }
+                    _ => false,
                 }
-                rem -= n;
             }
-            let _ = old_f.sync_all();
+            #[cfg(not(unix))]
+            {
+                let _ = old_dev_ino;
+                true
+            }
+        };
+        if safe_to_wipe {
+            use std::io::{Seek, SeekFrom};
+            let zeros = [0u8; 64 * 1024];
+            if old_f.seek(SeekFrom::Start(0)).is_ok() {
+                let mut rem = old_len;
+                while rem > 0 {
+                    let n = usize::try_from(rem.min(zeros.len() as u64)).unwrap_or(zeros.len());
+                    if old_f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    rem -= n as u64;
+                }
+                let _ = old_f.sync_all();
+            }
         }
     }
 
@@ -1166,6 +1369,8 @@ pub struct VernamWallet {
     auth_keys: VecDeque<WalletAuthKey>,
     burned_auth_pad_ids: BTreeSet<u64>,
     auth_passphrase: Option<Vec<u8>>,
+    /// M-11: KEK-derived MAC key authenticating `wallet.meta` (`None` for devnet unencrypted).
+    meta_mac_key: Option<[u8; 32]>,
     _lock: File,
 }
 
@@ -1187,16 +1392,31 @@ impl Drop for VernamWallet {
         if let Some(ref mut pw) = self.auth_passphrase {
             zeroize_slice(pw);
         }
+        if let Some(ref mut mk) = self.meta_mac_key {
+            zeroize_slice(mk);
+        }
     }
 }
 
+fn derive_wallet_meta_mac_key(master_pad_kek: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WALLET_META_MAC_KEK_V1");
+    h.update(master_pad_kek);
+    h.finalize()
+}
+
 fn acquire_wallet_lock(dir: &Path) -> Result<File, WalletError> {
-    fs::create_dir_all(dir)?;
+    create_owner_dir_all(dir)?;
     let lock_path = dir.join(".wallet.lock");
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let file = opts.open(&lock_path)?;
     file.try_lock().map_err(|_| {
         WalletError::Io(io::Error::new(
@@ -1313,10 +1533,10 @@ impl VernamWallet {
         }
         let trimmed_name = validate_wallet_name(name.trim())?;
 
-        if num_validators == 0 {
-            return Err(WalletError::InvalidConfig(
-                "num_validators must be >= 1".into(),
-            ));
+        if num_validators == 0 || num_validators > MAX_WALLET_VALIDATORS {
+            return Err(WalletError::InvalidConfig(format!(
+                "num_validators {num_validators} must be in 1..={MAX_WALLET_VALIDATORS}"
+            )));
         }
         if config.shamir_threshold < 2 {
             return Err(WalletError::InvalidConfig(
@@ -1336,7 +1556,7 @@ impl VernamWallet {
         };
         validate_single_line("node_url", &resolved_url)?;
 
-        fs::create_dir_all(dir)?;
+        create_owner_dir_all(dir)?;
         #[cfg(unix)]
         {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -1403,6 +1623,7 @@ impl VernamWallet {
             }
             Ok(())
         })();
+        let meta_mac_key = master_pad_kek.as_ref().map(derive_wallet_meta_mac_key);
         if let Some(ref mut mk) = master_pad_kek {
             zeroize_slice(mk);
         }
@@ -1434,7 +1655,7 @@ impl VernamWallet {
             &burned_auth_pad_ids,
             passphrase,
         )?;
-        metadata.save_atomic(&Self::metadata_path(dir))?;
+        metadata.save_atomic_authenticated(&Self::metadata_path(dir), meta_mac_key.as_ref())?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -1444,6 +1665,7 @@ impl VernamWallet {
             auth_keys,
             burned_auth_pad_ids,
             auth_passphrase: passphrase.map(|p| p.to_vec()),
+            meta_mac_key,
             _lock: lock,
         })
     }
@@ -1475,7 +1697,7 @@ impl VernamWallet {
             ));
         }
         let lock = acquire_wallet_lock(dir)?;
-        let metadata = WalletMetadata::load(&Self::metadata_path(dir))?;
+        let (metadata, stored_meta_mac) = WalletMetadata::load_with_mac(&Self::metadata_path(dir))?;
         let (auth_keys, burned_auth_pad_ids) =
             load_auth_keys(&Self::auth_keys_path(dir), passphrase)?;
 
@@ -1505,6 +1727,25 @@ impl VernamWallet {
             None
         };
 
+        // M-11: Verify wallet.meta SHA3-256 MAC strictly BEFORE allocating or opening pad books!
+        let mut meta_mac_key = master_pad_kek.as_ref().map(derive_wallet_meta_mac_key);
+        let expected_meta_mac = metadata.compute_meta_mac(meta_mac_key.as_ref());
+        let mac_ok = stored_meta_mac
+            .as_ref()
+            .is_some_and(|got| ct_eq_32(got, &expected_meta_mac));
+        if !mac_ok {
+            if let Some(ref mut mk) = master_pad_kek {
+                zeroize_slice(mk);
+            }
+            if let Some(ref mut mmk) = meta_mac_key {
+                zeroize_slice(mmk);
+            }
+            return Err(WalletError::CorruptMetadata(
+                "M-11: wallet.meta authentication MAC missing or invalid (tampered metadata)"
+                    .into(),
+            ));
+        }
+
         let mut pad_books = Vec::with_capacity(metadata.num_validators);
         let open_res: Result<(), WalletError> = (|| {
             for v in 0..metadata.num_validators {
@@ -1531,7 +1772,12 @@ impl VernamWallet {
         if let Some(ref mut mk) = master_pad_kek {
             zeroize_slice(mk);
         }
-        open_res?;
+        if let Err(e) = open_res {
+            if let Some(ref mut mmk) = meta_mac_key {
+                zeroize_slice(mmk);
+            }
+            return Err(e);
+        }
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -1541,6 +1787,7 @@ impl VernamWallet {
             auth_keys,
             burned_auth_pad_ids,
             auth_passphrase: passphrase.map(|p| p.to_vec()),
+            meta_mac_key,
             _lock: lock,
         })
     }
@@ -2164,11 +2411,13 @@ impl VernamWallet {
             let start_id = book.next_page_id();
             let mut new_pages = Vec::with_capacity(num_pages);
             for i in 0..num_pages {
-                let enc_key = provider.get_key(peer_id, FRAME_BYTES)?;
-                if enc_key.len() != FRAME_BYTES {
+                // L-11: Wrap QKD key material in ZeroizeBytes so early error paths wipe RAM.
+                let enc_key_guard =
+                    crate::ct_hardening::ZeroizeBytes::new(provider.get_key(peer_id, FRAME_BYTES)?);
+                if enc_key_guard.as_slice().len() != FRAME_BYTES {
                     return Err(WalletError::InvalidConfig(format!(
                         "QKD provider returned {} enc_key bytes (expected {FRAME_BYTES})",
-                        enc_key.len()
+                        enc_key_guard.as_slice().len()
                     )));
                 }
                 let mut mac_r = 0u128;
@@ -2180,15 +2429,33 @@ impl VernamWallet {
                     }
                 }
                 if mac_r == 0 {
+                    zeroize_u128(&mut mac_r);
                     return Err(WalletError::InvalidConfig(
                         "QKD provider failed to deliver non-zero mac_r".into(),
                     ));
                 }
-                let mac_s = provider.get_field_element(peer_id)?;
-                let page_id = start_id
-                    .checked_add(i as u64)
-                    .ok_or_else(|| WalletError::InvalidConfig("page_id overflow".into()))?;
-                new_pages.push(PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?);
+                let mut mac_s = match provider.get_field_element(peer_id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        zeroize_u128(&mut mac_r);
+                        return Err(e.into());
+                    }
+                };
+                let page_id = match start_id.checked_add(i as u64) {
+                    Some(id) => id,
+                    None => {
+                        zeroize_u128(&mut mac_r);
+                        zeroize_u128(&mut mac_s);
+                        return Err(WalletError::InvalidConfig("page_id overflow".into()));
+                    }
+                };
+                let mut enc_key_owned = Vec::with_capacity(FRAME_BYTES);
+                enc_key_owned.extend_from_slice(enc_key_guard.as_slice());
+                drop(enc_key_guard);
+                let page_res = PadPage::from_raw_checked(page_id, enc_key_owned, mac_r, mac_s);
+                zeroize_u128(&mut mac_r);
+                zeroize_u128(&mut mac_s);
+                new_pages.push(page_res?);
             }
             book.append_pages(new_pages)?;
         }
@@ -2339,7 +2606,8 @@ impl VernamWallet {
     }
 
     fn persist_metadata(&self) -> Result<(), WalletError> {
-        self.metadata.save_atomic(&Self::metadata_path(&self.dir))
+        self.metadata
+            .save_atomic_authenticated(&Self::metadata_path(&self.dir), self.meta_mac_key.as_ref())
     }
 }
 
@@ -2692,14 +2960,22 @@ impl WalletRpcClient {
         owner_sig: &OtsSignature,
     ) -> Result<String, WalletError> {
         let acct_hex = account.to_hex();
-        let share_hex = bytes_to_hex(&share.to_bytes());
+        let share_bytes = crate::ct_hardening::ZeroizeBuf::new(share.to_bytes());
+        let share_hex = crate::ct_hardening::ZeroizeBytes::new(
+            bytes_to_hex(share_bytes.as_bytes()).into_bytes(),
+        );
         let pk_hex = bytes_to_hex(&owner_pubkey.to_bytes());
         let sig_hex = bytes_to_hex(&owner_sig.to_bytes());
-        let body = format!(
-            "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
-            acct_hex, share.verifier_x, share.slot_id, share_hex, pk_hex, sig_hex
+        let share_hex_str = std::str::from_utf8(share_hex.as_slice()).unwrap_or("");
+        let body = crate::ct_hardening::ZeroizeBytes::new(
+            format!(
+                "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+                acct_hex, share.verifier_x, share.slot_id, share_hex_str, pk_hex, sig_hex
+            )
+            .into_bytes(),
         );
-        self.request_with_loopback_check("POST", "/uss/share", Some(&body), true)
+        let body_str = std::str::from_utf8(body.as_slice()).unwrap_or("");
+        self.request_with_loopback_check("POST", "/uss/share", Some(body_str), true)
     }
 
     /// `POST /pop/commit` - submit a Proof-of-Pad (PoP) miner commitment to receive a challenge.
@@ -2728,14 +3004,24 @@ impl WalletRpcClient {
         Ok(extract_peer_addrs_from_json(&raw))
     }
 
-    /// Query `GET /status` with automatic peer failover across discovered P2P nodes.
+    /// Query `GET /status` with automatic bounded peer failover across discovered P2P nodes (L-11).
     pub fn status_with_failover(&self) -> Result<(String, String), WalletError> {
         if let Ok(body) = self.status() {
             return Ok((format!("http://{}:{}", self.host, self.port), body));
         }
+        let seed_is_loopback = is_loopback_host(&self.host) || self.host.eq_ignore_ascii_case("localhost");
+        let per_peer_timeout = self.timeout.min(Duration::from_secs(2));
         if let Ok(peers) = self.discover_peers() {
-            for peer in peers {
-                if let Ok(client) = WalletRpcClient::with_timeout(&peer, self.timeout)
+            for peer in peers.into_iter().take(8) {
+                let Ok((peer_host, peer_port, _)) = parse_http_endpoint(&peer) else {
+                    continue;
+                };
+                // L-11: Prevent SSRF from a malicious remote seed redirecting failover onto
+                // loopback, link-local, or private internal hosts.
+                if !seed_is_loopback && !is_safe_remote_failover_target(&peer_host, peer_port) {
+                    continue;
+                }
+                if let Ok(client) = WalletRpcClient::with_timeout(&peer, per_peer_timeout)
                     && let Ok(body) = client.status()
                 {
                     return Ok((peer, body));
@@ -2815,35 +3101,39 @@ impl WalletRpcClient {
             format!("{}:{}", self.host, self.port)
         };
 
-        let req = match json_body {
-            Some(body) => format!(
-                "{method} {full_path} HTTP/1.1\r\n\
-                 Host: {host_header}\r\n\
-                 User-Agent: vernam-wallet/0.2\r\n\
-                 Accept: application/json\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 \r\n\
-                 {body}",
-                body.len()
-            ),
-            None => format!(
-                "{method} {full_path} HTTP/1.1\r\n\
-                 Host: {host_header}\r\n\
-                 User-Agent: vernam-wallet/0.2\r\n\
-                 Accept: application/json\r\n\
-                 Connection: close\r\n\
-                 \r\n"
-            ),
-        };
+        let req = crate::ct_hardening::ZeroizeBytes::new(
+            match json_body {
+                Some(body) => format!(
+                    "{method} {full_path} HTTP/1.1\r\n\
+                     Host: {host_header}\r\n\
+                     User-Agent: vernam-wallet/0.2\r\n\
+                     Accept: application/json\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\
+                     \r\n\
+                     {body}",
+                    body.len()
+                ),
+                None => format!(
+                    "{method} {full_path} HTTP/1.1\r\n\
+                     Host: {host_header}\r\n\
+                     User-Agent: vernam-wallet/0.2\r\n\
+                     Accept: application/json\r\n\
+                     Connection: close\r\n\
+                     \r\n"
+                ),
+            }
+            .into_bytes(),
+        );
 
-        stream.write_all(req.as_bytes())?;
+        stream.write_all(req.as_slice())?;
         stream.flush()?;
+        drop(req);
 
         let deadline = Instant::now() + self.timeout;
-        let mut raw_resp = Vec::with_capacity(4096);
-        let mut buf = [0u8; 4096];
+        let mut raw_resp = crate::ct_hardening::ZeroizeBytes::with_capacity(4096);
+        let mut buf = crate::ct_hardening::ZeroizeBuf::new([0u8; 4096]);
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(WalletError::RpcError(
@@ -2856,19 +3146,19 @@ impl WalletRpcClient {
                 ));
             }
             let _ = stream.set_read_timeout(Some(remaining));
-            let n = stream.read(&mut buf)?;
+            let n = stream.read(buf.as_mut_bytes())?;
             if n == 0 {
                 break;
             }
-            if raw_resp.len().saturating_add(n) > MAX_RPC_RESPONSE_BYTES {
+            if raw_resp.as_slice().len().saturating_add(n) > MAX_RPC_RESPONSE_BYTES {
                 return Err(WalletError::RpcError(format!(
                     "HTTP response exceeded maximum size ({MAX_RPC_RESPONSE_BYTES} bytes)"
                 )));
             }
-            raw_resp.extend_from_slice(&buf[..n]);
+            raw_resp.extend_from_slice(&buf.as_bytes()[..n]);
         }
 
-        parse_http_response(&raw_resp)
+        parse_http_response(raw_resp.as_slice())
     }
 }
 
@@ -3396,8 +3686,46 @@ pub fn parse_json_str(json: &str, key: &str) -> Option<String> {
     unescape_json_string_literal(&rest[..end])
 }
 
+/// Verify a remote failover candidate does not resolve to loopback, link-local, RFC1918, or
+/// unspecified addresses (L-11 SSRF prevention).
+fn is_safe_remote_failover_target(host: &str, port: u16) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || is_loopback_host(host) {
+        return false;
+    }
+    let addr_str = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let Ok(addrs) = addr_str.to_socket_addrs() else {
+        return false;
+    };
+    let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+    if resolved.is_empty() {
+        return false;
+    }
+    resolved.iter().all(|sa| match sa.ip() {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unique_local()
+                && !ip.is_unicast_link_local()
+        }
+    })
+}
+
 /// Structurally parse a JSON array of peer objects (`[{"addr":"..."}, ...]`), ignoring
-/// spoofed keys like `"fake_addr"`, embedded strings, and malformed entries.
+/// spoofed keys like `"fake_addr"`, embedded strings, and malformed entries, capped at
+/// `MAX_DISCOVERED_FAILOVER_PEERS` (L-11).
 fn extract_peer_addrs_from_json(raw: &str) -> Vec<String> {
     let mut addrs = Vec::new();
     let bytes = raw.as_bytes();
@@ -3411,6 +3739,9 @@ fn extract_peer_addrs_from_json(raw: &str) -> Vec<String> {
     }
     i += 1;
     loop {
+        if addrs.len() >= MAX_DISCOVERED_FAILOVER_PEERS {
+            break;
+        }
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -3425,6 +3756,7 @@ fn extract_peer_addrs_from_json(raw: &str) -> Vec<String> {
         {
             let addr = addr_val.trim();
             let valid_peer = !addr.is_empty()
+                && addr.len() <= 256
                 && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
                 && parse_http_endpoint(addr).is_ok();
             if valid_peer && !addrs.iter().any(|a| a == addr) {
@@ -4562,5 +4894,83 @@ mod tests {
             parse_json_u64("{\"min_unused_leaf\":5,\"other\":1}", "min_unused_leaf"),
             Some(5)
         );
+    }
+
+    #[test]
+    fn test_r10_m10_m11_l11_wallet_regressions() {
+        // L-11: compute_wallet_auth_tag_checked MUST reject non-canonical r >= PRIME_P!
+        assert!(
+            compute_wallet_auth_tag_checked(AUTH_DOMAIN_EXPRESS, 1, 2, 3, 4, 5, PRIME_P, 1).is_err(),
+            "L-11: r == PRIME_P must fail closed"
+        );
+        assert!(
+            compute_wallet_auth_tag_checked(AUTH_DOMAIN_EXPRESS, 1, 2, 3, 4, 5, PRIME_P + 7, 1)
+                .is_err(),
+            "L-11: r > PRIME_P must fail closed"
+        );
+
+        // L-11: extract_peer_addrs_from_json must cap discovered peers at MAX_DISCOVERED_FAILOVER_PEERS.
+        let mut many_peers = String::from("[");
+        for i in 0..40 {
+            if i > 0 {
+                many_peers.push(',');
+            }
+            many_peers.push_str(&format!("{{\"addr\":\"http://127.0.0.1:{}\"}}", 9000 + i));
+        }
+        many_peers.push(']');
+        let extracted = extract_peer_addrs_from_json(&many_peers);
+        assert_eq!(extracted.len(), MAX_DISCOVERED_FAILOVER_PEERS);
+
+        // M-11: Tampering with wallet.meta (e.g. changing num_validators or node_url) MUST fail MAC check!
+        let tmp = TempWalletDir::new("r10_m11_meta_mac");
+        let pw = b"meta-mac-passphrase";
+        let w = VernamWallet::create_with_passphrase(
+            tmp.path(),
+            "meta_mac_w",
+            9,
+            4,
+            2,
+            DEFAULT_NODE_URL,
+            WalletConfig::default(),
+            Some(pw),
+        )
+        .expect("create wallet");
+        drop(w);
+        let meta_path = VernamWallet::metadata_path(tmp.path());
+        let orig_meta = fs::read_to_string(&meta_path).unwrap();
+        assert!(orig_meta.contains("meta_mac="));
+        let tampered_meta = orig_meta.replace("num_validators=4", "num_validators=1");
+        fs::write(&meta_path, &tampered_meta).unwrap();
+        assert!(
+            VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                .is_err(),
+            "M-11: tampered wallet.meta must fail MAC verification"
+        );
+        // Oversized num_validators must be rejected before Vec::with_capacity OOM!
+        let oom_meta = orig_meta.replace("num_validators=4", "num_validators=999999999999");
+        assert!(WalletMetadata::from_kv_str(&oom_meta).is_err());
+
+        // Restore valid meta and verify M-10 symlink protection on auth_keys.bin!
+        fs::write(&meta_path, &orig_meta).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = tmp.path().join("innocent_target.txt");
+            fs::write(&victim, b"KEEP_INTACT_12345").unwrap();
+            let ak_path = VernamWallet::auth_keys_path(tmp.path());
+            let mut reopened =
+                VernamWallet::open_with_passphrase(tmp.path(), WalletConfig::default(), Some(pw))
+                    .unwrap();
+            fs::remove_file(&ak_path).unwrap();
+            symlink(&victim, &ak_path).unwrap();
+            reopened
+                .store_auth_keys(&[(777, 12345, 67890)])
+                .expect("atomic rename replaces symlink safely");
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                b"KEEP_INTACT_12345",
+                "M-10: symlink target must NOT be zero-overwritten by save_auth_keys_atomic"
+            );
+        }
     }
 }
