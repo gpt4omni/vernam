@@ -22,8 +22,11 @@
 //!
 //! Zero external crates.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use vernam_primitives::spdz::EpochTaintLatch;
 use vernam_rs::ct_hardening::{ct_eq_u128, ct_nonzero_or_one};
 use vernam_rs::field::{PRIME_P, mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
 use vernam_rs::ots_sig::{
@@ -420,18 +423,40 @@ impl BlindComputeEscrow {
         self.provider_model_commitment_authenticated
     }
 
-    /// Compute a zero-leak cryptographic fingerprint of the SPDZ engine's active global MAC-key
-    /// epoch (H-17), zeroizing the temporary key-share preimage immediately after hashing.
+    /// Return a public, secret-independent 256-bit random SPDZ epoch identifier bound to
+    /// `engine`'s active [`EpochTaintLatch`] (`H-17`, `MED-16`).
+    ///
+    /// Security invariant (`MED-16`): NEVER reads or hashes secret `alpha_share()` values, so even
+    /// `N - 1` colluding parties with unbounded quantum compute learn strictly 0 bits about the
+    /// honest party's SPDZ MAC-key share. Uses `Weak<EpochTaintLatch>` to prevent pointer-ABA
+    /// collisions across dropped engines.
     pub fn compute_spdz_epoch_fingerprint(engine: &SpdzProtocolEngine) -> [u8; 32] {
-        let mut preimage = Vec::with_capacity(8 + engine.party_keys().len() * 18);
-        preimage.extend_from_slice(&(engine.num_parties() as u64).to_le_bytes());
-        for pk in engine.party_keys() {
-            preimage.extend_from_slice(&pk.party_id().to_le_bytes());
-            preimage.extend_from_slice(&pk.alpha_share().to_le_bytes());
+        static EPOCH_IDS: OnceLock<Mutex<BTreeMap<usize, (Weak<EpochTaintLatch>, [u8; 32])>>> =
+            OnceLock::new();
+        let table = EPOCH_IDS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let latch = engine.shared_latch();
+        let key = Arc::as_ptr(&latch) as usize;
+        let mut guard = match table.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((weak, existing_id)) = guard.get(&key)
+            && weak.upgrade().is_some()
+        {
+            return *existing_id;
         }
-        let fp = vernam_rs::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_V1", &preimage);
-        vernam_rs::ct_hardening::zeroize_bytes(&mut preimage);
-        fp
+        // Opportunistically prune dead Weak entries to bound memory growth.
+        if guard.len() >= 1_024 {
+            guard.retain(|_, (w, _)| w.upgrade().is_some());
+        }
+        // Mint a fresh 256-bit public random epoch_id strictly independent of alpha_share().
+        let mut raw = [0u8; 40];
+        raw[0..16].copy_from_slice(&random_field_elem().to_le_bytes());
+        raw[16..32].copy_from_slice(&random_field_elem().to_le_bytes());
+        raw[32..40].copy_from_slice(&(engine.num_parties() as u64).to_le_bytes());
+        let epoch_id = vernam_rs::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_ID_V2", &raw);
+        guard.insert(key, (Arc::downgrade(&latch), epoch_id));
+        epoch_id
     }
 
     /// Return the bound SPDZ MAC-key epoch fingerprint recorded when this escrow was locked.
@@ -2878,5 +2903,40 @@ mod tests {
             }
             other => panic!("expected BuyerTamperSlashable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_r15_med16_spdz_epoch_fingerprint_independent_of_alpha_shares() {
+        use vernam_rs::spdz_mpc::{SpdzCommitteeConfig, SpdzPartyKey};
+
+        let cfg = SpdzCommitteeConfig::default_for_parties(3).unwrap();
+        let keys = vec![
+            SpdzPartyKey::new(0, 111).unwrap(),
+            SpdzPartyKey::new(1, 222).unwrap(),
+            SpdzPartyKey::new(2, 333).unwrap(),
+        ];
+        // Two engines with IDENTICAL secret alpha_shares (different EpochTaintLatches)
+        let eng_a = SpdzProtocolEngine::from_party_keys(cfg.clone(), keys.clone()).unwrap();
+        let eng_b = SpdzProtocolEngine::from_party_keys(cfg, keys).unwrap();
+
+        let fp_a1 = BlindComputeEscrow::compute_spdz_epoch_fingerprint(&eng_a);
+        let fp_a2 = BlindComputeEscrow::compute_spdz_epoch_fingerprint(&eng_a);
+        let fp_b = BlindComputeEscrow::compute_spdz_epoch_fingerprint(&eng_b);
+
+        // Stable within the same engine, strictly distinct across engines (independent of alpha_share)!
+        assert_eq!(fp_a1, fp_a2);
+        assert_ne!(fp_a1, fp_b);
+
+        // Must NEVER equal the old unsalted SHA3-256 over secret alpha_shares!
+        let mut legacy_preimage = Vec::new();
+        legacy_preimage.extend_from_slice(&(3u64).to_le_bytes());
+        for pk in eng_a.party_keys() {
+            legacy_preimage.extend_from_slice(&pk.party_id().to_le_bytes());
+            legacy_preimage.extend_from_slice(&pk.alpha_share().to_le_bytes());
+        }
+        let legacy_fp =
+            vernam_rs::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_V1", &legacy_preimage);
+        assert_ne!(fp_a1, legacy_fp);
+        assert_ne!(fp_b, legacy_fp);
     }
 }

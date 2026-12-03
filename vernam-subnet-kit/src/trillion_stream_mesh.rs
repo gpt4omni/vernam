@@ -110,6 +110,10 @@ const FAST_CW_CHECKPOINT_DOMAIN: &[u8] = b"VRNM_FAST_CW_CP_V1";
 /// WOTS+ signatures on the dedicated reserved unilateral-close leaf (`C-06`).
 const FAST_CW_PAYER_UNILATERAL_CLOSE_DOMAIN: &[u8] = b"VRNM_FAST_CW_UNILAT_CLOSE_V1";
 
+/// Canonical domain separator for payee-initiated [`FastCwPayeeUnilateralCloseAuth`]
+/// WOTS+ signatures required whenever `payer_close_intent` is `None` (`HIGH-22`).
+const FAST_CW_PAYEE_UNILATERAL_CLOSE_DOMAIN: &[u8] = b"VRNM_FAST_CW_PAYEE_UNILAT_V1";
+
 /// Canonical domain separator for [`NettedChannelClose`] dual WOTS+ settlement signatures.
 const NETTED_CLOSE_DOMAIN: &[u8] = b"VRNM_NETTED_L1_CLOSE_V1";
 
@@ -342,6 +346,45 @@ impl FastCwPayerUnilateralCloseIntent {
     }
 }
 
+/// Explicit domain-separated payee unilateral-close / dispute authorization (`HIGH-22`).
+///
+/// Required whenever [`FastCwUnilateralCloseClaim::payer_close_intent`] is `None` so a dishonest
+/// payer can NEVER submit a stale checkpoint with `payer_close_intent: None` to bypass
+/// `cheater_bond` slashing!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastCwPayeeUnilateralCloseAuth {
+    pub channel_id: u64,
+    pub seq: u64,
+    pub cumulative_paid: u64,
+    pub payee_pubkey: OtsPublicKey,
+    pub leaf_index: u32,
+    pub payee_sig: OtsSignature,
+}
+
+impl FastCwPayeeUnilateralCloseAuth {
+    /// Canonical domain-separated `SHA3-256` digest for payee unilateral close auth (`HIGH-22`).
+    pub fn canonical_digest(
+        chain_id: u64,
+        subnet_id: u32,
+        channel_id: u64,
+        payer_addr: &[u8; 32],
+        payee_addr: &[u8; 32],
+        seq: u64,
+        cumulative_paid: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(FAST_CW_PAYEE_UNILATERAL_CLOSE_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&subnet_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(payer_addr);
+        h.update(payee_addr);
+        h.update(&seq.to_le_bytes());
+        h.update(&cumulative_paid.to_le_bytes());
+        h.finalize()
+    }
+}
+
 /// Disjoint payer-side state for [`FastCwStreamLane`].
 pub struct FastCwPayerState {
     pub chain_id: u64,
@@ -359,6 +402,7 @@ pub struct FastCwPayerState {
     payer_seed: OtsSecretSeed,
     next_cp_leaf: u32,
     unilateral_close_reserved_leaf: u32,
+    unilateral_close_leaf_used: bool,
     close_reserved_leaf: u32,
     last_emitted_seq: u64,
     last_emitted_cumulative: u64,
@@ -394,13 +438,22 @@ impl FastCwPayerState {
     }
 
     /// Sign an explicit, domain-separated payer unilateral close claim on the dedicated
-    /// `unilateral_close_reserved_leaf` (`C-06`). If the payer attempts to close with a stale
-    /// `checkpoint` while a strictly higher `cumulative_paid` checkpoint exists, the payee can
-    /// prove fraud and slash 100% of `deposit + cheater_bond`.
+    /// `unilateral_close_reserved_leaf` (`C-06`, `MED-15`).
+    ///
+    /// Enforces a permanent single-use latch (`unilateral_close_leaf_used`) and `!self.closed`
+    /// so `unilateral_close_reserved_leaf` can NEVER be reused to sign two distinct checkpoints!
     pub fn build_payer_unilateral_close_claim(
-        &self,
+        &mut self,
         checkpoint: FastCwCheckpoint,
     ) -> Result<FastCwUnilateralCloseClaim, TrillionMeshError> {
+        if self.closed {
+            return Err(TrillionMeshError::ChannelClosed);
+        }
+        if self.unilateral_close_leaf_used {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "payer unilateral_close_reserved_leaf already consumed (WOTS+ one-time leaf reuse forbidden)",
+            ));
+        }
         let digest = FastCwPayerUnilateralCloseIntent::canonical_digest(
             self.chain_id,
             self.subnet_id,
@@ -410,6 +463,7 @@ impl FastCwPayerState {
             checkpoint.seq,
             checkpoint.cumulative_paid,
         );
+        self.unilateral_close_leaf_used = true;
         let payer_sig = self.payer_tree.sign_leaf_raw(
             &self.payer_seed,
             self.unilateral_close_reserved_leaf,
@@ -429,6 +483,7 @@ impl FastCwPayerState {
             checkpoint,
             payer_pubkey: self.payer_tree.public_key(),
             payer_close_intent: Some(intent),
+            payee_close_auth: None,
         })
     }
 
@@ -570,6 +625,7 @@ pub struct FastCwPayeeState {
     payee_seed: OtsSecretSeed,
     payer_unilateral_close_reserved_leaf: u32,
     payee_close_reserved_leaf: u32,
+    next_payee_unilateral_leaf: u32,
     last_seq: u64,
     cumulative_paid: u64,
     last_checkpoint_seq: u64,
@@ -582,10 +638,9 @@ pub struct FastCwPayeeState {
 
 /// Unilateral L1 close or dispute-challenge claim backed by a payer-signed [`FastCwCheckpoint`].
 ///
-/// - When `payer_close_intent` is `None`: ordinary streaming checkpoint exit (payee exit when
-///   payer disappears). Higher `cumulative_paid` checkpoints supersede payout cleanly without
-///   falsely slashing the honest payer (`C-06`), unless cryptographic payer equivocation
-///   (non-monotonic `cumulative_paid` relative to `seq` or `leaf_index`) is proven (`C-07`).
+/// - When `payer_close_intent` is `None`: MUST carry a valid domain-separated
+///   [`FastCwPayeeUnilateralCloseAuth`] signed by the payee (`HIGH-22`) proving payee initiation
+///   so a dishonest payer can NEVER dodge `cheater_bond` slashing by setting `payer_close_intent: None`.
 /// - When `payer_close_intent` is `Some(intent)`: explicit payer-initiated unilateral close
 ///   signed under `VRNM_FAST_CW_UNILAT_CLOSE_V1` on the dedicated reserved leaf (`max_leaves - 2`),
 ///   which IS slashable (100% `deposit + cheater_bond`) if contested with any valid payer-signed
@@ -596,6 +651,7 @@ pub struct FastCwUnilateralCloseClaim {
     pub checkpoint: FastCwCheckpoint,
     pub payer_pubkey: OtsPublicKey,
     pub payer_close_intent: Option<FastCwPayerUnilateralCloseIntent>,
+    pub payee_close_auth: Option<FastCwPayeeUnilateralCloseAuth>,
 }
 
 impl FastCwUnilateralCloseClaim {
@@ -705,6 +761,62 @@ impl FastCwUnilateralCloseClaim {
                     "WOTS+ payer unilateral close intent signature invalid",
                 )
             })?;
+        } else {
+            // HIGH-22: Whenever `payer_close_intent` is `None`, require a valid domain-separated
+            // payee WOTS+ signature so a dishonest payer can NEVER initiate a non-slashable
+            // unilateral close!
+            let payee_auth = self.payee_close_auth.as_ref().ok_or(
+                TrillionMeshError::InvalidCheckpoint(
+                    "unilateral close without payer_close_intent requires payee_close_auth WOTS+ signature",
+                ),
+            )?;
+            if payee_auth.channel_id != self.channel_id
+                || payee_auth.seq != self.checkpoint.seq
+                || payee_auth.cumulative_paid != self.checkpoint.cumulative_paid
+            {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "payee unilateral close auth metadata does not match checkpoint",
+                ));
+            }
+            if !ct_eq_32(&payee_auth.payee_pubkey.root, expected_payee_addr) {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "payee unilateral close auth pubkey does not match registered payee",
+                ));
+            }
+            let payee_max_leaves = 1u32
+                .checked_shl(payee_auth.payee_pubkey.tree_height as u32)
+                .ok_or(TrillionMeshError::ArithmeticOverflow("payee tree leaves overflow"))?;
+            let payee_close_reserved = payee_max_leaves
+                .checked_sub(1)
+                .ok_or(TrillionMeshError::InvalidCheckpoint("payee OTS tree too small"))?;
+            if payee_auth.leaf_index != payee_auth.payee_sig.leaf_index
+                || payee_auth.leaf_index >= payee_close_reserved
+            {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "payee unilateral close auth leaf invalid or uses cooperative close leaf",
+                ));
+            }
+            let payee_digest = FastCwPayeeUnilateralCloseAuth::canonical_digest(
+                chain_id,
+                subnet_id,
+                self.channel_id,
+                expected_payer_addr,
+                expected_payee_addr,
+                payee_auth.seq,
+                payee_auth.cumulative_paid,
+            );
+            verify_ots_signature(
+                &payee_auth.payee_pubkey,
+                TxDomain::Express,
+                chain_id,
+                &payee_digest,
+                &payee_auth.payee_sig,
+            )
+            .map_err(|_| {
+                TrillionMeshError::InvalidCheckpoint(
+                    "WOTS+ payee unilateral close auth signature invalid",
+                )
+            })?;
         }
         Ok(())
     }
@@ -747,18 +859,57 @@ impl FastCwPayeeState {
         self.last_checkpoint.as_ref()
     }
 
-    /// Build a non-repudiable [`FastCwUnilateralCloseClaim`] from the latest verified WOTS+
-    /// checkpoint so an honest payee can unilaterally exit on L1 if the payer disappears.
-    pub fn build_unilateral_close_claim(&self) -> Result<FastCwUnilateralCloseClaim, TrillionMeshError> {
+    /// Build a non-repudiable, payee-authenticated [`FastCwUnilateralCloseClaim`] from the latest
+    /// verified WOTS+ checkpoint (`HIGH-22`). Consumes one fresh payee WOTS+ leaf so no leaf is
+    /// ever reused across claims.
+    pub fn build_unilateral_close_claim(
+        &mut self,
+    ) -> Result<FastCwUnilateralCloseClaim, TrillionMeshError> {
+        if self.closed {
+            return Err(TrillionMeshError::ChannelClosed);
+        }
         let cp = self
             .last_checkpoint
             .clone()
             .ok_or(TrillionMeshError::NoCheckpointsAvailable(self.channel_id))?;
+        if self.next_payee_unilateral_leaf >= self.payee_close_reserved_leaf {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "payee unilateral close WOTS+ leaf budget exhausted",
+            ));
+        }
+        let leaf_index = self.next_payee_unilateral_leaf;
+        self.next_payee_unilateral_leaf = leaf_index
+            .checked_add(1)
+            .ok_or(TrillionMeshError::ArithmeticOverflow("payee leaf overflow"))?;
+        let digest = FastCwPayeeUnilateralCloseAuth::canonical_digest(
+            self.chain_id,
+            self.subnet_id,
+            self.channel_id,
+            &self.payer_addr,
+            &self.payee_addr,
+            cp.seq,
+            cp.cumulative_paid,
+        );
+        let payee_sig = self.payee_tree.sign_leaf_raw(
+            &self.payee_seed,
+            leaf_index,
+            TxDomain::Express,
+            self.chain_id,
+            &digest,
+        )?;
         Ok(FastCwUnilateralCloseClaim {
             channel_id: self.channel_id,
-            checkpoint: cp,
+            checkpoint: cp.clone(),
             payer_pubkey: self.payer_pubkey,
             payer_close_intent: None,
+            payee_close_auth: Some(FastCwPayeeUnilateralCloseAuth {
+                channel_id: self.channel_id,
+                seq: cp.seq,
+                cumulative_paid: cp.cumulative_paid,
+                payee_pubkey: self.payee_tree.public_key(),
+                leaf_index,
+                payee_sig,
+            }),
         })
     }
 
@@ -1054,6 +1205,7 @@ impl FastCwStreamLane {
             payer_seed,
             next_cp_leaf: 0,
             unilateral_close_reserved_leaf: payer_unilateral_close_reserved_leaf,
+            unilateral_close_leaf_used: false,
             close_reserved_leaf: payer_close_reserved_leaf,
             last_emitted_seq: 0,
             last_emitted_cumulative: 0,
@@ -1077,6 +1229,7 @@ impl FastCwStreamLane {
             payee_seed,
             payer_unilateral_close_reserved_leaf,
             payee_close_reserved_leaf,
+            next_payee_unilateral_leaf: 0,
             last_seq: 0,
             cumulative_paid: 0,
             last_checkpoint_seq: 0,
@@ -1305,10 +1458,20 @@ impl NettedChannelClose {
     }
 }
 
+/// Explicit lane discriminator stored on [`RegisteredChannelEscrow`] (`CRIT-7`) so an
+/// `ItStreamChannel` payer can NEVER hijack unilateral close through
+/// `initiate_fast_cw_unilateral_close` (`cumulative_paid = 0`) and lock out `ChannelDisputeProof`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLaneKind {
+    ItStream,
+    FastCw,
+}
+
 /// Registration tuple linking an active off-chain channel to its L1 turnstile escrow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelEscrowRegistration {
     pub channel_id: u64,
+    pub lane_kind: ChannelLaneKind,
     pub payer_addr: [u8; 32],
     pub payee_addr: [u8; 32],
     pub payer_hash_anchor: [u8; 32],
@@ -1350,6 +1513,7 @@ struct PendingSlashExit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegisteredChannelEscrow {
+    lane_kind: ChannelLaneKind,
     payer_addr: [u8; 32],
     payee_addr: [u8; 32],
     payer_hash_anchor: [u8; 32],
@@ -1624,6 +1788,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
         self.escrows.insert(
             reg.channel_id,
             RegisteredChannelEscrow {
+                lane_kind: reg.lane_kind,
                 payer_addr: reg.payer_addr,
                 payee_addr: reg.payee_addr,
                 payer_hash_anchor: reg.payer_hash_anchor,
@@ -1848,6 +2013,12 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             .escrows
             .get(&claim.channel_id)
             .ok_or(TrillionMeshError::ChannelNotRegistered(claim.channel_id))?;
+        // CRIT-7: Strictly isolate ItStreamChannel unilateral close from FastCwStreamLane escrows.
+        if escrow.lane_kind != ChannelLaneKind::ItStream {
+            return Err(TrillionMeshError::InvalidDisputeProof(
+                "channel escrow lane_kind mismatch: expected ChannelLaneKind::ItStream",
+            ));
+        }
         if escrow.settled {
             return Err(TrillionMeshError::ChannelAlreadySettled(claim.channel_id));
         }
@@ -1906,6 +2077,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 .escrows
                 .get(&channel_id)
                 .ok_or(TrillionMeshError::ChannelNotRegistered(channel_id))?;
+            if escrow.lane_kind != ChannelLaneKind::ItStream {
+                return Err(TrillionMeshError::InvalidDisputeProof(
+                    "channel escrow lane_kind mismatch: expected ChannelLaneKind::ItStream",
+                ));
+            }
             if escrow.settled {
                 return Err(TrillionMeshError::ChannelAlreadySettled(channel_id));
             }
@@ -2008,6 +2184,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 .escrows
                 .get(&proof.channel_id)
                 .ok_or(TrillionMeshError::ChannelNotRegistered(proof.channel_id))?;
+            if escrow.lane_kind != ChannelLaneKind::ItStream {
+                return Err(TrillionMeshError::InvalidDisputeProof(
+                    "channel escrow lane_kind mismatch: expected ChannelLaneKind::ItStream",
+                ));
+            }
             if escrow.settled {
                 return Err(TrillionMeshError::ChannelAlreadySettled(proof.channel_id));
             }
@@ -2176,6 +2357,12 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
             .escrows
             .get(&claim.channel_id)
             .ok_or(TrillionMeshError::ChannelNotRegistered(claim.channel_id))?;
+        // CRIT-7: Forbid cross-lane unilateral close hijacking of an ItStreamChannel escrow!
+        if escrow.lane_kind != ChannelLaneKind::FastCw {
+            return Err(TrillionMeshError::InvalidCheckpoint(
+                "channel escrow lane_kind mismatch: expected ChannelLaneKind::FastCw",
+            ));
+        }
         if escrow.settled {
             return Err(TrillionMeshError::ChannelAlreadySettled(claim.channel_id));
         }
@@ -2231,6 +2418,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 .escrows
                 .get(&channel_id)
                 .ok_or(TrillionMeshError::ChannelNotRegistered(channel_id))?;
+            if escrow.lane_kind != ChannelLaneKind::FastCw {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "channel escrow lane_kind mismatch: expected ChannelLaneKind::FastCw",
+                ));
+            }
             if escrow.settled {
                 return Err(TrillionMeshError::ChannelAlreadySettled(channel_id));
             }
@@ -2331,6 +2523,11 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
                 .escrows
                 .get(&newer_claim.channel_id)
                 .ok_or(TrillionMeshError::ChannelNotRegistered(newer_claim.channel_id))?;
+            if escrow.lane_kind != ChannelLaneKind::FastCw {
+                return Err(TrillionMeshError::InvalidCheckpoint(
+                    "channel escrow lane_kind mismatch: expected ChannelLaneKind::FastCw",
+                ));
+            }
             if escrow.settled {
                 return Err(TrillionMeshError::ChannelAlreadySettled(
                     newer_claim.channel_id,
@@ -2976,6 +3173,7 @@ impl MultiCoreStreamMesh {
 
                             escrows.push(ChannelEscrowRegistration {
                                 channel_id: ch_idx,
+                                lane_kind: ChannelLaneKind::ItStream,
                                 payer_addr,
                                 payee_addr,
                                 payer_hash_anchor: ch.payer_hash_anchor,
@@ -3187,6 +3385,7 @@ impl MultiCoreStreamMesh {
                             )?;
                             escrows.push(ChannelEscrowRegistration {
                                 channel_id: ch_idx,
+                                lane_kind: ChannelLaneKind::FastCw,
                                 payer_addr: lane.payer.payer_addr,
                                 payee_addr: lane.payer.payee_addr,
                                 payer_hash_anchor: [0u8; 32],
@@ -3594,6 +3793,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 901,
+            lane_kind: ChannelLaneKind::ItStream,
             payer_addr,
             payee_addr,
             payer_hash_anchor: ch.payer_hash_anchor,
@@ -3741,6 +3941,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 501,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane.payer.payer_addr,
             payee_addr: lane.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -3841,6 +4042,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 612,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane.payer.payer_addr,
             payee_addr: lane.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4128,6 +4330,7 @@ mod tests {
         );
         let err = hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 1u64 << 63,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: [1u8; 32],
             payee_addr: [2u8; 32],
             payer_hash_anchor: [0u8; 32],
@@ -4176,6 +4379,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 810,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane1.payer.payer_addr,
             payee_addr: lane1.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4226,6 +4430,7 @@ mod tests {
 
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 811,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane2.payer.payer_addr,
             payee_addr: lane2.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4342,6 +4547,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 910,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane.payer.payer_addr,
             payee_addr: lane.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4427,6 +4633,7 @@ mod tests {
             },
             payer_pubkey: lane.payer.pubkey(),
             payer_close_intent: None,
+            payee_close_auth: None,
         };
 
         let mut hub: NettedL1SettlementHub<16, 64> = NettedL1SettlementHub::new(
@@ -4437,6 +4644,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 911,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane.payer.payer_addr,
             payee_addr: lane.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4453,7 +4661,8 @@ mod tests {
         );
 
         // Dishonest payer fabricates high seq = MAX_FAST_CW_SEQ, high leaf = unilateral - 1,
-        // cumulative_paid = 0 (even WITHOUT payer_close_intent!).
+        // cumulative_paid = 0:
+        // 1) Without payer_close_intent or payee_close_auth -> REJECTED by HIGH-22!
         let fake_leaf = lane.payer.unilateral_close_reserved_leaf - 1;
         let fake_digest = FastCwCheckpoint::canonical_digest(
             DEFAULT_MESH_CHAIN_ID,
@@ -4475,18 +4684,29 @@ mod tests {
                 &fake_digest,
             )
             .unwrap();
-        let fake_high_seq_zero_claim = FastCwUnilateralCloseClaim {
+        let fake_cp = FastCwCheckpoint {
             channel_id: 911,
-            checkpoint: FastCwCheckpoint {
-                channel_id: 911,
-                seq: MAX_FAST_CW_SEQ,
-                cumulative_paid: 0,
-                leaf_index: fake_leaf,
-                payer_sig: fake_sig,
-            },
+            seq: MAX_FAST_CW_SEQ,
+            cumulative_paid: 0,
+            leaf_index: fake_leaf,
+            payer_sig: fake_sig,
+        };
+        let unauth_high_seq_claim = FastCwUnilateralCloseClaim {
+            channel_id: 911,
+            checkpoint: fake_cp.clone(),
             payer_pubkey: lane.payer.pubkey(),
             payer_close_intent: None,
+            payee_close_auth: None,
         };
+        assert!(matches!(
+            hub.initiate_fast_cw_unilateral_close(&unauth_high_seq_claim, 100),
+            Err(TrillionMeshError::InvalidCheckpoint(_))
+        ));
+        // 2) With explicit payer_close_intent -> accepted as slashable, then contested & 100% slashed!
+        let fake_high_seq_zero_claim = lane
+            .payer
+            .build_payer_unilateral_close_claim(fake_cp)
+            .unwrap();
 
         let fake_nullifier = hub
             .initiate_fast_cw_unilateral_close(&fake_high_seq_zero_claim, 100)
@@ -4541,6 +4761,7 @@ mod tests {
         );
         hub.register_channel_escrow(ChannelEscrowRegistration {
             channel_id: 912,
+            lane_kind: ChannelLaneKind::FastCw,
             payer_addr: lane.payer.payer_addr,
             payee_addr: lane.payer.payee_addr,
             payer_hash_anchor: [0u8; 32],
@@ -4576,6 +4797,7 @@ mod tests {
         tiny_hub
             .register_channel_escrow(ChannelEscrowRegistration {
                 channel_id: 912,
+                lane_kind: ChannelLaneKind::FastCw,
                 payer_addr: lane.payer.payer_addr,
                 payee_addr: lane.payer.payee_addr,
                 payer_hash_anchor: [0u8; 32],
@@ -4610,6 +4832,7 @@ mod tests {
         ovf_hub
             .register_channel_escrow(ChannelEscrowRegistration {
                 channel_id: 912,
+                lane_kind: ChannelLaneKind::FastCw,
                 payer_addr: lane.payer.payer_addr,
                 payee_addr: lane.payer.payee_addr,
                 payer_hash_anchor: [0u8; 32],
@@ -4644,6 +4867,162 @@ mod tests {
         assert!(matches!(
             zero_cp_mesh.run_fast_cw_mesh(),
             Err(TrillionMeshError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn test_r15_crit7_high22_med15_lane_isolation_payee_auth_and_single_use_leaf() {
+        // 1. CRIT-7: ItStreamChannel payer MUST NOT be able to hijack unilateral close via
+        // `initiate_fast_cw_unilateral_close` (`cumulative_paid = 0`) to steal streamed funds!
+        let (payer_seed, payer_tree) = generate_fresh_ots_keypair(MIN_TREE_HEIGHT).unwrap();
+        let (_payee_seed, payee_tree) = generate_fresh_ots_keypair(MIN_TREE_HEIGHT).unwrap();
+        let payer_addr = payer_tree.public_key().root;
+        let payee_addr = payee_tree.public_key().root;
+        let deleg = SessionDelegationHeader {
+            chain_id: DEFAULT_MESH_CHAIN_ID,
+            shard_id: DEFAULT_MESH_SUBNET_ID as u16,
+            session_key_root: payer_addr,
+            max_spend_cap: 100_000,
+            epoch_start: 0,
+            epoch_end: 1_000,
+            allowed_lane: CAP_DOMAIN_STREAM_CHANNEL,
+        };
+        let mut it_ch =
+            ItStreamChannel::open(950, deleg, 1, payer_addr, payee_addr, 50_000, 10_000, 64)
+                .unwrap();
+        for seq in 1..=10u64 {
+            let tk = it_ch.emit_tick(5, seq, seq * 5_000).unwrap();
+            it_ch.accept_tick(5, tk).unwrap();
+        }
+        let mut hub: NettedL1SettlementHub<16, 64> = NettedL1SettlementHub::new(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            60,
+        );
+        hub.register_channel_escrow(ChannelEscrowRegistration {
+            channel_id: 950,
+            lane_kind: ChannelLaneKind::ItStream,
+            payer_addr,
+            payee_addr,
+            payer_hash_anchor: it_ch.payer_hash_anchor,
+            deposit: 50_000,
+            cheater_bond: 10_000,
+        })
+        .unwrap();
+
+        // Dishonest ItStreamChannel payer signs a fabricated FastCwCheckpoint (cumulative_paid = 0)
+        // AND even signs a payer_close_intent, attempting to hijack close through FastCw lane!
+        let hijack_cp_digest = FastCwCheckpoint::canonical_digest(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            950,
+            &payer_addr,
+            &payee_addr,
+            1,
+            0,
+        );
+        let hijack_cp_sig = payer_tree
+            .sign_leaf_raw(&payer_seed, 0, TxDomain::Express, DEFAULT_MESH_CHAIN_ID, &hijack_cp_digest)
+            .unwrap();
+        let hijack_intent_leaf = (1u32 << MIN_TREE_HEIGHT) - 2;
+        let hijack_intent_digest = FastCwPayerUnilateralCloseIntent::canonical_digest(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            950,
+            &payer_addr,
+            &payee_addr,
+            1,
+            0,
+        );
+        let hijack_intent_sig = payer_tree
+            .sign_leaf_raw(
+                &payer_seed,
+                hijack_intent_leaf,
+                TxDomain::Express,
+                DEFAULT_MESH_CHAIN_ID,
+                &hijack_intent_digest,
+            )
+            .unwrap();
+        let hijack_claim = FastCwUnilateralCloseClaim {
+            channel_id: 950,
+            checkpoint: FastCwCheckpoint {
+                channel_id: 950,
+                seq: 1,
+                cumulative_paid: 0,
+                leaf_index: 0,
+                payer_sig: hijack_cp_sig,
+            },
+            payer_pubkey: payer_tree.public_key(),
+            payer_close_intent: Some(FastCwPayerUnilateralCloseIntent {
+                channel_id: 950,
+                seq: 1,
+                cumulative_paid: 0,
+                leaf_index: hijack_intent_leaf,
+                payer_sig: hijack_intent_sig,
+            }),
+            payee_close_auth: None,
+        };
+        assert!(matches!(
+            hub.initiate_fast_cw_unilateral_close(&hijack_claim, 100),
+            Err(TrillionMeshError::InvalidCheckpoint(_))
+        ));
+
+        // 2. HIGH-22 & MED-15: FastCwStreamLane payer cannot bypass slashing via
+        // `payer_close_intent: None`, AND `build_payer_unilateral_close_claim` forbids leaf reuse!
+        let mut lane = FastCwStreamLane::open(
+            DEFAULT_MESH_CHAIN_ID,
+            DEFAULT_MESH_SUBNET_ID,
+            NATIVE_VRNM_ASSET_ID,
+            951,
+            10_000,
+            3_000,
+            16,
+            4,
+        )
+        .unwrap();
+        for seq in 1..=4u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let cp1 = lane.payee.latest_checkpoint().unwrap().clone();
+        for seq in 5..=8u64 {
+            lane.emit_and_accept_tick(seq, seq * 500).unwrap();
+        }
+        let cp2 = lane.payee.latest_checkpoint().unwrap().clone();
+
+        hub.register_channel_escrow(ChannelEscrowRegistration {
+            channel_id: 951,
+            lane_kind: ChannelLaneKind::FastCw,
+            payer_addr: lane.payer.payer_addr,
+            payee_addr: lane.payer.payee_addr,
+            payer_hash_anchor: [0u8; 32],
+            deposit: 10_000,
+            cheater_bond: 3_000,
+        })
+        .unwrap();
+
+        // HIGH-22: Unauthenticated payer submission with `payer_close_intent: None` MUST fail!
+        let unauth_stale = FastCwUnilateralCloseClaim {
+            channel_id: 951,
+            checkpoint: cp1.clone(),
+            payer_pubkey: lane.payer.pubkey(),
+            payer_close_intent: None,
+            payee_close_auth: None,
+        };
+        assert!(matches!(
+            hub.initiate_fast_cw_unilateral_close(&unauth_stale, 100),
+            Err(TrillionMeshError::InvalidCheckpoint(_))
+        ));
+
+        // MED-15: First call to `build_payer_unilateral_close_claim` consumes reserved leaf;
+        // second call on a distinct checkpoint MUST fail (zero WOTS+ leaf reuse)!
+        let _claim_once = lane
+            .payer
+            .build_payer_unilateral_close_claim(cp1)
+            .expect("first payer unilateral close claim succeeds");
+        assert!(matches!(
+            lane.payer.build_payer_unilateral_close_claim(cp2),
+            Err(TrillionMeshError::InvalidCheckpoint(_))
         ));
     }
 }

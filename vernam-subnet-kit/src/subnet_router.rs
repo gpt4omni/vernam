@@ -38,6 +38,9 @@ use vernam_rs::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
     TxDomain, verify_ots_signature,
 };
+use crate::sovereign_subnet::{
+    ExitMerkleProof, compute_exit_merkle_root,
+};
 use crate::sovereign_vm::{
     MAX_VM_ARGS, MAX_VM_GAS_LIMIT, VernamCustomVm, VmError, VmExecutionContext, VmKvStore,
     VmProgram,
@@ -60,6 +63,18 @@ pub const MAX_VM_ESCROW_DELIVERY_BYTES: usize = (MAX_VM_ARGS - 3) * 16;
 
 /// Domain tag for deterministic [`CrossSubnetPacket::packet_id`] derivation.
 const CROSS_SUBNET_PACKET_DOMAIN: &[u8] = b"VRNM-XSUBNET-PKT-V1";
+
+/// Domain tag for canonical L2 cross-subnet packet Merkle leaf commitments (`CRIT-5`).
+const CROSS_SUBNET_LEAF_DOMAIN: &[u8] = b"VRNM-XSUBNET-LEAF-V1";
+
+/// Domain tag for WOTS+-signed packet initiation authorization (`CRIT-5`).
+const CROSS_SUBNET_INIT_AUTH_DOMAIN: &[u8] = b"VRNM-XSUBNET-INIT-AUTH-V1";
+
+/// Domain tag for WOTS+-signed packet cancellation authorization (`CRIT-5`).
+const CROSS_SUBNET_CANCEL_AUTH_DOMAIN: &[u8] = b"VRNM-XSUBNET-CANCEL-AUTH-V1";
+
+/// Domain tag for L1 validator quorum checkpoint attestation (`CRIT-5`).
+const CROSS_SUBNET_CKPT_QUORUM_DOMAIN: &[u8] = b"VRNM-XSUBNET-CKPT-QC-V1";
 
 /// Domain tag for [`RotateSuiteTx`] canonical signing payload.
 const SUITE_ROTATE_DOMAIN: &[u8] = b"VRNM-SUITE-ROTATE-V1";
@@ -457,7 +472,9 @@ impl ScalableTurnstile {
         let ready_at = initiated_secs
             .checked_add(self.maturity_secs)
             .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
-        if now_secs < ready_at {
+        // LOW-9: Strictly past maturity (`now_secs > ready_at`) so finalization never races
+        // an inclusive challenge deadline at exact `T + W`.
+        if now_secs <= ready_at {
             return Err(MultiAssetTurnstileError::ExitNotMature {
                 now_secs,
                 ready_at_secs: ready_at,
@@ -515,14 +532,292 @@ impl ScalableTurnstile {
     }
 }
 
+/// Compute the canonical L2 Merkle leaf commitment for a cross-subnet packet (`CRIT-5`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_packet_merkle_leaf(
+    chain_id: u64,
+    source_subnet: u32,
+    dest_subnet: u32,
+    asset_id: &PrimitiveAssetId,
+    amount: u64,
+    recipient: VernamAddress,
+    packet_seq: u64,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(CROSS_SUBNET_LEAF_DOMAIN);
+    h.update(&chain_id.to_le_bytes());
+    h.update(&source_subnet.to_le_bytes());
+    h.update(&dest_subnet.to_le_bytes());
+    h.update(asset_id);
+    h.update(&amount.to_le_bytes());
+    h.update(recipient.as_bytes());
+    h.update(&packet_seq.to_le_bytes());
+    h.update(&(payload.len() as u32).to_le_bytes());
+    h.update(payload);
+    h.finalize()
+}
+
+/// WOTS+-authenticated source-subnet authorization + L2 Merkle inclusion proof required by
+/// [`SubnetPacketRouter::initiate_packet`] (`CRIT-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPacketInitAuth {
+    pub l2_withdrawals_root: [u8; 32],
+    pub merkle_proof: ExitMerkleProof,
+    pub authorizer_pubkey: OtsPublicKey,
+    pub authorizer_sig: OtsSignature,
+}
+
+impl SignedPacketInitAuth {
+    /// Canonical domain-separated SHA3-256 digest signed by the source subnet's authorizer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        source_subnet: u32,
+        dest_subnet: u32,
+        asset_id: &PrimitiveAssetId,
+        amount: u64,
+        recipient: VernamAddress,
+        packet_seq: u64,
+        payload: &[u8],
+        l2_withdrawals_root: &[u8; 32],
+        authorizer_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(CROSS_SUBNET_INIT_AUTH_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&source_subnet.to_le_bytes());
+        h.update(&dest_subnet.to_le_bytes());
+        h.update(asset_id);
+        h.update(&amount.to_le_bytes());
+        h.update(recipient.as_bytes());
+        h.update(&packet_seq.to_le_bytes());
+        h.update(&(payload.len() as u32).to_le_bytes());
+        h.update(payload);
+        h.update(l2_withdrawals_root);
+        h.update(&authorizer_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor using a WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        source_subnet: u32,
+        dest_subnet: u32,
+        asset_id: &PrimitiveAssetId,
+        amount: u64,
+        recipient: VernamAddress,
+        packet_seq: u64,
+        payload: &[u8],
+        l2_withdrawals_root: [u8; 32],
+        merkle_proof: ExitMerkleProof,
+    ) -> Result<Self, SubnetRouterError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            source_subnet,
+            dest_subnet,
+            asset_id,
+            amount,
+            recipient,
+            packet_seq,
+            payload,
+            &l2_withdrawals_root,
+            &authorizer_pubkey,
+        );
+        let authorizer_sig = authorizer_tree.sign_with_verified_leaf(
+            authorizer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            l2_withdrawals_root,
+            merkle_proof,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        source_subnet: u32,
+        dest_subnet: u32,
+        asset_id: &PrimitiveAssetId,
+        amount: u64,
+        recipient: VernamAddress,
+        packet_seq: u64,
+        payload: &[u8],
+        l2_withdrawals_root: [u8; 32],
+        merkle_proof: ExitMerkleProof,
+    ) -> Result<Self, SubnetRouterError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            source_subnet,
+            dest_subnet,
+            asset_id,
+            amount,
+            recipient,
+            packet_seq,
+            payload,
+            &l2_withdrawals_root,
+            &authorizer_pubkey,
+        );
+        let authorizer_sig = authorizer_tree.sign_leaf_raw(
+            authorizer_seed,
+            leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            l2_withdrawals_root,
+            merkle_proof,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+}
+
+/// WOTS+-authenticated cancellation proof required by [`SubnetPacketRouter::cancel_pending_packet`]
+/// (`CRIT-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPacketCancelAuth {
+    pub packet_id: [u8; 32],
+    pub burn_nullifier: bool,
+    pub authorizer_pubkey: OtsPublicKey,
+    pub authorizer_sig: OtsSignature,
+}
+
+impl SignedPacketCancelAuth {
+    /// Canonical domain-separated SHA3-256 digest signed by the source subnet's authorizer.
+    pub fn canonical_digest(
+        chain_id: u64,
+        packet_id: &[u8; 32],
+        burn_nullifier: bool,
+        authorizer_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(CROSS_SUBNET_CANCEL_AUTH_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(packet_id);
+        h.update(&[u8::from(burn_nullifier)]);
+        h.update(&authorizer_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor using a WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
+    pub fn sign_with_verified_leaf(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        packet_id: [u8; 32],
+        burn_nullifier: bool,
+    ) -> Result<Self, SubnetRouterError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(chain_id, &packet_id, burn_nullifier, &authorizer_pubkey);
+        let authorizer_sig = authorizer_tree.sign_with_verified_leaf(
+            authorizer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            packet_id,
+            burn_nullifier,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    pub fn sign(
+        authorizer_tree: &OtsMerkleTree,
+        authorizer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        packet_id: [u8; 32],
+        burn_nullifier: bool,
+    ) -> Result<Self, SubnetRouterError> {
+        let authorizer_pubkey = authorizer_tree.public_key();
+        let digest = Self::canonical_digest(chain_id, &packet_id, burn_nullifier, &authorizer_pubkey);
+        let authorizer_sig = authorizer_tree.sign_leaf_raw(
+            authorizer_seed,
+            leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            packet_id,
+            burn_nullifier,
+            authorizer_pubkey,
+            authorizer_sig,
+        })
+    }
+}
+
+/// Individual L1 validator WOTS+ attestation over a [`GlobalCheckpointRoot`] (`CRIT-5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointQuorumAttestation {
+    pub validator_pubkey: OtsPublicKey,
+    pub validator_sig: OtsSignature,
+}
+
+/// Compute the canonical domain-separated SHA3-256 digest of a [`GlobalCheckpointRoot`] signed
+/// by L1 validators (`CRIT-5`).
+pub fn compute_checkpoint_quorum_digest(
+    chain_id: u64,
+    ckpt: &GlobalCheckpointRoot,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(CROSS_SUBNET_CKPT_QUORUM_DOMAIN);
+    h.update(&chain_id.to_le_bytes());
+    h.update(&ckpt.checkpoint_seq.0.to_le_bytes());
+    h.update(&ckpt.timestamp_secs.to_le_bytes());
+    h.update(&ckpt.emission_epoch.0.to_le_bytes());
+    h.update(&ckpt.global_root);
+    for word in &ckpt.frozen_shard_bitmap {
+        h.update(&word.to_le_bytes());
+    }
+    h.update(&ckpt.cumulative_freeze_paused_secs.to_le_bytes());
+    h.finalize()
+}
+
 /// Cross-subnet atomic packet bus bridging `source_subnet` -> L1 [`GlobalCheckpointRoot`] +
 /// scalable L1 turnstile containment + asset-scoped [`TeleportNullifierBitmap`] -> `dest_subnet`.
 #[derive(Debug, Clone)]
 pub struct SubnetPacketRouter {
     chain_id: u64,
     latest_checkpoint: GlobalCheckpointRoot,
+    /// Verified finalized checkpoints trusted by this router (`CRIT-5`).
+    finalized_checkpoints: BTreeMap<u64, GlobalCheckpointRoot>,
+    /// Optional L1 validator committee + quorum authenticating `update_checkpoint_with_quorum` (`CRIT-5`).
+    l1_committee: BTreeSet<VernamAddress>,
+    l1_quorum: u16,
     last_l1_time_secs: u64,
     frozen_subnets: BTreeSet<u32>,
+    /// Registered WOTS+ exit/cancel authorizer per `subnet_id` (`CRIT-5`).
+    subnet_authorizers: BTreeMap<u32, VernamAddress>,
+    /// Optional pinned L2 packet Merkle roots per `subnet_id` (`CRIT-5`).
+    pinned_subnet_roots: BTreeMap<u32, BTreeSet<[u8; 32]>>,
+    /// Spent WOTS+ leaves across packet auth, cancel auth, and checkpoint quorum votes (`CRIT-5`).
+    spent_leaves: SpentLeafRegistry,
     turnstiles: BTreeMap<(u32, PrimitiveAssetId), ScalableTurnstile>,
     /// Asset-scoped anti-replay bitmaps keyed by `(source_subnet, asset_id)` (`CRIT-13`).
     nullifier_bitmaps: BTreeMap<(u32, PrimitiveAssetId), TeleportNullifierBitmap>,
@@ -545,11 +840,19 @@ impl SubnetPacketRouter {
                 frozen_subnets.insert(sid);
             }
         }
+        let mut finalized_checkpoints = BTreeMap::new();
+        finalized_checkpoints.insert(initial_checkpoint.checkpoint_seq.0, initial_checkpoint);
         Self {
             chain_id,
             last_l1_time_secs: initial_checkpoint.timestamp_secs,
             latest_checkpoint: initial_checkpoint,
+            finalized_checkpoints,
+            l1_committee: BTreeSet::new(),
+            l1_quorum: 0,
             frozen_subnets,
+            subnet_authorizers: BTreeMap::new(),
+            pinned_subnet_roots: BTreeMap::new(),
+            spent_leaves: SpentLeafRegistry::default(),
             turnstiles: BTreeMap::new(),
             nullifier_bitmaps: BTreeMap::new(),
             pending_packet_seqs: BTreeSet::new(),
@@ -559,16 +862,141 @@ impl SubnetPacketRouter {
         }
     }
 
+    /// Pin an L1 validator committee and BFT quorum (`> 2/3`) so checkpoint updates MUST be
+    /// quorum-authenticated via [`Self::update_checkpoint_with_quorum`] (`CRIT-5`).
+    pub fn with_l1_quorum(
+        mut self,
+        committee_members: Vec<VernamAddress>,
+        quorum: u16,
+    ) -> Result<Self, SubnetRouterError> {
+        let mut committee = BTreeSet::new();
+        for addr in committee_members {
+            if addr == VernamAddress::ZERO {
+                return Err(SubnetRouterError::InvalidArgument(
+                    "L1 committee member cannot be zero address".into(),
+                ));
+            }
+            if !committee.insert(addr) {
+                return Err(SubnetRouterError::InvalidArgument(
+                    "duplicate validator in L1 checkpoint committee".into(),
+                ));
+            }
+        }
+        let n = committee.len() as u64;
+        if n == 0 || u64::from(quorum) == 0 || u64::from(quorum) > n || u64::from(quorum) * 3 <= n * 2
+        {
+            return Err(SubnetRouterError::InvalidArgument(
+                "L1 checkpoint quorum must be strictly > 2/3 of committee".into(),
+            ));
+        }
+        self.l1_committee = committee;
+        self.l1_quorum = quorum;
+        Ok(self)
+    }
+
+    /// Pin a trusted L2 packet/withdrawals root for `subnet_id` (`CRIT-5`).
+    pub fn pin_subnet_root(
+        &mut self,
+        subnet_id: u32,
+        l2_withdrawals_root: [u8; 32],
+    ) -> Result<(), SubnetRouterError> {
+        Self::validate_subnet_id(subnet_id)?;
+        if ct_eq_32(&l2_withdrawals_root, &[0u8; 32]) {
+            return Err(SubnetRouterError::InvalidArgument(
+                "pinned subnet withdrawals root cannot be zero".into(),
+            ));
+        }
+        self.pinned_subnet_roots
+            .entry(subnet_id)
+            .or_default()
+            .insert(l2_withdrawals_root);
+        Ok(())
+    }
+
     #[inline]
     pub const fn latest_checkpoint(&self) -> &GlobalCheckpointRoot {
         &self.latest_checkpoint
     }
 
+    /// Advance the anchored L1 [`GlobalCheckpointRoot`] with `>= l1_quorum` distinct validator
+    /// WOTS+ signatures (`CRIT-5`).
+    pub fn update_checkpoint_with_quorum(
+        &mut self,
+        checkpoint: GlobalCheckpointRoot,
+        attestations: &[CheckpointQuorumAttestation],
+    ) -> Result<(), SubnetRouterError> {
+        if self.l1_committee.is_empty() || self.l1_quorum == 0 {
+            return Err(SubnetRouterError::InvalidArgument(
+                "L1 committee not configured; call with_l1_quorum first".into(),
+            ));
+        }
+        if attestations.len() < usize::from(self.l1_quorum) {
+            return Err(SubnetRouterError::InvalidSignature(format!(
+                "insufficient L1 checkpoint attestations: got {}, need >= {}",
+                attestations.len(),
+                self.l1_quorum
+            )));
+        }
+        let digest = compute_checkpoint_quorum_digest(self.chain_id, &checkpoint);
+        let mut seen = BTreeSet::new();
+        let mut leaves = Vec::with_capacity(attestations.len());
+        for att in attestations {
+            let val_addr = att.validator_pubkey.address();
+            if !self.l1_committee.contains(&val_addr) {
+                return Err(SubnetRouterError::InvalidSignature(
+                    "checkpoint attestation signer not in L1 committee".into(),
+                ));
+            }
+            if !seen.insert(val_addr) {
+                return Err(SubnetRouterError::InvalidSignature(
+                    "duplicate validator in checkpoint quorum attestations".into(),
+                ));
+            }
+            verify_ots_signature(
+                &att.validator_pubkey,
+                TxDomain::ValidatorConsensus,
+                self.chain_id,
+                &digest,
+                &att.validator_sig,
+            )?;
+            self.spent_leaves
+                .check_unspent(val_addr, att.validator_sig.leaf_index, digest)
+                .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+            leaves.push((val_addr, att.validator_sig.leaf_index, digest));
+        }
+        if seen.len() < usize::from(self.l1_quorum) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "insufficient distinct L1 validators for checkpoint quorum".into(),
+            ));
+        }
+        self.apply_verified_checkpoint(checkpoint)?;
+        for (addr, leaf_idx, d) in leaves {
+            self.spent_leaves
+                .mark_spent(addr, leaf_idx, d)
+                .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Strictly advance the anchored L1 [`GlobalCheckpointRoot`]:
+    /// - When an L1 committee is configured via [`Self::with_l1_quorum`], rejects unauthenticated
+    ///   updates (must use [`Self::update_checkpoint_with_quorum`], `CRIT-5`).
     /// - Enforces strictly increasing `checkpoint_seq` (blocks same-seq overwrite unfreeze, `CRIT-14`).
     /// - Enforces monotonic `timestamp_secs`.
     /// - Rejects any attempt to clear an already-frozen subnet bit and syncs newly frozen bits.
     pub fn update_checkpoint(
+        &mut self,
+        checkpoint: GlobalCheckpointRoot,
+    ) -> Result<(), SubnetRouterError> {
+        if !self.l1_committee.is_empty() {
+            return Err(SubnetRouterError::InvalidSignature(
+                "L1 quorum committee is configured; use update_checkpoint_with_quorum".into(),
+            ));
+        }
+        self.apply_verified_checkpoint(checkpoint)
+    }
+
+    fn apply_verified_checkpoint(
         &mut self,
         checkpoint: GlobalCheckpointRoot,
     ) -> Result<(), SubnetRouterError> {
@@ -603,22 +1031,38 @@ impl SubnetPacketRouter {
         if checkpoint.timestamp_secs > self.last_l1_time_secs {
             self.last_l1_time_secs = checkpoint.timestamp_secs;
         }
+        self.finalized_checkpoints
+            .insert(checkpoint.checkpoint_seq.0, checkpoint);
         self.latest_checkpoint = checkpoint;
         Ok(())
     }
 
-    /// Register a `(subnet_id, asset_id)` turnstile with maturity window `maturity_secs` and
-    /// asset-scoped bounded anti-replay [`TeleportNullifierBitmap`] (`CRIT-13`, `CRIT-14`).
+    /// Register a `(subnet_id, asset_id)` turnstile with its authorized WOTS+ signer, maturity
+    /// window `maturity_secs`, and asset-scoped bounded anti-replay [`TeleportNullifierBitmap`]
+    /// (`CRIT-5`, `CRIT-13`, `CRIT-14`).
     pub fn register_subnet_turnstile(
         &mut self,
         subnet_id: u32,
         asset_id: PrimitiveAssetId,
+        authorizer: VernamAddress,
         maturity_secs: u64,
         bitmap_capacity_bits: usize,
     ) -> Result<(), SubnetRouterError> {
         Self::validate_subnet_id(subnet_id)?;
+        if authorizer == VernamAddress::ZERO {
+            return Err(SubnetRouterError::InvalidArgument(
+                "subnet turnstile authorizer cannot be zero address".into(),
+            ));
+        }
         if self.is_subnet_frozen(subnet_id, &self.latest_checkpoint)? {
             return Err(SubnetRouterError::SubnetFrozenInCheckpoint(subnet_id));
+        }
+        if let Some(&existing_auth) = self.subnet_authorizers.get(&subnet_id)
+            && !ct_eq_32(existing_auth.as_bytes(), authorizer.as_bytes())
+        {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "subnet {subnet_id} already has a different registered authorizer"
+            )));
         }
         let key = (subnet_id, asset_id);
         if self.turnstiles.contains_key(&key) {
@@ -628,6 +1072,7 @@ impl SubnetPacketRouter {
             });
         }
         let bitmap = TeleportNullifierBitmap::new(bitmap_capacity_bits)?;
+        self.subnet_authorizers.insert(subnet_id, authorizer);
         self.nullifier_bitmaps.insert(key, bitmap);
         self.turnstiles.insert(
             key,
@@ -669,12 +1114,19 @@ impl SubnetPacketRouter {
         }
         self.latest_checkpoint
             .mark_shard_frozen(subnet_id as u16)?;
+        self.finalized_checkpoints
+            .insert(self.latest_checkpoint.checkpoint_seq.0, self.latest_checkpoint);
         Ok(())
     }
 
     /// Stage a cross-subnet packet out of `source_subnet`, reserving `amount` inside
     /// `source_subnet`'s gross `Delta_out` turnstile for `T_maturity` using server-observed
-    /// monotonic L1 time `now_secs` (`CRIT-13`, `CRIT-14`).
+    /// monotonic L1 time `now_secs` (`CRIT-5`, `CRIT-13`, `CRIT-14`).
+    ///
+    /// Requires a verified [`SignedPacketInitAuth`] proving BOTH:
+    /// 1. L2 Merkle inclusion of the canonical packet leaf against `auth.l2_withdrawals_root`
+    ///    (and membership in `pinned_subnet_roots` if configured for `source_subnet`).
+    /// 2. Valid single-use WOTS+ signature from `source_subnet`'s registered authorizer.
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_packet(
         &mut self,
@@ -686,6 +1138,7 @@ impl SubnetPacketRouter {
         packet_seq: u64,
         payload: Vec<u8>,
         now_secs: u64,
+        auth: &SignedPacketInitAuth,
     ) -> Result<CrossSubnetPacket, SubnetRouterError> {
         Self::validate_subnet_id(source_subnet)?;
         Self::validate_subnet_id(dest_subnet)?;
@@ -719,6 +1172,73 @@ impl SubnetPacketRouter {
                 MultiAssetTurnstileError::SubnetFrozen(dest_subnet),
             ));
         }
+
+        // CRIT-5: Verify source-subnet registered authorizer, L2 Merkle inclusion proof,
+        // and single-use WOTS+ signature before touching turnstile state!
+        let expected_authorizer = *self.subnet_authorizers.get(&source_subnet).ok_or(
+            SubnetRouterError::TurnstileNotRegistered {
+                subnet_id: source_subnet,
+                asset_id,
+            },
+        )?;
+        if ct_eq_32(&auth.l2_withdrawals_root, &[0u8; 32]) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "packet initiation l2_withdrawals_root cannot be zero".into(),
+            ));
+        }
+        if let Some(pinned) = self.pinned_subnet_roots.get(&source_subnet)
+            && !pinned.contains(&auth.l2_withdrawals_root)
+        {
+            return Err(SubnetRouterError::InvalidSignature(
+                "packet l2_withdrawals_root is not pinned for source_subnet".into(),
+            ));
+        }
+        let packet_leaf = compute_packet_merkle_leaf(
+            self.chain_id,
+            source_subnet,
+            dest_subnet,
+            &asset_id,
+            amount,
+            recipient,
+            packet_seq,
+            &payload,
+        );
+        let computed_root = compute_exit_merkle_root(packet_leaf, &auth.merkle_proof)
+            .map_err(|e| SubnetRouterError::InvalidSignature(e.to_string()))?;
+        if !ct_eq_32(&computed_root, &auth.l2_withdrawals_root) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "packet Merkle inclusion proof does not match l2_withdrawals_root".into(),
+            ));
+        }
+        let signer_addr = auth.authorizer_pubkey.address();
+        if !ct_eq_32(signer_addr.as_bytes(), expected_authorizer.as_bytes()) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "packet initiation signer does not match registered source_subnet authorizer"
+                    .into(),
+            ));
+        }
+        let auth_digest = SignedPacketInitAuth::canonical_digest(
+            self.chain_id,
+            source_subnet,
+            dest_subnet,
+            &asset_id,
+            amount,
+            recipient,
+            packet_seq,
+            &payload,
+            &auth.l2_withdrawals_root,
+            &auth.authorizer_pubkey,
+        );
+        verify_ots_signature(
+            &auth.authorizer_pubkey,
+            TxDomain::Express,
+            self.chain_id,
+            &auth_digest,
+            &auth.authorizer_sig,
+        )?;
+        self.spent_leaves
+            .check_unspent(signer_addr, auth.authorizer_sig.leaf_index, auth_digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
 
         // CRIT-13: Check asset-scoped anti-replay bitmap AND reserve in-flight packet_seq
         // BEFORE reserving turnstile escrow.
@@ -774,6 +1294,10 @@ impl SubnetPacketRouter {
             })?;
         src_ts.initiate_exit(nullifier, amount, now_secs)?;
 
+        self.spent_leaves
+            .mark_spent(signer_addr, auth.authorizer_sig.leaf_index, auth_digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+
         let packet = CrossSubnetPacket {
             packet_id,
             chain_id: self.chain_id,
@@ -794,18 +1318,53 @@ impl SubnetPacketRouter {
     }
 
     /// Cancel an unsettled pending packet, releasing its turnstile escrow reservation and
-    /// in-flight `packet_seq` reservation (`CRIT-13`). If `burn_nullifier` is true, permanently
-    /// burns the nullifier slot in both the asset-scoped bitmap and turnstile.
+    /// in-flight `packet_seq` reservation (`CRIT-5`, `CRIT-13`). Requires a verified single-use
+    /// [`SignedPacketCancelAuth`] signed by `source_subnet`'s registered authorizer.
     pub fn cancel_pending_packet(
         &mut self,
         packet_id: [u8; 32],
         burn_nullifier: bool,
+        auth: &SignedPacketCancelAuth,
     ) -> Result<CrossSubnetPacket, SubnetRouterError> {
         let packet = self
             .pending_packets
             .get(&packet_id)
             .ok_or(SubnetRouterError::PacketNotFound(packet_id))?
             .clone();
+        if !ct_eq_32(&auth.packet_id, &packet_id) || auth.burn_nullifier != burn_nullifier {
+            return Err(SubnetRouterError::InvalidSignature(
+                "cancel auth packet_id or burn_nullifier mismatch".into(),
+            ));
+        }
+        let expected_authorizer = *self.subnet_authorizers.get(&packet.source_subnet).ok_or(
+            SubnetRouterError::TurnstileNotRegistered {
+                subnet_id: packet.source_subnet,
+                asset_id: packet.asset_id,
+            },
+        )?;
+        let signer_addr = auth.authorizer_pubkey.address();
+        if !ct_eq_32(signer_addr.as_bytes(), expected_authorizer.as_bytes()) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "cancel signer does not match registered source_subnet authorizer".into(),
+            ));
+        }
+        let digest = SignedPacketCancelAuth::canonical_digest(
+            self.chain_id,
+            &packet_id,
+            burn_nullifier,
+            &auth.authorizer_pubkey,
+        );
+        verify_ots_signature(
+            &auth.authorizer_pubkey,
+            TxDomain::Express,
+            self.chain_id,
+            &digest,
+            &auth.authorizer_sig,
+        )?;
+        self.spent_leaves
+            .check_unspent(signer_addr, auth.authorizer_sig.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+
         let src_key = (packet.source_subnet, packet.asset_id);
         let src_ts = self
             .turnstiles
@@ -825,6 +1384,9 @@ impl SubnetPacketRouter {
                 })?;
             bitmap.mark_spent(packet.packet_seq)?;
         }
+        self.spent_leaves
+            .mark_spent(signer_addr, auth.authorizer_sig.leaf_index, digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
         self.pending_packet_seqs
             .remove(&(packet.source_subnet, packet.asset_id, packet.packet_seq));
         self.pending_packets.remove(&packet_id);
@@ -832,12 +1394,15 @@ impl SubnetPacketRouter {
     }
 
     /// Atomically finalize a matured cross-subnet packet across L1:
-    /// 1. Enforces monotonic L1 `now_secs`, checkpoint freshness (`anchored_ckpt.checkpoint_seq >= latest_checkpoint.checkpoint_seq`),
-    ///    and post-maturity checkpoint timestamp (`anchored_ckpt.timestamp_secs >= initiated_secs + maturity_secs`) (`CRIT-14`).
-    /// 2. Verifies neither `source_subnet` nor `dest_subnet` is frozen in `frozen_subnets`,
-    ///    `latest_checkpoint`, `anchored_ckpt`, or turnstiles.
-    /// 3. Verifies anti-replay nullifier in BOTH asset-scoped [`TeleportNullifierBitmap`] and turnstile.
-    /// 4. Finalizes source turnstile exit and atomically credits `dest_subnet`'s turnstile & inbox.
+    /// 1. Verifies `anchored_ckpt` strictly matches a router-trusted finalized
+    ///    [`GlobalCheckpointRoot`] with `checkpoint_seq >= latest_checkpoint.checkpoint_seq`
+    ///    (never trusting self-attested caller checkpoints, `CRIT-5`).
+    /// 2. Enforces monotonic L1 `now_secs` and strict post-maturity
+    ///    (`now_secs > ready_at_secs` AND `trusted_ckpt.timestamp_secs > ready_at_secs`, `LOW-9`).
+    /// 3. Verifies neither `source_subnet` nor `dest_subnet` is frozen in `frozen_subnets`,
+    ///    `latest_checkpoint`, `trusted_ckpt`, or turnstiles.
+    /// 4. Verifies anti-replay nullifier in BOTH asset-scoped [`TeleportNullifierBitmap`] and turnstile.
+    /// 5. Finalizes source turnstile exit and atomically credits `dest_subnet`'s turnstile & inbox.
     pub fn finalize_and_route_packet(
         &mut self,
         packet_id: [u8; 32],
@@ -859,6 +1424,24 @@ impl SubnetPacketRouter {
                 offered_seq: anchored_ckpt.checkpoint_seq.0,
             });
         }
+        // CRIT-5: Never trust an unverified caller-supplied GlobalCheckpointRoot!
+        // `anchored_ckpt` MUST match a finalized checkpoint already authenticated & stored in this router.
+        let trusted_ckpt = self
+            .finalized_checkpoints
+            .get(&anchored_ckpt.checkpoint_seq.0)
+            .copied()
+            .ok_or_else(|| {
+                SubnetRouterError::InvalidSignature(
+                    "anchored_ckpt is not a router-verified finalized GlobalCheckpointRoot (call update_checkpoint[_with_quorum] first)"
+                        .into(),
+                )
+            })?;
+        if trusted_ckpt != *anchored_ckpt {
+            return Err(SubnetRouterError::InvalidSignature(
+                "anchored_ckpt fields do not match router-verified finalized GlobalCheckpointRoot"
+                    .into(),
+            ));
+        }
         let packet = self
             .pending_packets
             .get(&packet_id)
@@ -866,13 +1449,14 @@ impl SubnetPacketRouter {
             .clone();
 
         // Enforce isolated subnet freeze checks against explicit freeze set, router checkpoint,
-        // and supplied anchored checkpoint.
+        // and verified finalized checkpoint.
         self.ensure_subnet_not_frozen_in_ckpt(packet.source_subnet, &self.latest_checkpoint)?;
         self.ensure_subnet_not_frozen_in_ckpt(packet.dest_subnet, &self.latest_checkpoint)?;
-        self.ensure_subnet_not_frozen_in_ckpt(packet.source_subnet, anchored_ckpt)?;
-        self.ensure_subnet_not_frozen_in_ckpt(packet.dest_subnet, anchored_ckpt)?;
+        self.ensure_subnet_not_frozen_in_ckpt(packet.source_subnet, &trusted_ckpt)?;
+        self.ensure_subnet_not_frozen_in_ckpt(packet.dest_subnet, &trusted_ckpt)?;
 
-        // CRIT-14: Enforce maturity against BOTH server-observed `now_secs` AND `anchored_ckpt.timestamp_secs`.
+        // CRIT-5, CRIT-14, LOW-9: Enforce strict post-maturity (`> ready_at_secs`) against BOTH
+        // server-observed `now_secs` AND router-trusted `trusted_ckpt.timestamp_secs`.
         let src_key = (packet.source_subnet, packet.asset_id);
         let maturity_secs = self
             .turnstiles
@@ -886,7 +1470,7 @@ impl SubnetPacketRouter {
             .initiated_secs
             .checked_add(maturity_secs)
             .ok_or(SubnetRouterError::ArithmeticOverflow("packet_maturity"))?;
-        if now_secs < ready_at_secs {
+        if now_secs <= ready_at_secs {
             return Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::ExitNotMature {
                     now_secs,
@@ -894,10 +1478,10 @@ impl SubnetPacketRouter {
                 },
             ));
         }
-        if anchored_ckpt.timestamp_secs < ready_at_secs {
+        if trusted_ckpt.timestamp_secs <= ready_at_secs {
             return Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::ExitNotMature {
-                    now_secs: anchored_ckpt.timestamp_secs,
+                    now_secs: trusted_ckpt.timestamp_secs,
                     ready_at_secs,
                 },
             ));
@@ -2145,18 +2729,53 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_packet_init_helper(
+        tree: &OtsMerkleTree,
+        seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        src: u32,
+        dst: u32,
+        asset: PrimitiveAssetId,
+        amount: u64,
+        recipient: VernamAddress,
+        seq: u64,
+        payload: &[u8],
+    ) -> SignedPacketInitAuth {
+        let leaf = compute_packet_merkle_leaf(chain_id, src, dst, &asset, amount, recipient, seq, payload);
+        SignedPacketInitAuth::sign(
+            tree,
+            seed,
+            leaf_index,
+            chain_id,
+            src,
+            dst,
+            &asset,
+            amount,
+            recipient,
+            seq,
+            payload,
+            leaf,
+            ExitMerkleProof::single_leaf(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_subnet_packet_router_atomic_transfer_maturity_and_replay_rejection() {
         let ckpt = make_checkpoint(1, 1_000);
         let mut router = SubnetPacketRouter::new(1, ckpt);
+        let (auth1_seed, auth1_tree, auth1) = make_keypair(0x40);
+        let (_, _, auth2) = make_keypair(0x49);
         let (_, _, recipient) = make_keypair(0x41);
 
         // Register subnets 1 and 2 with T_maturity = 64 seconds.
         router
-            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, 64, 1_024)
+            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, auth1, 64, 1_024)
             .unwrap();
         router
-            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, 64, 1_024)
+            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, auth2, 64, 1_024)
             .unwrap();
 
         router
@@ -2167,6 +2786,19 @@ mod tests {
             .unwrap();
 
         // Overdraw above gross deposited MUST be blocked immediately.
+        let over_auth = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            0,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            10_001,
+            recipient,
+            0,
+            b"too-big",
+        );
         assert!(matches!(
             router.initiate_packet(
                 1,
@@ -2177,6 +2809,7 @@ mod tests {
                 0,
                 b"too-big".to_vec(),
                 1_000,
+                &over_auth,
             ),
             Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::TurnstileOverdraw
@@ -2184,6 +2817,19 @@ mod tests {
         ));
 
         // Initiate valid atomic cross-subnet packet of 3,500 VRNM.
+        let init_auth = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            1,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            3_500,
+            recipient,
+            7,
+            b"xsubnet-msg-v1",
+        );
         let pkt = router
             .initiate_packet(
                 1,
@@ -2194,25 +2840,28 @@ mod tests {
                 7,
                 b"xsubnet-msg-v1".to_vec(),
                 1_000,
+                &init_auth,
             )
             .expect("initiate packet");
 
-        // Premature finalization at t=1_063 (< 1_064) MUST fail.
-        let premature_ckpt = make_checkpoint(2, 1_063);
+        // Premature finalization at t=1_064 (== ready_at_secs) MUST fail (LOW-9 strict >)!
+        let boundary_ckpt = make_checkpoint(2, 1_064);
+        router.update_checkpoint(boundary_ckpt).unwrap();
         assert!(matches!(
-            router.finalize_and_route_packet(pkt.packet_id, 1_063, &premature_ckpt),
+            router.finalize_and_route_packet(pkt.packet_id, 1_064, &boundary_ckpt),
             Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::ExitNotMature {
-                    now_secs: 1_063,
+                    now_secs: 1_064,
                     ready_at_secs: 1_064
                 }
             ))
         ));
 
-        // Mature finalization at t=1_064 with post-maturity checkpoint atomically debits subnet 1 and credits subnet 2!
-        let mature_ckpt = make_checkpoint(2, 1_064);
+        // Strictly mature finalization at t=1_065 (> 1_064) with verified post-maturity checkpoint succeeds!
+        let mature_ckpt = make_checkpoint(3, 1_065);
+        router.update_checkpoint(mature_ckpt).unwrap();
         let rcpt = router
-            .finalize_and_route_packet(pkt.packet_id, 1_064, &mature_ckpt)
+            .finalize_and_route_packet(pkt.packet_id, 1_065, &mature_ckpt)
             .expect("atomic route succeeds");
         assert_eq!(rcpt.source_escrow_after, 6_500);
         assert_eq!(rcpt.dest_escrow_after, 5_500);
@@ -2228,6 +2877,19 @@ mod tests {
         ));
 
         // Replay of the same nullifier sequence slot (7) with a new payload MUST also fail!
+        let replay_auth = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            2,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            100,
+            recipient,
+            7,
+            b"replayed-seq",
+        );
         assert!(matches!(
             router.initiate_packet(
                 1,
@@ -2238,6 +2900,7 @@ mod tests {
                 7,
                 b"replayed-seq".to_vec(),
                 1_100,
+                &replay_auth,
             ),
             Err(SubnetRouterError::NullifierReplayed(7))
         ));
@@ -2247,11 +2910,14 @@ mod tests {
     fn test_subnet_packet_router_isolated_freeze_blocks_compromised_source_not_healthy_subnets() {
         let ckpt = make_checkpoint(1, 2_000);
         let mut router = SubnetPacketRouter::new(1, ckpt);
+        let (auth1_seed, auth1_tree, auth1) = make_keypair(0x43);
+        let (auth2_seed, auth2_tree, auth2) = make_keypair(0x44);
+        let (_, _, auth3) = make_keypair(0x45);
         let (_, _, recipient) = make_keypair(0x42);
 
-        for sid in [1u32, 2, 3] {
+        for (sid, auth) in [(1u32, auth1), (2, auth2), (3, auth3)] {
             router
-                .register_subnet_turnstile(sid, NATIVE_VRNM_ASSET_ID, 10, 512)
+                .register_subnet_turnstile(sid, NATIVE_VRNM_ASSET_ID, auth, 10, 512)
                 .unwrap();
             router
                 .deposit_to_subnet(sid, NATIVE_VRNM_ASSET_ID, 5_000)
@@ -2259,6 +2925,19 @@ mod tests {
         }
 
         // Subnet 1 initiates a packet before fraud is discovered.
+        let bad_auth = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            0,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            1_000,
+            recipient,
+            1,
+            b"from-compromised",
+        );
         let bad_pkt = router
             .initiate_packet(
                 1,
@@ -2269,6 +2948,7 @@ mod tests {
                 1,
                 b"from-compromised".to_vec(),
                 2_000,
+                &bad_auth,
             )
             .unwrap();
 
@@ -2285,6 +2965,19 @@ mod tests {
         ));
 
         // New packets from frozen subnet 1 are also rejected.
+        let blocked_auth = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            1,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            500,
+            recipient,
+            2,
+            b"blocked",
+        );
         assert!(matches!(
             router.initiate_packet(
                 1,
@@ -2295,11 +2988,25 @@ mod tests {
                 2,
                 b"blocked".to_vec(),
                 2_060,
+                &blocked_auth,
             ),
             Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
         ));
 
         // Meanwhile healthy subnets 2 -> 3 continue routing atomically with zero interruption!
+        let good_auth = sign_packet_init_helper(
+            &auth2_tree,
+            &auth2_seed,
+            0,
+            1,
+            2,
+            3,
+            NATIVE_VRNM_ASSET_ID,
+            1_250,
+            recipient,
+            1,
+            b"healthy-flow",
+        );
         let good_pkt = router
             .initiate_packet(
                 2,
@@ -2310,12 +3017,14 @@ mod tests {
                 1,
                 b"healthy-flow".to_vec(),
                 2_060,
+                &good_auth,
             )
             .expect("healthy subnet 2 unaffected");
-        let mut ckpt3 = make_checkpoint(3, 2_070);
+        let mut ckpt3 = make_checkpoint(3, 2_071);
         ckpt3.mark_shard_frozen(1).unwrap();
+        router.update_checkpoint(ckpt3).unwrap();
         let rcpt = router
-            .finalize_and_route_packet(good_pkt.packet_id, 2_070, &ckpt3)
+            .finalize_and_route_packet(good_pkt.packet_id, 2_071, &ckpt3)
             .expect("healthy route 2 -> 3 succeeds");
         assert_eq!(rcpt.source_escrow_after, 3_750);
         assert_eq!(rcpt.dest_escrow_after, 6_250);
@@ -2794,63 +3503,189 @@ mod tests {
     fn test_crit13_asset_scoped_reserved_nullifiers_cancel_and_high_volume_throughput() {
         let ckpt = make_checkpoint(1, 1_000);
         let mut router = SubnetPacketRouter::new(1, ckpt);
+        let auth1_seed = OtsSecretSeed::from_master_seed(&[0xA3; 32]);
+        let auth1_tree =
+            OtsMerkleTree::from_seed(&auth1_seed, auth1_seed.derive_pub_seed(), 9).unwrap();
+        let auth1 = auth1_tree.address();
+        let (_, _, auth2) = make_keypair(0xA4);
         let (_, _, recip) = make_keypair(0xA1);
         let asset_a = NATIVE_VRNM_ASSET_ID;
         let asset_b = [0xBBu8; 32];
 
         for &asset in &[asset_a, asset_b] {
-            router.register_subnet_turnstile(1, asset, 10, 512).unwrap();
-            router.register_subnet_turnstile(2, asset, 10, 512).unwrap();
+            router
+                .register_subnet_turnstile(1, asset, auth1, 10, 512)
+                .unwrap();
+            router
+                .register_subnet_turnstile(2, asset, auth2, 10, 512)
+                .unwrap();
             router.deposit_to_subnet(1, asset, 100_000).unwrap();
         }
 
+        let mut leaf = 0u32;
+        let mut next_leaf = || {
+            let l = leaf;
+            leaf += 1;
+            l
+        };
+
         // Same packet_seq=0 on TWO DIFFERENT ASSETS from subnet 1 MUST BOTH succeed (asset-scoped!).
+        let auth_a = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            1,
+            2,
+            asset_a,
+            100,
+            recip,
+            0,
+            b"a",
+        );
         let pkt_a = router
-            .initiate_packet(1, 2, asset_a, 100, recip, 0, b"a".to_vec(), 1_000)
+            .initiate_packet(1, 2, asset_a, 100, recip, 0, b"a".to_vec(), 1_000, &auth_a)
             .unwrap();
+        let auth_b = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            1,
+            2,
+            asset_b,
+            200,
+            recip,
+            0,
+            b"b",
+        );
         let pkt_b = router
-            .initiate_packet(1, 2, asset_b, 200, recip, 0, b"b".to_vec(), 1_000)
+            .initiate_packet(1, 2, asset_b, 200, recip, 0, b"b".to_vec(), 1_000, &auth_b)
             .unwrap();
 
         // Duplicate concurrent packet_seq=0 on the SAME (subnet 1, asset_a) MUST be rejected immediately!
+        let auth_dup = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            1,
+            2,
+            asset_a,
+            50,
+            recip,
+            0,
+            b"dup",
+        );
         assert!(matches!(
-            router.initiate_packet(1, 2, asset_a, 50, recip, 0, b"dup".to_vec(), 1_000),
+            router.initiate_packet(1, 2, asset_a, 50, recip, 0, b"dup".to_vec(), 1_000, &auth_dup),
             Err(SubnetRouterError::NullifierReplayed(0))
         ));
 
-        let mature = make_checkpoint(2, 1_010);
+        let mature = make_checkpoint(2, 1_011);
+        router.update_checkpoint(mature).unwrap();
         router
-            .finalize_and_route_packet(pkt_a.packet_id, 1_010, &mature)
+            .finalize_and_route_packet(pkt_a.packet_id, 1_011, &mature)
             .unwrap();
         router
-            .finalize_and_route_packet(pkt_b.packet_id, 1_010, &mature)
+            .finalize_and_route_packet(pkt_b.packet_id, 1_011, &mature)
             .unwrap();
 
-        // Cancel pending packet releases reservation cleanly.
+        // Cancel pending packet releases reservation cleanly (with authenticated cancel proof).
+        let auth_c = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            1,
+            2,
+            asset_a,
+            500,
+            recip,
+            1,
+            b"cancel-me",
+        );
         let pkt_cancel = router
-            .initiate_packet(1, 2, asset_a, 500, recip, 1, b"cancel-me".to_vec(), 1_010)
+            .initiate_packet(
+                1,
+                2,
+                asset_a,
+                500,
+                recip,
+                1,
+                b"cancel-me".to_vec(),
+                1_011,
+                &auth_c,
+            )
             .unwrap();
+        let cancel_auth = SignedPacketCancelAuth::sign(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            pkt_cancel.packet_id,
+            false,
+        )
+        .unwrap();
         router
-            .cancel_pending_packet(pkt_cancel.packet_id, false)
+            .cancel_pending_packet(pkt_cancel.packet_id, false, &cancel_auth)
             .unwrap();
         // Re-using seq 1 after non-burning cancel works cleanly.
+        let auth_re = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            next_leaf(),
+            1,
+            1,
+            2,
+            asset_a,
+            500,
+            recip,
+            1,
+            b"retry",
+        );
         let pkt_re = router
-            .initiate_packet(1, 2, asset_a, 500, recip, 1, b"retry".to_vec(), 1_010)
+            .initiate_packet(
+                1,
+                2,
+                asset_a,
+                500,
+                recip,
+                1,
+                b"retry".to_vec(),
+                1_011,
+                &auth_re,
+            )
             .unwrap();
-        let mature2 = make_checkpoint(3, 1_020);
+        let mature2 = make_checkpoint(3, 1_022);
+        router.update_checkpoint(mature2).unwrap();
         router
-            .finalize_and_route_packet(pkt_re.packet_id, 1_020, &mature2)
+            .finalize_and_route_packet(pkt_re.packet_id, 1_022, &mature2)
             .unwrap();
 
         // Prove > 150 lifetime packets succeed with ZERO 128-entry NullifierTableFull brick!
         for i in 2u64..160 {
-            let t_init = 1_020 + i * 20;
+            let t_init = 1_022 + i * 20;
+            let auth_i = sign_packet_init_helper(
+                &auth1_tree,
+                &auth1_seed,
+                next_leaf(),
+                1,
+                1,
+                2,
+                asset_a,
+                10,
+                recip,
+                i,
+                &[],
+            );
             let p = router
-                .initiate_packet(1, 2, asset_a, 10, recip, i, vec![], t_init)
+                .initiate_packet(1, 2, asset_a, 10, recip, i, vec![], t_init, &auth_i)
                 .unwrap();
-            let ck = make_checkpoint(3 + i, t_init + 10);
+            let ck = make_checkpoint(3 + i, t_init + 11);
+            router.update_checkpoint(ck).unwrap();
             router
-                .finalize_and_route_packet(p.packet_id, t_init + 10, &ck)
+                .finalize_and_route_packet(p.packet_id, t_init + 11, &ck)
                 .unwrap();
         }
         assert!(router.verify_all_turnstile_invariants());
@@ -2860,37 +3695,62 @@ mod tests {
     fn test_crit14_subnet_id_bounds_monotonic_ckpt_freeze_and_maturity_enforcement() {
         let ckpt = make_checkpoint(5, 2_000);
         let mut router = SubnetPacketRouter::new(1, ckpt);
+        let (auth1_seed, auth1_tree, auth1) = make_keypair(0xA5);
+        let (_, _, auth2) = make_keypair(0xA6);
         let (_, _, recip) = make_keypair(0xA2);
 
         // subnet_id >= MAX_SUBNETS (4096) MUST be rejected everywhere!
         assert!(router
-            .register_subnet_turnstile(MAX_SUBNETS, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .register_subnet_turnstile(MAX_SUBNETS, NATIVE_VRNM_ASSET_ID, auth1, 64, 128)
             .is_err());
         assert!(router.freeze_subnet(MAX_SUBNETS).is_err());
 
         router
-            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, auth1, 64, 128)
             .unwrap();
         router
-            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, auth2, 64, 128)
             .unwrap();
         router
             .deposit_to_subnet(1, NATIVE_VRNM_ASSET_ID, 5_000)
             .unwrap();
 
         // Backdated now_secs=0 (< 2_000) on initiate_packet MUST be rejected!
+        let auth0 = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            0,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            100,
+            recip,
+            0,
+            &[],
+        );
         assert!(router
-            .initiate_packet(1, 2, NATIVE_VRNM_ASSET_ID, 100, recip, 0, vec![], 0)
+            .initiate_packet(1, 2, NATIVE_VRNM_ASSET_ID, 100, recip, 0, vec![], 0, &auth0)
             .is_err());
 
         let pkt = router
-            .initiate_packet(1, 2, NATIVE_VRNM_ASSET_ID, 100, recip, 0, vec![], 2_000)
+            .initiate_packet(
+                1,
+                2,
+                NATIVE_VRNM_ASSET_ID,
+                100,
+                recip,
+                0,
+                vec![],
+                2_000,
+                &auth0,
+            )
             .unwrap();
 
-        // Stale pre-maturity checkpoint (ts=2_000 < 2_064) MUST fail even when now_secs=2_064!
+        // Stale pre-maturity checkpoint (ts=2_000 <= 2_064) MUST fail even when now_secs=2_065!
         let stale_ts_ckpt = make_checkpoint(5, 2_000);
         assert!(matches!(
-            router.finalize_and_route_packet(pkt.packet_id, 2_064, &stale_ts_ckpt),
+            router.finalize_and_route_packet(pkt.packet_id, 2_065, &stale_ts_ckpt),
             Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::ExitNotMature { .. }
             ))
@@ -2911,7 +3771,7 @@ mod tests {
         ));
         // Registering a new asset on frozen subnet 1 MUST FAIL!
         assert!(matches!(
-            router.register_subnet_turnstile(1, [0xCC; 32], 64, 128),
+            router.register_subnet_turnstile(1, [0xCC; 32], auth1, 64, 128),
             Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
         ));
     }
@@ -3059,5 +3919,197 @@ mod tests {
         ledger.deliver_and_release(esc, &max_valid, 1_100).unwrap();
         assert_eq!(ledger.balance_of(seller, asset), 1_000);
         ledger.verify_conservation(asset).unwrap();
+    }
+
+    #[test]
+    fn test_r15_crit5_low9_authenticated_init_cancel_trusted_ckpt_and_strict_maturity() {
+        let (v0_seed, v0_tree, v0) = make_keypair(0xC1);
+        let (v1_seed, v1_tree, v1) = make_keypair(0xC2);
+        let (v2_seed, v2_tree, v2) = make_keypair(0xC3);
+        let (_v3_seed, _v3_tree, v3) = make_keypair(0xC4);
+        let (auth1_seed, auth1_tree, auth1) = make_keypair(0xC5);
+        let (_, _, auth2) = make_keypair(0xC6);
+        let (atk_seed, atk_tree, attacker) = make_keypair(0xC7);
+        let (_, _, recipient) = make_keypair(0xC8);
+
+        let init_ckpt = make_checkpoint(1, 1_000);
+        let mut router = SubnetPacketRouter::new(1, init_ckpt)
+            .with_l1_quorum(vec![v0, v1, v2, v3], 3)
+            .unwrap();
+        router
+            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, auth1, 64, 1_024)
+            .unwrap();
+        router
+            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, auth2, 64, 1_024)
+            .unwrap();
+        router
+            .deposit_to_subnet(1, NATIVE_VRNM_ASSET_ID, 10_000)
+            .unwrap();
+
+        // 1. CRIT-5: Unauthenticated/wrong-signer initiate_packet MUST fail!
+        let forged_init = sign_packet_init_helper(
+            &atk_tree,
+            &atk_seed,
+            0,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            5_000,
+            attacker,
+            1,
+            b"steal",
+        );
+        assert!(matches!(
+            router.initiate_packet(
+                1,
+                2,
+                NATIVE_VRNM_ASSET_ID,
+                5_000,
+                attacker,
+                1,
+                b"steal".to_vec(),
+                1_000,
+                &forged_init,
+            ),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // 2. CRIT-5: Invalid Merkle proof (wrong root) MUST fail even with valid authorizer sig!
+        let bad_merkle_auth = SignedPacketInitAuth::sign(
+            &auth1_tree,
+            &auth1_seed,
+            0,
+            1,
+            1,
+            2,
+            &NATIVE_VRNM_ASSET_ID,
+            2_000,
+            recipient,
+            1,
+            b"honest",
+            [0xEE; 32],
+            ExitMerkleProof::single_leaf(),
+        )
+        .unwrap();
+        assert!(matches!(
+            router.initiate_packet(
+                1,
+                2,
+                NATIVE_VRNM_ASSET_ID,
+                2_000,
+                recipient,
+                1,
+                b"honest".to_vec(),
+                1_000,
+                &bad_merkle_auth,
+            ),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // 3. Valid authenticated + Merkle-pinned initiate_packet succeeds!
+        let honest_leaf = compute_packet_merkle_leaf(
+            1,
+            1,
+            2,
+            &NATIVE_VRNM_ASSET_ID,
+            2_000,
+            recipient,
+            1,
+            b"honest",
+        );
+        router.pin_subnet_root(1, honest_leaf).unwrap();
+        let valid_init = sign_packet_init_helper(
+            &auth1_tree,
+            &auth1_seed,
+            1,
+            1,
+            1,
+            2,
+            NATIVE_VRNM_ASSET_ID,
+            2_000,
+            recipient,
+            1,
+            b"honest",
+        );
+        let pkt = router
+            .initiate_packet(
+                1,
+                2,
+                NATIVE_VRNM_ASSET_ID,
+                2_000,
+                recipient,
+                1,
+                b"honest".to_vec(),
+                1_000,
+                &valid_init,
+            )
+            .unwrap();
+
+        // 4. CRIT-5: Unauthenticated cancel_pending_packet(pkt, true) by attacker MUST fail!
+        let forged_cancel = SignedPacketCancelAuth::sign(
+            &atk_tree,
+            &atk_seed,
+            1,
+            1,
+            pkt.packet_id,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            router.cancel_pending_packet(pkt.packet_id, true, &forged_cancel),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // 5. CRIT-5: Self-attested fabricated GlobalCheckpointRoot with timestamp_secs = u64::MAX
+        // MUST BE REJECTED by finalize_and_route_packet!
+        let fabricated_ckpt = make_checkpoint(2, u64::MAX);
+        assert!(matches!(
+            router.finalize_and_route_packet(pkt.packet_id, 1_100, &fabricated_ckpt),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+        // Unauthenticated update_checkpoint is ALSO rejected when L1 quorum is configured!
+        assert!(matches!(
+            router.update_checkpoint(fabricated_ckpt),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // 6. LOW-9: Quorum-authenticated checkpoint at EXACT maturity boundary (1_064 == 1_000 + 64)
+        // MUST fail; strictly past maturity (1_065 > 1_064) SUCCEEDS!
+        let sign_ckpt_quorum = |ck: &GlobalCheckpointRoot, leaf: u32| {
+            let d = compute_checkpoint_quorum_digest(1, ck);
+            [(&v0_tree, &v0_seed), (&v1_tree, &v1_seed), (&v2_tree, &v2_seed)]
+                .into_iter()
+                .map(|(t, s)| CheckpointQuorumAttestation {
+                    validator_pubkey: t.public_key(),
+                    validator_sig: t
+                        .sign_leaf_raw(s, leaf, TxDomain::ValidatorConsensus, 1, &d)
+                        .unwrap(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let exact_ckpt = make_checkpoint(2, 1_064);
+        let atts_exact = sign_ckpt_quorum(&exact_ckpt, 0);
+        router
+            .update_checkpoint_with_quorum(exact_ckpt, &atts_exact)
+            .unwrap();
+        assert!(matches!(
+            router.finalize_and_route_packet(pkt.packet_id, 1_064, &exact_ckpt),
+            Err(SubnetRouterError::Turnstile(
+                MultiAssetTurnstileError::ExitNotMature { .. }
+            ))
+        ));
+
+        let mature_ckpt = make_checkpoint(3, 1_065);
+        let atts_mature = sign_ckpt_quorum(&mature_ckpt, 1);
+        router
+            .update_checkpoint_with_quorum(mature_ckpt, &atts_mature)
+            .unwrap();
+        let rcpt = router
+            .finalize_and_route_packet(pkt.packet_id, 1_065, &mature_ckpt)
+            .expect("quorum-verified post-maturity route must succeed");
+        assert_eq!(rcpt.amount, 2_000);
+        assert!(router.verify_all_turnstile_invariants());
     }
 }

@@ -32,10 +32,11 @@ use vernam_rs::ots_sig::{
     OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
     SpentLeafRegistry, TxDomain, verify_ots_signature,
 };
-use crate::sovereign_assets::is_safe_ascii_name;
+use crate::sovereign_assets::{AssetId, is_safe_ascii_name};
 use crate::sovereign_subnet::{
-    CustomStateMachine, MAX_ADAPTER_ID_LEN, MAX_STF_PAYLOAD_BYTES, SovereignSubnetError, StfInput,
-    StfOutput, SubnetId, compute_stf_state_root,
+    CustomStateMachine, ExitMerkleProof, MAX_ADAPTER_ID_LEN, MAX_STF_PAYLOAD_BYTES,
+    SovereignSubnetError, StfInput, StfOutput, SubnetId, build_exit_merkle_proof,
+    compute_exit_withdrawal_leaf, compute_stf_state_root, compute_withdrawals_merkle_root,
 };
 
 /// Number of general-purpose 128-bit registers (`r0..r31`).
@@ -89,11 +90,11 @@ const VM_PROGRAM_VERSION: u8 = 1;
 /// Canonical binary magic header for [`VmKvStore`].
 const VM_KV_MAGIC: [u8; 4] = *b"VKV1";
 
-/// Canonical binary magic header for [`VmSubnetState`] (`C-03`, `C-04`, `H-04`).
-const VM_SUBNET_STATE_MAGIC: [u8; 4] = *b"VMS2";
+/// Canonical binary magic header for [`VmSubnetState`] (`C-03`, `C-04`, `H-04`, `HIGH-19`, `MED-13`, `CRIT-4`).
+const VM_SUBNET_STATE_MAGIC: [u8; 4] = *b"VMS3";
 
-/// Canonical binary magic header for [`VmBlockPayload`] (`C-04`).
-const VM_PAYLOAD_MAGIC: [u8; 4] = *b"VPL2";
+/// Canonical binary magic header for [`VmBlockPayload`] (`C-04`, `MED-13`, `CRIT-4`).
+const VM_PAYLOAD_MAGIC: [u8; 4] = *b"VPL3";
 
 /// Domain tag for deterministic [`VmProgram::program_id`] derivation.
 const VM_PROGRAM_ID_DOMAIN: &[u8] = b"VRNM-VM-PROG-V1";
@@ -1692,6 +1693,11 @@ impl VmKvStore {
         for _ in 0..count {
             let k = cursor.read_u64()?;
             let v = cursor.read_u128()?;
+            if v == 0 {
+                return Err(VmError::InvalidEncoding(
+                    "VmKvStore entries must be non-zero (zeros are canonically evicted)".into(),
+                ));
+            }
             if let Some(prev) = prev_key
                 && k <= prev
             {
@@ -2325,32 +2331,107 @@ impl ProgramRegistry {
 }
 
 /// Maximum system balance entries permitted in a single [`VmSubnetState`] snapshot.
-const MAX_VM_BALANCE_ENTRIES: usize = 16_384;
+const MAX_VM_BALANCE_ENTRIES: usize = 65_536;
 
 /// Maximum per-program KV namespaces permitted in a single [`VmSubnetState`] snapshot.
 const MAX_VM_PROGRAM_NAMESPACES: usize = 256;
 
-/// Maximum tracked sender nonce / spent-leaf entries permitted in a single [`VmSubnetState`].
-const MAX_VM_AUTH_ENTRIES: usize = 16_384;
+/// Maximum tracked distinct active sender accounts in a single [`VmSubnetState`] (`HIGH-19`).
+/// Each active account occupies O(1) constant space (52 bytes) regardless of lifetime tx count!
+const MAX_VM_AUTH_ENTRIES: usize = 262_144;
 
-/// Isolated, program-inaccessible system state for [`VmSubnetEngine`] (`C-03`, `C-04`, `H-04`, `H-05`).
+/// Maximum active L2->L1 turnstile withdrawal leaves committed in a [`VmSubnetState`] (`CRIT-4`).
+const MAX_VM_WITHDRAWAL_LEAVES: usize = 65_536;
+
+/// Maximum serialized [`VmSubnetState`] byte size (`16 MiB`, decoupled from 1 MiB single-block
+/// payload cap so active rollups do not brick at 1 MiB total state, `HIGH-19`).
+pub const MAX_VM_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Compact O(1)-space per-account anti-replay state (`HIGH-19`).
+///
+/// Replaces an unbounded global `BTreeSet<(VernamAddress, u32)>` with a monotonic leaf
+/// high-water mark (`leaf_hwm`) plus a 64-bit sliding bitmap window covering
+/// `[leaf_hwm .. leaf_hwm + 64)`. Storage is strictly constant per active account across
+/// unlimited lifetime transactions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountAuthState {
+    pub nonce: u64,
+    pub leaf_hwm: u32,
+    pub leaf_window: u64,
+}
+
+impl AccountAuthState {
+    /// Returns `true` iff `leaf_idx` is already marked spent or below `leaf_hwm`.
+    #[inline]
+    pub const fn is_leaf_spent(&self, leaf_idx: u32) -> bool {
+        if leaf_idx < self.leaf_hwm {
+            return true;
+        }
+        let offset = leaf_idx - self.leaf_hwm;
+        if offset >= 64 {
+            return false;
+        }
+        (self.leaf_window & (1u64 << offset)) != 0
+    }
+
+    /// Check that `leaf_idx` has never been spent, mark it spent, and compact `leaf_hwm` so
+    /// sequential usage consumes zero extra bits (`HIGH-19`).
+    pub fn check_and_mark_leaf(&mut self, leaf_idx: u32) -> Result<(), SovereignSubnetError> {
+        if leaf_idx < self.leaf_hwm {
+            return Err(SovereignSubnetError::ReplayDetected(format!(
+                "WOTS+ leaf {leaf_idx} below spent high-water mark {}",
+                self.leaf_hwm
+            )));
+        }
+        let offset = leaf_idx - self.leaf_hwm;
+        if offset < 64 {
+            let bit = 1u64 << offset;
+            if (self.leaf_window & bit) != 0 {
+                return Err(SovereignSubnetError::ReplayDetected(format!(
+                    "WOTS+ leaf {leaf_idx} already spent by sender"
+                )));
+            }
+            self.leaf_window |= bit;
+        } else {
+            let new_hwm = leaf_idx - 63;
+            let shift = new_hwm - self.leaf_hwm;
+            self.leaf_window = if shift >= 64 {
+                0
+            } else {
+                self.leaf_window >> shift
+            };
+            self.leaf_hwm = new_hwm;
+            self.leaf_window |= 1u64 << 63;
+        }
+        while (self.leaf_window & 1) != 0 && self.leaf_hwm < u32::MAX {
+            self.leaf_hwm += 1;
+            self.leaf_window >>= 1;
+        }
+        Ok(())
+    }
+}
+
+/// Isolated, program-inaccessible system state for [`VmSubnetEngine`]
+/// (`C-03`, `C-04`, `H-04`, `H-05`, `CRIT-4`, `HIGH-19`, `MED-13`).
 ///
 /// Guarantees:
-/// 1. Native and custom token balances live in `balances: BTreeMap<([u8; 32], u128), u128>`
-///    keyed by full 32-byte `asset_id` and 128-bit `account_id` (zero 64-bit hash truncation,
-///    100% unreachable from VM `KvPut`/`KvPutReg` opcodes).
+/// 1. Native and custom token balances live in `balances: BTreeMap<([u8; 32], VernamAddress), u128>`
+///    keyed by full 32-byte `asset_id` and full 32-byte [`VernamAddress`] (full 256-bit post-quantum
+///    account isolation, 100% unreachable from VM `KvPut`/`KvPutReg` opcodes, `MED-13`).
 /// 2. Every deployed program receives its own isolated [`VmKvStore`] under `program_kv[program_id]`,
 ///    preventing cross-program state corruption and enforcing per-program storage quotas.
-/// 3. Per-sender monotonic nonces (`nonces`) and spent WOTS+ leaves (`spent_leaves`) prevent
-///    block/transaction replay across blocks.
-/// 4. Consensus block time watermark (`last_block_timestamp_secs`) prevents `LOAD_TIMESTAMP`
+/// 3. Compact O(1)-per-account [`AccountAuthState`] tracks per-sender monotonic nonces and
+///    spent WOTS+ leaf watermarks/bitmaps without unbounded per-tx state growth (`HIGH-19`).
+/// 4. Canonical `withdrawal_leaves` commits L2->L1 turnstile withdrawals directly into
+///    `StfOutput::withdrawals_root` under `VRNM-L2-WITHDRAWAL-LEAF-V1` (`CRIT-4`).
+/// 5. Consensus block time watermark (`last_block_timestamp_secs`) prevents `LOAD_TIMESTAMP`
 ///    backdating or forgery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmSubnetState {
-    balances: BTreeMap<([u8; 32], u128), u128>,
+    balances: BTreeMap<([u8; 32], VernamAddress), u128>,
     program_kv: BTreeMap<[u8; 32], VmKvStore>,
-    nonces: BTreeMap<VernamAddress, u64>,
-    spent_leaves: BTreeSet<(VernamAddress, u32)>,
+    auth_states: BTreeMap<VernamAddress, AccountAuthState>,
+    withdrawal_leaves: BTreeSet<[u8; 32]>,
     last_block_timestamp_secs: u64,
 }
 
@@ -2359,27 +2440,27 @@ impl VmSubnetState {
         Self::default()
     }
 
-    /// Read balance of `(asset_id, account_id)` (0 if absent).
+    /// Read balance of `(asset_id, account)` using full 32-byte [`VernamAddress`] (`MED-13`).
     #[inline]
-    pub fn balance_of(&self, asset_id: &[u8; 32], account_id: u128) -> u128 {
+    pub fn balance_of(&self, asset_id: &[u8; 32], account: VernamAddress) -> u128 {
         self.balances
-            .get(&(*asset_id, account_id))
+            .get(&(*asset_id, account))
             .copied()
             .unwrap_or(0)
     }
 
-    /// Credit `amount` to `(asset_id, account_id)` in system balance storage (used for genesis
-    /// funding or L1 turnstile deposits).
+    /// Credit `amount` to `(asset_id, account)` in system balance storage (used for genesis
+    /// funding or L1 turnstile deposits, `MED-13`).
     pub fn credit_balance(
         &mut self,
         asset_id: [u8; 32],
-        account_id: u128,
+        account: VernamAddress,
         amount: u128,
     ) -> Result<(), VmError> {
         if amount == 0 {
             return Ok(());
         }
-        let key = (asset_id, account_id);
+        let key = (asset_id, account);
         let cur = self.balances.get(&key).copied().unwrap_or(0);
         if cur == 0 && self.balances.len() >= MAX_VM_BALANCE_ENTRIES {
             return Err(VmError::KvCapacityExceeded {
@@ -2414,7 +2495,13 @@ impl VmSubnetState {
     /// Query next expected anti-replay nonce for `sender`.
     #[inline]
     pub fn nonce_of(&self, sender: VernamAddress) -> u64 {
-        self.nonces.get(&sender).copied().unwrap_or(0)
+        self.auth_states.get(&sender).map_or(0, |a| a.nonce)
+    }
+
+    /// Query compact [`AccountAuthState`] for `sender` (`HIGH-19`).
+    #[inline]
+    pub fn auth_state_of(&self, sender: VernamAddress) -> AccountAuthState {
+        self.auth_states.get(&sender).copied().unwrap_or_default()
     }
 
     /// Query last consensus block timestamp observed by this subnet state.
@@ -2423,10 +2510,33 @@ impl VmSubnetState {
         self.last_block_timestamp_secs
     }
 
+    /// Compute the canonical L2 withdrawals Merkle root (`VRNM-L2-WITHDRAWAL-LEAF-V1` /
+    /// `VRNM-L2-MERKLE-NODE-V1`) over all committed withdrawal leaves (`CRIT-4`).
+    pub fn compute_withdrawals_root(&self) -> Result<[u8; 32], SovereignSubnetError> {
+        let leaves: Vec<[u8; 32]> = self.withdrawal_leaves.iter().copied().collect();
+        compute_withdrawals_merkle_root(&leaves)
+    }
+
+    /// Build the canonical `(withdrawals_root, ExitMerkleProof)` for a committed withdrawal `leaf`
+    /// so honest users can prove exits against [`crate::sovereign_subnet::SubnetTurnstileVault`]
+    /// or its emergency escape hatch (`CRIT-4`).
+    pub fn build_withdrawal_proof(
+        &self,
+        leaf: [u8; 32],
+    ) -> Result<([u8; 32], ExitMerkleProof), SovereignSubnetError> {
+        let leaves: Vec<[u8; 32]> = self.withdrawal_leaves.iter().copied().collect();
+        let idx = leaves.binary_search(&leaf).map_err(|_| {
+            SovereignSubnetError::InvalidAnchor("withdrawal leaf not present in VmSubnetState".into())
+        })?;
+        build_exit_merkle_proof(&leaves, idx)
+    }
+
     /// Canonical bounded binary encoding with deterministic ascending BTree ordering.
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            64 + self.balances.len() * 64 + self.nonces.len() * 40 + self.spent_leaves.len() * 36,
+            64 + self.balances.len() * 80
+                + self.auth_states.len() * 52
+                + self.withdrawal_leaves.len() * 32,
         );
         out.extend_from_slice(&VM_SUBNET_STATE_MAGIC);
         out.extend_from_slice(&self.last_block_timestamp_secs.to_le_bytes());
@@ -2434,7 +2544,7 @@ impl VmSubnetState {
         out.extend_from_slice(&(self.balances.len() as u32).to_le_bytes());
         for (&(asset_id, acct), &bal) in &self.balances {
             out.extend_from_slice(&asset_id);
-            out.extend_from_slice(&acct.to_le_bytes());
+            out.extend_from_slice(acct.as_bytes());
             out.extend_from_slice(&bal.to_le_bytes());
         }
 
@@ -2446,16 +2556,17 @@ impl VmSubnetState {
             out.extend_from_slice(&kv_bytes);
         }
 
-        out.extend_from_slice(&(self.nonces.len() as u32).to_le_bytes());
-        for (addr, &nonce) in &self.nonces {
+        out.extend_from_slice(&(self.auth_states.len() as u32).to_le_bytes());
+        for (addr, auth) in &self.auth_states {
             out.extend_from_slice(addr.as_bytes());
-            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(&auth.nonce.to_le_bytes());
+            out.extend_from_slice(&auth.leaf_hwm.to_le_bytes());
+            out.extend_from_slice(&auth.leaf_window.to_le_bytes());
         }
 
-        out.extend_from_slice(&(self.spent_leaves.len() as u32).to_le_bytes());
-        for &(addr, leaf_idx) in &self.spent_leaves {
-            out.extend_from_slice(addr.as_bytes());
-            out.extend_from_slice(&leaf_idx.to_le_bytes());
+        out.extend_from_slice(&(self.withdrawal_leaves.len() as u32).to_le_bytes());
+        for leaf in &self.withdrawal_leaves {
+            out.extend_from_slice(leaf);
         }
         out
     }
@@ -2465,6 +2576,11 @@ impl VmSubnetState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VmError> {
         if bytes.is_empty() {
             return Ok(Self::new());
+        }
+        if bytes.len() > MAX_VM_STATE_BYTES {
+            return Err(VmError::InvalidEncoding(
+                "VmSubnetState exceeds MAX_VM_STATE_BYTES".into(),
+            ));
         }
         let mut cursor = SliceCursor::new(bytes);
         let magic = cursor.read_bytes(4)?;
@@ -2482,10 +2598,10 @@ impl VmSubnetState {
             });
         }
         let mut balances = BTreeMap::new();
-        let mut prev_bal_key: Option<([u8; 32], u128)> = None;
+        let mut prev_bal_key: Option<([u8; 32], VernamAddress)> = None;
         for _ in 0..bal_count {
             let asset_id = cursor.read_array_32()?;
-            let acct = cursor.read_u128()?;
+            let acct = VernamAddress::from_bytes(cursor.read_array_32()?);
             let bal = cursor.read_u128()?;
             if bal == 0 {
                 return Err(VmError::InvalidEncoding(
@@ -2533,66 +2649,81 @@ impl VmSubnetState {
             program_kv.insert(prog_id, kv);
         }
 
-        let nonce_count = cursor.read_u32()? as usize;
-        if nonce_count > MAX_VM_AUTH_ENTRIES {
+        let auth_count = cursor.read_u32()? as usize;
+        if auth_count > MAX_VM_AUTH_ENTRIES {
             return Err(VmError::KvCapacityExceeded {
                 max: MAX_VM_AUTH_ENTRIES,
             });
         }
-        let mut nonces = BTreeMap::new();
+        let mut auth_states = BTreeMap::new();
         let mut prev_addr: Option<VernamAddress> = None;
-        for _ in 0..nonce_count {
+        for _ in 0..auth_count {
             let addr = VernamAddress::from_bytes(cursor.read_array_32()?);
             let nonce = cursor.read_u64()?;
+            let leaf_hwm = cursor.read_u32()?;
+            let leaf_window = cursor.read_u64()?;
+            if (leaf_window & 1) != 0 && leaf_hwm < u32::MAX {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState AccountAuthState leaf_window bit 0 must be compacted into leaf_hwm".into(),
+                ));
+            }
             if let Some(prev) = prev_addr
                 && addr <= prev
             {
                 return Err(VmError::InvalidEncoding(
-                    "VmSubnetState nonce keys must be strictly ascending".into(),
+                    "VmSubnetState auth_states keys must be strictly ascending".into(),
                 ));
             }
             prev_addr = Some(addr);
-            nonces.insert(addr, nonce);
+            auth_states.insert(
+                addr,
+                AccountAuthState {
+                    nonce,
+                    leaf_hwm,
+                    leaf_window,
+                },
+            );
         }
 
-        let leaf_count = cursor.read_u32()? as usize;
-        if leaf_count > MAX_VM_AUTH_ENTRIES {
+        let w_count = cursor.read_u32()? as usize;
+        if w_count > MAX_VM_WITHDRAWAL_LEAVES {
             return Err(VmError::KvCapacityExceeded {
-                max: MAX_VM_AUTH_ENTRIES,
+                max: MAX_VM_WITHDRAWAL_LEAVES,
             });
         }
-        let mut spent_leaves = BTreeSet::new();
-        let mut prev_leaf: Option<(VernamAddress, u32)> = None;
-        for _ in 0..leaf_count {
-            let addr = VernamAddress::from_bytes(cursor.read_array_32()?);
-            let leaf_idx = cursor.read_u32()?;
-            let key = (addr, leaf_idx);
+        let mut withdrawal_leaves = BTreeSet::new();
+        let mut prev_leaf: Option<[u8; 32]> = None;
+        for _ in 0..w_count {
+            let leaf = cursor.read_array_32()?;
             if let Some(prev) = prev_leaf
-                && key <= prev
+                && leaf <= prev
             {
                 return Err(VmError::InvalidEncoding(
-                    "VmSubnetState spent_leaves must be strictly ascending".into(),
+                    "VmSubnetState withdrawal_leaves must be strictly ascending".into(),
                 ));
             }
-            prev_leaf = Some(key);
-            spent_leaves.insert(key);
+            prev_leaf = Some(leaf);
+            withdrawal_leaves.insert(leaf);
         }
 
         cursor.finish()?;
         Ok(Self {
             balances,
             program_kv,
-            nonces,
-            spent_leaves,
+            auth_states,
+            withdrawal_leaves,
             last_block_timestamp_secs,
         })
     }
 }
 
-/// Derive the canonical 128-bit `sender_id` bound to an [`OtsPublicKey`]'s [`VernamAddress`]
-/// (`MED-07`).
-pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
-    let addr = pubkey.address();
+/// Derive the canonical 128-bit VM register identifier for a full 32-byte [`VernamAddress`].
+///
+/// NOTE (`MED-13`): This 128-bit tag is ONLY used inside 128-bit VM registers (`LOAD_SENDER`,
+/// `EMIT_TRANSFER`). All system balances in [`VmSubnetState`] are strictly keyed by full 32-byte
+/// [`VernamAddress`], resolved via the WOTS+-signed `recipient_addresses` directory.
+#[inline]
+pub fn vm_account_id_from_address(addr: VernamAddress) -> u128 {
     let b = addr.as_bytes();
     u128::from_le_bytes([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
@@ -2600,12 +2731,29 @@ pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
     ])
 }
 
+/// Derive the canonical 128-bit `sender_id` register value bound to an [`OtsPublicKey`]'s
+/// [`VernamAddress`] (`MED-07`).
+pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
+    vm_account_id_from_address(pubkey.address())
+}
+
+/// Authenticated L2-to-L1 turnstile withdrawal request bundled inside [`VmBlockPayload`]
+/// (`CRIT-4`). Debits the sender's isolated balance and appends the canonical
+/// `VRNM-L2-WITHDRAWAL-LEAF-V1` commitment into `VmSubnetState::withdrawal_leaves`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmExitRequest {
+    pub asset_id: [u8; 32],
+    pub recipient: VernamAddress,
+    pub amount: u64,
+    pub nullifier: [u8; 32],
+}
+
 /// Canonical WOTS+-authenticated block payload handed to [`VmSubnetEngine`] inside
-/// `StfInput::payload` (`C-04`, `MED-07`).
+/// `StfInput::payload` (`C-04`, `MED-07`, `MED-13`, `CRIT-4`).
 ///
 /// Cryptographically binds `chain_id`, `subnet_id`, `nonce`, `program_id`, `sender_id`,
-/// `gas_limit`, `args`, `capabilities`, and `sender_pubkey` so payloads can never be replayed
-/// across blocks, chains, or subnets.
+/// `gas_limit`, `args`, `capabilities`, `recipient_addresses`, optional `exit_request`,
+/// and `sender_pubkey` so payloads can never be replayed across blocks, chains, or subnets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmBlockPayload {
     pub chain_id: u64,
@@ -2616,6 +2764,11 @@ pub struct VmBlockPayload {
     pub gas_limit: u64,
     pub args: Vec<u128>,
     pub capabilities: Vec<VmAssetCapability>,
+    /// Full 32-byte recipient [`VernamAddress`] directory used to resolve 128-bit VM transfer
+    /// recipient IDs with full 256-bit post-quantum isolation (`MED-13`).
+    pub recipient_addresses: Vec<VernamAddress>,
+    /// Optional L2->L1 turnstile withdrawal committed into `StfOutput::withdrawals_root` (`CRIT-4`).
+    pub exit_request: Option<VmExitRequest>,
     pub sender_pubkey: OtsPublicKey,
     pub sender_sig: OtsSignature,
 }
@@ -2632,6 +2785,8 @@ impl VmBlockPayload {
         gas_limit: u64,
         args: &[u128],
         capabilities: &[VmAssetCapability],
+        recipient_addresses: &[VernamAddress],
+        exit_request: Option<&VmExitRequest>,
         sender_pubkey: &OtsPublicKey,
         out: &mut Vec<u8>,
     ) -> Result<(), VmError> {
@@ -2646,6 +2801,11 @@ impl VmBlockPayload {
                 idx: capabilities.len().min(u8::MAX as usize) as u8,
                 available: MAX_VM_CAPABILITIES,
             });
+        }
+        if recipient_addresses.len() > MAX_VM_ALLOWED_RECIPIENTS {
+            return Err(VmError::InvalidCapabilityConfig(
+                "recipient_addresses exceeds MAX_VM_ALLOWED_RECIPIENTS",
+            ));
         }
         out.extend_from_slice(&chain_id.to_le_bytes());
         out.extend_from_slice(subnet_id.as_bytes());
@@ -2668,12 +2828,26 @@ impl VmBlockPayload {
                 out.extend_from_slice(&r.to_le_bytes());
             }
         }
+        out.push(recipient_addresses.len() as u8);
+        for recip in recipient_addresses {
+            out.extend_from_slice(recip.as_bytes());
+        }
+        match exit_request {
+            None => out.push(0),
+            Some(ex) => {
+                out.push(1);
+                out.extend_from_slice(&ex.asset_id);
+                out.extend_from_slice(ex.recipient.as_bytes());
+                out.extend_from_slice(&ex.amount.to_le_bytes());
+                out.extend_from_slice(&ex.nullifier);
+            }
+        }
         out.extend_from_slice(&sender_pubkey.to_bytes());
         Ok(())
     }
 
     /// Compute the canonical signing digest binding chain_id, subnet_id, nonce, sender, program,
-    /// args, and capabilities (`C-04`).
+    /// args, capabilities, recipient_addresses, and optional exit_request (`C-04`, `MED-13`, `CRIT-4`).
     #[allow(clippy::too_many_arguments)]
     pub fn canonical_signing_digest(
         chain_id: u64,
@@ -2684,9 +2858,16 @@ impl VmBlockPayload {
         gas_limit: u64,
         args: &[u128],
         capabilities: &[VmAssetCapability],
+        recipient_addresses: &[VernamAddress],
+        exit_request: Option<&VmExitRequest>,
         sender_pubkey: &OtsPublicKey,
     ) -> Result<[u8; 32], VmError> {
-        let mut body = Vec::with_capacity(224 + args.len() * 16 + capabilities.len() * 48);
+        let mut body = Vec::with_capacity(
+            256 + args.len() * 16
+                + capabilities.len() * 48
+                + recipient_addresses.len() * 32
+                + 104,
+        );
         body.extend_from_slice(VM_PAYLOAD_SIGN_DOMAIN);
         Self::write_unsigned_body(
             chain_id,
@@ -2697,6 +2878,8 @@ impl VmBlockPayload {
             gas_limit,
             args,
             capabilities,
+            recipient_addresses,
+            exit_request,
             sender_pubkey,
             &mut body,
         )?;
@@ -2718,6 +2901,39 @@ impl VmBlockPayload {
         args: Vec<u128>,
         capabilities: Vec<VmAssetCapability>,
     ) -> Result<Self, VmError> {
+        Self::sign_with_verified_leaf_and_options(
+            sender_tree,
+            sender_seed,
+            leaf,
+            chain_id,
+            subnet_id,
+            nonce,
+            program_id,
+            gas_limit,
+            args,
+            capabilities,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Production constructor signing a [`VmBlockPayload`] with explicit full 32-byte
+    /// `recipient_addresses` and optional [`VmExitRequest`] (`MED-13`, `CRIT-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf_and_options(
+        sender_tree: &OtsMerkleTree,
+        sender_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        subnet_id: SubnetId,
+        nonce: u64,
+        program_id: [u8; 32],
+        gas_limit: u64,
+        args: Vec<u128>,
+        capabilities: Vec<VmAssetCapability>,
+        recipient_addresses: Vec<VernamAddress>,
+        exit_request: Option<VmExitRequest>,
+    ) -> Result<Self, VmError> {
         let sender_pubkey = sender_tree.public_key();
         let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
         let digest = Self::canonical_signing_digest(
@@ -2729,6 +2945,8 @@ impl VmBlockPayload {
             gas_limit,
             &args,
             &capabilities,
+            &recipient_addresses,
+            exit_request.as_ref(),
             &sender_pubkey,
         )?;
         let sender_sig = sender_tree.sign_with_verified_leaf(
@@ -2747,6 +2965,8 @@ impl VmBlockPayload {
             gas_limit,
             args,
             capabilities,
+            recipient_addresses,
+            exit_request,
             sender_pubkey,
             sender_sig,
         })
@@ -2767,6 +2987,40 @@ impl VmBlockPayload {
         args: Vec<u128>,
         capabilities: Vec<VmAssetCapability>,
     ) -> Result<Self, VmError> {
+        Self::sign_with_options(
+            sender_tree,
+            sender_seed,
+            leaf_index,
+            chain_id,
+            subnet_id,
+            nonce,
+            program_id,
+            gas_limit,
+            args,
+            capabilities,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Test/bench-sim raw leaf signing constructor with explicit full 32-byte `recipient_addresses`
+    /// and optional [`VmExitRequest`] (`MED-13`, `CRIT-4`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_options(
+        sender_tree: &OtsMerkleTree,
+        sender_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        subnet_id: SubnetId,
+        nonce: u64,
+        program_id: [u8; 32],
+        gas_limit: u64,
+        args: Vec<u128>,
+        capabilities: Vec<VmAssetCapability>,
+        recipient_addresses: Vec<VernamAddress>,
+        exit_request: Option<VmExitRequest>,
+    ) -> Result<Self, VmError> {
         let sender_pubkey = sender_tree.public_key();
         let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
         let digest = Self::canonical_signing_digest(
@@ -2778,6 +3032,8 @@ impl VmBlockPayload {
             gas_limit,
             &args,
             &capabilities,
+            &recipient_addresses,
+            exit_request.as_ref(),
             &sender_pubkey,
         )?;
         let sender_sig = sender_tree.sign_leaf_raw(
@@ -2796,6 +3052,8 @@ impl VmBlockPayload {
             gas_limit,
             args,
             capabilities,
+            recipient_addresses,
+            exit_request,
             sender_pubkey,
             sender_sig,
         })
@@ -2834,6 +3092,8 @@ impl VmBlockPayload {
             self.gas_limit,
             &self.args,
             &self.capabilities,
+            &self.recipient_addresses,
+            self.exit_request.as_ref(),
             &self.sender_pubkey,
         )?;
         verify_ots_signature(
@@ -2852,7 +3112,11 @@ impl VmBlockPayload {
         let sig_len = u32::try_from(sig_bytes.len())
             .map_err(|_| VmError::InvalidEncoding("signature exceeds u32 length".into()))?;
         let mut out = Vec::with_capacity(
-            192 + self.args.len() * 16 + self.capabilities.len() * 48 + sig_bytes.len(),
+            256 + self.args.len() * 16
+                + self.capabilities.len() * 48
+                + self.recipient_addresses.len() * 32
+                + sig_bytes.len()
+                + 104,
         );
         out.extend_from_slice(&VM_PAYLOAD_MAGIC);
         Self::write_unsigned_body(
@@ -2864,6 +3128,8 @@ impl VmBlockPayload {
             self.gas_limit,
             &self.args,
             &self.capabilities,
+            &self.recipient_addresses,
+            self.exit_request.as_ref(),
             &self.sender_pubkey,
             &mut out,
         )?;
@@ -2934,6 +3200,37 @@ impl VmBlockPayload {
                 allow_any_recipient,
             });
         }
+        let recip_addr_count = usize::from(cursor.read_u8()?);
+        if recip_addr_count > MAX_VM_ALLOWED_RECIPIENTS {
+            return Err(VmError::InvalidCapabilityConfig(
+                "decoded recipient_addresses exceeds MAX_VM_ALLOWED_RECIPIENTS",
+            ));
+        }
+        let mut recipient_addresses = Vec::with_capacity(recip_addr_count);
+        for _ in 0..recip_addr_count {
+            recipient_addresses.push(VernamAddress::from_bytes(cursor.read_array_32()?));
+        }
+        let has_exit = cursor.read_u8()?;
+        let exit_request = match has_exit {
+            0 => None,
+            1 => {
+                let asset_id = cursor.read_array_32()?;
+                let recipient = VernamAddress::from_bytes(cursor.read_array_32()?);
+                let amount = cursor.read_u64()?;
+                let nullifier = cursor.read_array_32()?;
+                Some(VmExitRequest {
+                    asset_id,
+                    recipient,
+                    amount,
+                    nullifier,
+                })
+            }
+            other => {
+                return Err(VmError::InvalidEncoding(format!(
+                    "invalid exit_request presence tag {other}"
+                )));
+            }
+        };
         let pk_bytes = cursor.read_bytes(OTS_PUBKEY_BYTES)?;
         let sender_pubkey = OtsPublicKey::from_bytes(pk_bytes)
             .map_err(|e| VmError::InvalidEncoding(e.to_string()))?;
@@ -2956,6 +3253,8 @@ impl VmBlockPayload {
             gas_limit,
             args,
             capabilities,
+            recipient_addresses,
+            exit_request,
             sender_pubkey,
             sender_sig,
         })
@@ -2975,7 +3274,9 @@ pub struct VmSubnetEngine {
     registry: ProgramRegistry,
     frozen: bool,
     max_payload_bytes: usize,
+    max_state_bytes: usize,
     max_gas_limit: u64,
+    min_sender_balance: Option<([u8; 32], u128)>,
 }
 
 impl VmSubnetEngine {
@@ -3016,8 +3317,17 @@ impl VmSubnetEngine {
             registry: ProgramRegistry::new(),
             frozen: false,
             max_payload_bytes: MAX_STF_PAYLOAD_BYTES as usize,
+            max_state_bytes: MAX_VM_STATE_BYTES,
             max_gas_limit,
+            min_sender_balance: None,
         })
+    }
+
+    /// Require senders to hold at least `min_balance` of `asset_id` before allocating a new
+    /// [`AccountAuthState`] slot (prevents unfunded throwaway-account spam, `HIGH-19`).
+    pub fn with_min_sender_balance(mut self, asset_id: [u8; 32], min_balance: u128) -> Self {
+        self.min_sender_balance = Some((asset_id, min_balance));
+        self
     }
 
     /// Query the verifier-pinned `expected_chain_id` (`C-04`).
@@ -3095,6 +3405,14 @@ impl CustomStateMachine for VmSubnetEngine {
         h.update(&self.expected_chain_id.to_le_bytes());
         h.update(&self.max_gas_limit.to_le_bytes());
         h.update(&[u8::from(self.frozen)]);
+        match self.min_sender_balance {
+            None => h.update(&[0u8]),
+            Some((asset, min_bal)) => {
+                h.update(&[1u8]);
+                h.update(&asset);
+                h.update(&min_bal.to_le_bytes());
+            }
+        }
         h.update(&(self.registry.programs.len() as u32).to_le_bytes());
         for id in self.registry.programs.keys() {
             h.update(id);
@@ -3114,10 +3432,10 @@ impl CustomStateMachine for VmSubnetEngine {
                 max: self.max_payload_bytes,
             });
         }
-        if input.prev_state.len() > self.max_payload_bytes {
+        if input.prev_state.len() > self.max_state_bytes {
             return Err(SovereignSubnetError::StfPayloadTooLarge {
                 actual: input.prev_state.len(),
-                max: self.max_payload_bytes,
+                max: self.max_state_bytes,
             });
         }
         let mut state = VmSubnetState::from_canonical_bytes(&input.prev_state)
@@ -3139,34 +3457,52 @@ impl CustomStateMachine for VmSubnetEngine {
             .verify_auth(self.expected_chain_id, input.subnet_id)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
 
-        // C-04: Enforce strictly monotonic per-sender nonce and permanent WOTS+ leaf uniqueness.
+        // C-04 & HIGH-19: Enforce strictly monotonic per-sender nonce and O(1) compacted WOTS+
+        // leaf watermark/bitmap replay protection without unbounded global spent_leaves growth.
         let sender_addr = block_payload.sender_pubkey.address();
-        let expected_nonce = state.nonce_of(sender_addr);
-        if block_payload.nonce != expected_nonce {
+        let is_new_sender = !state.auth_states.contains_key(&sender_addr);
+        if is_new_sender {
+            if let Some((fee_asset, min_bal)) = self.min_sender_balance
+                && state.balance_of(&fee_asset, sender_addr) < min_bal
+            {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "unfunded sender below min_sender_balance threshold".into(),
+                ));
+            }
+            if state.auth_states.len() >= MAX_VM_AUTH_ENTRIES {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "VmSubnetState auth_states table capacity exceeded".into(),
+                ));
+            }
+        }
+        let mut sender_auth = state.auth_state_of(sender_addr);
+        if block_payload.nonce != sender_auth.nonce {
             return Err(SovereignSubnetError::ReplayDetected(format!(
-                "VmBlockPayload nonce mismatch: expected {expected_nonce}, got {}",
-                block_payload.nonce
+                "VmBlockPayload nonce mismatch: expected {}, got {}",
+                sender_auth.nonce, block_payload.nonce
             )));
         }
-        let leaf_key = (sender_addr, block_payload.sender_sig.leaf_index);
-        if state.spent_leaves.contains(&leaf_key) {
-            return Err(SovereignSubnetError::ReplayDetected(format!(
-                "WOTS+ leaf {} already spent by sender",
-                block_payload.sender_sig.leaf_index
-            )));
-        }
-        let next_nonce = expected_nonce
+        sender_auth.check_and_mark_leaf(block_payload.sender_sig.leaf_index)?;
+        sender_auth.nonce = sender_auth
+            .nonce
             .checked_add(1)
             .ok_or(SovereignSubnetError::ArithmeticOverflow("vm_sender_nonce"))?;
-        if !state.nonces.contains_key(&sender_addr) && state.nonces.len() >= MAX_VM_AUTH_ENTRIES {
-            return Err(SovereignSubnetError::StfExecutionFailed(
-                "VmSubnetState nonce table capacity exceeded".into(),
-            ));
-        }
-        if state.spent_leaves.len() >= MAX_VM_AUTH_ENTRIES {
-            return Err(SovereignSubnetError::StfExecutionFailed(
-                "VmSubnetState spent_leaves capacity exceeded".into(),
-            ));
+
+        // MED-13: Build collision-free 128-bit VM ID -> full 32-byte VernamAddress lookup map
+        // from the WOTS+-signed recipient_addresses directory (including sender_addr itself).
+        let mut recip_map: BTreeMap<u128, VernamAddress> = BTreeMap::new();
+        recip_map.insert(block_payload.sender_id, sender_addr);
+        for &recip_addr in &block_payload.recipient_addresses {
+            let short_id = vm_account_id_from_address(recip_addr);
+            if let Some(&existing) = recip_map.get(&short_id)
+                && existing != recip_addr
+            {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "ambiguous 128-bit recipient ID collision in VmBlockPayload recipient_addresses"
+                        .into(),
+                ));
+            }
+            recip_map.insert(short_id, recip_addr);
         }
 
         let program = self
@@ -3197,12 +3533,18 @@ impl CustomStateMachine for VmSubnetEngine {
             state.program_kv.remove(&block_payload.program_id);
         }
 
-        // C-03 & H-05: Settle every emitted VmTransfer strictly in program-inaccessible system
-        // `balances` (keyed by full 32-byte asset_id + 128-bit account_id), evicting zero balances.
+        // C-03, H-05, MED-13: Settle every emitted VmTransfer strictly in program-inaccessible
+        // system `balances` keyed by full 32-byte asset_id + full 32-byte VernamAddress!
         for t in &result.transfers {
+            let recip_addr = *recip_map.get(&t.recipient).ok_or_else(|| {
+                SovereignSubnetError::StfExecutionFailed(
+                    "emitted VmTransfer recipient not resolved in signed recipient_addresses"
+                        .into(),
+                )
+            })?;
             let amt = u128::from(t.amount);
-            let sender_key = (t.asset_id, ctx.sender_id);
-            let recip_key = (t.asset_id, t.recipient);
+            let sender_key = (t.asset_id, sender_addr);
+            let recip_key = (t.asset_id, recip_addr);
             let sender_bal = state.balances.get(&sender_key).copied().unwrap_or(0);
             let next_sender = sender_bal.checked_sub(amt).ok_or_else(|| {
                 SovereignSubnetError::StfExecutionFailed(
@@ -3226,24 +3568,71 @@ impl CustomStateMachine for VmSubnetEngine {
             state.balances.insert(recip_key, next_recip);
         }
 
-        // Commit anti-replay state and monotonic timestamp only after execution & settlement succeed.
-        state.nonces.insert(sender_addr, next_nonce);
-        state.spent_leaves.insert(leaf_key);
+        // CRIT-4: Process optional authenticated L2->L1 turnstile exit request and commit its
+        // canonical `VRNM-L2-WITHDRAWAL-LEAF-V1` leaf into `withdrawal_leaves`!
+        if let Some(ex) = block_payload.exit_request {
+            if ex.amount == 0 {
+                return Err(SovereignSubnetError::InvalidAmount(
+                    "VmExitRequest amount must be > 0",
+                ));
+            }
+            if ex.recipient == VernamAddress::ZERO {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "VmExitRequest recipient cannot be zero address".into(),
+                ));
+            }
+            let amt = u128::from(ex.amount);
+            let sender_key = (ex.asset_id, sender_addr);
+            let sender_bal = state.balances.get(&sender_key).copied().unwrap_or(0);
+            let next_sender = sender_bal.checked_sub(amt).ok_or_else(|| {
+                SovereignSubnetError::StfExecutionFailed(
+                    "insufficient sender balance for VmExitRequest".into(),
+                )
+            })?;
+            if next_sender == 0 {
+                state.balances.remove(&sender_key);
+            } else {
+                state.balances.insert(sender_key, next_sender);
+            }
+            let leaf = compute_exit_withdrawal_leaf(
+                input.subnet_id,
+                AssetId::from_bytes(ex.asset_id),
+                ex.recipient,
+                ex.amount,
+                &ex.nullifier,
+            );
+            if state.withdrawal_leaves.contains(&leaf) {
+                return Err(SovereignSubnetError::ReplayDetected(
+                    "duplicate withdrawal leaf in VmSubnetState".into(),
+                ));
+            }
+            if state.withdrawal_leaves.len() >= MAX_VM_WITHDRAWAL_LEAVES {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "VmSubnetState withdrawal_leaves capacity exceeded".into(),
+                ));
+            }
+            state.withdrawal_leaves.insert(leaf);
+        }
+
+        // Commit O(1) anti-replay state and monotonic timestamp only after execution succeeds.
+        state.auth_states.insert(sender_addr, sender_auth);
         state.last_block_timestamp_secs = input.block_timestamp_secs;
 
         let new_state = state.to_canonical_bytes();
-        if new_state.len() > self.max_payload_bytes {
+        if new_state.len() > self.max_state_bytes {
             return Err(SovereignSubnetError::StfOutputTooLarge {
-                max: self.max_payload_bytes,
+                max: self.max_state_bytes,
             });
         }
         let new_state_root =
             compute_stf_state_root(input.subnet_id, input.block_height, &new_state);
         let receipts_root = Self::compute_receipts_root(&block_payload.program_id, &result);
+        let withdrawals_root = state.compute_withdrawals_root()?;
         Ok(StfOutput {
             new_state,
             new_state_root,
             receipts_root,
+            withdrawals_root,
         })
     }
 }
@@ -4799,6 +5188,7 @@ mod tests {
             genesis_root,
             fake_root,
             honest.receipts_root,
+            honest.withdrawals_root,
             payload_hash,
             1_000,
             600,
@@ -5588,9 +5978,9 @@ mod tests {
 
     #[test]
     fn test_med07_frozen_registry_authenticated_payload_and_transfer_settlement() {
-        let (sender_seed, sender_tree, _) = make_keypair(0xF1);
-        let sender_id = vm_sender_id_from_pubkey(&sender_tree.public_key());
-        let recip_id = 777u128;
+        let (sender_seed, sender_tree, sender_addr) = make_keypair(0xF1);
+        let (_, _, recip_addr) = make_keypair(0xF2);
+        let recip_id = vm_account_id_from_address(recip_addr);
         let asset_id = [0x33u8; 32];
 
         let mut engine = VmSubnetEngine::new("med07-vm", 50_000).unwrap();
@@ -5608,11 +5998,11 @@ mod tests {
 
         let subnet_id = crate::sovereign_subnet::SubnetId::from_bytes([0x12; 32]);
         let mut state = VmSubnetState::new();
-        state.credit_balance(asset_id, sender_id, 1_000).unwrap();
+        state.credit_balance(asset_id, sender_addr, 1_000).unwrap();
         let prev_state = state.to_canonical_bytes();
         let prev_root = compute_stf_state_root(subnet_id, 0, &prev_state);
 
-        let payload = VmBlockPayload::sign(
+        let payload = VmBlockPayload::sign_with_options(
             &sender_tree,
             &sender_seed,
             0,
@@ -5628,6 +6018,8 @@ mod tests {
                 allowed_recipients: vec![recip_id],
                 allow_any_recipient: false,
             }],
+            vec![recip_addr],
+            None,
         )
         .unwrap();
         let payload_bytes = payload.to_canonical_bytes().unwrap();
@@ -5675,15 +6067,14 @@ mod tests {
             })
             .expect("settled transfer step");
         let settled_state = VmSubnetState::from_canonical_bytes(&out.new_state).unwrap();
-        assert_eq!(settled_state.balance_of(&asset_id, sender_id), 600);
-        assert_eq!(settled_state.balance_of(&asset_id, recip_id), 400);
+        assert_eq!(settled_state.balance_of(&asset_id, sender_addr), 600);
+        assert_eq!(settled_state.balance_of(&asset_id, recip_addr), 400);
         assert_eq!(settled_state.nonce_of(sender_tree.address()), 1);
     }
 
     #[test]
     fn test_r14_c03_c04_h04_h05_isolated_balances_per_program_kv_replay_timestamp_and_eviction() {
         let (alice_seed, alice_tree, alice_addr) = make_keypair(0xE1);
-        let alice_id = vm_sender_id_from_pubkey(&alice_tree.public_key());
         let asset_id = [0xAAu8; 32];
         let subnet_a = SubnetId::from_bytes([0x11; 32]);
         let subnet_b = SubnetId::from_bytes([0x22; 32]);
@@ -5717,7 +6108,7 @@ mod tests {
         engine.freeze_registry();
 
         let mut init_state = VmSubnetState::new();
-        init_state.credit_balance(asset_id, alice_id, 500).unwrap();
+        init_state.credit_balance(asset_id, alice_addr, 500).unwrap();
         let s0 = init_state.to_canonical_bytes();
 
         // C-03: Program A attempts to mint u128::MAX via KV_PUT_REG at arbitrary key 42;
@@ -5748,7 +6139,7 @@ mod tests {
             })
             .expect("prog_a step");
         let st1 = VmSubnetState::from_canonical_bytes(&out1.new_state).unwrap();
-        assert_eq!(st1.balance_of(&asset_id, alice_id), 500);
+        assert_eq!(st1.balance_of(&asset_id, alice_addr), 500);
         assert_eq!(st1.program_kv(&prog_a).unwrap().get_or_zero(42), u128::MAX);
         // H-04: LOAD_TIMESTAMP recorded consensus input.block_timestamp_secs = 5_000
         assert_eq!(st1.program_kv(&prog_a).unwrap().get_or_zero(999), 5_000);
@@ -5887,5 +6278,346 @@ mod tests {
         assert_eq!(full_kv.len(), MAX_VM_KV_ENTRIES - 1);
         full_kv.put(999_999, 7).unwrap();
         assert_eq!(full_kv.get_or_zero(999_999), 7);
+    }
+
+    #[test]
+    fn test_r15_crit4_vm_subnet_engine_honest_exit_and_emergency_escape_e2e() {
+        use crate::sovereign_subnet::{
+            ConsensusProfile, ExecutionEngine, OptimisticStfFraudProof, OptimisticSubnetRollup,
+            SignedTurnstileExitProof, SubnetPreset, SubnetStateAnchor, SubnetTurnstileVault,
+            compute_exit_withdrawal_leaf, compute_fraud_proof_commitment, compute_stf_payload_hash,
+        };
+
+        let (seq_seed, seq_tree, sequencer) = make_keypair(0xD1);
+        let (alice_seed, alice_tree, alice) = make_keypair(0xD2);
+        let (bob_seed, bob_tree, bob) = make_keypair(0xD3);
+        let (_, _, challenger) = make_keypair(0xD4);
+
+        let mut engine = VmSubnetEngine::new_for_chain("r15-vm-e2e", 1, 100_000).unwrap();
+        let noop_prog = engine.deploy_program_fast("HALT").unwrap();
+        engine.freeze_registry();
+
+        let manifest = SubnetPreset::AiAgentSwarm
+            .build_manifest("R15VmRollup", 1, sequencer, 9)
+            .with_consensus(ConsensusProfile::L2OptimisticRollup {
+                challenge_window_secs: 600,
+                sequencer,
+            })
+            .with_execution(ExecutionEngine::CustomStfAdapter {
+                adapter_id: engine.adapter_id().to_owned(),
+                max_step_ms: 1_000,
+                max_payload_bytes: MAX_STF_PAYLOAD_BYTES,
+                deterministic_hash: engine.deterministic_hash(),
+            })
+            .with_exit_maturity_secs(1_200);
+
+        let mut genesis_vm = VmSubnetState::new();
+        genesis_vm
+            .credit_balance(*AssetId::VRNM.as_bytes(), alice, 10_000)
+            .unwrap();
+        genesis_vm
+            .credit_balance(*AssetId::VRNM.as_bytes(), bob, 10_000)
+            .unwrap();
+        let genesis_bytes = genesis_vm.to_canonical_bytes();
+
+        let mut rollup =
+            OptimisticSubnetRollup::from_manifest(&manifest, &genesis_bytes, 50_000).unwrap();
+        let sid = rollup.subnet_id();
+        let mut vault = SubnetTurnstileVault::new();
+        vault.register_manifest(&manifest).unwrap();
+        vault.deposit(sid, AssetId::VRNM, 20_000).unwrap();
+
+        // Block 1: Alice executes an authenticated VmExitRequest for 4_000 VRNM
+        let p1 = VmBlockPayload::sign_with_options(
+            &alice_tree,
+            &alice_seed,
+            0,
+            1,
+            sid,
+            0,
+            noop_prog,
+            10_000,
+            vec![],
+            vec![],
+            vec![],
+            Some(VmExitRequest {
+                asset_id: *AssetId::VRNM.as_bytes(),
+                recipient: alice,
+                amount: 4_000,
+                nullifier: [0xA1; 32],
+            }),
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        let out1 = engine
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 1,
+                block_timestamp_secs: 1_000,
+                prev_state_root: rollup.latest_state_root(),
+                prev_state: genesis_bytes,
+                payload: p1.clone(),
+            })
+            .unwrap();
+        let a1 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            0,
+            1,
+            sid,
+            manifest.crypto_suite,
+            1,
+            rollup.latest_state_root(),
+            out1.new_state_root,
+            out1.receipts_root,
+            out1.withdrawals_root,
+            compute_stf_payload_hash(sid, &p1),
+            1_000,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(a1, 1_000).unwrap();
+
+        // Block 2: Bob executes an authenticated VmExitRequest for 6_000 VRNM
+        let p2 = VmBlockPayload::sign_with_options(
+            &bob_tree,
+            &bob_seed,
+            0,
+            1,
+            sid,
+            0,
+            noop_prog,
+            10_000,
+            vec![],
+            vec![],
+            vec![],
+            Some(VmExitRequest {
+                asset_id: *AssetId::VRNM.as_bytes(),
+                recipient: bob,
+                amount: 6_000,
+                nullifier: [0xB2; 32],
+            }),
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        let out2 = engine
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 2,
+                block_timestamp_secs: 1_050,
+                prev_state_root: rollup.latest_state_root(),
+                prev_state: out1.new_state.clone(),
+                payload: p2.clone(),
+            })
+            .unwrap();
+        let a2 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            1,
+            1,
+            sid,
+            manifest.crypto_suite,
+            2,
+            rollup.latest_state_root(),
+            out2.new_state_root,
+            out2.receipts_root,
+            out2.withdrawals_root,
+            compute_stf_payload_hash(sid, &p2),
+            1_050,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(a2, 1_050).unwrap();
+
+        let state2 = VmSubnetState::from_canonical_bytes(&out2.new_state).unwrap();
+        assert_eq!(state2.balance_of(AssetId::VRNM.as_bytes(), alice), 6_000);
+        assert_eq!(state2.balance_of(AssetId::VRNM.as_bytes(), bob), 4_000);
+
+        let alice_leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, alice, 4_000, &[0xA1; 32]);
+        let (wroot2, alice_proof) = state2.build_withdrawal_proof(alice_leaf).unwrap();
+        assert_eq!(wroot2, out2.withdrawals_root);
+
+        // Honest Alice exits end-to-end via OptimisticSubnetRollup + SubnetTurnstileVault!
+        let alice_exit = SignedTurnstileExitProof::sign(
+            &seq_tree,
+            &seq_seed,
+            2,
+            1,
+            sid,
+            manifest.crypto_suite,
+            AssetId::VRNM,
+            alice,
+            4_000,
+            [0xA1; 32],
+            wroot2,
+            alice_proof,
+        )
+        .unwrap();
+        let pending_alice = vault
+            .request_exit_with_rollup(&alice_exit, &rollup, 1_100)
+            .unwrap();
+        let claimed_alice = vault
+            .claim_mature_exit(pending_alice.exit_id, 2_301)
+            .unwrap();
+        assert_eq!(claimed_alice.amount, 4_000);
+
+        // Block 3 (after Block 2 finalized at t > 1_650): sequencer lies -> slashed -> Bob escapes!
+        let p3 = VmBlockPayload::sign(
+            &alice_tree,
+            &alice_seed,
+            1,
+            1,
+            sid,
+            1,
+            noop_prog,
+            10_000,
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        let lying_a3 = SubnetStateAnchor::sign(
+            &seq_tree,
+            &seq_seed,
+            3,
+            1,
+            sid,
+            manifest.crypto_suite,
+            3,
+            rollup.latest_state_root(),
+            [0xFA; 32],
+            [0xFA; 32],
+            [0xFA; 32],
+            compute_stf_payload_hash(sid, &p3),
+            2_400,
+            600,
+        )
+        .unwrap();
+        rollup.submit_anchor(lying_a3.clone(), 2_400).unwrap();
+        let salt = [0x55; 32];
+        let a3_d = lying_a3.verify_signature(1).unwrap();
+        rollup
+            .commit_fraud_proof(
+                challenger,
+                compute_fraud_proof_commitment(challenger, &salt, &a3_d),
+                2_410,
+            )
+            .unwrap();
+        let fp3 = OptimisticStfFraudProof {
+            anchor: lying_a3,
+            prev_state: out2.new_state,
+            payload: p3,
+            challenger,
+            challenger_salt: salt,
+        };
+        rollup
+            .verify_and_slash_fraud_proof(&fp3, &engine, 2_420, Some(&mut vault))
+            .unwrap();
+
+        let bob_leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, bob, 6_000, &[0xB2; 32]);
+        let (_, bob_proof) = state2.build_withdrawal_proof(bob_leaf).unwrap();
+        let bob_escape = vault
+            .emergency_withdraw_from_reverted_root(
+                sid,
+                AssetId::VRNM,
+                bob,
+                6_000,
+                [0xB2; 32],
+                &bob_proof,
+            )
+            .expect("VmSubnetEngine honest emergency escape withdrawal must succeed");
+        assert_eq!(bob_escape.amount, 6_000);
+        vault.verify_containment_invariant().unwrap();
+    }
+
+    #[test]
+    fn test_r15_high19_med13_low8_compact_auth_pq_balances_and_canonical_kv() {
+        // HIGH-19: AccountAuthState handles > 20,000 sequential leaves in O(1) constant space
+        // (zero growth beyond old 16,384 cap!) and rejects every replayed or out-of-order dup leaf.
+        let mut auth = AccountAuthState::default();
+        for leaf in 0u32..20_000 {
+            auth.check_and_mark_leaf(leaf).unwrap();
+        }
+        assert_eq!(auth.leaf_hwm, 20_000);
+        assert_eq!(auth.leaf_window, 0);
+        assert!(auth.check_and_mark_leaf(0).is_err());
+        assert!(auth.check_and_mark_leaf(19_999).is_err());
+        // Out-of-order within window then backfill compacts hwm cleanly
+        auth.check_and_mark_leaf(20_002).unwrap();
+        assert!(auth.check_and_mark_leaf(20_002).is_err());
+        auth.check_and_mark_leaf(20_000).unwrap();
+        auth.check_and_mark_leaf(20_001).unwrap();
+        assert_eq!(auth.leaf_hwm, 20_003);
+        assert_eq!(auth.leaf_window, 0);
+
+        // HIGH-19: Unfunded throwaway sender rejected when `with_min_sender_balance` is configured!
+        let (spam_seed, spam_tree, _) = make_keypair(0xD5);
+        let asset = [0x77u8; 32];
+        let mut gated_engine = VmSubnetEngine::new_for_chain("gated", 1, 50_000)
+            .unwrap()
+            .with_min_sender_balance(asset, 100);
+        let prog = gated_engine.deploy_program_fast("HALT").unwrap();
+        gated_engine.freeze_registry();
+        let sid = SubnetId::from_bytes([0x31; 32]);
+        let spam_pl = VmBlockPayload::sign(
+            &spam_tree,
+            &spam_seed,
+            0,
+            1,
+            sid,
+            0,
+            prog,
+            10_000,
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        assert!(gated_engine
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 1,
+                block_timestamp_secs: 100,
+                prev_state_root: compute_stf_state_root(sid, 0, &[]),
+                prev_state: vec![],
+                payload: spam_pl,
+            })
+            .is_err());
+
+        // MED-13: Two distinct 32-byte VernamAddresses with IDENTICAL lower 128 bits remain
+        // 100% isolated in VmSubnetState::balances!
+        let mut raw_a = [0x11u8; 32];
+        let mut raw_b = [0x11u8; 32];
+        raw_a[31] = 0x01;
+        raw_b[31] = 0x02;
+        let addr_a = VernamAddress::from_bytes(raw_a);
+        let addr_b = VernamAddress::from_bytes(raw_b);
+        assert_eq!(
+            vm_account_id_from_address(addr_a),
+            vm_account_id_from_address(addr_b)
+        );
+        let mut st = VmSubnetState::new();
+        st.credit_balance(asset, addr_a, 1_000).unwrap();
+        st.credit_balance(asset, addr_b, 2_500).unwrap();
+        assert_eq!(st.balance_of(&asset, addr_a), 1_000);
+        assert_eq!(st.balance_of(&asset, addr_b), 2_500);
+        let dec = VmSubnetState::from_canonical_bytes(&st.to_canonical_bytes()).unwrap();
+        assert_eq!(dec.balance_of(&asset, addr_a), 1_000);
+        assert_eq!(dec.balance_of(&asset, addr_b), 2_500);
+
+        // LOW-8: VmKvStore::from_canonical_bytes MUST reject zero values to prevent state-root malleability!
+        let mut bad_kv_bytes = Vec::new();
+        bad_kv_bytes.extend_from_slice(&VM_KV_MAGIC);
+        bad_kv_bytes.extend_from_slice(&1u32.to_le_bytes());
+        bad_kv_bytes.extend_from_slice(&42u64.to_le_bytes());
+        bad_kv_bytes.extend_from_slice(&0u128.to_le_bytes());
+        assert!(matches!(
+            VmKvStore::from_canonical_bytes(&bad_kv_bytes),
+            Err(VmError::InvalidEncoding(_))
+        ));
     }
 }

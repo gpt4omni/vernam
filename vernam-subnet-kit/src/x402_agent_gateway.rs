@@ -113,6 +113,14 @@ pub const MAX_SEEN_QUOTES: usize = 65_536;
 /// Maximum [`AgentCapabilityCert`] entries retained simultaneously by [`X402McpServer`] (`H-02`).
 pub const MAX_REGISTERED_CERTS: usize = 4_096;
 
+/// Maximum unpinned inline `DirectOts` certificates permitted in the cache (`MED-14`),
+/// strictly reserving `MAX_REGISTERED_CERTS - MAX_INLINE_CERTS` slots for operator-pinned certs.
+pub const MAX_INLINE_CERTS: usize = 1_024;
+
+/// Maximum allowed `epoch_end - current_epoch` lifetime span for unpinned inline `DirectOts`
+/// certificates (`MED-14`), preventing `epoch_end = u64::MAX` permanent slot-pinning DoS.
+pub const MAX_INLINE_CERT_EPOCH_SPAN: u64 = 1_024;
+
 /// Maximum settled `DirectOtsPayment` [`SignedTx`] audit records retained in memory (`C-01`).
 pub const MAX_RETAINED_SETTLED_TXS: usize = 16_384;
 
@@ -2073,31 +2081,6 @@ impl X402AgentClient {
             });
         }
         let cur_epoch_spent = self.epoch_spent.get(&self.current_epoch).copied().unwrap_or(0);
-        let next_epoch_spent = cur_epoch_spent
-            .checked_add(price)
-            .ok_or(X402Error::PerEpochCapExceeded {
-                attempted: u64::MAX,
-                max_per_epoch: self.cert.max_per_epoch,
-            })?;
-        if next_epoch_spent > self.cert.max_per_epoch {
-            return Err(X402Error::PerEpochCapExceeded {
-                attempted: next_epoch_spent,
-                max_per_epoch: self.cert.max_per_epoch,
-            });
-        }
-        let next_total_spent = self
-            .total_spent
-            .checked_add(price)
-            .ok_or(X402Error::TotalBudgetExceeded {
-                attempted: u64::MAX,
-                max_total_budget: hdr.max_spend_cap,
-            })?;
-        if next_total_spent > hdr.max_spend_cap {
-            return Err(X402Error::TotalBudgetExceeded {
-                attempted: next_total_spent,
-                max_total_budget: hdr.max_spend_cap,
-            });
-        }
 
         // 3. Domain & settlement path selection (prefer stream when scheme is VernamStreamV1 and
         //    channel exists; fall back to DirectOts only when scheme is VernamOtsV1).
@@ -2117,50 +2100,43 @@ impl X402AgentClient {
                     return Err(X402Error::UnauthorizedAsset(asset_id));
                 }
 
-                // M-01: If a prior quote was rejected/evicted before server settlement, reuse or
-                // resynchronize cleanly from `confirmed_cumulative` so we never double-charge or
-                // brick the stream channel on `PerTxCapExceeded`!
-                let (tick, effective_spend) =
+                // M-01 & HIGH-21: If a prior quote was rejected before confirmation, reuse its
+                // already-accounted `pending_unconfirmed_tick` (zero incremental spend) or only
+                // charge the positive delta `price - pending.unconfirmed_delta` so we NEVER roll
+                // back transmitted spend caps while still avoiding double-charging!
+                let (tick, incremental_spend) =
                     if let Some(pending) = ch_state.pending_unconfirmed_tick.clone() {
                         if price <= pending.unconfirmed_delta {
-                            // Re-verify capability limits for `pending.unconfirmed_delta` when > price.
-                            let eff = pending.unconfirmed_delta;
-                            if eff > self.cert.max_per_tx {
-                                return Err(X402Error::PerTxCapExceeded {
-                                    price: eff,
-                                    max_per_tx: self.cert.max_per_tx,
-                                });
-                            }
-                            let eff_ep = cur_epoch_spent.checked_add(eff).ok_or(
+                            // Tick was already counted in `total_spent`/`epoch_spent` on emit!
+                            ch_state.pending_unconfirmed_tick = None;
+                            ch_state.confirmed_cumulative = pending.tick.cumulative_paid;
+                            (pending.tick, 0u64)
+                        } else {
+                            let inc = price.saturating_sub(pending.unconfirmed_delta);
+                            let next_ep = cur_epoch_spent.checked_add(inc).ok_or(
                                 X402Error::PerEpochCapExceeded {
                                     attempted: u64::MAX,
                                     max_per_epoch: self.cert.max_per_epoch,
                                 },
                             )?;
-                            if eff_ep > self.cert.max_per_epoch {
+                            if next_ep > self.cert.max_per_epoch {
                                 return Err(X402Error::PerEpochCapExceeded {
-                                    attempted: eff_ep,
+                                    attempted: next_ep,
                                     max_per_epoch: self.cert.max_per_epoch,
                                 });
                             }
-                            let eff_tot = self.total_spent.checked_add(eff).ok_or(
+                            let next_tot = self.total_spent.checked_add(inc).ok_or(
                                 X402Error::TotalBudgetExceeded {
                                     attempted: u64::MAX,
                                     max_total_budget: hdr.max_spend_cap,
                                 },
                             )?;
-                            if eff_tot > hdr.max_spend_cap {
+                            if next_tot > hdr.max_spend_cap {
                                 return Err(X402Error::TotalBudgetExceeded {
-                                    attempted: eff_tot,
+                                    attempted: next_tot,
                                     max_total_budget: hdr.max_spend_cap,
                                 });
                             }
-                            ch_state.pending_unconfirmed_tick = None;
-                            ch_state.confirmed_cumulative = pending.tick.cumulative_paid;
-                            (pending.tick, eff)
-                        } else {
-                            // `price > pending.unconfirmed_delta`: emit a fresh tick advancing from
-                            // `confirmed_cumulative + price` (strictly > `emitted_cumulative`).
                             let new_cum = ch_state.confirmed_cumulative.checked_add(price).ok_or(
                                 X402Error::InsufficientChannelDeposit {
                                     required: price,
@@ -2185,9 +2161,33 @@ impl X402AgentClient {
                             ch_state.emitted_cumulative = new_cum;
                             ch_state.confirmed_cumulative = new_cum;
                             ch_state.pending_unconfirmed_tick = None;
-                            (fresh_tick, price)
+                            (fresh_tick, inc)
                         }
                     } else {
+                        let next_ep = cur_epoch_spent.checked_add(price).ok_or(
+                            X402Error::PerEpochCapExceeded {
+                                attempted: u64::MAX,
+                                max_per_epoch: self.cert.max_per_epoch,
+                            },
+                        )?;
+                        if next_ep > self.cert.max_per_epoch {
+                            return Err(X402Error::PerEpochCapExceeded {
+                                attempted: next_ep,
+                                max_per_epoch: self.cert.max_per_epoch,
+                            });
+                        }
+                        let next_tot = self.total_spent.checked_add(price).ok_or(
+                            X402Error::TotalBudgetExceeded {
+                                attempted: u64::MAX,
+                                max_total_budget: hdr.max_spend_cap,
+                            },
+                        )?;
+                        if next_tot > hdr.max_spend_cap {
+                            return Err(X402Error::TotalBudgetExceeded {
+                                attempted: next_tot,
+                                max_total_budget: hdr.max_spend_cap,
+                            });
+                        }
                         let new_cum = ch_state.emitted_cumulative.checked_add(price).ok_or(
                             X402Error::InsufficientChannelDeposit {
                                 required: price,
@@ -2233,8 +2233,8 @@ impl X402AgentClient {
                     epoch: self.current_epoch,
                     quote_binding_tag: binding_tag,
                 });
-                let final_epoch_spent = cur_epoch_spent.saturating_add(effective_spend);
-                let final_total_spent = self.total_spent.saturating_add(effective_spend);
+                let final_epoch_spent = cur_epoch_spent.saturating_add(incremental_spend);
+                let final_total_spent = self.total_spent.saturating_add(incremental_spend);
                 self.total_spent = final_total_spent;
                 self.epoch_spent
                     .insert(self.current_epoch, final_epoch_spent);
@@ -2246,6 +2246,30 @@ impl X402AgentClient {
                     return Err(X402Error::UnauthorizedDomain {
                         required: CAP_DOMAIN_EXPRESS,
                         allowed: hdr.allowed_lane,
+                    });
+                }
+                let next_epoch_spent = cur_epoch_spent.checked_add(price).ok_or(
+                    X402Error::PerEpochCapExceeded {
+                        attempted: u64::MAX,
+                        max_per_epoch: self.cert.max_per_epoch,
+                    },
+                )?;
+                if next_epoch_spent > self.cert.max_per_epoch {
+                    return Err(X402Error::PerEpochCapExceeded {
+                        attempted: next_epoch_spent,
+                        max_per_epoch: self.cert.max_per_epoch,
+                    });
+                }
+                let next_total_spent = self.total_spent.checked_add(price).ok_or(
+                    X402Error::TotalBudgetExceeded {
+                        attempted: u64::MAX,
+                        max_total_budget: hdr.max_spend_cap,
+                    },
+                )?;
+                if next_total_spent > hdr.max_spend_cap {
+                    return Err(X402Error::TotalBudgetExceeded {
+                        attempted: next_total_spent,
+                        max_total_budget: hdr.max_spend_cap,
                     });
                 }
                 let leaf = self.next_leaf;
@@ -2362,11 +2386,13 @@ impl X402AgentClient {
         Ok(resp.body)
     }
 
-    /// Roll back local spend accounting and stage any unconfirmed stream tick for reuse when
-    /// the server explicitly rejects a quote (e.g. `QuoteExpired` or `UnknownQuote`, M-01).
+    /// Stage any unconfirmed stream tick for reuse when a quote was rejected before confirmation
+    /// without rolling back transmitted capability spend caps or `DirectOts` nonces (`HIGH-21`).
     ///
-    /// Note: WOTS+ leaf indices (`next_leaf`) are NEVER decremented so one-time leaves are never
-    /// reused.
+    /// Security invariant (`HIGH-21`): Once a signed `DirectOts` transaction or `ItCwTick` has
+    /// been transmitted on the wire, `total_spent`, `epoch_spent`, `next_tx_nonce`, and
+    /// `next_leaf` are NEVER decremented, so a malicious server returning HTTP `402` cannot reset
+    /// client-side spend caps to harvest excess signed liabilities.
     pub fn rollback_rejected_payment(
         &mut self,
         challenge: &X402PaymentRequired,
@@ -2374,10 +2400,6 @@ impl X402AgentClient {
         prev_confirmed_cumulative: Option<u64>,
         charged_amount: u64,
     ) {
-        self.total_spent = self.total_spent.saturating_sub(charged_amount);
-        if let Some(ep) = self.epoch_spent.get_mut(&self.current_epoch) {
-            *ep = ep.saturating_sub(charged_amount);
-        }
         self.paid_quotes.remove(&challenge.quote_id);
         match payment {
             X402PaymentHeader::StreamTick(st) => {
@@ -2398,7 +2420,8 @@ impl X402AgentClient {
                 }
             }
             X402PaymentHeader::DirectOts(_) => {
-                self.next_tx_nonce = self.next_tx_nonce.saturating_sub(1).max(1);
+                // HIGH-21: NEVER roll back total_spent, epoch_spent, next_tx_nonce, or next_leaf
+                // after a valid L1-settleable DirectOts SignedTx has left the client!
             }
         }
     }
@@ -2556,8 +2579,10 @@ impl X402AgentClient {
             }
         };
         if second.status != 200 {
-            // H-08: ONLY roll back on an explicit pre-settlement 402 rejection that carries NO
-            // X-PAYMENT-RESPONSE receipt. Never roll back on 5xx or when a receipt is present!
+            // HIGH-21: NEVER roll back total_spent, epoch_spent, or next_tx_nonce once a signed
+            // payment has been transmitted on the wire! On explicit pre-settlement 402 without a
+            // receipt, only stage an unconfirmed StreamTick for zero-delta reuse (never reducing
+            // spend caps or nonces).
             if second.status == 402 && !second.headers.contains_key("x-payment-response") {
                 self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
             }
@@ -2870,8 +2895,10 @@ struct X402ServerState {
     quote_rate_by_ip: BTreeMap<IpAddr, (u64, u32)>,
     seen_quotes: BTreeSet<[u8; 16]>,
     seen_quotes_fifo: VecDeque<[u8; 16]>,
-    /// Quotes currently undergoing unlocked L1 settlement so concurrent requests cannot double-settle (`M-06`).
+    /// Quotes currently undergoing unlocked L1 settlement so concurrent requests cannot double-settle (`M-06`, `HIGH-20`).
     in_flight_quotes: BTreeSet<[u8; 16]>,
+    /// WOTS+ `(sender, leaf_idx)` currently undergoing unlocked `DirectOts` L1 settlement (`HIGH-20`).
+    in_flight_leaves: BTreeSet<(VernamAddress, u32)>,
     stream_channels: BTreeMap<u64, RegisteredStreamChannel>,
     certs: BTreeMap<[u8; 32], TrackedCertSpend>,
     /// Reverse lookup `agent_address -> set of registered cert_ids` (`H-01`).
@@ -2952,13 +2979,17 @@ impl X402ServerState {
     }
 
     /// Read-only pre-check confirming `cid` is either already cached or a slot can be allocated
-    /// without evicting pinned certs or unexpired certs with non-zero `total_spent` (`H-09`).
+    /// without evicting pinned certs or unexpired certs with non-zero `total_spent` (`H-09`, `MED-14`).
     fn check_cert_cache_capacity(
         &self,
         cid: &[u8; 32],
         current_epoch: u64,
     ) -> Result<(), X402Error> {
-        if self.certs.contains_key(cid) || self.certs.len() < MAX_REGISTERED_CERTS {
+        if self.certs.contains_key(cid) {
+            return Ok(());
+        }
+        let unpinned_count = self.certs.len().saturating_sub(self.pinned_certs.len());
+        if self.certs.len() < MAX_REGISTERED_CERTS && unpinned_count < MAX_INLINE_CERTS {
             return Ok(());
         }
         let has_evictable = self.certs.iter().any(|(id, tr)| {
@@ -2969,7 +3000,7 @@ impl X402ServerState {
             Ok(())
         } else {
             Err(X402Error::CapacityExceeded(
-                "MAX_REGISTERED_CERTS reached with active/pinned certificates",
+                "MAX_REGISTERED_CERTS or MAX_INLINE_CERTS reached with active/pinned certificates",
             ))
         }
     }
@@ -2989,10 +3020,25 @@ impl X402ServerState {
             self.agent_certs.entry(agent_addr).or_default().insert(cid);
             return Ok(());
         }
-        // H-02 & H-09: Enforce strict MAX_REGISTERED_CERTS cap; sweep expired unpinned certs
-        // first, then evict ONLY unpinned zero-spend certs from FIFO. NEVER evict an unexpired
-        // cert with non-zero `total_spent`, so spend-cap tracking can never be silently reset!
-        if self.certs.len() >= MAX_REGISTERED_CERTS {
+        // MED-14: Enforce strict bounded epoch span for unpinned inline certs so attackers cannot
+        // pin cache slots indefinitely via `epoch_end = u64::MAX`.
+        if !pinned {
+            let span = cert.header.epoch_end.saturating_sub(current_epoch);
+            if span > MAX_INLINE_CERT_EPOCH_SPAN {
+                return Err(X402Error::CapabilityVerificationFailed(format!(
+                    "inline capability cert epoch span {span} exceeds MAX_INLINE_CERT_EPOCH_SPAN ({MAX_INLINE_CERT_EPOCH_SPAN})"
+                )));
+            }
+        }
+        // H-02, H-09, MED-14: Enforce BOTH total MAX_REGISTERED_CERTS cap AND separate
+        // MAX_INLINE_CERTS cap for unpinned inline certs so unprivileged callers can NEVER
+        // exhaust operator-pinned slots! Sweep expired unpinned certs first, then evict ONLY
+        // unpinned zero-spend certs from FIFO.
+        let need_evict = |s: &Self| {
+            let unpinned = s.certs.len().saturating_sub(s.pinned_certs.len());
+            s.certs.len() >= MAX_REGISTERED_CERTS || (!pinned && unpinned >= MAX_INLINE_CERTS)
+        };
+        if need_evict(self) {
             let expired: Vec<[u8; 32]> = self
                 .certs
                 .iter()
@@ -3006,7 +3052,7 @@ impl X402ServerState {
             }
             self.certs_fifo.retain(|id| self.certs.contains_key(id));
         }
-        while self.certs.len() >= MAX_REGISTERED_CERTS {
+        while need_evict(self) {
             if let Some(pos) = self.certs_fifo.iter().position(|id| {
                 !self.pinned_certs.contains(id)
                     && self
@@ -3020,7 +3066,7 @@ impl X402ServerState {
                 }
             } else {
                 return Err(X402Error::CapacityExceeded(
-                    "MAX_REGISTERED_CERTS reached with active/pinned certificates",
+                    "MAX_REGISTERED_CERTS or MAX_INLINE_CERTS reached with active/pinned certificates",
                 ));
             }
         }
@@ -3722,6 +3768,7 @@ impl X402McpServer {
                 seen_quotes: BTreeSet::new(),
                 seen_quotes_fifo: VecDeque::new(),
                 in_flight_quotes: BTreeSet::new(),
+                in_flight_leaves: BTreeSet::new(),
                 stream_channels: BTreeMap::new(),
                 certs: BTreeMap::new(),
                 agent_certs: BTreeMap::new(),
@@ -4751,7 +4798,7 @@ fn verify_and_settle_payment_unlocked(
         X402PaymentHeader::DirectOts(p) => {
             let quote_id = p.quote_id;
             // Phase 1 (short lock): read config, validate quote & reserve in-flight slot.
-            let (now, chain_id, current_height, current_epoch, server_recipient, backend_opt) = {
+            let (now, chain_id, current_height, _current_epoch, server_recipient, backend_opt) = {
                 let g = lock_recover(state);
                 let now = g.now_unix();
                 if g.seen_quotes.contains(&quote_id) || g.in_flight_quotes.contains(&quote_id) {
@@ -4857,27 +4904,89 @@ fn verify_and_settle_payment_unlocked(
                 TxAuthProof::ItUss { .. } => None,
             };
 
-            // Phase 3 (short lock): validate cap limits, spent_leaves, cert cache capacity, and
-            // claim in_flight_quotes BEFORE calling external L1 settlement backend!
-            let (verified_inline_cert, cap_updates) = {
+            // Phase 3 (short lock): atomically reserve quote, OTS leaf, inline cert cache slot,
+            // and relative capability spend deltas BEFORE dropping the lock for Phase 4 (`HIGH-20`).
+            // An RAII guard guarantees full rollback on Phase 4 errors OR panics!
+            struct DirectOtsReservationGuard<'a> {
+                state: &'a Mutex<X402ServerState>,
+                quote_id: [u8; 16],
+                reserved_leaf: Option<(VernamAddress, u32)>,
+                inserted_inline_cert: Option<[u8; 32]>,
+                reserved_caps: Vec<([u8; 32], u64, u64)>,
+                armed: bool,
+            }
+            impl Drop for DirectOtsReservationGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let mut g = lock_recover(self.state);
+                    g.in_flight_quotes.remove(&self.quote_id);
+                    if let Some(lk) = self.reserved_leaf {
+                        g.in_flight_leaves.remove(&lk);
+                    }
+                    for &(cid, epoch, delta) in &self.reserved_caps {
+                        if let Some(tr) = g.certs.get_mut(&cid) {
+                            tr.total_spent = tr.total_spent.saturating_sub(delta);
+                            if let Some(ep) = tr.epoch_spent.get_mut(&epoch) {
+                                *ep = ep.saturating_sub(delta);
+                                if *ep == 0 {
+                                    tr.epoch_spent.remove(&epoch);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(inline_cid) = self.inserted_inline_cert
+                        && !g.pinned_certs.contains(&inline_cid)
+                        && g.certs
+                            .get(&inline_cid)
+                            .map(|tr| tr.total_spent == 0)
+                            .unwrap_or(false)
+                    {
+                        g.remove_cert_entry(&inline_cid);
+                        g.certs_fifo.retain(|id| id != &inline_cid);
+                    }
+                }
+            }
+
+            let mut guard = {
                 let mut g = lock_recover(state);
                 if g.seen_quotes.contains(&quote_id) || g.in_flight_quotes.contains(&quote_id) {
                     return Err(X402Error::QuoteReplayed(quote_id));
                 }
-                if !g.active_quotes.contains_key(&quote_id) {
-                    return Err(X402Error::UnknownQuote(quote_id));
+                let live_now = g.now_unix();
+                let live_epoch = g.config.current_epoch;
+                let quote_expires = match g.active_quotes.get(&quote_id) {
+                    Some(q) => q.challenge.expires_unix,
+                    None => return Err(X402Error::UnknownQuote(quote_id)),
+                };
+                if live_now > quote_expires {
+                    return Err(X402Error::QuoteExpired {
+                        expires_unix: quote_expires,
+                        now_unix: live_now,
+                    });
                 }
-                if let Some(leaf_idx) = leaf_idx_opt {
+                let reserved_leaf = if let Some(leaf_idx) = leaf_idx_opt {
+                    let lk = (p.signed_tx.tx.sender, leaf_idx);
+                    if g.in_flight_leaves.contains(&lk) {
+                        return Err(X402Error::OtsFailure(format!(
+                            "WOTS+ leaf {leaf_idx} already in flight for concurrent settlement"
+                        )));
+                    }
                     g.spent_leaves
                         .check_unspent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
-                }
+                    Some(lk)
+                } else {
+                    None
+                };
+
                 let registered_cids_for_sender: Vec<[u8; 32]> = g
                     .agent_certs
                     .get(&sender_addr)
                     .map(|set| set.iter().copied().collect())
                     .unwrap_or_default();
-                let mut verified_inline_cert: Option<AgentCapabilityCert> = None;
                 let mut explicit_cert_id = p.cert_id;
+                let mut pending_inline_cert: Option<AgentCapabilityCert> = None;
                 if let Some(inline_cert) = p.capability_cert {
                     if let Some(cid) = explicit_cert_id
                         && !ct_eq_32(&cid, &inline_cert.cert_id)
@@ -4888,11 +4997,18 @@ fn verify_and_settle_payment_unlocked(
                     }
                     explicit_cert_id = Some(inline_cert.cert_id);
                     if !g.certs.contains_key(&inline_cert.cert_id) {
-                        g.check_cert_cache_capacity(&inline_cert.cert_id, current_epoch)?;
-                        verified_inline_cert = Some(inline_cert);
+                        let span = inline_cert.header.epoch_end.saturating_sub(live_epoch);
+                        if span > MAX_INLINE_CERT_EPOCH_SPAN {
+                            return Err(X402Error::CapabilityVerificationFailed(format!(
+                                "inline capability cert epoch span {span} exceeds MAX_INLINE_CERT_EPOCH_SPAN ({MAX_INLINE_CERT_EPOCH_SPAN})"
+                            )));
+                        }
+                        g.check_cert_cache_capacity(&inline_cert.cert_id, live_epoch)?;
+                        pending_inline_cert = Some(inline_cert);
                     }
                 }
-                let mut cap_updates: Vec<([u8; 32], u64, u64, u64)> = Vec::new();
+
+                let mut target_cids: Vec<[u8; 32]> = Vec::new();
                 if !registered_cids_for_sender.is_empty() {
                     if let Some(cid) = explicit_cert_id
                         && !registered_cids_for_sender.contains(&cid)
@@ -4908,14 +5024,14 @@ fn verify_and_settle_payment_unlocked(
                                 "registered cert index inconsistent".into(),
                             )
                         })?;
-                        let (nt, ne, rem) = check_cert_spend_limits(
+                        let _ = check_cert_spend_limits(
                             tracked,
-                            current_epoch,
+                            live_epoch,
                             CAP_DOMAIN_EXPRESS,
                             &server_recipient,
                             paid,
                         )?;
-                        cap_updates.push((cid, nt, ne, rem));
+                        target_cids.push(cid);
                     }
                 } else if let Some(cid) = explicit_cert_id {
                     if let Some(tracked) = g.certs.get(&cid) {
@@ -4925,57 +5041,84 @@ fn verify_and_settle_payment_unlocked(
                                     .into(),
                             ));
                         }
-                        let (nt, ne, rem) = check_cert_spend_limits(
+                        let _ = check_cert_spend_limits(
                             tracked,
-                            current_epoch,
+                            live_epoch,
                             CAP_DOMAIN_EXPRESS,
                             &server_recipient,
                             paid,
                         )?;
-                        cap_updates.push((cid, nt, ne, rem));
-                    } else if let Some(ref inline_cert) = verified_inline_cert {
+                        target_cids.push(cid);
+                    } else if let Some(ref inline_cert) = pending_inline_cert {
                         let temp_tracked = TrackedCertSpend {
                             cert: inline_cert.clone(),
                             total_spent: 0,
                             epoch_spent: BTreeMap::new(),
                         };
-                        let (nt, ne, rem) = check_cert_spend_limits(
+                        let _ = check_cert_spend_limits(
                             &temp_tracked,
-                            current_epoch,
+                            live_epoch,
                             CAP_DOMAIN_EXPRESS,
                             &server_recipient,
                             paid,
                         )?;
-                        cap_updates.push((cid, nt, ne, rem));
+                        target_cids.push(cid);
                     } else {
                         return Err(X402Error::CapabilityVerificationFailed(
                             "unknown cert_id in DirectOtsPayment".into(),
                         ));
                     }
                 }
+
+                // Atomically reserve inline cert slot, quote, leaf, and relative spend deltas!
+                let inserted_inline_cert = if let Some(inline_cert) = pending_inline_cert {
+                    let cid = inline_cert.cert_id;
+                    g.insert_cert_bounded(inline_cert, false, live_epoch)?;
+                    Some(cid)
+                } else {
+                    None
+                };
+                let mut reserved_caps = Vec::with_capacity(target_cids.len());
+                for cid in target_cids {
+                    if let Some(tracked) = g.certs.get_mut(&cid) {
+                        tracked.total_spent = tracked.total_spent.saturating_add(paid);
+                        let ep = tracked.epoch_spent.entry(live_epoch).or_insert(0);
+                        *ep = ep.saturating_add(paid);
+                        reserved_caps.push((cid, live_epoch, paid));
+                    }
+                }
                 g.in_flight_quotes.insert(quote_id);
-                (verified_inline_cert, cap_updates)
+                if let Some(lk) = reserved_leaf {
+                    g.in_flight_leaves.insert(lk);
+                }
+                DirectOtsReservationGuard {
+                    state,
+                    quote_id,
+                    reserved_leaf,
+                    inserted_inline_cert,
+                    reserved_caps,
+                    armed: true,
+                }
             };
 
             // Phase 4 (UNLOCKED): Authoritative L1/VernamAsset settlement outside global lock!
-            let settle_res = backend.settle_direct_ots(
+            // If this returns Err OR panics, `guard::drop` atomically rolls back all reservations.
+            let settled_record = backend.settle_direct_ots(
                 quote_id,
                 required_asset_id,
                 required_price,
                 &p.signed_tx,
                 now,
-            );
+            )?;
 
-            // Phase 5 (short lock): commit or release in_flight_quotes atomically.
+            // Phase 5 (short lock): finalize already-reserved state atomically (zero post-L1 desync!).
             let mut g = lock_recover(state);
+            guard.armed = false;
             g.in_flight_quotes.remove(&quote_id);
-            let settled_record = settle_res?;
-            if let Some(leaf_idx) = leaf_idx_opt {
+            if let Some(lk) = guard.reserved_leaf {
+                g.in_flight_leaves.remove(&lk);
                 g.spent_leaves
-                    .mark_spent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
-            }
-            if let Some(inline_cert) = verified_inline_cert {
-                g.insert_cert_bounded(inline_cert, false, current_epoch)?;
+                    .mark_spent(p.signed_tx.tx.sender, lk.1, tx_hash)?;
             }
             g.active_quotes.remove(&quote_id);
             g.record_seen_quote(quote_id);
@@ -4986,16 +5129,19 @@ fn verify_and_settle_payment_unlocked(
 
             let mut remaining_cap = 0u64;
             let mut first_cap = true;
-            for (cid, nt, ne, rem) in cap_updates {
-                if let Some(tracked) = g.certs.get_mut(&cid) {
-                    tracked.total_spent = nt;
-                    tracked.epoch_spent.insert(current_epoch, ne);
-                }
-                if first_cap {
-                    remaining_cap = rem;
-                    first_cap = false;
-                } else {
-                    remaining_cap = remaining_cap.min(rem);
+            for &(cid, _, _) in &guard.reserved_caps {
+                if let Some(tracked) = g.certs.get(&cid) {
+                    let rem = tracked
+                        .cert
+                        .header
+                        .max_spend_cap
+                        .saturating_sub(tracked.total_spent);
+                    if first_cap {
+                        remaining_cap = rem;
+                        first_cap = false;
+                    } else {
+                        remaining_cap = remaining_cap.min(rem);
+                    }
                 }
             }
             g.total_settled_payments = g.total_settled_payments.saturating_add(1);
@@ -7005,10 +7151,11 @@ mod tests {
         .unwrap();
         assert_eq!(rej.status, 402);
         client.rollback_rejected_payment(&chal1, &pay1, Some(0), 300);
-        assert_eq!(client.total_spent(), 0);
+        // HIGH-21: Transmitted payment spend is NEVER rolled back on untrusted 402!
+        assert_eq!(client.total_spent(), 300);
 
-        // Now execute a normal call at t=1_700_000_050 -> client rebinds unconfirmed tick cleanly,
-        // NO double-charge, NO PerTxCapExceeded, channel stays 100% healthy!
+        // Now execute a normal call at t=1_700_000_050 -> client rebinds unconfirmed tick cleanly
+        // with ZERO incremental double-charge, NO PerTxCapExceeded, channel stays 100% healthy!
         client.set_clock_override_unix(Some(1_700_000_050));
         let ok = client.call_mcp_tool(&addr_str, 2, "mid_price", "{}").unwrap();
         assert_eq!(ok.status, 200);
@@ -7474,5 +7621,304 @@ mod tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn test_r15_high20_high21_med14_concurrent_ots_no_402_rollback_and_inline_cert_isolation() {
+        use std::sync::Barrier;
+
+        // 1. HIGH-20: Concurrent DirectOts settlements with distinct quotes MUST NOT bypass
+        // max_per_epoch / max_spend_cap or lose spend updates under concurrent Phase 4 execution!
+        struct SlowBarrierBackend {
+            barrier: Arc<Barrier>,
+            panic_mode: std::sync::atomic::AtomicBool,
+        }
+        impl DirectOtsSettlementBackend for SlowBarrierBackend {
+            fn settle_direct_ots(
+                &self,
+                quote_id: [u8; 16],
+                asset_id: [u8; 32],
+                _required_amount: u64,
+                signed_tx: &SignedTx,
+                settled_unix: u64,
+            ) -> Result<SettledOtsRecord, X402Error> {
+                if self.panic_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                    panic!("simulated Phase 4 backend panic");
+                }
+                self.barrier.wait();
+                Ok(SettledOtsRecord {
+                    quote_id,
+                    asset_id,
+                    sender: *signed_tx.tx.sender.as_bytes(),
+                    recipient: *signed_tx.tx.recipient.as_bytes(),
+                    amount: signed_tx.tx.amount,
+                    tx_nonce: signed_tx.tx.nonce,
+                    signed_tx: signed_tx.clone(),
+                    settled_unix,
+                })
+            }
+
+            fn settled_tx_count(&self) -> usize {
+                0
+            }
+        }
+
+        // Cert cap = 200 per epoch & 200 total; price = 100 -> strictly AT MOST 2 of 4 concurrent
+        // threads may enter Phase 4 and succeed!
+        let fix = build_fixture(0xE8, 200, 100, 200, CAP_DOMAIN_EXPRESS, None);
+        let server = Arc::new(X402McpServer::new(X402ServerConfig {
+            server_name: "r15-conc".to_string(),
+            server_version: "6.1".to_string(),
+            network: fix.network,
+            recipient_addr: fix.server_recipient,
+            current_epoch: 5,
+            current_height: 100,
+            quote_ttl_secs: 300,
+            default_scheme: X402Scheme::VernamOtsV1,
+            allowed_hosts: vec![],
+        }));
+        server.set_clock_override_unix(Some(1_700_000_000));
+        server.register_capability_cert(fix.cert.clone()).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let backend = Arc::new(SlowBarrierBackend {
+            barrier: Arc::clone(&barrier),
+            panic_mode: std::sync::atomic::AtomicBool::new(false),
+        });
+        server.set_ots_settlement_backend(Arc::clone(&backend) as Arc<dyn DirectOtsSettlementBackend>);
+        server
+            .register_resource("conc", "concurrent test", 100, Arc::new(|_| Ok("ok".into())))
+            .unwrap();
+
+        // Issue 4 distinct quotes and build 4 distinct valid DirectOts payments (leaves 0..4)
+        let mut payments = Vec::new();
+        for i in 0u32..4 {
+            let q = {
+                let mut g = lock_recover(&server.state);
+                g.issue_quote(
+                    "/x402/resource/conc".to_string(),
+                    100,
+                    X402_NATIVE_VRNM_ASSET_ID,
+                    Some(X402Scheme::VernamOtsV1),
+                    None,
+                )
+                .unwrap()
+            };
+            let mut utx = UnsignedTx::express(
+                fix.network,
+                fix.agent_tree.address(),
+                fix.server_recipient,
+                100,
+                0,
+                u64::from(i) + 1,
+                0,
+            );
+            utx.payload_hash = compute_ots_quote_payload_hash(
+                &q.quote_id,
+                &X402_NATIVE_VRNM_ASSET_ID,
+                "/x402/resource/conc",
+                fix.network.chain_id(),
+            );
+            let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = fix
+                .agent_tree
+                .sign_leaf_raw(&fix.agent_seed, i, TxDomain::Express, fix.network.chain_id(), &msg)
+                .unwrap();
+            payments.push(X402PaymentHeader::DirectOts(DirectOtsPayment {
+                quote_id: q.quote_id,
+                signed_tx: SignedTx {
+                    tx: utx,
+                    auth: TxAuthProof::OtsHash {
+                        sender_pubkey: fix.agent_tree.public_key(),
+                        sig,
+                    },
+                },
+                cert_id: Some(fix.cert.cert_id),
+                capability_cert: None,
+            }));
+        }
+
+        let mut handles = Vec::new();
+        for pay in payments {
+            let srv = Arc::clone(&server);
+            handles.push(std::thread::spawn(move || {
+                verify_and_settle_payment_unlocked(
+                    &srv.state,
+                    "/x402/resource/conc",
+                    100,
+                    X402_NATIVE_VRNM_ASSET_ID,
+                    pay,
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(_) => err_count += 1,
+            }
+        }
+        assert_eq!(ok_count, 2, "HIGH-20: strictly 2 of 4 concurrent DirectOts calls may succeed");
+        assert_eq!(err_count, 2);
+        {
+            let g = lock_recover(&server.state);
+            let tr = g.certs.get(&fix.cert.cert_id).unwrap();
+            assert_eq!(tr.total_spent, 200, "HIGH-20: zero lost spend updates allowed");
+            assert_eq!(tr.epoch_spent.get(&5).copied(), Some(200));
+            assert!(g.in_flight_quotes.is_empty());
+            assert!(g.in_flight_leaves.is_empty());
+        }
+
+        // HIGH-20 (Panic cleanup): A panicking Phase 4 backend MUST release in_flight_quotes,
+        // in_flight_leaves, and reserved spend via RAII Drop guard!
+        let fix_p = build_fixture(
+            0xE9,
+            500,
+            100,
+            500,
+            CAP_DOMAIN_EXPRESS,
+            Some(vec![*fix.server_recipient.as_bytes()]),
+        );
+        server.register_capability_cert(fix_p.cert.clone()).unwrap();
+        backend
+            .panic_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let qp = {
+            let mut g = lock_recover(&server.state);
+            g.issue_quote(
+                "/x402/resource/conc".to_string(),
+                100,
+                X402_NATIVE_VRNM_ASSET_ID,
+                Some(X402Scheme::VernamOtsV1),
+                None,
+            )
+            .unwrap()
+        };
+        let mut utx_p = UnsignedTx::express(
+            fix_p.network,
+            fix_p.agent_tree.address(),
+            fix.server_recipient,
+            100,
+            0,
+            1,
+            0,
+        );
+        utx_p.payload_hash = compute_ots_quote_payload_hash(
+            &qp.quote_id,
+            &X402_NATIVE_VRNM_ASSET_ID,
+            "/x402/resource/conc",
+            fix_p.network.chain_id(),
+        );
+        let msg_p = utx_p.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let sig_p = fix_p
+            .agent_tree
+            .sign_leaf_raw(
+                &fix_p.agent_seed,
+                0,
+                TxDomain::Express,
+                fix_p.network.chain_id(),
+                &msg_p,
+            )
+            .unwrap();
+        let pay_p = X402PaymentHeader::DirectOts(DirectOtsPayment {
+            quote_id: qp.quote_id,
+            signed_tx: SignedTx {
+                tx: utx_p,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: fix_p.agent_tree.public_key(),
+                    sig: sig_p,
+                },
+            },
+            cert_id: Some(fix_p.cert.cert_id),
+            capability_cert: None,
+        });
+        let srv_p = Arc::clone(&server);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = verify_and_settle_payment_unlocked(
+                &srv_p.state,
+                "/x402/resource/conc",
+                100,
+                X402_NATIVE_VRNM_ASSET_ID,
+                pay_p,
+            );
+        }));
+        assert!(panic_res.is_err());
+        {
+            let g = lock_recover(&server.state);
+            assert!(g.in_flight_quotes.is_empty());
+            assert!(g.in_flight_leaves.is_empty());
+            assert_eq!(g.certs.get(&fix_p.cert.cert_id).unwrap().total_spent, 0);
+        }
+
+        // 2. HIGH-21: Client NEVER rolls back total_spent, epoch_spent, or next_tx_nonce on
+        // untrusted HTTP 402 after transmitting a signed DirectOts payment!
+        let fix_c = build_fixture(0xEA, 200, 100, 200, CAP_DOMAIN_EXPRESS, None);
+        let mut client =
+            X402AgentClient::new(fix_c.network, fix_c.cert.clone(), fix_c.agent_seed, fix_c.agent_tree, 5)
+                .unwrap();
+        client.set_clock_override_unix(Some(1_700_000_005));
+        let make_ots_chal = |qbyte: u8| X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1,
+            network: x402_network_id(fix_c.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 100,
+            recipient_bech32m: fix_c.server_recipient.to_bech32m(fix_c.network),
+            resource_path: "/x402/resource/conc".to_string(),
+            quote_id: [qbyte; 16],
+            expires_unix: 1_700_000_120,
+            crypto_suite_id: X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        };
+        let c1 = make_ots_chal(1);
+        let p1 = client.pay_402_challenge(&c1, 1_700_000_005).unwrap();
+        client.rollback_rejected_payment(&c1, &p1, None, 100);
+        assert_eq!(client.total_spent(), 100, "HIGH-21: DirectOts spend must NEVER roll back");
+        let c2 = make_ots_chal(2);
+        let p2 = client.pay_402_challenge(&c2, 1_700_000_005).unwrap();
+        if let (X402PaymentHeader::DirectOts(d1), X402PaymentHeader::DirectOts(d2)) = (&p1, &p2) {
+            assert_eq!(d2.signed_tx.tx.nonce, d1.signed_tx.tx.nonce + 1, "HIGH-21: nonce must NEVER roll back");
+        }
+        client.rollback_rejected_payment(&c2, &p2, None, 100);
+        assert_eq!(client.total_spent(), 200);
+        // Third attempt exceeds max_spend_cap=200 and MUST be blocked!
+        let c3 = make_ots_chal(3);
+        assert!(matches!(
+            client.pay_402_challenge(&c3, 1_700_000_005),
+            Err(X402Error::PerEpochCapExceeded { .. } | X402Error::TotalBudgetExceeded { .. })
+        ));
+
+        // 3. MED-14: Inline cert with `epoch_end = u64::MAX` MUST be rejected, AND exhausting all
+        // MAX_INLINE_CERTS slots MUST NOT block operator-pinned cert registration!
+        let mut g = lock_recover(&server.state);
+        let mut inf_cert = fix.cert.clone();
+        inf_cert.cert_id = [0x91; 32];
+        inf_cert.header.epoch_end = u64::MAX;
+        assert!(g.insert_cert_bounded(inf_cert, false, 5).is_err());
+
+        // Fill MAX_INLINE_CERTS unpinned active-spend certs
+        for i in 0..MAX_INLINE_CERTS {
+            let mut c = fix.cert.clone();
+            let mut cid = [0u8; 32];
+            cid[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            cid[31] = 0x77;
+            c.cert_id = cid;
+            c.header.epoch_end = 50;
+            g.insert_cert_bounded(c, false, 5).unwrap();
+            g.certs.get_mut(&cid).unwrap().total_spent = 1;
+        }
+        // Next unpinned inline cert MUST fail closed!
+        let mut extra_inline = fix.cert.clone();
+        extra_inline.cert_id = [0x88; 32];
+        extra_inline.header.epoch_end = 50;
+        assert!(matches!(
+            g.insert_cert_bounded(extra_inline, false, 5),
+            Err(X402Error::CapacityExceeded(_))
+        ));
+        // Operator-pinned cert MUST STILL SUCCEED despite full inline cache!
+        let mut op_pinned = fix.cert.clone();
+        op_pinned.cert_id = [0x99; 32];
+        op_pinned.header.epoch_end = u64::MAX;
+        g.insert_cert_bounded(op_pinned, true, 5)
+            .expect("MED-14: full inline cache must NEVER block operator-pinned certs");
     }
 }
