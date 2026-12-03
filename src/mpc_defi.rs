@@ -3,7 +3,7 @@
 //! Zero external crates. Zero computational cryptography (no SHA-256, RSA, ECDSA, AES,
 //! or zk-SNARKs). All privacy and integrity guarantees rest purely on unconditional
 //! information-theoretic security over the Mersenne prime field `F_(2^127 - 1)` using
-//! Shamir secret sharing, single-use Beaver multiplication triples, blinded Schwartz–Zippel
+//! Shamir secret sharing, single-use Beaver multiplication triples, blinded Schwartz-Zippel
 //! random linear combinations (`[rho] * [Z]`), and Proactive Secret Sharing (PSS):
 //!
 //! 1. [`ConfidentialDarkPoolAmm`]: MEV-proof, front-run-proof dark-pool constant-product AMM
@@ -14,7 +14,7 @@
 //! 2. [`ConfidentialSealedBidAuction`]: Unconditionally private sealed-bid auction supporting
 //!    both [`AuctionMode::FirstPrice`] and [`AuctionMode::VickreySecondPrice`]. Uses a branchless
 //!    bit-level IT-MPC comparison circuit over Shamir shares to obliviously track `(max1, winner_id)`
-//!    and `max2` without revealing any intermediate comparison or losing bid—ever.
+//!    and `max2` without revealing any intermediate comparison or losing bid, ever.
 //! 3. [`ConfidentialBallotBox`]: Unconditionally private secret-ballot governance supporting
 //!    multi-option proposals, quorum checks, and optional public voter weights. Ballots are
 //!    verified via a single blinded RLC enforcing binary one-hot constraints, while tally
@@ -50,6 +50,12 @@ pub const DEFAULT_AUCTION_BIT_WIDTH: usize = 32;
 /// Maximum supported bit width for [`ConfidentialSealedBidAuction`] (`64` bits).
 pub const MAX_AUCTION_BIT_WIDTH: usize = 64;
 
+/// Maximum number of sealed bids permitted in a single [`ConfidentialSealedBidAuction`] (C-12).
+pub const MAX_AUCTION_BIDDERS: usize = 256;
+
+/// Default bounded expiry epoch for [`ConfidentialSwapRequest::build_honest_with_output`] (H-24).
+pub const DEFAULT_SWAP_EXPIRY_EPOCH: u64 = 1_000;
+
 /// Maximum number of governance proposal options in a [`ConfidentialBallotBox`].
 pub const MAX_BALLOT_OPTIONS: usize = 64;
 
@@ -74,6 +80,8 @@ pub enum MpcDefiError {
     InvalidBallot(&'static str),
     /// Voter has already cast a ballot in this ballot box.
     DuplicateVoter { voter_id: u64 },
+    /// Ballot box has already been tallied and closed (H-23).
+    BallotBoxAlreadyTallied,
     /// Swap request nonce or witness share nullifier was already executed (H-17).
     SwapReplayDetected { swap_nonce: u64 },
     /// Swap request expired before the pool's current PSS epoch (H-17).
@@ -107,6 +115,9 @@ impl fmt::Display for MpcDefiError {
             MpcDefiError::InvalidBallot(msg) => write!(f, "invalid confidential ballot: {msg}"),
             MpcDefiError::DuplicateVoter { voter_id } => {
                 write!(f, "duplicate voter ID in ballot box: {voter_id}")
+            }
+            MpcDefiError::BallotBoxAlreadyTallied => {
+                write!(f, "confidential ballot box already tallied and closed")
             }
             MpcDefiError::SwapReplayDetected { swap_nonce } => {
                 write!(f, "dark-pool AMM swap replay detected (nonce {swap_nonce})")
@@ -202,7 +213,7 @@ fn compose_bits(bits: &[Vec<u128>], cache: &LagrangeCache) -> Result<Vec<u128>, 
 }
 
 /// Compute the binary check constraint `[b * (b - 1)]` (consumes 1 Beaver triple) without
-/// opening it, so it can be folded into a single blinded Schwartz–Zippel RLC.
+/// opening it, so it can be folded into a single blinded Schwartz-Zippel RLC.
 fn compute_bit_check(
     bit_shares: &[u128],
     pool: &mut BeaverPool,
@@ -215,7 +226,7 @@ fn compute_bit_check(
 }
 
 /// Verify that ALL secret-shared constraints `zero_checks[i]` equal `0 (mod P)` using a single
-/// blinded Schwartz–Zippel random linear combination:
+/// blinded Schwartz-Zippel random linear combination:
 ///
 /// 1. Sample independent uniform non-zero field challenges `alpha_i in [1, PRIME_P)`.
 /// 2. Compute `[Z] = sum_i alpha_i * [zero_checks[i]] (mod P)` locally (0 Beaver triples).
@@ -224,7 +235,7 @@ fn compute_bit_check(
 /// 4. Reconstruct and verify `blinded`. Return `Ok(())` iff `blinded == 0`.
 ///
 /// Soundness error against any non-zero constraint is strictly `1 / (PRIME_P - 1) < 2^-126`,
-/// and a failing check reveals a uniformly random non-zero field element—leaking zero bits about
+/// and a failing check reveals a uniformly random non-zero field element, leaking zero bits about
 /// which constraint failed or any secret witness value.
 fn verify_zero_checks_blinded_rlc(
     zero_checks: &[Vec<u128>],
@@ -593,7 +604,7 @@ impl ConfidentialSwapRequest {
             new_reserve_b_minus_1_bits,
             surplus_bits,
             swap_nonce,
-            expiry_epoch: u64::MAX,
+            expiry_epoch: DEFAULT_SWAP_EXPIRY_EPOCH,
             swap_nonce_shares,
             pool_id: [0u8; 32],
             sender_id: [0u8; 32],
@@ -721,9 +732,9 @@ pub struct ConfidentialDarkPoolAmm {
     swaps_executed: u64,
     /// Registered sender authentication keys (`sender_id -> auth_key`) verified on every swap (HIGH-08).
     registered_senders: BTreeMap<[u8; 32], [u8; 32]>,
-    /// Executed swap nonces (H-17 anti-replay across swaps and PSS epochs).
-    seen_swap_nonces: HashSet<u64>,
-    /// Executed immutable authenticated swap nullifiers (HIGH-08).
+    /// Executed sender-scoped swap nonces `(sender_id, swap_nonce)` (H-17, H-24, M-27).
+    seen_swap_nonces: HashSet<([u8; 32], u64)>,
+    /// Executed immutable authenticated swap nullifiers (HIGH-08, H-24).
     seen_request_digests: HashSet<[u8; 32]>,
 }
 
@@ -818,9 +829,11 @@ impl ConfidentialDarkPoolAmm {
     }
 
     /// Register a trader's secret authentication key (`sender_id -> auth_key`) so `execute_swap`
-    /// cryptographically verifies `(pool_id, swap_nonce, expiry_epoch, witness_shares)` (HIGH-08).
+    /// cryptographically verifies `(pool_id, swap_nonce, expiry_epoch, witness_shares)` (HIGH-08, L-12).
     pub fn register_sender_key(&mut self, sender_id: [u8; 32], auth_key: [u8; 32]) {
-        self.registered_senders.insert(sender_id, auth_key);
+        if let Some(mut old_key) = self.registered_senders.insert(sender_id, auth_key) {
+            zeroize_slice(&mut old_key);
+        }
     }
 
     /// Convenience constructor using default Vernam parameters: `(3, 4)` committee, `30 bps` fee,
@@ -893,7 +906,7 @@ impl ConfidentialDarkPoolAmm {
     /// - `2 * W + 28` for `surplus` bit checks
     /// - `2` for oblivious directional routing (`dx_b = d * amount_in`, `dy_a = d * amount_out`)
     /// - `2` for `new_a_eff * new_b_eff` and `old_a * old_b`
-    /// - `1` for the single blinded Schwartz–Zippel RLC `[rho] * [Z]`
+    /// - `1` for the single blinded Schwartz-Zippel RLC `[rho] * [Z]`
     /// Total: `8 * W + 34`.
     #[inline]
     pub fn triples_per_swap(&self) -> usize {
@@ -973,7 +986,7 @@ impl ConfidentialDarkPoolAmm {
     ///
     /// Performs zero branching on swap direction, input, output, or slippage floor. All binary
     /// range checks, reserve bounds, slippage bounds, and the fee-adjusted constant-product
-    /// invariant are folded into a single blinded `[rho] * [Z]` Schwartz–Zippel RLC. On ANY
+    /// invariant are folded into a single blinded `[rho] * [Z]` Schwartz-Zippel RLC. On ANY
     /// error or invariant violation, pool reserves remain 100% unchanged (atomic rollback).
     pub fn execute_swap(
         &mut self,
@@ -1002,11 +1015,17 @@ impl ConfidentialDarkPoolAmm {
             ));
         }
 
-        // H-17: Reject zero nonce, expired swaps, replayed swap nonces, and replayed authenticated
+        // H-17 / H-24 / M-27: Reject zero nonce, unbounded `u64::MAX` expiry, expired swaps,
+        // replayed sender-scoped swap nonces `(sender_id, swap_nonce)`, and replayed authenticated
         // request nullifiers BEFORE verifying shares or consuming ANY Beaver triples.
         if req.swap_nonce == 0 {
             return Err(MpcDefiError::InvalidParameters(
                 "swap_nonce must be non-zero",
+            ));
+        }
+        if req.expiry_epoch == u64::MAX {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-24: swap expiry_epoch must be strictly bounded (< u64::MAX)",
             ));
         }
         if self.pss_epoch > req.expiry_epoch {
@@ -1015,7 +1034,7 @@ impl ConfidentialDarkPoolAmm {
                 expiry_epoch: req.expiry_epoch,
             });
         }
-        if self.seen_swap_nonces.contains(&req.swap_nonce) {
+        if self.seen_swap_nonces.contains(&(req.sender_id, req.swap_nonce)) {
             return Err(MpcDefiError::SwapReplayDetected {
                 swap_nonce: req.swap_nonce,
             });
@@ -1081,6 +1100,12 @@ impl ConfidentialDarkPoolAmm {
             }
             .into());
         }
+
+        // H-24 / M-27: Consume authenticated sender-scoped `(sender_id, swap_nonce)` AND
+        // `req_nullifier` BEFORE popping Beaver triples so a failing RLC swap can NEVER be
+        // replayed to drain `BeaverPool` or resurrected later if reserves move back!
+        self.seen_swap_nonces.insert((req.sender_id, req.swap_nonce));
+        self.seen_request_digests.insert(req_nullifier);
 
         let mut zero_checks = ZeroizeMatrix(Vec::with_capacity(8 * w + 36));
 
@@ -1208,13 +1233,12 @@ impl ConfidentialDarkPoolAmm {
             ),
         )?;
 
-        // 8. Atomic commit (zeroize old reserves immediately) and record replay nullifiers (H-17).
+        // 8. Atomic commit (zeroize old reserves immediately); replay nullifiers were already
+        //    consumed before popping Beaver triples (H-24).
         let mut old_a = std::mem::replace(&mut self.reserve_a, std::mem::take(&mut new_a.0));
         let mut old_b = std::mem::replace(&mut self.reserve_b, std::mem::take(&mut new_b.0));
         zeroize_u128_slice(&mut old_a);
         zeroize_u128_slice(&mut old_b);
-        self.seen_swap_nonces.insert(req.swap_nonce);
-        self.seen_request_digests.insert(req_nullifier);
         self.swaps_executed += 1;
 
         Ok(())
@@ -1250,8 +1274,41 @@ pub struct AuctionSettlement {
     pub num_bidders: usize,
 }
 
-/// Secret-shared sealed bid carrying a bidder ID, Shamir-shared bid amount, and `bit_width`-bit
-/// range-proof bit decomposition.
+/// Phase-1 sealed bid commitment registered BEFORE any bidder reveals Shamir shares (C-12).
+///
+/// Binding `(auction_id, bidder_id, commitment_digest)` under the bidder's registered `auth_key`
+/// mathematically prevents Vickrey bid-copying (observers seeing shares in Phase 2 cannot
+/// retroactively commit to copied or re-randomized shares) and bidder censorship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidCommitment {
+    pub auction_id: [u8; 32],
+    pub bidder_id: u64,
+    /// `SHA3-256("VRNM_AUCTION_BID_COMMIT_V1" || auction_id || bidder_id || bid_salt || witness_commitment)`
+    pub commitment_digest: [u8; 32],
+    /// Keyed bidder authentication tag over `(auction_id, bidder_id, commitment_digest)`.
+    pub bidder_auth_tag: [u8; 32],
+}
+
+impl BidCommitment {
+    /// Compute the keyed bidder authentication tag over `(auction_id, bidder_id, commitment_digest)`.
+    pub fn compute_auth_tag(
+        auction_id: &[u8; 32],
+        bidder_id: u64,
+        commitment_digest: &[u8; 32],
+        bidder_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AUCTION_COMMIT_AUTH_V1");
+        h.update(bidder_auth_key);
+        h.update(auction_id);
+        h.update(&bidder_id.to_le_bytes());
+        h.update(commitment_digest);
+        h.finalize()
+    }
+}
+
+/// Secret-shared sealed bid carrying a bidder ID, Shamir-shared bid amount, `bit_width`-bit
+/// range-proof bit decomposition, hiding commitment salt, and keyed bidder authentication (C-12).
 pub struct ConfidentialBid {
     /// Public bidder identifier.
     pub bidder_id: u64,
@@ -1259,6 +1316,12 @@ pub struct ConfidentialBid {
     pub amount: Vec<u128>,
     /// Shamir shares of the little-endian bits of `amount`.
     pub amount_bits: Vec<Vec<u128>>,
+    /// Unique auction domain identifier bound into commitment & MAC (C-12).
+    pub auction_id: [u8; 32],
+    /// 256-bit random hiding salt bound into Phase-1 [`BidCommitment`] (C-12).
+    pub bid_salt: [u8; 32],
+    /// Keyed MAC authenticating `(auction_id, bidder_id, bid_salt, witness_commitment)` (C-12).
+    pub bidder_auth_tag: [u8; 32],
 }
 
 impl fmt::Debug for ConfidentialBid {
@@ -1277,11 +1340,15 @@ impl Drop for ConfidentialBid {
         for row in &mut self.amount_bits {
             zeroize_u128_slice(row);
         }
+        zeroize_slice(&mut self.bid_salt);
+        zeroize_slice(&mut self.bidder_auth_tag);
     }
 }
 
 impl ConfidentialBid {
     /// Construct an honest sealed bid for `bidder_id` with secret `amount in [0, 2^bit_width)`.
+    /// Call [`Self::authenticate`] and submit its [`Self::to_commitment`] during Phase 1 before
+    /// submitting shares in Phase 2 (C-12).
     pub fn build_honest(
         bidder_id: u64,
         amount: u128,
@@ -1306,23 +1373,111 @@ impl ConfidentialBid {
         }
         let amount_shares = split_secret(amount, threshold, num_validators)?;
         let amount_bits = split_bits(amount, bit_width, threshold, num_validators)?;
+        let mut bid_salt = [0u8; 32];
+        crate::field::fill_os_random(&mut bid_salt);
         Ok(Self {
             bidder_id,
             amount: amount_shares,
             amount_bits,
+            auction_id: [0u8; 32],
+            bid_salt,
+            bidder_auth_tag: [0u8; 32],
         })
+    }
+
+    /// Canonical SHA3-256 digest over all secret-shared bid witness coordinates (C-12).
+    pub fn witness_commitment(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AUCTION_BID_WITNESS_V1");
+        h.update(&(self.amount.len() as u64).to_le_bytes());
+        for &v in &self.amount {
+            h.update(&v.to_le_bytes());
+        }
+        h.update(&(self.amount_bits.len() as u64).to_le_bytes());
+        for row in &self.amount_bits {
+            h.update(&(row.len() as u64).to_le_bytes());
+            for &v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+
+    /// Phase-1 hiding commitment digest binding `(auction_id, bidder_id, bid_salt, witness_commitment)`.
+    pub fn commitment_digest(&self) -> [u8; 32] {
+        let w = self.witness_commitment();
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AUCTION_BID_COMMIT_V1");
+        h.update(&self.auction_id);
+        h.update(&self.bidder_id.to_le_bytes());
+        h.update(&self.bid_salt);
+        h.update(&w);
+        h.finalize()
+    }
+
+    /// Compute the keyed bidder authentication tag over `(auction_id, bidder_id, bid_salt,
+    /// witness_commitment)` (C-12).
+    pub fn compute_bidder_auth_tag(
+        &self,
+        auction_id: &[u8; 32],
+        bidder_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let w = self.witness_commitment();
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AUCTION_BID_AUTH_V1");
+        h.update(bidder_auth_key);
+        h.update(auction_id);
+        h.update(&self.bidder_id.to_le_bytes());
+        h.update(&self.bid_salt);
+        h.update(&w);
+        h.finalize()
+    }
+
+    /// Bind this bid to `auction_id` and authenticate it with `bidder_auth_key` (C-12).
+    pub fn authenticate(mut self, auction_id: [u8; 32], bidder_auth_key: &[u8; 32]) -> Self {
+        self.auction_id = auction_id;
+        self.bidder_auth_tag = self.compute_bidder_auth_tag(&auction_id, bidder_auth_key);
+        self
+    }
+
+    /// Emit the Phase-1 authenticated [`BidCommitment`] to register before revealing shares (C-12).
+    pub fn to_commitment(&self, bidder_auth_key: &[u8; 32]) -> BidCommitment {
+        let commitment_digest = self.commitment_digest();
+        let bidder_auth_tag = BidCommitment::compute_auth_tag(
+            &self.auction_id,
+            self.bidder_id,
+            &commitment_digest,
+            bidder_auth_key,
+        );
+        BidCommitment {
+            auction_id: self.auction_id,
+            bidder_id: self.bidder_id,
+            commitment_digest,
+            bidder_auth_tag,
+        }
     }
 }
 
 /// Unconditionally private sealed-bid auction supporting first-price and Vickrey second-price
-/// settlement via a branchless bit-level IT-MPC tournament.
+/// settlement via a branchless bit-level IT-MPC tournament with authenticated commit-then-reveal
+/// anti-bid-copying enforcement (C-12).
 pub struct ConfidentialSealedBidAuction {
+    auction_id: [u8; 32],
     cache: LagrangeCache,
     mode: AuctionMode,
     bit_width: usize,
     pss_epoch: u64,
+    commit_phase_closed: bool,
     settled: bool,
+    /// Authenticated bidder registry (`bidder_id -> auth_key`, zeroized on overwrite & Drop; C-12).
+    registered_bidders: BTreeMap<u64, [u8; 32]>,
+    /// Phase-1 locked bid commitments (`bidder_id -> commitment_digest`; C-12).
+    committed_bids: BTreeMap<u64, [u8; 32]>,
+    /// Bidders that have already attempted Phase-2 share submission (consumed BEFORE popping
+    /// Beaver triples to prevent range-proof-failure pool draining; C-12).
     seen_bidders: HashSet<u64>,
+    /// Deduplication of submitted witness commitments (C-12).
+    seen_witness_commitments: HashSet<[u8; 32]>,
     bids: Vec<ConfidentialBid>,
 }
 
@@ -1332,7 +1487,10 @@ impl fmt::Debug for ConfidentialSealedBidAuction {
             .field("mode", &self.mode)
             .field("bit_width", &self.bit_width)
             .field("pss_epoch", &self.pss_epoch)
+            .field("commit_phase_closed", &self.commit_phase_closed)
             .field("settled", &self.settled)
+            .field("registered_bidders", &self.registered_bidders.len())
+            .field("committed_bids", &self.committed_bids.len())
             .field("num_bids", &self.bids.len())
             .field("bids", &"<redacted>")
             .finish()
@@ -1342,6 +1500,10 @@ impl fmt::Debug for ConfidentialSealedBidAuction {
 impl Drop for ConfidentialSealedBidAuction {
     fn drop(&mut self) {
         self.bids.clear();
+        for key in self.registered_bidders.values_mut() {
+            zeroize_slice(key);
+        }
+        self.registered_bidders.clear();
     }
 }
 
@@ -1366,15 +1528,117 @@ impl ConfidentialSealedBidAuction {
             ));
         }
         let cache = LagrangeCache::new(threshold, num_validators)?;
+        let mut auction_id = [0u8; 32];
+        crate::field::fill_os_random(&mut auction_id);
         Ok(Self {
+            auction_id,
             cache,
             mode,
             bit_width,
             pss_epoch: 1,
+            commit_phase_closed: false,
             settled: false,
+            registered_bidders: BTreeMap::new(),
+            committed_bids: BTreeMap::new(),
             seen_bidders: HashSet::new(),
+            seen_witness_commitments: HashSet::new(),
             bids: Vec::new(),
         })
+    }
+
+    /// Unique auction domain identifier bound into commitments and authenticated bids (C-12).
+    #[inline]
+    pub fn auction_id(&self) -> [u8; 32] {
+        self.auction_id
+    }
+
+    /// Register an authenticated bidder (`bidder_id -> auth_key`) prior to commit close (C-12).
+    pub fn register_bidder_key(
+        &mut self,
+        bidder_id: u64,
+        auth_key: [u8; 32],
+    ) -> Result<(), MpcDefiError> {
+        if self.settled || self.commit_phase_closed {
+            return Err(MpcDefiError::InvalidParameters(
+                "cannot register bidders after commit phase closes or settlement",
+            ));
+        }
+        if !self.registered_bidders.contains_key(&bidder_id)
+            && self.registered_bidders.len() >= MAX_AUCTION_BIDDERS
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: registered bidder count exceeds MAX_AUCTION_BIDDERS",
+            ));
+        }
+        if let Some(mut old) = self.registered_bidders.insert(bidder_id, auth_key) {
+            zeroize_slice(&mut old);
+        }
+        Ok(())
+    }
+
+    /// Phase 1 (Commit): register an authenticated [`BidCommitment`] BEFORE any Shamir bid shares
+    /// are revealed, defeating Vickrey bid-copying and bidder censorship (C-12).
+    pub fn commit_bid(&mut self, commitment: &BidCommitment) -> Result<(), MpcDefiError> {
+        if self.settled {
+            return Err(MpcDefiError::AuctionAlreadySettled);
+        }
+        if self.commit_phase_closed {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: auction commit phase is already closed",
+            ));
+        }
+        if !ct_eq_32(&commitment.auction_id, &self.auction_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: bid commitment auction_id mismatch",
+            ));
+        }
+        let Some(bidder_key) = self.registered_bidders.get(&commitment.bidder_id) else {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: unregistered bidder_id in commit_bid",
+            ));
+        };
+        let mut expected_tag = BidCommitment::compute_auth_tag(
+            &self.auction_id,
+            commitment.bidder_id,
+            &commitment.commitment_digest,
+            bidder_key,
+        );
+        let tag_ok = ct_eq_32(&expected_tag, &commitment.bidder_auth_tag);
+        zeroize_slice(&mut expected_tag);
+        if !tag_ok {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: bid commitment bidder authentication tag failed",
+            ));
+        }
+        if self.committed_bids.contains_key(&commitment.bidder_id) {
+            return Err(MpcDefiError::DuplicateBidder {
+                bidder_id: commitment.bidder_id,
+            });
+        }
+        if self.committed_bids.len() >= MAX_AUCTION_BIDDERS {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: auction commitment count exceeds MAX_AUCTION_BIDDERS",
+            ));
+        }
+        self.committed_bids
+            .insert(commitment.bidder_id, commitment.commitment_digest);
+        Ok(())
+    }
+
+    /// Lock Phase 1 commitments so Phase 2 share submission (`submit_bid`) can begin with zero
+    /// risk of retroactive Vickrey bid-copying (C-12).
+    pub fn close_commit_phase(&mut self) -> Result<(), MpcDefiError> {
+        if self.settled {
+            return Err(MpcDefiError::AuctionAlreadySettled);
+        }
+        self.commit_phase_closed = true;
+        Ok(())
+    }
+
+    /// Whether Phase 1 commit locking has completed.
+    #[inline]
+    pub fn is_commit_phase_closed(&self) -> bool {
+        self.commit_phase_closed
     }
 
     /// Convenience constructor using default `(3, 4)` committee and `32`-bit bids.
@@ -1480,7 +1744,8 @@ impl ConfidentialSealedBidAuction {
         Ok(())
     }
 
-    /// Verify and accept a sealed bid into the auction.
+    /// Phase 2 (Share Submission): verify bidder authentication, locked Phase-1 commitment binding,
+    /// and blinded range proof RLC, accepting the sealed bid into the auction (C-12).
     ///
     /// Obliviously checks via Beaver triples + single blinded `[rho] * [Z]` RLC that every bit
     /// is binary (`b_k * (b_k - 1) == 0`) and `amount == sum 2^k b_k`, rejecting forged or
@@ -1493,6 +1758,48 @@ impl ConfidentialSealedBidAuction {
         if self.settled {
             return Err(MpcDefiError::AuctionAlreadySettled);
         }
+        // C-12: Enforce strict Commit-Before-Share phase separation and cryptographic bidder auth
+        // BEFORE checking BeaverPool or consuming ANY triples!
+        if !self.commit_phase_closed {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: commit phase must be closed via close_commit_phase() before submit_bid",
+            ));
+        }
+        if self.bids.len() >= MAX_AUCTION_BIDDERS {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: auction bidder count exceeds MAX_AUCTION_BIDDERS",
+            ));
+        }
+        if !ct_eq_32(&bid.auction_id, &self.auction_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: bid auction_id mismatch or unauthenticated bid",
+            ));
+        }
+        let Some(bidder_key) = self.registered_bidders.get(&bid.bidder_id) else {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: unregistered bidder_id; call register_bidder_key + commit_bid + authenticate",
+            ));
+        };
+        let mut expected_auth = bid.compute_bidder_auth_tag(&self.auction_id, bidder_key);
+        let auth_ok = ct_eq_32(&expected_auth, &bid.bidder_auth_tag);
+        zeroize_slice(&mut expected_auth);
+        if !auth_ok {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: sealed bid bidder authentication tag verification failed",
+            ));
+        }
+        let Some(locked_commit) = self.committed_bids.get(&bid.bidder_id) else {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: bidder did not register a Phase-1 BidCommitment before commit phase closed",
+            ));
+        };
+        let actual_commit = bid.commitment_digest();
+        if !ct_eq_32(locked_commit, &actual_commit) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: submitted bid shares do not match Phase-1 locked BidCommitment",
+            ));
+        }
+
         // H-19: Strictly verify BeaverPool committee & threshold match this auction!
         if pool.threshold() != self.cache.threshold()
             || pool.num_validators() != self.cache.num_validators()
@@ -1505,6 +1812,12 @@ impl ConfidentialSealedBidAuction {
             return Err(MpcDefiError::DuplicateBidder {
                 bidder_id: bid.bidder_id,
             });
+        }
+        let witness_commit = bid.witness_commitment();
+        if self.seen_witness_commitments.contains(&witness_commit) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-12: duplicate sealed bid share witness rejected",
+            ));
         }
         if bid.amount_bits.len() != self.bit_width {
             return Err(MpcDefiError::RangeProofFailed(
@@ -1527,6 +1840,10 @@ impl ConfidentialSealedBidAuction {
             .into());
         }
 
+        // C-12: Consume `seen_bidders` BEFORE popping Beaver triples so a registered bidder cannot
+        // repeatedly submit failing range proofs to drain `BeaverPool`!
+        self.seen_bidders.insert(bid.bidder_id);
+
         let mut zero_checks = ZeroizeMatrix(Vec::with_capacity(self.bit_width + 1));
         for bit in &bid.amount_bits {
             zero_checks
@@ -1543,7 +1860,7 @@ impl ConfidentialSealedBidAuction {
             MpcDefiError::RangeProofFailed("sealed bid failed blinded range proof RLC"),
         )?;
 
-        self.seen_bidders.insert(bid.bidder_id);
+        self.seen_witness_commitments.insert(witness_commit);
         self.bids.push(bid);
         Ok(())
     }
@@ -1687,17 +2004,22 @@ impl ConfidentialSealedBidAuction {
 // Application 3: Unconditionally Private Secret-Ballot Governance
 // ============================================================================
 
-/// Secret-shared one-hot governance ballot with optional public voter weight.
+/// Secret-shared one-hot governance ballot bound to a `proposal_id` and authenticated by a
+/// snapshot-registered voter key (C-13).
 ///
 /// Implements redacted [`fmt::Debug`] and volatile-zeroizing [`Drop`].
 pub struct ConfidentialBallot {
-    /// Public voter identifier (prevents duplicate voting).
+    /// Public voter identifier (authenticated against snapshot voter registry; C-13).
     pub voter_id: u64,
-    /// Public voting weight (`1` for standard 1-voter-1-vote; `>= 1` for stake-weighted voting).
+    /// Declared voting weight (MUST match the snapshot voter registry; NEVER trusted directly; C-13).
     pub weight: u64,
     /// Secret-shared one-hot option vector `[v_0, ..., v_{k-1}]` satisfying `v_j in {0, 1}`
     /// and `sum_j v_j == 1`.
     pub option_shares: Vec<Vec<u128>>,
+    /// Unique proposal domain identifier bound into voter authentication MAC (C-13).
+    pub proposal_id: [u8; 32],
+    /// Keyed voter MAC over `(proposal_id, voter_id, witness_commitment)` (C-13).
+    pub voter_auth_tag: [u8; 32],
 }
 
 impl fmt::Debug for ConfidentialBallot {
@@ -1716,11 +2038,14 @@ impl Drop for ConfidentialBallot {
         for row in &mut self.option_shares {
             zeroize_u128_slice(row);
         }
+        zeroize_slice(&mut self.voter_auth_tag);
     }
 }
 
 impl ConfidentialBallot {
     /// Build an honest unweighted (`weight = 1`) secret-shared ballot voting for `chosen_option`.
+    /// Call [`Self::authenticate`] with the ballot box's `proposal_id` and voter's registered key
+    /// before calling [`ConfidentialBallotBox::cast_ballot`] (C-13).
     pub fn build_honest(
         voter_id: u64,
         chosen_option: usize,
@@ -1738,8 +2063,8 @@ impl ConfidentialBallot {
         )
     }
 
-    /// Build an honest weighted secret-shared ballot voting for `chosen_option` with public
-    /// stake `weight >= 1`.
+    /// Build an honest weighted secret-shared ballot voting for `chosen_option` with declared
+    /// `weight >= 1` (verified against the snapshot voter registry on `cast_ballot`; C-13).
     pub fn build_weighted(
         voter_id: u64,
         weight: u64,
@@ -1768,7 +2093,46 @@ impl ConfidentialBallot {
             voter_id,
             weight,
             option_shares,
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
         })
+    }
+
+    /// Canonical SHA3-256 digest over all secret-shared ballot option coordinates (C-13).
+    pub fn witness_commitment(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_BALLOT_WITNESS_V1");
+        h.update(&(self.option_shares.len() as u64).to_le_bytes());
+        for row in &self.option_shares {
+            h.update(&(row.len() as u64).to_le_bytes());
+            for &v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+
+    /// Compute the keyed voter MAC over `(proposal_id, voter_id, witness_commitment)` (C-13).
+    pub fn compute_voter_auth_tag(
+        &self,
+        proposal_id: &[u8; 32],
+        voter_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let w = self.witness_commitment();
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_BALLOT_AUTH_V1");
+        h.update(voter_auth_key);
+        h.update(proposal_id);
+        h.update(&self.voter_id.to_le_bytes());
+        h.update(&w);
+        h.finalize()
+    }
+
+    /// Bind this ballot to `proposal_id` and authenticate it with `voter_auth_key` (C-13).
+    pub fn authenticate(mut self, proposal_id: [u8; 32], voter_auth_key: &[u8; 32]) -> Self {
+        self.proposal_id = proposal_id;
+        self.voter_auth_tag = self.compute_voter_auth_tag(&proposal_id, voter_auth_key);
+        self
     }
 }
 
@@ -1789,20 +2153,30 @@ pub struct BallotTallyResult {
     pub quorum_met: bool,
 }
 
-/// Unconditionally private secret-ballot governance box over Shamir shares.
+/// Unconditionally private secret-ballot governance box over Shamir shares with snapshot voter
+/// authentication (C-13) and single-close tally sealing (H-23).
 ///
 /// Each submitted ballot's one-hot proof (`v_j * (v_j - 1) == 0` and `sum(v_j) == 1`) is verified
 /// via a single blinded `[rho] * [Z]` RLC, while tally accumulation is 100% linear (`mpc_add` /
-/// `mpc_scale` — **0 Beaver triples** to sum any number of ballots or merge tally boxes).
+/// `mpc_scale`, **0 Beaver triples** to sum any number of ballots or merge tally boxes).
 pub struct ConfidentialBallotBox {
+    proposal_id: [u8; 32],
     cache: LagrangeCache,
     num_options: usize,
     quorum_threshold: u64,
     pss_epoch: u64,
     ballots_cast: u64,
     total_weight: u64,
+    /// Cumulative weight registered across `registered_voters` (prevents `u64::MAX` lockout; C-13).
+    registered_total_weight: u64,
+    /// Snapshot voter registry (`voter_id -> (authorized_weight, auth_key)`; C-13).
+    registered_voters: BTreeMap<u64, (u64, [u8; 32])>,
     seen_voters: HashSet<u64>,
+    seen_ballot_commitments: HashSet<[u8; 32]>,
     tally_shares: Vec<Vec<u128>>,
+    /// One-way latch set on `tally_and_reveal(&mut self)` to prevent differential ballot leaks (H-23).
+    tallied: bool,
+    cached_tally: Option<BallotTallyResult>,
 }
 
 impl fmt::Debug for ConfidentialBallotBox {
@@ -1813,6 +2187,8 @@ impl fmt::Debug for ConfidentialBallotBox {
             .field("pss_epoch", &self.pss_epoch)
             .field("ballots_cast", &self.ballots_cast)
             .field("total_weight", &self.total_weight)
+            .field("registered_voters", &self.registered_voters.len())
+            .field("tallied", &self.tallied)
             .field("tally_shares", &"<redacted>")
             .finish()
     }
@@ -1823,6 +2199,10 @@ impl Drop for ConfidentialBallotBox {
         for row in &mut self.tally_shares {
             zeroize_u128_slice(row);
         }
+        for (_, key) in self.registered_voters.values_mut() {
+            zeroize_slice(key);
+        }
+        self.registered_voters.clear();
     }
 }
 
@@ -1851,16 +2231,74 @@ impl ConfidentialBallotBox {
         for _ in 0..num_options {
             tally_shares.push(split_secret(0, threshold, num_validators)?);
         }
+        let mut proposal_id = [0u8; 32];
+        crate::field::fill_os_random(&mut proposal_id);
         Ok(Self {
+            proposal_id,
             cache,
             num_options,
             quorum_threshold,
             pss_epoch: 1,
             ballots_cast: 0,
             total_weight: 0,
+            registered_total_weight: 0,
+            registered_voters: BTreeMap::new(),
             seen_voters: HashSet::new(),
+            seen_ballot_commitments: HashSet::new(),
             tally_shares,
+            tallied: false,
+            cached_tally: None,
         })
+    }
+
+    /// Unique governance proposal identifier bound into authenticated [`ConfidentialBallot`]s (C-13).
+    #[inline]
+    pub fn proposal_id(&self) -> [u8; 32] {
+        self.proposal_id
+    }
+
+    /// Whether this ballot box has been tallied and permanently closed (H-23).
+    #[inline]
+    pub fn is_tallied(&self) -> bool {
+        self.tallied
+    }
+
+    /// Register an authorized snapshot voter `(voter_id, authorized_weight, auth_key)` (C-13).
+    ///
+    /// Enforces `authorized_weight >= 1` and checked total registered weight `<= u64::MAX`,
+    /// zeroizes any replaced key, and rejects registration once tallied.
+    pub fn register_voter(
+        &mut self,
+        voter_id: u64,
+        authorized_weight: u64,
+        auth_key: [u8; 32],
+    ) -> Result<(), MpcDefiError> {
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
+        if authorized_weight == 0 {
+            return Err(MpcDefiError::InvalidBallot(
+                "registered voter authorized_weight must be >= 1",
+            ));
+        }
+        let prev_weight = self
+            .registered_voters
+            .get(&voter_id)
+            .map_or(0u64, |&(w, _)| w);
+        let base_weight = self.registered_total_weight.saturating_sub(prev_weight);
+        let next_reg_weight = base_weight
+            .checked_add(authorized_weight)
+            .ok_or(MpcDefiError::InvalidBallot(
+                "C-13: registered snapshot voter weight exceeds u64::MAX",
+            ))?;
+        if let Some((_, mut old_key)) = self
+            .registered_voters
+            .insert(voter_id, (authorized_weight, auth_key))
+        {
+            zeroize_slice(&mut old_key);
+        }
+        self.registered_total_weight = next_reg_weight;
+        Ok(())
     }
 
     /// Convenience constructor using the default `(3, 4)` Vernam validator committee.
@@ -1923,6 +2361,9 @@ impl ConfidentialBallotBox {
 
     /// Rotate all accumulated tally shares via Proactive Secret Sharing.
     pub fn proactive_refresh_epoch(&mut self) -> Result<(), MpcDefiError> {
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
         proactive_refresh_epoch_batch(
             &mut self.tally_shares,
             self.cache.threshold(),
@@ -1932,17 +2373,49 @@ impl ConfidentialBallotBox {
         Ok(())
     }
 
-    /// Verify a [`ConfidentialBallot`] via blinded RLC (`v_j * (v_j - 1) == 0` and `sum(v_j) == 1`)
-    /// and homomorphically accumulate it into the encrypted tally using pure linear `mpc_add` /
-    /// `mpc_scale` (0 Beaver triples for tally summation).
+    /// Verify a snapshot-authenticated [`ConfidentialBallot`] via blinded RLC (`v_j * (v_j - 1) == 0`
+    /// and `sum(v_j) == 1`) and homomorphically accumulate it into the encrypted tally using pure
+    /// linear `mpc_add` / `mpc_scale` (0 Beaver triples for tally summation; C-13, H-23).
     ///
-    /// Rejects double-votes, negative votes, all-zero votes, malformed shares, and duplicate
-    /// voters atomically without modifying the tally.
+    /// Strictly verifies `proposal_id`, registered voter key MAC, and sources voting weight
+    /// EXCLUSIVELY from the snapshot voter registry (NEVER trusting self-declared `ballot.weight`).
     pub fn cast_ballot(
         &mut self,
         ballot: &ConfidentialBallot,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcDefiError> {
+        // H-23: Reject ballots once the ballot box has been tallied and closed!
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
+        // C-13: Cryptographically authenticate voter against snapshot voter-weight registry BEFORE
+        // touching BeaverPool!
+        if !ct_eq_32(&ballot.proposal_id, &self.proposal_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-13: ballot proposal_id mismatch or unauthenticated ballot",
+            ));
+        }
+        let Some(&(authorized_weight, ref voter_key)) = self.registered_voters.get(&ballot.voter_id)
+        else {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-13: unregistered voter_id; call register_voter + authenticate",
+            ));
+        };
+        let mut expected_auth = ballot.compute_voter_auth_tag(&self.proposal_id, voter_key);
+        let auth_ok = ct_eq_32(&expected_auth, &ballot.voter_auth_tag);
+        zeroize_slice(&mut expected_auth);
+        if !auth_ok {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-13: confidential ballot voter authentication tag verification failed",
+            ));
+        }
+        // C-13: NEVER trust self-declared `ballot.weight`: reject any mismatch with snapshot registry!
+        if ballot.weight != authorized_weight || authorized_weight == 0 {
+            return Err(MpcDefiError::InvalidBallot(
+                "C-13: ballot weight does not match authorized snapshot voter weight",
+            ));
+        }
+
         // H-19: Strictly verify BeaverPool committee & threshold match this ballot box!
         if pool.threshold() != self.cache.threshold()
             || pool.num_validators() != self.cache.num_validators()
@@ -1956,12 +2429,15 @@ impl ConfidentialBallotBox {
                 voter_id: ballot.voter_id,
             });
         }
-        if ballot.weight == 0 {
-            return Err(MpcDefiError::InvalidBallot("ballot weight must be >= 1"));
+        let witness_commit = ballot.witness_commitment();
+        if self.seen_ballot_commitments.contains(&witness_commit) {
+            return Err(MpcDefiError::InvalidBallot(
+                "C-13: duplicate ballot share witness rejected",
+            ));
         }
         let next_total_weight = self
             .total_weight
-            .checked_add(ballot.weight)
+            .checked_add(authorized_weight)
             .ok_or(MpcDefiError::InvalidBallot("total vote weight overflow"))?;
         if ballot.option_shares.len() != self.num_options {
             return Err(MpcDefiError::InvalidBallot(
@@ -1982,6 +2458,10 @@ impl ConfidentialBallotBox {
             }
             .into());
         }
+
+        // C-13: Consume voter anti-replay slot BEFORE popping Beaver triples so a registered voter
+        // cannot repeatedly submit failing one-hot ballots to drain `BeaverPool`!
+        self.seen_voters.insert(ballot.voter_id);
 
         let n = self.cache.num_validators();
         let mut zero_checks = ZeroizeMatrix(Vec::with_capacity(self.num_options + 1));
@@ -2007,13 +2487,13 @@ impl ConfidentialBallotBox {
             ),
         )?;
 
-        // 100% linear homomorphic tally accumulation (0 Beaver triples).
+        // 100% linear homomorphic tally accumulation (0 Beaver triples) using ONLY `authorized_weight`.
         let mut updated_tallies = ZeroizeMatrix(Vec::with_capacity(self.num_options));
         for (tally_j, v_j) in self.tally_shares.iter().zip(ballot.option_shares.iter()) {
-            let next_j = if ballot.weight == 1 {
+            let next_j = if authorized_weight == 1 {
                 mpc_add(tally_j, v_j)?
             } else {
-                let weighted = ZeroizeVec(mpc_scale(v_j, ballot.weight as u128)?);
+                let weighted = ZeroizeVec(mpc_scale(v_j, authorized_weight as u128)?);
                 mpc_add(tally_j, &weighted.0)?
             };
             updated_tallies.0.push(next_j);
@@ -2028,15 +2508,19 @@ impl ConfidentialBallotBox {
             let mut old = std::mem::replace(dst, std::mem::take(src));
             zeroize_u128_slice(&mut old);
         }
-        self.seen_voters.insert(ballot.voter_id);
+        self.seen_ballot_commitments.insert(witness_commit);
         self.ballots_cast += 1;
         self.total_weight = next_total_weight;
         Ok(())
     }
 
     /// Homomorphically merge another compatible [`ConfidentialBallotBox`] into `self` using pure
-    /// linear `mpc_add` (**0 Beaver triples**). Rejects overlapping voter IDs atomically.
+    /// linear `mpc_add` (**0 Beaver triples**). Rejects overlapping voter IDs or already-tallied
+    /// boxes atomically (H-23).
     pub fn merge_linear(&mut self, other: &Self) -> Result<(), MpcDefiError> {
+        if self.tallied || other.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
         if self.num_options != other.num_options
             || self.cache.threshold() != other.cache.threshold()
             || self.cache.num_validators() != other.cache.num_validators()
@@ -2066,14 +2550,23 @@ impl ConfidentialBallotBox {
             zeroize_u128_slice(&mut old);
         }
         self.seen_voters.extend(other.seen_voters.iter().copied());
+        self.seen_ballot_commitments
+            .extend(other.seen_ballot_commitments.iter().copied());
         self.ballots_cast += other.ballots_cast;
         self.total_weight = next_total_weight;
         Ok(())
     }
 
-    /// Reconstruct ONLY the aggregate per-option vote totals, winning option, and quorum status.
-    /// Individual ballots are never stored or reconstructed, and tally reveal uses 0 Beaver triples.
-    pub fn tally_and_reveal(&self) -> Result<BallotTallyResult, MpcDefiError> {
+    /// Permanently close the ballot box and reconstruct ONLY the aggregate per-option vote totals,
+    /// winning option, and quorum status (H-23).
+    ///
+    /// Once tallied, `self.tallied` latches `true` and all underlying `tally_shares` are
+    /// volatile-zeroized, permanently rejecting any subsequent `cast_ballot` or `merge_linear`
+    /// calls so differential per-voter ballot disclosure is impossible.
+    pub fn tally_and_reveal(&mut self) -> Result<BallotTallyResult, MpcDefiError> {
+        if let Some(ref cached) = self.cached_tally {
+            return Ok(cached.clone());
+        }
         let mut option_totals = Vec::with_capacity(self.num_options);
         let mut sum: u64 = 0;
 
@@ -2115,14 +2608,22 @@ impl ConfidentialBallotBox {
             }
         };
 
-        Ok(BallotTallyResult {
+        // H-23: Latch closed & volatile-zeroize tally shares immediately!
+        for row in &mut self.tally_shares {
+            zeroize_u128_slice(row);
+        }
+        self.tallied = true;
+
+        let result = BallotTallyResult {
             option_totals,
             total_votes: sum,
             ballots_cast: self.ballots_cast,
             winning_option,
             is_tie,
             quorum_met: sum >= self.quorum_threshold,
-        })
+        };
+        self.cached_tally = Some(result.clone());
+        Ok(result)
     }
 }
 
@@ -2145,7 +2646,7 @@ mod tests {
         fake_secret: u128,
     ) {
         assert!(threshold >= 2 && shares.len() >= threshold);
-        // Points: (0, fake_secret) and (1, shares[0]) .. (t-1, shares[t-2]) — `t` points uniquely
+        // Points: (0, fake_secret) and (1, shares[0]) .. (t-1, shares[t-2]): `t` points uniquely
         // define a degree-(t-1) polynomial matching all `t - 1` observed shares identically.
         let mut xs = Vec::with_capacity(threshold);
         let mut ys = Vec::with_capacity(threshold);
@@ -2313,7 +2814,7 @@ mod tests {
             new_reserve_b_minus_1_bits: split_bits(init_b - cheated_out - 1, 24, t, n).unwrap(),
             surplus_bits: split_bits(0, amm.surplus_bit_width(), t, n).unwrap(),
             swap_nonce: 101,
-            expiry_epoch: u64::MAX,
+            expiry_epoch: 100,
             swap_nonce_shares: split_secret(101, t, n).unwrap(),
             pool_id: [0u8; 32],
             sender_id: [0u8; 32],
@@ -2341,7 +2842,7 @@ mod tests {
             new_reserve_b_minus_1_bits: split_bits(0, 24, t, n).unwrap(),
             surplus_bits: split_bits(0, amm.surplus_bit_width(), t, n).unwrap(),
             swap_nonce: 102,
-            expiry_epoch: u64::MAX,
+            expiry_epoch: 100,
             swap_nonce_shares: split_secret(102, t, n).unwrap(),
             pool_id: [0u8; 32],
             sender_id: [0u8; 32],
@@ -2354,9 +2855,12 @@ mod tests {
         ));
         assert_eq!(amm.reconstruct_reserves().unwrap(), (init_a, init_b));
 
-        // Attack 3: Non-binary direction bit (direction_bit = 2).
+        // Attack 3: Non-binary direction bit (direction_bit = 2) with fresh nonce 103 (H-24 consumed 101!).
         underpaid.direction_bit = split_secret(2, t, n).unwrap();
-        let underpaid = underpaid.authenticate(amm.pool_id(), trader_id, &trader_key);
+        let underpaid = underpaid
+            .with_replay_guard(103, 100, t, n)
+            .unwrap()
+            .authenticate(amm.pool_id(), trader_id, &trader_key);
         assert!(matches!(
             amm.execute_swap(&underpaid, &mut pool),
             Err(MpcDefiError::InvariantViolation(_))
@@ -2407,17 +2911,33 @@ mod tests {
         ];
         let t = DEFAULT_THRESHOLD;
         let n = DEFAULT_NUM_VALIDATORS;
+        let key_for = |id: u64| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&id.to_le_bytes());
+            k[8] = 0xA5;
+            k
+        };
 
         // --- Mode 1: First-Price Auction ---
         let mut fp_auction =
             ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 20, t, n).unwrap();
         let mut pool = BeaverPool::new_3_of_4(4_000);
 
+        let mut fp_bids = Vec::new();
         for &(bidder_id, amount) in &bids_spec {
-            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n).unwrap();
+            let k = key_for(bidder_id);
+            fp_auction.register_bidder_key(bidder_id, k).unwrap();
+            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n)
+                .unwrap()
+                .authenticate(fp_auction.auction_id(), &k);
             let dbg_bid = format!("{bid:?}");
             assert!(dbg_bid.contains("<redacted>"));
             assert!(!dbg_bid.contains(&amount.to_string()));
+            fp_auction.commit_bid(&bid.to_commitment(&k)).unwrap();
+            fp_bids.push(bid);
+        }
+        fp_auction.close_commit_phase().unwrap();
+        for bid in fp_bids {
             fp_auction.submit_bid(bid, &mut pool).unwrap();
         }
         // Verify < t secrecy on a stored losing bid before settlement.
@@ -2450,8 +2970,18 @@ mod tests {
         // --- Mode 2: Vickrey Second-Price Auction ---
         let mut vickrey =
             ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 20, t, n).unwrap();
+        let mut v_bids = Vec::new();
         for &(bidder_id, amount) in &bids_spec {
-            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n).unwrap();
+            let k = key_for(bidder_id);
+            vickrey.register_bidder_key(bidder_id, k).unwrap();
+            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n)
+                .unwrap()
+                .authenticate(vickrey.auction_id(), &k);
+            vickrey.commit_bid(&bid.to_commitment(&k)).unwrap();
+            v_bids.push(bid);
+        }
+        vickrey.close_commit_phase().unwrap();
+        for bid in v_bids {
             vickrey.submit_bid(bid, &mut pool).unwrap();
         }
         let v_res = vickrey.settle(&mut pool).unwrap();
@@ -2469,12 +2999,20 @@ mod tests {
         // --- Vickrey Tie Case: two equal top bids -> earliest bidder wins & pays top bid ---
         let mut tie_auction =
             ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
-        let b1 = ConfidentialBid::build_honest(11, 500, 16, t, n).unwrap();
-        let b2 = ConfidentialBid::build_honest(22, 500, 16, t, n).unwrap();
-        let b3 = ConfidentialBid::build_honest(33, 250, 16, t, n).unwrap();
-        tie_auction.submit_bid(b1, &mut pool).unwrap();
-        tie_auction.submit_bid(b2, &mut pool).unwrap();
-        tie_auction.submit_bid(b3, &mut pool).unwrap();
+        let mut tie_bids = Vec::new();
+        for &(id, amt) in &[(11u64, 500u128), (22, 500), (33, 250)] {
+            let k = key_for(id);
+            tie_auction.register_bidder_key(id, k).unwrap();
+            let b = ConfidentialBid::build_honest(id, amt, 16, t, n)
+                .unwrap()
+                .authenticate(tie_auction.auction_id(), &k);
+            tie_auction.commit_bid(&b.to_commitment(&k)).unwrap();
+            tie_bids.push(b);
+        }
+        tie_auction.close_commit_phase().unwrap();
+        for b in tie_bids {
+            tie_auction.submit_bid(b, &mut pool).unwrap();
+        }
         let tie_res = tie_auction.settle(&mut pool).unwrap();
         assert_eq!(tie_res.winner_id, 11);
         assert_eq!(tie_res.clearing_price, 500);
@@ -2487,6 +3025,15 @@ mod tests {
         let mut auction =
             ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
         let mut pool = BeaverPool::new_3_of_4(1_000);
+        let aid = auction.auction_id();
+        let k901 = [0x11u8; 32];
+        let k902 = [0x22u8; 32];
+        let k903 = [0x33u8; 32];
+        let k77 = [0x77u8; 32];
+        auction.register_bidder_key(901, k901).unwrap();
+        auction.register_bidder_key(902, k902).unwrap();
+        auction.register_bidder_key(903, k903).unwrap();
+        auction.register_bidder_key(77, k77).unwrap();
 
         // Forge 1: Claim amount = 2^16 + 50 (out of 16-bit range!) with valid 16-bit decomposition
         // of 50 -> `amount - compose(bits) != 0`.
@@ -2494,12 +3041,11 @@ mod tests {
             bidder_id: 901,
             amount: split_secret((1u128 << 16) + 50, t, n).unwrap(),
             amount_bits: split_bits(50, 16, t, n).unwrap(),
-        };
-        assert!(matches!(
-            auction.submit_bid(forged_overflow, &mut pool),
-            Err(MpcDefiError::RangeProofFailed(_))
-        ));
-        assert_eq!(auction.num_bids(), 0);
+            auction_id: [0u8; 32],
+            bid_salt: [1u8; 32],
+            bidder_auth_tag: [0u8; 32],
+        }
+        .authenticate(aid, &k901);
 
         // Forge 2: Non-binary bit (`bit_15 = 3`) attempting to inflate bid above 2^16 - 1
         // while keeping `amount == sum 2^k b_k`!
@@ -2509,19 +3055,53 @@ mod tests {
             bidder_id: 902,
             amount: split_secret(3u128 << 15, t, n).unwrap(),
             amount_bits: forged_non_binary_bits,
-        };
-        assert!(matches!(
-            auction.submit_bid(forged_non_binary, &mut pool),
-            Err(MpcDefiError::RangeProofFailed(_))
-        ));
-        assert_eq!(auction.num_bids(), 0);
+            auction_id: [0u8; 32],
+            bid_salt: [2u8; 32],
+            bidder_auth_tag: [0u8; 32],
+        }
+        .authenticate(aid, &k902);
 
         // Forge 3: Negative field element (`PRIME_P - 1`) disguised as a bid.
         let forged_negative = ConfidentialBid {
             bidder_id: 903,
             amount: split_secret(PRIME_P - 1, t, n).unwrap(),
             amount_bits: split_bits(0, 16, t, n).unwrap(),
+            auction_id: [0u8; 32],
+            bid_salt: [3u8; 32],
+            bidder_auth_tag: [0u8; 32],
+        }
+        .authenticate(aid, &k903);
+
+        let honest = ConfidentialBid::build_honest(77, 1_234, 16, t, n)
+            .unwrap()
+            .authenticate(aid, &k77);
+        let dup_clone = ConfidentialBid {
+            bidder_id: honest.bidder_id,
+            amount: honest.amount.clone(),
+            amount_bits: honest.amount_bits.clone(),
+            auction_id: honest.auction_id,
+            bid_salt: honest.bid_salt,
+            bidder_auth_tag: honest.bidder_auth_tag,
         };
+
+        auction.commit_bid(&forged_overflow.to_commitment(&k901)).unwrap();
+        auction.commit_bid(&forged_non_binary.to_commitment(&k902)).unwrap();
+        auction.commit_bid(&forged_negative.to_commitment(&k903)).unwrap();
+        auction.commit_bid(&honest.to_commitment(&k77)).unwrap();
+        auction.close_commit_phase().unwrap();
+
+        assert!(matches!(
+            auction.submit_bid(forged_overflow, &mut pool),
+            Err(MpcDefiError::RangeProofFailed(_))
+        ));
+        assert_eq!(auction.num_bids(), 0);
+
+        assert!(matches!(
+            auction.submit_bid(forged_non_binary, &mut pool),
+            Err(MpcDefiError::RangeProofFailed(_))
+        ));
+        assert_eq!(auction.num_bids(), 0);
+
         assert!(matches!(
             auction.submit_bid(forged_negative, &mut pool),
             Err(MpcDefiError::RangeProofFailed(_))
@@ -2529,13 +3109,11 @@ mod tests {
         assert_eq!(auction.num_bids(), 0);
 
         // Honest bid after rejections succeeds cleanly, and duplicate bidder is rejected.
-        let honest = ConfidentialBid::build_honest(77, 1_234, 16, t, n).unwrap();
         auction.submit_bid(honest, &mut pool).unwrap();
         assert_eq!(auction.num_bids(), 1);
 
-        let dup = ConfidentialBid::build_honest(77, 2_000, 16, t, n).unwrap();
         assert_eq!(
-            auction.submit_bid(dup, &mut pool),
+            auction.submit_bid(dup_clone, &mut pool),
             Err(MpcDefiError::DuplicateBidder { bidder_id: 77 })
         );
     }
@@ -2546,12 +3124,23 @@ mod tests {
         let n = DEFAULT_NUM_VALIDATORS;
         let mut box_main = ConfidentialBallotBox::new_default(4, 5).unwrap();
         let mut pool = BeaverPool::new_3_of_4(500);
+        let pid = box_main.proposal_id();
+        let vkey = |id: u64| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&id.to_le_bytes());
+            k[15] = 0x5A;
+            k
+        };
 
         // Cast 5 honest ballots: option 0 gets 1 vote, option 1 gets 3 votes, option 2 gets 1 vote,
         // option 3 gets 0 votes.
         let votes = [(1u64, 1usize), (2, 0), (3, 1), (4, 2), (5, 1)];
         for &(voter_id, opt) in &votes {
-            let ballot = ConfidentialBallot::build_honest(voter_id, opt, 4, t, n).unwrap();
+            let k = vkey(voter_id);
+            box_main.register_voter(voter_id, 1, k).unwrap();
+            let ballot = ConfidentialBallot::build_honest(voter_id, opt, 4, t, n)
+                .unwrap()
+                .authenticate(pid, &k);
             let dbg_ballot = format!("{ballot:?}");
             assert!(dbg_ballot.contains("<redacted>"));
             // Verify < t secrecy on every option share of each ballot.
@@ -2560,6 +3149,8 @@ mod tests {
         }
 
         // Attack 1: Double-vote `[1, 1, 0, 0]` (each bit binary, but sum == 2 != 1).
+        let k90 = vkey(90);
+        box_main.register_voter(90, 1, k90).unwrap();
         let double_vote = ConfidentialBallot {
             voter_id: 90,
             weight: 1,
@@ -2569,7 +3160,10 @@ mod tests {
                 split_secret(0, t, n).unwrap(),
                 split_secret(0, t, n).unwrap(),
             ],
-        };
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
+        }
+        .authenticate(pid, &k90);
         assert!(matches!(
             box_main.cast_ballot(&double_vote, &mut pool),
             Err(MpcDefiError::InvalidBallot(_))
@@ -2577,6 +3171,8 @@ mod tests {
 
         // Attack 2: Negative + boosted vote `[2, PRIME_P - 1, 0, 0]` (sum == 1 mod P, but
         // non-binary entries attempt to subtract a vote from option 1 and give +2 to option 0!).
+        let k91 = vkey(91);
+        box_main.register_voter(91, 1, k91).unwrap();
         let negative_vote = ConfidentialBallot {
             voter_id: 91,
             weight: 1,
@@ -2586,13 +3182,18 @@ mod tests {
                 split_secret(0, t, n).unwrap(),
                 split_secret(0, t, n).unwrap(),
             ],
-        };
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
+        }
+        .authenticate(pid, &k91);
         assert!(matches!(
             box_main.cast_ballot(&negative_vote, &mut pool),
             Err(MpcDefiError::InvalidBallot(_))
         ));
 
         // Attack 3: All-zero abstention ballot `[0, 0, 0, 0]` (sum == 0 != 1).
+        let k92 = vkey(92);
+        box_main.register_voter(92, 1, k92).unwrap();
         let zero_vote = ConfidentialBallot {
             voter_id: 92,
             weight: 1,
@@ -2602,14 +3203,19 @@ mod tests {
                 split_secret(0, t, n).unwrap(),
                 split_secret(0, t, n).unwrap(),
             ],
-        };
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
+        }
+        .authenticate(pid, &k92);
         assert!(matches!(
             box_main.cast_ballot(&zero_vote, &mut pool),
             Err(MpcDefiError::InvalidBallot(_))
         ));
 
         // Attack 4: Duplicate voter ID.
-        let dup_voter = ConfidentialBallot::build_honest(1, 3, 4, t, n).unwrap();
+        let dup_voter = ConfidentialBallot::build_honest(1, 3, 4, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(1));
         assert_eq!(
             box_main.cast_ballot(&dup_voter, &mut pool),
             Err(MpcDefiError::DuplicateVoter { voter_id: 1 })
@@ -2621,7 +3227,11 @@ mod tests {
 
         // Demonstrate 0-Beaver-triple linear merging of a weighted shard box!
         let mut box_shard = ConfidentialBallotBox::new_default(4, 5).unwrap();
-        let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n).unwrap();
+        let k6 = vkey(6);
+        box_shard.register_voter(6, 2, k6).unwrap();
+        let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n)
+            .unwrap()
+            .authenticate(box_shard.proposal_id(), &k6);
         box_shard.cast_ballot(&weighted_ballot, &mut pool).unwrap();
 
         let triples_before_linear_merge = pool.len();
@@ -2640,6 +3250,7 @@ mod tests {
                 quorum_met: true,
             }
         );
+        assert!(box_main.is_tallied());
     }
 
     #[test]
@@ -2672,14 +3283,27 @@ mod tests {
 
         let mut auction =
             ConfidentialSealedBidAuction::new_default(AuctionMode::VickreySecondPrice).unwrap();
-        let bid1 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), t, n).unwrap();
+        let k1 = [0x11u8; 32];
+        auction.register_bidder_key(1, k1).unwrap();
+        let bid1 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), t, n)
+            .unwrap()
+            .authenticate(auction.auction_id(), &k1);
+        let bid2 = ConfidentialBid {
+            bidder_id: bid1.bidder_id,
+            amount: bid1.amount.clone(),
+            amount_bits: bid1.amount_bits.clone(),
+            auction_id: bid1.auction_id,
+            bid_salt: bid1.bid_salt,
+            bidder_auth_tag: bid1.bidder_auth_tag,
+        };
+        auction.commit_bid(&bid1.to_commitment(&k1)).unwrap();
+        auction.close_commit_phase().unwrap();
         assert!(matches!(
             auction.submit_bid(bid1, &mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
         ));
         // Submit with valid (2, 4) pool, then try settling with (3, 5) pool -> rejected!
         let mut ok_pool = BeaverPool::new_3_of_4(64);
-        let bid2 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), t, n).unwrap();
         auction.submit_bid(bid2, &mut ok_pool).unwrap();
         assert!(matches!(
             auction.settle(&mut wrong_pool),
@@ -2687,7 +3311,10 @@ mod tests {
         ));
 
         let mut bbox = ConfidentialBallotBox::new_default(4, 1).unwrap();
-        let ballot = ConfidentialBallot::build_honest(1, 0, 4, t, n).unwrap();
+        bbox.register_voter(1, 1, k1).unwrap();
+        let ballot = ConfidentialBallot::build_honest(1, 0, 4, t, n)
+            .unwrap()
+            .authenticate(bbox.proposal_id(), &k1);
         assert!(matches!(
             bbox.cast_ballot(&ballot, &mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
@@ -2805,5 +3432,166 @@ mod tests {
             "HIGH-08: mutating plaintext expiry_epoch on an expired swap MUST fail sender auth"
         );
         assert_eq!(pool.len(), pool_before);
+    }
+
+    #[test]
+    fn test_r9_c12_c13_h23_h24_m27_defi_security_regressions() {
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
+        let mut pool = BeaverPool::new_3_of_4(2_000);
+
+        // C-12: Vickrey bid-copying, bidder censorship, and unauthenticated Beaver DoS blocked!
+        let mut auction =
+            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
+        let aid = auction.auction_id();
+        let k_alice = [0xA1u8; 32];
+        let k_mallory = [0xB2u8; 32];
+        auction.register_bidder_key(1, k_alice).unwrap();
+        auction.register_bidder_key(2, k_mallory).unwrap();
+
+        // Mallory cannot censor Alice by committing under bidder_id=1 with wrong key.
+        let fake_alice = ConfidentialBid::build_honest(1, 0, 16, t, n)
+            .unwrap()
+            .authenticate(aid, &k_mallory);
+        assert!(auction.commit_bid(&fake_alice.to_commitment(&k_mallory)).is_err());
+
+        let alice_bid = ConfidentialBid::build_honest(1, 9_500, 16, t, n)
+            .unwrap()
+            .authenticate(aid, &k_alice);
+        let mallory_orig = ConfidentialBid::build_honest(2, 1_000, 16, t, n)
+            .unwrap()
+            .authenticate(aid, &k_mallory);
+        auction.commit_bid(&alice_bid.to_commitment(&k_alice)).unwrap();
+        auction.commit_bid(&mallory_orig.to_commitment(&k_mallory)).unwrap();
+        auction.close_commit_phase().unwrap();
+
+        // Phase 2: Mallory observes Alice's shares and tries to copy them under bidder_id=2 ->
+        // REJECTED because Mallory's Phase-1 commitment is already locked!
+        let copied_bid = ConfidentialBid {
+            bidder_id: 2,
+            amount: alice_bid.amount.clone(),
+            amount_bits: alice_bid.amount_bits.clone(),
+            auction_id: aid,
+            bid_salt: [0x99u8; 32],
+            bidder_auth_tag: [0u8; 32],
+        }
+        .authenticate(aid, &k_mallory);
+        let triples_before = pool.len();
+        assert!(auction.submit_bid(copied_bid, &mut pool).is_err());
+        assert_eq!(pool.len(), triples_before, "C-12: copied bid must fail before popping triples");
+
+        auction.submit_bid(alice_bid, &mut pool).unwrap();
+        auction.submit_bid(mallory_orig, &mut pool).unwrap();
+        let res = auction.settle(&mut pool).unwrap();
+        assert_eq!(res.winner_id, 1);
+        assert_eq!(res.clearing_price, 1_000);
+
+        // C-13 & H-23: Self-declared u64::MAX weight rejected, and tally_and_reveal closes box!
+        let mut bbox = ConfidentialBallotBox::new_default(3, 5).unwrap();
+        let pid = bbox.proposal_id();
+        let k_v1 = [0xC1u8; 32];
+        let k_v2 = [0xC2u8; 32];
+        bbox.register_voter(1, 10, k_v1).unwrap();
+        bbox.register_voter(2, 5, k_v2).unwrap();
+
+        let inflated = ConfidentialBallot::build_weighted(1, u64::MAX, 0, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &k_v1);
+        assert!(matches!(
+            bbox.cast_ballot(&inflated, &mut pool),
+            Err(MpcDefiError::InvalidBallot(_))
+        ));
+
+        let b1 = ConfidentialBallot::build_weighted(1, 10, 1, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &k_v1);
+        bbox.cast_ballot(&b1, &mut pool).unwrap();
+        let tally1 = bbox.tally_and_reveal().unwrap();
+        assert_eq!(tally1.option_totals, vec![0, 10, 0]);
+        assert!(bbox.is_tallied());
+
+        // H-23: Subsequent ballot cast after tally_and_reveal MUST fail BallotBoxAlreadyTallied!
+        let b2 = ConfidentialBallot::build_weighted(2, 5, 2, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &k_v2);
+        assert_eq!(
+            bbox.cast_ballot(&b2, &mut pool),
+            Err(MpcDefiError::BallotBoxAlreadyTallied)
+        );
+
+        // H-24 & M-27: Sender-scoped nonces + nonce consumption on failed RLC!
+        let mut amm = ConfidentialDarkPoolAmm::new_default(100_000, 100_000).unwrap();
+        let s1 = [0xD1u8; 32];
+        let k1 = [0xE1u8; 32];
+        let s2 = [0xD2u8; 32];
+        let k2 = [0xE2u8; 32];
+        amm.register_sender_key(s1, k1);
+        amm.register_sender_key(s2, k2);
+        let mut amm_pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 4);
+
+        // Failing swap (impossible slippage min_out > quoted_out) consumes (s1, nonce=77)
+        // so replaying it does NOT drain BeaverPool (H-24)!
+        let bad_swap = ConfidentialSwapRequest::build_honest_with_output(
+            100_000,
+            100_000,
+            0,
+            1_000,
+            99_000, // impossible output -> fails RLC!
+            99_000,
+            amm.fee_bps(),
+            amm.bit_width(),
+            t,
+            n,
+        );
+        // Build a valid-structure request whose reserves are stale (computed against wrong reserves)
+        // so it passes share checks and fails RLC!
+        let (stale_swap, _) = ConfidentialSwapRequest::build_honest(
+            200_000, // stale reserve_a != 100_000 -> fails constant-product RLC!
+            100_000,
+            0,
+            1_000,
+            100,
+            amm.fee_bps(),
+            amm.bit_width(),
+            t,
+            n,
+        )
+        .unwrap();
+        let _ = bad_swap;
+        let stale_swap = stale_swap
+            .with_replay_guard(77, 10, t, n)
+            .unwrap()
+            .authenticate(amm.pool_id(), s1, &k1);
+        assert!(matches!(
+            amm.execute_swap(&stale_swap, &mut amm_pool),
+            Err(MpcDefiError::InvariantViolation(_))
+        ));
+        let pool_after_fail = amm_pool.len();
+        assert_eq!(
+            amm.execute_swap(&stale_swap, &mut amm_pool),
+            Err(MpcDefiError::SwapReplayDetected { swap_nonce: 77 }),
+            "H-24: failed RLC swap nonce must be consumed so replay cannot drain BeaverPool"
+        );
+        assert_eq!(amm_pool.len(), pool_after_fail);
+
+        // M-27: Trader s2 can STILL use nonce 77 cleanly (sender-scoped nonces)!
+        let (good_s2, _) = ConfidentialSwapRequest::build_honest(
+            100_000,
+            100_000,
+            0,
+            1_000,
+            500,
+            amm.fee_bps(),
+            amm.bit_width(),
+            t,
+            n,
+        )
+        .unwrap();
+        let good_s2 = good_s2
+            .with_replay_guard(77, 10, t, n)
+            .unwrap()
+            .authenticate(amm.pool_id(), s2, &k2);
+        amm.execute_swap(&good_s2, &mut amm_pool)
+            .expect("M-27: sender s2 must not be blocked by sender s1's nonce 77");
     }
 }

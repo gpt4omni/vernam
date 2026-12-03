@@ -211,7 +211,7 @@ pub trait PhysicalHarvester: Send {
 ///
 /// For any memoryless biased Bernoulli(`p`) source with `0 < p < 1`, every emitted bit is
 /// **exact 50/50 uniform**, with asymptotic extraction rate approaching Shannon entropy `h_2(p)`
-/// as `max_depth` increases — using zero computational cryptography.
+/// as `max_depth` increases, using zero computational cryptography.
 pub fn peres_extract_bits(raw_bits: &[u8], max_depth: usize, out_bits: &mut Vec<u8>) {
     if raw_bits.len() < 2 {
         return;
@@ -1534,13 +1534,36 @@ impl MultiSourceExtractor {
     }
 
     /// Build a Ring 4 [`CertifiedEntropyBudget`] from the current live Stage-1 health snapshot.
+    ///
+    /// Enforces Stage-2 `output_monitor` health, `min_healthy_sources` / `min_physical_sources`
+    /// quorums, and distinct physical [`EntropySourceKind`] deduplication (M-02).
     pub fn certified_entropy_budget(
         &self,
         hypervisor_advisory: bool,
     ) -> Result<CertifiedEntropyBudget, RandomnessError> {
         let snap = self.health_snapshot();
-        let healthy_u8 = snap.healthy_sources.min(u8::MAX as usize) as u8;
-        let est_bits = (snap.healthy_physical_sources as u32)
+        if !snap.output_healthy {
+            return Err(RandomnessError::NoHealthyEntropySources);
+        }
+        let mut distinct_physical_kinds = std::collections::HashSet::new();
+        for report in &snap.sources {
+            if report.healthy && report.kind.is_physical() {
+                distinct_physical_kinds.insert(report.kind);
+            }
+        }
+        let distinct_physical = distinct_physical_kinds.len();
+        if snap.healthy_sources < self.config.min_healthy_sources
+            || distinct_physical < self.config.min_physical_sources
+        {
+            return Err(RandomnessError::NoHealthyEntropySources);
+        }
+        let effective_healthy = if self.config.min_physical_sources > 0 {
+            distinct_physical
+        } else {
+            snap.healthy_sources
+        };
+        let healthy_u8 = effective_healthy.min(u8::MAX as usize) as u8;
+        let est_bits = (distinct_physical as u32)
             .saturating_mul(256)
             .max(if healthy_u8 > 0 { 256 } else { 0 });
         CertifiedEntropyBudget::new_commodity_tier1(healthy_u8, est_bits, hypervisor_advisory)
@@ -2303,6 +2326,40 @@ mod tests {
         assert!(
             dup_domain.extract_field_block().is_err(),
             "M-10: duplicate physical domain must not count as 2 independent physical sources"
+        );
+        // M-02: certified_entropy_budget must enforce distinct physical sources, quorum, and
+        // output_monitor health!
+        assert_eq!(
+            dup_domain.certified_entropy_budget(false),
+            Err(RandomnessError::NoHealthyEntropySources),
+            "M-02: duplicate physical domain must not satisfy min_physical_sources=2"
+        );
+        let mut valid_ext = MultiSourceExtractor::new(
+            vec![
+                Box::new(UniformMockHarvester::new(
+                    "cpu-a",
+                    EntropySourceKind::CpuTimingJitter,
+                )),
+                Box::new(UniformMockHarvester::new(
+                    "irq-b",
+                    EntropySourceKind::IoIrqTimingJitter,
+                )),
+            ],
+            MultiSourceConfig {
+                min_healthy_sources: 2,
+                min_physical_sources: 2,
+                ..MultiSourceConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(valid_ext.certified_entropy_budget(false).is_ok());
+        valid_ext
+            .output_monitor
+            .latch_fault(HwEntropyError::Io("stage2 fault".into()));
+        assert_eq!(
+            valid_ext.certified_entropy_budget(false),
+            Err(RandomnessError::NoHealthyEntropySources),
+            "M-02: latched Stage-2 output_monitor fault must reject certified_entropy_budget"
         );
     }
 }

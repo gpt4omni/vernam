@@ -311,7 +311,8 @@ pub fn check_entropy_health(
         let p = ones_ratio;
         let pq = p * (1.0 - p);
         let expected_runs = 2.0 * n_f * pq + 1.0;
-        let std_runs = 2.0 * (2.0 * n_f).sqrt() * pq;
+        // Exact Wald-Wolfowitz asymptotic standard deviation: 2 * sqrt(n) * p * (1 - p) (L-01).
+        let std_runs = 2.0 * n_f.sqrt() * pq;
         if std_runs <= 1e-12 || ((runs - expected_runs).abs() / std_runs) > max_z_score {
             let rz = if std_runs > 1e-12 {
                 (runs - expected_runs).abs() / std_runs
@@ -1023,7 +1024,10 @@ impl Bb84Config {
 }
 
 /// Detailed outcome of a BB84 + Decoy-State QKD key exchange.
-#[derive(Debug, Clone)]
+///
+/// Implements redacted [`fmt::Debug`] (never prints OTP key material) and volatile zeroization
+/// on [`Drop`] (M-06). Intentionally does not implement `Clone` to prevent untracked copies of
+/// one-time-pad key material.
 pub struct Bb84ExchangeResult {
     /// Purified OTP key bytes derived by Alice.
     pub alice_key: Vec<u8>,
@@ -1045,6 +1049,37 @@ pub struct Bb84ExchangeResult {
     pub decoy_yield_ratio: f64,
     /// Ma-Lo-Chen lower bound `Y_1^L` on single-photon detection yield.
     pub single_photon_yield_lower_bound: f64,
+}
+
+impl fmt::Debug for Bb84ExchangeResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bb84ExchangeResult")
+            .field("alice_key_len", &self.alice_key.len())
+            .field("alice_key", &"[REDACTED]")
+            .field("bob_key_len", &self.bob_key.len())
+            .field("bob_key", &"[REDACTED]")
+            .field("qber", &self.qber)
+            .field("sifted_bits", &self.sifted_bits)
+            .field("sampled_bits", &self.sampled_bits)
+            .field("signal_yield", &self.signal_yield)
+            .field("decoy_yield", &self.decoy_yield)
+            .field("vacuum_yield", &self.vacuum_yield)
+            .field("decoy_yield_ratio", &self.decoy_yield_ratio)
+            .field(
+                "single_photon_yield_lower_bound",
+                &self.single_photon_yield_lower_bound,
+            )
+            .finish()
+    }
+}
+
+impl Drop for Bb84ExchangeResult {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.alice_key);
+        zeroize_slice(&mut self.bob_key);
+        self.alice_key.clear();
+        self.bob_key.clear();
+    }
 }
 
 /// High-speed simulated BB84 + Weak/Vacuum Decoy-State QKD channel.
@@ -1521,25 +1556,51 @@ impl<E: EntropySource> Bb84Channel<E> {
         }
 
         // Step 5: Privacy amplification via word-level Toeplitz 2-universal hashing.
-        let mut alice_key = Vec::with_capacity(num_bytes);
-        let mut bob_key = Vec::with_capacity(num_bytes);
+        // Guard accumulated keys so any `?` error path wipes partial OTP material (M-06).
+        struct KeyVecZeroizeGuard(Vec<u8>);
+        impl Drop for KeyVecZeroizeGuard {
+            fn drop(&mut self) {
+                zeroize_slice(&mut self.0);
+                self.0.clear();
+            }
+        }
+        let mut alice_key = KeyVecZeroizeGuard(Vec::with_capacity(num_bytes));
+        let mut bob_key = KeyVecZeroizeGuard(Vec::with_capacity(num_bytes));
         let mut word_cursor = 0usize;
 
         for (&rb, &ob) in block_raw_bits.iter().zip(block_out_bits.iter()) {
             let rw = rb / 64;
             let seed_words = toeplitz_seed_words(rb, ob);
             let mut seed = vec![0u64; seed_words];
-            stream.fill_u64s(&mut seed)?;
+            if let Err(e) = stream.fill_u64s(&mut seed) {
+                zeroize_u64_slice(&mut seed);
+                return Err(e);
+            }
 
-            let mut a_hash = toeplitz_hash_u64(&alice_pa[word_cursor..word_cursor + rw], rb, &seed, ob)?;
-            let mut b_hash = toeplitz_hash_u64(&bob_pa[word_cursor..word_cursor + rw], rb, &seed, ob)?;
+            let a_res = toeplitz_hash_u64(&alice_pa[word_cursor..word_cursor + rw], rb, &seed, ob);
+            let mut a_hash = match a_res {
+                Ok(h) => h,
+                Err(e) => {
+                    zeroize_u64_slice(&mut seed);
+                    return Err(e);
+                }
+            };
+            let b_res = toeplitz_hash_u64(&bob_pa[word_cursor..word_cursor + rw], rb, &seed, ob);
+            zeroize_u64_slice(&mut seed);
+            let mut b_hash = match b_res {
+                Ok(h) => h,
+                Err(e) => {
+                    zeroize_u64_slice(&mut a_hash);
+                    return Err(e);
+                }
+            };
             word_cursor += rw;
 
             let chunk_bytes = ob / 8;
             let mut a_bytes = u64s_to_bytes(&a_hash, chunk_bytes);
             let mut b_bytes = u64s_to_bytes(&b_hash, chunk_bytes);
-            alice_key.extend_from_slice(&a_bytes);
-            bob_key.extend_from_slice(&b_bytes);
+            alice_key.0.extend_from_slice(&a_bytes);
+            bob_key.0.extend_from_slice(&b_bytes);
             zeroize_slice(&mut a_bytes);
             zeroize_slice(&mut b_bytes);
 
@@ -1554,8 +1615,8 @@ impl<E: EntropySource> Bb84Channel<E> {
         self.total_delivered_bytes += num_bytes as u64;
 
         Ok(Bb84ExchangeResult {
-            alice_key,
-            bob_key,
+            alice_key: std::mem::take(&mut alice_key.0),
+            bob_key: std::mem::take(&mut bob_key.0),
             qber,
             sifted_bits: total_sifted_bits,
             sampled_bits: sample_bits,
@@ -1750,7 +1811,7 @@ impl<E: EntropySource> QkdKeyProvider for Bb84Channel<E> {
     fn get_key(&mut self, _peer_id: &str, num_bytes: usize) -> Result<Vec<u8>, QkdError> {
         let mut result = self.exchange_key(num_bytes)?;
         zeroize_slice(&mut result.bob_key);
-        Ok(result.alice_key)
+        Ok(std::mem::take(&mut result.alice_key))
     }
 
     fn status(&self, _peer_id: &str) -> QkdLinkStatus {
@@ -2638,5 +2699,33 @@ mod tests {
         let mut large_buf = [0x5Au8; 64];
         assert!(bad_qrng.fill_random(&mut large_buf).is_err());
         assert_eq!(large_buf, [0u8; 64], "M-12: large caller buf must be zeroized on Err");
+
+        // M-06: Bb84ExchangeResult redacts OTP keys in Debug.
+        let mut bb = Bb84Channel::default_channel();
+        let ex = bb.exchange_key(32).unwrap();
+        let dbg = format!("{ex:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&format!("{:?}", ex.alice_key)));
+
+        // L-01: Exact Wald-Wolfowitz runs standard deviation (2 * sqrt(n) * pq, NOT sqrt(2) inflated).
+        // Construct a balanced 128-bit buffer (64 ones, 64 zeros) with 7.0 sigma excess runs:
+        // expected_runs = 65, exact std_runs = 2 * sqrt(128) * 0.25 = 5.6569.
+        // 105 runs -> z_exact = 40 / 5.6569 = 7.07 > 6.0 (MUST fail), whereas inflated
+        // std_runs = 8.0 gave z_buggy = 5.0 < 6.0 (falsely passed)!
+        // Build 16 bytes with balanced bits and ~105 runs: 13 bytes of 0xAA (8 runs each = 104
+        // transitions across 104 bits -> ~104 runs) + 3 bytes of 0x0F (2 runs each, balanced).
+        let mut buf_l01 = [0xAAu8; 16];
+        buf_l01[13] = 0x0F;
+        buf_l01[14] = 0x0F;
+        buf_l01[15] = 0x0F;
+        // Ones = 13*4 + 3*4 = 64 (exact 50% monobit), runs = 104 + 4 = 108 -> z_exact ~ 7.6 > 6.0,
+        // while z_inflated = 5.37 < 6.0!
+        assert!(
+            matches!(
+                check_entropy_health(&buf_l01, 6.0),
+                Err(QkdError::EntropyHealthCheckFailed { .. })
+            ),
+            "L-01: 7.6-sigma runs deviation must fail the 6.0-sigma runs gate"
+        );
     }
 }

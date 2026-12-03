@@ -75,6 +75,15 @@ pub enum BlindEscrowError {
     InsufficientTriples { needed: usize, available: usize },
     Spdz(SpdzError),
     Blame(BlameCertificate),
+    /// H-21: Buyer-supplied inputs or model commitment failed SPDZ MAC verification AFTER buyer
+    /// funds were locked on-chain, transitioning the escrow to `AbortedBuyerInputTamper` and
+    /// slashing `penalty_slashed` (`BUYER_TAMPER_PENALTY_BPS` of `payment_amount`).
+    BuyerInputTamperSlashed {
+        escrow_id: u64,
+        penalty_slashed: u64,
+        buyer_refund_after_deadline: u64,
+        blame: BlameCertificate,
+    },
 }
 
 impl fmt::Display for BlindEscrowError {
@@ -229,10 +238,155 @@ impl BlindComputeEscrow {
         Ok(())
     }
 
-    /// Lock escrow with a binding model commitment AND immediately execute zero-leak blinded SPDZ
-    /// MAC verification on ALL `buyer_inputs`, `committed_weights`, and `committed_bias` at lock
-    /// time so malformed buyer commitments are rejected upfront BEFORE provider triples are ever
-    /// touched (closing H-16, H-17, H-18, M-10, M-13).
+    /// Phase 1 of bonded blind-compute escrow (H-21): structurally validate and lock buyer funds
+    /// on-chain FIRST without running any `open_and_mac_check` on the shared `SpdzProtocolEngine`.
+    ///
+    /// Callers MUST lock the returned `BlindComputeEscrow` into on-chain state BEFORE invoking
+    /// [`Self::verify_locked_inputs`] or [`Self::execute_and_settle`], guaranteeing that any
+    /// buyer-supplied SPDZ MAC tamper always incurs the [`BUYER_TAMPER_PENALTY_BPS`] bond slash
+    /// instead of zero-cost shared-epoch tainting DoS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_bonded(
+        escrow_id: u64,
+        buyer_addr: [u8; 32],
+        provider_addr: [u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
+        buyer_inputs: Vec<AuthValue>,
+        committed_weights: Vec<AuthValue>,
+        committed_bias: AuthValue,
+    ) -> Result<Self, BlindEscrowError> {
+        Self::lock_with_model_commitment(
+            escrow_id,
+            buyer_addr,
+            provider_addr,
+            payment_amount,
+            deadline_epoch,
+            buyer_inputs,
+            committed_weights,
+            committed_bias,
+        )
+    }
+
+    /// Compute the deterministic buyer griefing penalty (`BUYER_TAMPER_PENALTY_BPS`, min 1, max
+    /// `payment_amount`) paid to the provider upon `EscrowState::AbortedBuyerInputTamper`.
+    #[inline]
+    pub fn buyer_tamper_penalty_amount(&self) -> u64 {
+        let penalty = ((self.payment_amount as u128 * BUYER_TAMPER_PENALTY_BPS as u128) / 10_000)
+            as u64;
+        penalty.max(1).min(self.payment_amount)
+    }
+
+    /// Phase 2 of bonded blind-compute escrow (H-21): execute zero-leak blinded SPDZ MAC
+    /// verification on ALL locked `buyer_inputs`, `committed_weights`, and `committed_bias`
+    /// AFTER buyer funds are locked on-chain.
+    ///
+    /// On buyer MAC tampering (not validator equivocation), transitions `self.state` to
+    /// [`EscrowState::AbortedBuyerInputTamper`] and returns
+    /// [`BlindEscrowError::BuyerInputTamperSlashed`] with the exact slashed bond amount so the
+    /// provider can immediately collect the penalty via [`Self::slash_buyer_tamper_bond`] (or the
+    /// buyer reclaims only the remainder after `deadline_epoch` via [`Self::claim_timeout_refund`]).
+    pub fn verify_locked_inputs<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        engine: &SpdzProtocolEngine,
+        commit_scheme: &C,
+    ) -> Result<(), BlindEscrowError> {
+        if engine.is_tainted() {
+            return Err(BlindEscrowError::Spdz(SpdzError::InvalidParameters(
+                "SPDZ engine epoch is tainted after a prior MAC abort",
+            )));
+        }
+        if self.state != EscrowState::Locked {
+            return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        Self::validate_buyer_inputs_structure(engine.num_parties(), &self.buyer_inputs)?;
+        let (cw, cb) = match (&self.committed_weights, &self.committed_bias) {
+            (Some(w), Some(b)) => (w, b),
+            _ => {
+                return Err(BlindEscrowError::InvalidParameters(
+                    "model commitment required for verify_locked_inputs",
+                ));
+            }
+        };
+        Self::validate_model_commitment_structure(
+            engine.num_parties(),
+            self.buyer_inputs.len(),
+            cw,
+            cb,
+        )?;
+
+        let mut step: u32 = 0;
+        let base_sid =
+            session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ SID_PHASE_LOCK;
+        for target in self
+            .buyer_inputs
+            .iter()
+            .chain(cw.iter())
+            .chain(std::iter::once(cb))
+        {
+            let sid = crate::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
+            step = step.wrapping_add(1);
+            let mut r_mask = random_field_elem();
+            let r_auth = engine.deal_secret(r_mask)?;
+            zeroize_u128(&mut r_mask);
+            let masked = target.add(&r_auth)?;
+            if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
+                let is_validator_equivocation = matches!(
+                    cert.reason,
+                    crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                        | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                        | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                );
+                if is_validator_equivocation {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+                self.state = EscrowState::AbortedBuyerInputTamper;
+                let penalty = self.buyer_tamper_penalty_amount();
+                return Err(BlindEscrowError::BuyerInputTamperSlashed {
+                    escrow_id: self.escrow_id,
+                    penalty_slashed: penalty,
+                    buyer_refund_after_deadline: self.payment_amount - penalty,
+                    blame: cert,
+                });
+            }
+        }
+        self.buyer_inputs_verified_at_lock = true;
+        self.model_commitment_verified_at_lock = true;
+        Ok(())
+    }
+
+    /// Immediately settle a buyer-tampered escrow (`EscrowState::AbortedBuyerInputTamper`),
+    /// slashing [`BUYER_TAMPER_PENALTY_BPS`] to `provider_addr` and returning the remainder to
+    /// `buyer_addr` (H-21).
+    pub fn slash_buyer_tamper_bond(
+        &mut self,
+        caller_addr: &[u8; 32],
+    ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
+        if !crate::keccak::ct_eq_32(caller_addr, &self.provider_addr) {
+            return Err(BlindEscrowError::UnauthorizedCaller);
+        }
+        if self.state != EscrowState::AbortedBuyerInputTamper {
+            return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        let penalty = self.buyer_tamper_penalty_amount();
+        self.state = EscrowState::RefundedTimeout;
+        Ok(BlindEscrowOutcome {
+            escrow_id: self.escrow_id,
+            state: EscrowState::RefundedTimeout,
+            provider_payout: penalty,
+            buyer_refund: self.payment_amount - penalty,
+            verified_output_shares: None,
+        })
+    }
+
+    /// Lock escrow bond on-chain first via [`Self::lock_bonded`] AND execute zero-leak blinded
+    /// SPDZ MAC verification on ALL `buyer_inputs`, `committed_weights`, and `committed_bias`
+    /// via [`Self::verify_locked_inputs`] (closing H-16, H-17, H-18, H-21, M-10, M-13).
+    ///
+    /// On buyer MAC tamper, returns [`BlindEscrowError::BuyerInputTamperSlashed`] recording the
+    /// exact `BUYER_TAMPER_PENALTY_BPS` bond slash (so no zero-cost epoch tainting is possible).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified<C: SpdzCommitmentScheme>(
         escrow_id: u64,
@@ -259,7 +413,7 @@ impl BlindComputeEscrow {
             &committed_weights,
             &committed_bias,
         )?;
-        let mut esc = Self::lock_with_model_commitment(
+        let mut esc = Self::lock_bonded(
             escrow_id,
             buyer_addr,
             provider_addr,
@@ -269,29 +423,7 @@ impl BlindComputeEscrow {
             committed_weights,
             committed_bias,
         )?;
-        let mut sid =
-            session_id ^ escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ SID_PHASE_LOCK;
-        for buyer_in in &esc.buyer_inputs {
-            let mut r_mask = random_field_elem();
-            let r_auth = engine.deal_secret(r_mask)?;
-            zeroize_u128(&mut r_mask);
-            let masked = buyer_in.add(&r_auth)?;
-            engine.open_and_mac_check(sid, &masked, commit_scheme)?;
-            sid = sid.wrapping_add(4);
-        }
-        // H-16: Verify buyer-supplied committed_weights and committed_bias MACs at lock time!
-        if let (Some(cw), Some(cb)) = (&esc.committed_weights, &esc.committed_bias) {
-            for target in cw.iter().chain(std::iter::once(cb)) {
-                let mut r_mask = random_field_elem();
-                let r_auth = engine.deal_secret(r_mask)?;
-                zeroize_u128(&mut r_mask);
-                let masked = target.add(&r_auth)?;
-                engine.open_and_mac_check(sid, &masked, commit_scheme)?;
-                sid = sid.wrapping_add(4);
-            }
-        }
-        esc.buyer_inputs_verified_at_lock = true;
-        esc.model_commitment_verified_at_lock = true;
+        esc.verify_locked_inputs(session_id, engine, commit_scheme)?;
         Ok(esc)
     }
 
@@ -1216,7 +1348,8 @@ mod tests {
         let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
         let b = engine.deal_secret(2).unwrap();
 
-        // `lock_verified` catches tampered buyer input immediately at escrow creation!
+        // H-21: `lock_verified` locks buyer funds first, catches tampered buyer input, AND
+        // enforces the BUYER_TAMPER_PENALTY_BPS (20%) bond slash (zero free epoch tainting!).
         assert!(matches!(
             BlindComputeEscrow::lock_verified(
                 20,
@@ -1231,7 +1364,12 @@ mod tests {
                 &engine,
                 &commit,
             ),
-            Err(BlindEscrowError::Blame(_))
+            Err(BlindEscrowError::BuyerInputTamperSlashed {
+                escrow_id: 20,
+                penalty_slashed: 2_000,
+                buyer_refund_after_deadline: 8_000,
+                ..
+            })
         ));
 
         // C-01: Fresh untainted engine epoch after MAC abort.
@@ -1319,7 +1457,7 @@ mod tests {
         bad_committed_b.shares_mut()[0].mac =
             crate::field::add_mod(bad_committed_b.shares()[0].mac, 777);
 
-        // H-16 #1: `lock_verified` MUST reject a tampered buyer `committed_bias` immediately at lock!
+        // H-16 / H-21: `lock_verified` MUST reject a tampered buyer `committed_bias` with bond slash!
         assert!(matches!(
             BlindComputeEscrow::lock_verified(
                 30,
@@ -1334,8 +1472,52 @@ mod tests {
                 &engine,
                 &commit,
             ),
-            Err(BlindEscrowError::Blame(_))
+            Err(BlindEscrowError::BuyerInputTamperSlashed {
+                escrow_id: 30,
+                penalty_slashed: 2_000,
+                buyer_refund_after_deadline: 8_000,
+                ..
+            })
         ));
+
+        // H-21: Two-phase public `lock_bonded` -> `verify_locked_inputs` -> `slash_buyer_tamper_bond`
+        // keeps buyer funds locked on-chain BEFORE SPDZ MAC verification and slashes 20% bond!
+        let engine_h21 = SpdzProtocolEngine::new(cfg.clone()).unwrap();
+        let enc_x_h21 = vec![
+            engine_h21.deal_secret(4).unwrap(),
+            engine_h21.deal_secret(9).unwrap(),
+        ];
+        let good_w_h21 = vec![
+            engine_h21.deal_secret(3).unwrap(),
+            engine_h21.deal_secret(5).unwrap(),
+        ];
+        let mut bad_b_h21 = engine_h21.deal_secret(2).unwrap();
+        bad_b_h21.shares_mut()[0].mac =
+            crate::field::add_mod(bad_b_h21.shares()[0].mac, 555);
+        let mut bonded = BlindComputeEscrow::lock_bonded(
+            32,
+            buyer,
+            provider,
+            10_000,
+            50,
+            enc_x_h21,
+            good_w_h21,
+            bad_b_h21,
+        )
+        .unwrap();
+        assert!(!engine_h21.is_tainted(), "H-21: lock_bonded must not taint engine");
+        assert_eq!(bonded.state, EscrowState::Locked);
+        assert!(matches!(
+            bonded.verify_locked_inputs(10_150, &engine_h21, &commit),
+            Err(BlindEscrowError::BuyerInputTamperSlashed {
+                penalty_slashed: 2_000,
+                ..
+            })
+        ));
+        assert_eq!(bonded.state, EscrowState::AbortedBuyerInputTamper);
+        let slashed = bonded.slash_buyer_tamper_bond(&provider).unwrap();
+        assert_eq!(slashed.provider_payout, 2_000);
+        assert_eq!(slashed.buyer_refund, 8_000);
 
         // H-16 #2: Even when bypassing `lock_verified` via `lock_with_model_commitment`,
         // `execute_and_settle` MUST catch the tampered `committed_bias` BEFORE popping ANY
