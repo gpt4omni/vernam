@@ -1,22 +1,39 @@
 #![forbid(unsafe_code)]
 //! Vernam v6.0 Hyperscale Core: `10 x 256` Strict All-`K` `VernamBeacon`
-//! (`HyperscaleBeaconCluster`, soundness `<= 2^-201.3` at `beta = 0.20`, zero selective-abort
-//! grinding bias) and `w = 48` External Full-Execution Watchtower Assignment & Challenge Engine
+//! (`HyperscaleBeaconCluster`, soundness `<= 2^-201.3` at `beta = 0.20`, two-phase commit-then-reveal
+//! with zero selective-abort or last-revealer grinding bias, genuine per-validator WOTS+ signatures)
+//! and `w = 48` External Full-Execution Watchtower Assignment & Challenge Engine
 //! (`WatchtowerCohortSelector`, `WatchtowerFraudChallenge`, `WatchtowerChallengeVerifier`).
 //!
 //! Cryptographic & Security Invariants:
 //! - Zero external crates (`std` + workspace-local `vernam-primitives` only).
 //! - `#![forbid(unsafe_code)]`: strictly zero unsafe blocks.
-//! - Strictly checked arithmetic, strictly bounded wire decoders, constant-time digest/tag checks.
+//! - Genuine asymmetric WOTS+ (`HashOtsValidatorKey` / `HashOtsPublicKey` / `ValidatorAuthRegistry`)
+//!   authentication across beacon dealer commitments, dealer reveals, sub-committee quorum votes,
+//!   abort certificates, and watchtower fraud challenges (zero public-input hash tags).
+//! - Objective cryptographic fault witnesses anchored in finalized L1 `GlobalCheckpointRoot`s
+//!   and validated against L1 consensus timestamps.
+//! - Strictly checked arithmetic, strictly bounded wire decoders, constant-time digest checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
 use vernam_primitives::field::{PublicField, add_mod, is_canonical};
+use vernam_primitives::supply::VERN_PER_VRNM;
 
-use crate::hyperscale_das::{HYPERSCALE_SHARDS, RotationEpoch, T_MATURITY_SECS};
+use crate::hyperscale_das::{
+    FRACTAL_SHARD_INCLUSION_WIRE_BYTES, FractalShardInclusionProof, GlobalCheckpointRoot,
+    HYPERSCALE_SHARDS, MAX_TELEPORT_MERKLE_DEPTH, RotationEpoch, T_MATURITY_SECS,
+    TURNSTILE_FLOOR_VERN, compute_shard_state_root, fold_merkle_path_slice, merkle_root_padded,
+    padded_merkle_depth,
+};
 use crate::keccak::{Sha3_256, Shake256Reader, Shake256Xof, ct_eq_32};
+use crate::safety_finality::{
+    ConsensusAuthVerifier, HashOtsPublicKey, HashOtsValidatorKey, ValidatorAuthRegistry,
+    ValidatorVoteSig,
+};
+use crate::tokenomics::ValidatorId;
 
 // ============================================================================
 // Protocol Constants (Blueprint v3 sections 4.1, 6.1, 6.3)
@@ -49,20 +66,38 @@ pub const WATCHTOWERS_PER_SHARD: usize = 48;
 /// Staggered rolling rotation cohorts (`16` cohorts x `15 min` = `4 hours` full turnover).
 pub const ROTATION_COHORTS: usize = 16;
 
-/// Maximum bounded wire size for a [`SubCommitteeBeaconOutput`] (`<= 16 KiB`).
-pub const MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES: usize = 16_384;
+/// Maximum bounded wire size for a WOTS+-authenticated [`SubCommitteeBeaconOutput`] (`<= 256 KiB`).
+pub const MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES: usize = 262_144;
 
-/// Maximum bounded wire size for a [`WatchtowerFraudChallenge`] (`<= 16 KiB`).
+/// Maximum bounded wire size for a WOTS+-authenticated [`WatchtowerFraudChallenge`] (`<= 16 KiB`).
 pub const MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES: usize = 16_384;
 
+/// Maximum inbound claim records embedded in a compact `ForgedCumIn` watchtower witness.
+pub const MAX_WATCHTOWER_INBOUND_CLAIMS: usize = 64;
+
+/// Validator WOTS+ parameters matching `safety_finality.rs` (`VW2+`, w = 16, n = 16, len = 35).
+const VAL_WOTS_MIN_HEIGHT: u8 = 2;
+const VAL_WOTS_MAX_HEIGHT: u8 = 12;
+const VAL_WOTS_FIXED_PREFIX_BYTES: usize = 4 + 1 + 4 + 16 + (35 * 16); // 585 bytes
+const VAL_WOTS_HASH_BYTES: usize = 16;
+
 const DOMAIN_BEACON_DEALER_COMMIT: &[u8] = b"VRNM_BEACON_DEALER_COMMIT_V3";
+const DOMAIN_BEACON_COMMIT_SIGN: &[u8] = b"VRNM_BEACON_COMMIT_SIGN_V3";
+const DOMAIN_BEACON_REVEAL_SIGN: &[u8] = b"VRNM_BEACON_REVEAL_SIGN_V3";
 const DOMAIN_BEACON_SUB_OUT: &[u8] = b"VRNM_BEACON_SUB_OUT_V3";
-const DOMAIN_BEACON_VOTE_TAG: &[u8] = b"VRNM_BEACON_VOTE_TAG_V3";
+const DOMAIN_BEACON_VOTE_SIGN: &[u8] = b"VRNM_BEACON_VOTE_SIGN_V3";
+const DOMAIN_BEACON_ABORT_SIGN: &[u8] = b"VRNM_BEACON_ABORT_SIGN_V3";
 const DOMAIN_BEACON_FINAL: &[u8] = b"VRNM_BEACON_FINAL_V3";
 const DOMAIN_WATCHTOWER_SORTITION: &[u8] = b"VRNM_WATCHTOWER_SORTITION_V3";
 const DOMAIN_WATCHTOWER_COHORT_ROOT: &[u8] = b"VRNM_WATCHTOWER_COHORT_ROOT_V3";
 const DOMAIN_WATCHTOWER_CHALLENGE: &[u8] = b"VRNM_WATCHTOWER_CHALLENGE_V3";
 const DOMAIN_WATCHTOWER_AUTH: &[u8] = b"VRNM_WATCHTOWER_AUTH_V3";
+const DOMAIN_WATCHTOWER_WITNESS: &[u8] = b"VRNM_WATCHTOWER_WITNESS_V3";
+const DOMAIN_WATCHTOWER_INBOUND_ROOT: &[u8] = b"VRNM_WATCHTOWER_INBOUND_ROOT_V3";
+const DOMAIN_SHARD_ACCOUNT_LEAF: &[u8] = b"VRNM_SHARD_ACCOUNT_LEAF_V3";
+const DOMAIN_SHARD_ACCOUNTS_ROOT: &[u8] = b"VRNM_SHARD_ACCOUNTS_ROOT_V3";
+const DOMAIN_TX_AUTH_COMMIT: &[u8] = b"VRNM_TX_AUTH_COMMIT_V3";
+const DOMAIN_WAVE_HEADER_DIGEST: &[u8] = b"VRNM_WAVE_HEADER_DIGEST_V3";
 const DOMAIN_SHARD_FREEZE_ORDER: &[u8] = b"VRNM_SHARD_FREEZE_ORDER_V3";
 
 // ============================================================================
@@ -81,9 +116,37 @@ pub enum HyperscaleBeaconError {
         expected: usize,
         actual: usize,
     },
+    InvalidValidatorKey(&'static str),
     DuplicateValidatorPubkey([u8; 32]),
+    DuplicateValidatorId(ValidatorId),
     SubcommitteeOutOfRange(u8),
     ContextMismatch(&'static str),
+    InvalidPhase(&'static str),
+    InsufficientCommitments {
+        subcommittee_id: u8,
+        have: usize,
+        need: usize,
+    },
+    DealerNotCommitted {
+        subcommittee_id: u8,
+        member_index: u16,
+    },
+    ConflictingDealerCommitment {
+        subcommittee_id: u8,
+        member_index: u16,
+    },
+    InvalidDealerReveal {
+        subcommittee_id: u8,
+        member_index: u16,
+    },
+    IncompleteDealerReveals {
+        subcommittee_id: u8,
+        revealed: usize,
+        committed: usize,
+    },
+    FieldOutputMismatch {
+        subcommittee_id: u8,
+    },
     NonCanonicalFieldElement,
     InsufficientQuorum {
         have: usize,
@@ -94,11 +157,19 @@ pub enum HyperscaleBeaconError {
         subcommittee_id: u8,
         signer_index: u16,
     },
+    WotsLeafReused {
+        validator_id: ValidatorId,
+        leaf_index: u32,
+    },
     ConflictingSubcommitteeOutput(u8),
     IncompleteSubcommittees {
         finalized: usize,
         required: usize,
         missing: Vec<u8>,
+    },
+    RevealDeadlineNotReached {
+        now: u64,
+        deadline: u64,
     },
     InvalidAbortReport(&'static str),
     ArithmeticOverflow(&'static str),
@@ -121,7 +192,9 @@ pub enum HyperscaleBeaconError {
         challenge_ts: u64,
     },
     TrivialNoFaultChallenge(&'static str),
-    InvalidChallengeAuthTag,
+    InvalidChallengeSignature,
+    InvalidFaultWitness(&'static str),
+    WotsSigningFailed(&'static str),
 }
 
 impl fmt::Display for HyperscaleBeaconError {
@@ -133,8 +206,249 @@ impl fmt::Display for HyperscaleBeaconError {
 impl Error for HyperscaleBeaconError {}
 
 // ============================================================================
+// Internal WOTS+ Wire & Anti-Reuse Helpers
+// ============================================================================
+
+fn validate_ots_pubkey(pk: &HashOtsPublicKey) -> Result<(), HyperscaleBeaconError> {
+    if !(VAL_WOTS_MIN_HEIGHT..=VAL_WOTS_MAX_HEIGHT).contains(&pk.tree_height) {
+        return Err(HyperscaleBeaconError::InvalidValidatorKey(
+            "HashOtsPublicKey tree_height must be in 2..=12",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_validated_wots_leaf(sig: &ValidatorVoteSig) -> Result<u32, HyperscaleBeaconError> {
+    let bytes = &sig.ots_sig_bytes;
+    if bytes.len() < VAL_WOTS_FIXED_PREFIX_BYTES + (VAL_WOTS_MIN_HEIGHT as usize) * VAL_WOTS_HASH_BYTES
+    {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "ValidatorVoteSig ots_sig_bytes too short",
+        ));
+    }
+    if &bytes[0..4] != b"VW2+" {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "ValidatorVoteSig missing VW2+ magic",
+        ));
+    }
+    let h = bytes[4];
+    if !(VAL_WOTS_MIN_HEIGHT..=VAL_WOTS_MAX_HEIGHT).contains(&h) {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "ValidatorVoteSig tree_height out of 2..=12",
+        ));
+    }
+    let expected_len = VAL_WOTS_FIXED_PREFIX_BYTES + (h as usize) * VAL_WOTS_HASH_BYTES;
+    if bytes.len() != expected_len {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "ValidatorVoteSig ots_sig_bytes length mismatch for tree_height",
+        ));
+    }
+    let leaf_idx = u32::from_le_bytes(bytes[5..9].try_into().expect("4 bytes"));
+    let max_leaves = 1u32 << h;
+    if leaf_idx >= max_leaves {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "ValidatorVoteSig leaf_index >= 2^tree_height",
+        ));
+    }
+    Ok(leaf_idx)
+}
+
+fn encode_vote_sig(sig: &ValidatorVoteSig, out: &mut Vec<u8>) -> Result<(), HyperscaleBeaconError> {
+    let _leaf = extract_validated_wots_leaf(sig)?;
+    let sig_len = u16::try_from(sig.ots_sig_bytes.len())
+        .map_err(|_| HyperscaleBeaconError::WireDecodeError("ots_sig_bytes exceeds u16"))?;
+    out.extend_from_slice(&sig.validator_id.to_le_bytes());
+    out.extend_from_slice(&sig_len.to_le_bytes());
+    out.extend_from_slice(&sig.ots_sig_bytes);
+    match sig.uss_tag {
+        None => out.push(0),
+        Some(tag) => {
+            out.push(1);
+            out.extend_from_slice(&tag);
+        }
+    }
+    Ok(())
+}
+
+fn decode_vote_sig(
+    bytes: &[u8],
+    off: &mut usize,
+) -> Result<ValidatorVoteSig, HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < 11 {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "truncated ValidatorVoteSig header",
+        ));
+    }
+    let validator_id = u64::from_le_bytes(bytes[*off..*off + 8].try_into().expect("8 bytes"));
+    *off += 8;
+    let sig_len = u16::from_le_bytes([bytes[*off], bytes[*off + 1]]) as usize;
+    *off += 2;
+    let min_sig = VAL_WOTS_FIXED_PREFIX_BYTES + (VAL_WOTS_MIN_HEIGHT as usize) * VAL_WOTS_HASH_BYTES;
+    let max_sig = VAL_WOTS_FIXED_PREFIX_BYTES + (VAL_WOTS_MAX_HEIGHT as usize) * VAL_WOTS_HASH_BYTES;
+    if !(min_sig..=max_sig).contains(&sig_len) || bytes.len().saturating_sub(*off) < sig_len + 1 {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "invalid or truncated ValidatorVoteSig ots_sig_bytes",
+        ));
+    }
+    let ots_sig_bytes = bytes[*off..*off + sig_len].to_vec();
+    *off += sig_len;
+    let uss_flag = bytes[*off];
+    *off += 1;
+    let uss_tag = match uss_flag {
+        0 => None,
+        1 => {
+            if bytes.len().saturating_sub(*off) < 16 {
+                return Err(HyperscaleBeaconError::WireDecodeError(
+                    "truncated ValidatorVoteSig uss_tag",
+                ));
+            }
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&bytes[*off..*off + 16]);
+            *off += 16;
+            Some(tag)
+        }
+        _ => {
+            return Err(HyperscaleBeaconError::WireDecodeError(
+                "invalid ValidatorVoteSig uss_tag flag",
+            ));
+        }
+    };
+    let sig = ValidatorVoteSig {
+        validator_id,
+        ots_sig_bytes,
+        uss_tag,
+    };
+    let _leaf = extract_validated_wots_leaf(&sig)?;
+    Ok(sig)
+}
+
+fn encode_ots_pubkey(pk: &HashOtsPublicKey, out: &mut Vec<u8>) -> Result<(), HyperscaleBeaconError> {
+    validate_ots_pubkey(pk)?;
+    out.extend_from_slice(&pk.validator_id.to_le_bytes());
+    out.push(pk.tree_height);
+    out.extend_from_slice(&pk.pub_seed);
+    out.extend_from_slice(&pk.merkle_root);
+    Ok(())
+}
+
+fn decode_ots_pubkey(
+    bytes: &[u8],
+    off: &mut usize,
+) -> Result<HashOtsPublicKey, HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < 41 {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "truncated HashOtsPublicKey",
+        ));
+    }
+    let validator_id = u64::from_le_bytes(bytes[*off..*off + 8].try_into().expect("8 bytes"));
+    *off += 8;
+    let tree_height = bytes[*off];
+    *off += 1;
+    let mut pub_seed = [0u8; 16];
+    pub_seed.copy_from_slice(&bytes[*off..*off + 16]);
+    *off += 16;
+    let mut merkle_root = [0u8; 16];
+    merkle_root.copy_from_slice(&bytes[*off..*off + 16]);
+    *off += 16;
+    let pk = HashOtsPublicKey {
+        validator_id,
+        tree_height,
+        pub_seed,
+        merkle_root,
+    };
+    validate_ots_pubkey(&pk)?;
+    Ok(pk)
+}
+
+fn encode_hash_vec(path: &[[u8; 32]], out: &mut Vec<u8>) -> Result<(), HyperscaleBeaconError> {
+    if path.len() > MAX_TELEPORT_MERKLE_DEPTH {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "merkle path exceeds MAX_TELEPORT_MERKLE_DEPTH",
+        ));
+    }
+    out.push(path.len() as u8);
+    for node in path {
+        out.extend_from_slice(node);
+    }
+    Ok(())
+}
+
+fn decode_hash_vec(
+    bytes: &[u8],
+    off: &mut usize,
+) -> Result<Vec<[u8; 32]>, HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < 1 {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "truncated merkle path length",
+        ));
+    }
+    let len = bytes[*off] as usize;
+    *off += 1;
+    if len > MAX_TELEPORT_MERKLE_DEPTH || bytes.len().saturating_sub(*off) < len * 32 {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "invalid or truncated merkle path",
+        ));
+    }
+    let mut path = Vec::with_capacity(len);
+    for _ in 0..len {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&bytes[*off..*off + 32]);
+        *off += 32;
+        path.push(h);
+    }
+    Ok(path)
+}
+
+fn read_32(bytes: &[u8], off: &mut usize) -> Result<[u8; 32], HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < 32 {
+        return Err(HyperscaleBeaconError::WireDecodeError("truncated 32-byte digest"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes[*off..*off + 32]);
+    *off += 32;
+    Ok(out)
+}
+
+fn read_u64(bytes: &[u8], off: &mut usize) -> Result<u64, HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < 8 {
+        return Err(HyperscaleBeaconError::WireDecodeError("truncated u64"));
+    }
+    let v = u64::from_le_bytes(bytes[*off..*off + 8].try_into().expect("8 bytes"));
+    *off += 8;
+    Ok(v)
+}
+
+fn read_inclusion_proof(
+    bytes: &[u8],
+    off: &mut usize,
+) -> Result<FractalShardInclusionProof, HyperscaleBeaconError> {
+    if bytes.len().saturating_sub(*off) < FRACTAL_SHARD_INCLUSION_WIRE_BYTES {
+        return Err(HyperscaleBeaconError::WireDecodeError(
+            "truncated FractalShardInclusionProof",
+        ));
+    }
+    let proof = FractalShardInclusionProof::from_wire_bytes(
+        &bytes[*off..*off + FRACTAL_SHARD_INCLUSION_WIRE_BYTES],
+    )
+    .map_err(|_| HyperscaleBeaconError::WireDecodeError("invalid FractalShardInclusionProof"))?;
+    *off += FRACTAL_SHARD_INCLUSION_WIRE_BYTES;
+    Ok(proof)
+}
+
+// ============================================================================
 // 1. 10 x 256 Strict All-K VernamBeacon (`HyperscaleBeaconCluster`)
 // ============================================================================
+
+/// Two-phase commit-then-reveal round state inside [`HyperscaleBeaconCluster`] (`HIGH-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeaconRoundPhase {
+    /// Phase 1: Accepting WOTS+-signed dealer commitments across all `K = 10` sub-committees.
+    CommitPhase,
+    /// Phase 2: Commitments locked across all `K = 10` sub-committees; accepting WOTS+-signed
+    /// dealer reveals, deterministic `2f + 1` WOTS+-signed sub-committee outputs, or
+    /// post-deadline `2f + 1` WOTS+-signed abort certificates.
+    RevealPhase,
+}
 
 /// Compute a domain-separated SHA3-256 dealer commitment for a secret field element `secret`
 /// and 32-byte blinding nonce inside sub-committee `subcommittee_id`.
@@ -183,6 +497,53 @@ pub fn verify_dealer_reveal(
     ct_eq_32(&recomputed, expected_commitment)
 }
 
+/// Compute the canonical signing message for a Phase-1 WOTS+-signed dealer commitment.
+pub fn compute_dealer_commitment_signing_message(
+    chain_id: u64,
+    rotation_epoch: RotationEpoch,
+    retry_nonce: u64,
+    subcommittee_id: u8,
+    member_index: u16,
+    dealer_pubkey: &[u8; 32],
+    commitment: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_BEACON_COMMIT_SIGN);
+    h.update(&chain_id.to_le_bytes());
+    h.update(&rotation_epoch.0.to_le_bytes());
+    h.update(&retry_nonce.to_le_bytes());
+    h.update(&[subcommittee_id]);
+    h.update(&member_index.to_le_bytes());
+    h.update(dealer_pubkey);
+    h.update(commitment);
+    h.finalize()
+}
+
+/// Compute the canonical signing message for a Phase-2 WOTS+-signed dealer reveal.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dealer_reveal_signing_message(
+    chain_id: u64,
+    rotation_epoch: RotationEpoch,
+    retry_nonce: u64,
+    subcommittee_id: u8,
+    member_index: u16,
+    dealer_pubkey: &[u8; 32],
+    secret: PublicField,
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_BEACON_REVEAL_SIGN);
+    h.update(&chain_id.to_le_bytes());
+    h.update(&rotation_epoch.0.to_le_bytes());
+    h.update(&retry_nonce.to_le_bytes());
+    h.update(&[subcommittee_id]);
+    h.update(&member_index.to_le_bytes());
+    h.update(dealer_pubkey);
+    h.update(&secret.as_u128().to_le_bytes());
+    h.update(blinding);
+    h.finalize()
+}
+
 /// Compute the canonical 256-bit digest of a sub-committee's `F_(2^127 - 1)` output `Gamma_{e,c}`.
 pub fn compute_subcommittee_output_digest(
     chain_id: u64,
@@ -201,9 +562,9 @@ pub fn compute_subcommittee_output_digest(
     h.finalize()
 }
 
-/// Compute the deterministic domain-separated vote authentication tag for a sub-committee member
-/// attesting to `output_digest`.
-pub fn compute_subcommittee_vote_tag(
+/// Compute the canonical signing message authenticated by a sub-committee member's WOTS+
+/// [`HashOtsValidatorKey`] (`CRIT-04`: replaces public-input hash tag).
+pub fn compute_subcommittee_vote_signing_message(
     chain_id: u64,
     rotation_epoch: RotationEpoch,
     retry_nonce: u64,
@@ -213,7 +574,7 @@ pub fn compute_subcommittee_vote_tag(
     output_digest: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(DOMAIN_BEACON_VOTE_TAG);
+    h.update(DOMAIN_BEACON_VOTE_SIGN);
     h.update(&chain_id.to_le_bytes());
     h.update(&rotation_epoch.0.to_le_bytes());
     h.update(&retry_nonce.to_le_bytes());
@@ -224,8 +585,130 @@ pub fn compute_subcommittee_vote_tag(
     h.finalize()
 }
 
-/// Finalized `2f + 1` (`>= 171 / 256`) beacon output produced by one of the `K = 10`
-/// sub-committees for `(chain_id, rotation_epoch, retry_nonce)`.
+/// Compute the canonical signing message for a `2f + 1` WOTS+-signed [`BeaconAbortCertificate`] (`CRIT-06`).
+pub fn compute_abort_cert_signing_message(
+    chain_id: u64,
+    rotation_epoch: RotationEpoch,
+    retry_nonce: u64,
+    subcommittee_id: u8,
+    reveal_deadline_secs: u64,
+    accused_non_revealers: &[u16],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_BEACON_ABORT_SIGN);
+    h.update(&chain_id.to_le_bytes());
+    h.update(&rotation_epoch.0.to_le_bytes());
+    h.update(&retry_nonce.to_le_bytes());
+    h.update(&[subcommittee_id]);
+    h.update(&reveal_deadline_secs.to_le_bytes());
+    h.update(&(accused_non_revealers.len() as u16).to_le_bytes());
+    for &idx in accused_non_revealers {
+        h.update(&idx.to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// Phase-1 WOTS+-signed dealer commitment message (`HIGH-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedDealerCommitment {
+    pub chain_id: u64,
+    pub rotation_epoch: RotationEpoch,
+    pub retry_nonce: u64,
+    pub subcommittee_id: u8,
+    pub member_index: u16,
+    pub commitment: [u8; 32],
+    pub signature: ValidatorVoteSig,
+}
+
+impl SignedDealerCommitment {
+    /// Sign a dealer commitment using the member's stateful WOTS+ key.
+    pub fn sign(
+        chain_id: u64,
+        rotation_epoch: RotationEpoch,
+        retry_nonce: u64,
+        subcommittee_id: u8,
+        member_index: u16,
+        commitment: [u8; 32],
+        signer_key: &HashOtsValidatorKey,
+    ) -> Result<Self, HyperscaleBeaconError> {
+        let msg = compute_dealer_commitment_signing_message(
+            chain_id,
+            rotation_epoch,
+            retry_nonce,
+            subcommittee_id,
+            member_index,
+            &signer_key.public_commitment,
+            &commitment,
+        );
+        let signature = signer_key
+            .try_sign_message(&msg)
+            .map_err(|_| HyperscaleBeaconError::WotsSigningFailed("dealer commitment WOTS+ sign"))?;
+        Ok(Self {
+            chain_id,
+            rotation_epoch,
+            retry_nonce,
+            subcommittee_id,
+            member_index,
+            commitment,
+            signature,
+        })
+    }
+}
+
+/// Phase-2 WOTS+-signed dealer reveal message (`HIGH-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedDealerReveal {
+    pub chain_id: u64,
+    pub rotation_epoch: RotationEpoch,
+    pub retry_nonce: u64,
+    pub subcommittee_id: u8,
+    pub member_index: u16,
+    pub secret: PublicField,
+    pub blinding: [u8; 32],
+    pub signature: ValidatorVoteSig,
+}
+
+impl SignedDealerReveal {
+    /// Sign a dealer reveal using the member's stateful WOTS+ key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        chain_id: u64,
+        rotation_epoch: RotationEpoch,
+        retry_nonce: u64,
+        subcommittee_id: u8,
+        member_index: u16,
+        secret: PublicField,
+        blinding: [u8; 32],
+        signer_key: &HashOtsValidatorKey,
+    ) -> Result<Self, HyperscaleBeaconError> {
+        let msg = compute_dealer_reveal_signing_message(
+            chain_id,
+            rotation_epoch,
+            retry_nonce,
+            subcommittee_id,
+            member_index,
+            &signer_key.public_commitment,
+            secret,
+            &blinding,
+        );
+        let signature = signer_key
+            .try_sign_message(&msg)
+            .map_err(|_| HyperscaleBeaconError::WotsSigningFailed("dealer reveal WOTS+ sign"))?;
+        Ok(Self {
+            chain_id,
+            rotation_epoch,
+            retry_nonce,
+            subcommittee_id,
+            member_index,
+            secret,
+            blinding,
+            signature,
+        })
+    }
+}
+
+/// Finalized `2f + 1` (`>= 171 / 256`) WOTS+-authenticated beacon output produced by one of the
+/// `K = 10` sub-committees for `(chain_id, rotation_epoch, retry_nonce)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubCommitteeBeaconOutput {
     pub chain_id: u64,
@@ -238,31 +721,37 @@ pub struct SubCommitteeBeaconOutput {
     pub output_digest: [u8; 32],
     /// Strictly ascending unique signer indices in `0..256` (length `>= 171`).
     pub signer_indices: Vec<u16>,
-    /// Matching per-signer authentication tags (parallel to `signer_indices`).
-    pub vote_tags: Vec<[u8; 32]>,
+    /// Genuine per-signer WOTS+ [`ValidatorVoteSig`]s (parallel to `signer_indices`).
+    pub vote_signatures: Vec<ValidatorVoteSig>,
 }
 
 impl SubCommitteeBeaconOutput {
     /// Bounded canonical wire serialization (checked `<= MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES`).
     pub fn to_wire_bytes(&self) -> Result<Vec<u8>, HyperscaleBeaconError> {
-        if self.signer_indices.len() != self.vote_tags.len()
+        if self.signer_indices.len() != self.vote_signatures.len()
             || self.signer_indices.len() > BEACON_SUBCOMMITTEE_SIZE
         {
             return Err(HyperscaleBeaconError::InvalidSignerSet(
-                "signer_indices and vote_tags length mismatch or exceeds 256",
+                "signer_indices and vote_signatures length mismatch or exceeds 256",
             ));
         }
-        let header_len: usize = 8 + 8 + 8 + 1 + 16 + 32 + 2;
-        let total_len = header_len
-            .checked_add(self.signer_indices.len().saturating_mul(34))
-            .ok_or(HyperscaleBeaconError::ArithmeticOverflow("wire len"))?;
-        if total_len > MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES {
-            return Err(HyperscaleBeaconError::WirePayloadTooLarge {
-                max: MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES,
-                actual: total_len,
-            });
+        let mut prev_idx: Option<u16> = None;
+        for &idx in &self.signer_indices {
+            if (idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+                return Err(HyperscaleBeaconError::InvalidSignerSet(
+                    "signer index >= 256",
+                ));
+            }
+            if let Some(prev) = prev_idx {
+                if idx <= prev {
+                    return Err(HyperscaleBeaconError::InvalidSignerSet(
+                        "signer_indices must be strictly ascending without duplicates",
+                    ));
+                }
+            }
+            prev_idx = Some(idx);
         }
-        let mut out = Vec::with_capacity(total_len);
+        let mut out = Vec::with_capacity(75 + self.signer_indices.len() * 650);
         out.extend_from_slice(&self.chain_id.to_le_bytes());
         out.extend_from_slice(&self.rotation_epoch.0.to_le_bytes());
         out.extend_from_slice(&self.retry_nonce.to_le_bytes());
@@ -270,14 +759,21 @@ impl SubCommitteeBeaconOutput {
         out.extend_from_slice(&self.field_output.as_u128().to_le_bytes());
         out.extend_from_slice(&self.output_digest);
         out.extend_from_slice(&(self.signer_indices.len() as u16).to_le_bytes());
-        for (&idx, tag) in self.signer_indices.iter().zip(self.vote_tags.iter()) {
+        for (&idx, sig) in self.signer_indices.iter().zip(self.vote_signatures.iter()) {
             out.extend_from_slice(&idx.to_le_bytes());
-            out.extend_from_slice(tag);
+            encode_vote_sig(sig, &mut out)?;
+            if out.len() > MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES {
+                return Err(HyperscaleBeaconError::WirePayloadTooLarge {
+                    max: MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES,
+                    actual: out.len(),
+                });
+            }
         }
         Ok(out)
     }
 
-    /// Strictly bounded wire decoder rejecting oversized, truncated, non-canonical, or unsorted payloads.
+    /// Strictly bounded wire decoder rejecting oversized, truncated, non-canonical, out-of-range,
+    /// duplicate, or unsorted payloads immediately at decode time (`LOW-01`).
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, HyperscaleBeaconError> {
         if bytes.len() > MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES {
             return Err(HyperscaleBeaconError::WirePayloadTooLarge {
@@ -313,24 +809,41 @@ impl SubCommitteeBeaconOutput {
                 "decoded signer_count exceeds 256",
             ));
         }
-        let expected_len = header_len + signer_count * 34;
-        if bytes.len() != expected_len {
-            return Err(HyperscaleBeaconError::WireDecodeError(
-                "SubCommitteeBeaconOutput byte length mismatch",
-            ));
-        }
 
         let mut signer_indices = Vec::with_capacity(signer_count);
-        let mut vote_tags = Vec::with_capacity(signer_count);
+        let mut vote_signatures = Vec::with_capacity(signer_count);
         let mut off = header_len;
+        let mut prev_idx: Option<u16> = None;
         for _ in 0..signer_count {
+            if bytes.len().saturating_sub(off) < 2 {
+                return Err(HyperscaleBeaconError::WireDecodeError(
+                    "SubCommitteeBeaconOutput truncated signer index",
+                ));
+            }
             let idx = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
             off += 2;
-            let mut tag = [0u8; 32];
-            tag.copy_from_slice(&bytes[off..off + 32]);
-            off += 32;
+            // LOW-01: Enforce idx < 256 and strict ascending order at decode time!
+            if (idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+                return Err(HyperscaleBeaconError::InvalidSignerSet(
+                    "decoded signer index >= 256",
+                ));
+            }
+            if let Some(prev) = prev_idx {
+                if idx <= prev {
+                    return Err(HyperscaleBeaconError::InvalidSignerSet(
+                        "decoded signer_indices must be strictly ascending without duplicates",
+                    ));
+                }
+            }
+            prev_idx = Some(idx);
+            let sig = decode_vote_sig(bytes, &mut off)?;
             signer_indices.push(idx);
-            vote_tags.push(tag);
+            vote_signatures.push(sig);
+        }
+        if off != bytes.len() {
+            return Err(HyperscaleBeaconError::WireDecodeError(
+                "SubCommitteeBeaconOutput trailing bytes after signatures",
+            ));
         }
 
         Ok(Self {
@@ -341,9 +854,26 @@ impl SubCommitteeBeaconOutput {
             field_output,
             output_digest,
             signer_indices,
-            vote_tags,
+            vote_signatures,
         })
     }
+}
+
+/// Quorum-signed (`>= 2f + 1 = 171`) WOTS+ abort certificate authorizing
+/// [`HyperscaleBeaconCluster::abort_and_retry`] after `reveal_deadline_secs` (`CRIT-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeaconAbortCertificate {
+    pub chain_id: u64,
+    pub rotation_epoch: RotationEpoch,
+    pub retry_nonce: u64,
+    pub subcommittee_id: u8,
+    pub reveal_deadline_secs: u64,
+    /// Strictly ascending unique member indices of locked-commitment non-revealers in `subcommittee_id`.
+    pub accused_non_revealers: Vec<u16>,
+    /// Strictly ascending unique quorum signer indices (`>= 171`) in `subcommittee_id`.
+    pub signer_indices: Vec<u16>,
+    /// Genuine WOTS+ signatures matching `signer_indices`.
+    pub signatures: Vec<ValidatorVoteSig>,
 }
 
 /// Slashing record emitted for a non-revealing dealer when a sub-committee aborts.
@@ -356,8 +886,8 @@ pub struct BeaconSlashRecord {
     pub offender_pubkey: [u8; 32],
 }
 
-/// Receipt returned when an incomplete beacon attempt aborts, slashes non-revealers, clears
-/// partial outputs, and deterministically advances `retry_nonce`.
+/// Receipt returned when an incomplete beacon attempt aborts, slashes proven non-revealers,
+/// clears all partial outputs/commitments/reveals, and deterministically advances `retry_nonce`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconRetryReceipt {
     pub rotation_epoch: RotationEpoch,
@@ -387,28 +917,42 @@ pub struct FinalizedHyperscaleBeacon {
 /// `10 x 256` Strict All-`K` `VernamBeacon` coordinator (Blueprint v3 section 6.1).
 ///
 /// Enforces:
-/// - Exactly `K = 10` disjoint sub-committees of `N_b = 256` validators (`2,560` unique pubkeys),
-/// - Each sub-committee requires `>= 2f + 1 = 171` verified distinct member votes,
+/// - Exactly `K = 10` disjoint sub-committees of `N_b = 256` validators (`2,560` unique WOTS+
+///   [`HashOtsPublicKey`]s registered inside [`ValidatorAuthRegistry`]),
+/// - Two-phase commit-then-reveal (`HIGH-02`): ALL `10` sub-committees must lock `>= t = 86`
+///   WOTS+-signed dealer commitments before `RevealPhase` opens, and every committed dealer in a
+///   sub-committee must reveal before that sub-committee's deterministic `field_output` can finalize,
+/// - Genuine WOTS+ vote authentication (`CRIT-04`) with single-use leaf anti-reuse tracking:
+///   each sub-committee requires `>= 2f + 1 = 171` verified distinct member WOTS+ signatures,
 /// - Strict All-`K` Finalization: outputs a beacon IF AND ONLY IF all `10 / 10` sub-committees
-///   finalize valid `2f + 1` outputs; any missing/aborted sub-committee slashes non-revealers
-///   and retries deterministically with `retry_nonce + 1` (zero selective-drop grinding bias).
-#[derive(Debug, Clone)]
+///   finalize valid `2f + 1` outputs; any abort requires a `2f + 1` WOTS+-signed
+///   [`BeaconAbortCertificate`] after `reveal_deadline_secs` naming ONLY objectively proven
+///   committed non-revealers (`CRIT-06`), wiping all partial outputs and advancing `retry_nonce + 1`.
+#[derive(Debug)]
 pub struct HyperscaleBeaconCluster {
     chain_id: u64,
     rotation_epoch: RotationEpoch,
     retry_nonce: u64,
-    subcommittees: Vec<Vec<[u8; 32]>>,
+    phase: BeaconRoundPhase,
+    reveal_deadline_secs: u64,
+    subcommittees: Vec<Vec<HashOtsPublicKey>>,
+    subcommittee_key_roots: Vec<Vec<[u8; 32]>>,
+    auth_registry: ValidatorAuthRegistry,
+    dealer_commitments: [Vec<Option<[u8; 32]>>; BEACON_SUBCOMMITTEES_K],
+    dealer_reveals: [Vec<Option<PublicField>>; BEACON_SUBCOMMITTEES_K],
     finalized_outputs: [Option<SubCommitteeBeaconOutput>; BEACON_SUBCOMMITTEES_K],
+    used_wots_leaves: BTreeMap<(ValidatorId, u32), [u8; 32]>,
     slash_log: Vec<BeaconSlashRecord>,
 }
 
 impl HyperscaleBeaconCluster {
-    /// Construct a new `10 x 256` Strict All-`K` beacon cluster verifying all `2,560` validator
-    /// public keys are pairwise distinct across all 10 sub-committees.
+    /// Construct a new `10 x 256` Strict All-`K` beacon cluster from genuine per-validator WOTS+
+    /// [`HashOtsPublicKey`]s, verifying all `2,560` validator IDs and 32-byte key commitments are
+    /// pairwise distinct across all 10 sub-committees.
     pub fn new(
         chain_id: u64,
         rotation_epoch: RotationEpoch,
-        subcommittees: Vec<Vec<[u8; 32]>>,
+        subcommittees: Vec<Vec<HashOtsPublicKey>>,
     ) -> Result<Self, HyperscaleBeaconError> {
         if subcommittees.len() != BEACON_SUBCOMMITTEES_K {
             return Err(HyperscaleBeaconError::InvalidSubcommitteeCount {
@@ -416,7 +960,11 @@ impl HyperscaleBeaconCluster {
                 actual: subcommittees.len(),
             });
         }
-        let mut seen = BTreeSet::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_roots = BTreeSet::new();
+        let mut auth_registry = ValidatorAuthRegistry::new();
+        let mut subcommittee_key_roots = Vec::with_capacity(BEACON_SUBCOMMITTEES_K);
+
         for (c, members) in subcommittees.iter().enumerate() {
             if members.len() != BEACON_SUBCOMMITTEE_SIZE {
                 return Err(HyperscaleBeaconError::InvalidSubcommitteeSize {
@@ -425,18 +973,35 @@ impl HyperscaleBeaconCluster {
                     actual: members.len(),
                 });
             }
-            for &pk in members {
-                if !seen.insert(pk) {
-                    return Err(HyperscaleBeaconError::DuplicateValidatorPubkey(pk));
+            let mut roots = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+            for pk in members {
+                validate_ots_pubkey(pk)?;
+                if !seen_ids.insert(pk.validator_id) {
+                    return Err(HyperscaleBeaconError::DuplicateValidatorId(pk.validator_id));
                 }
+                let root = pk.key_root();
+                if !seen_roots.insert(root) {
+                    return Err(HyperscaleBeaconError::DuplicateValidatorPubkey(root));
+                }
+                auth_registry.register_public_key(pk.clone());
+                roots.push(root);
             }
+            subcommittee_key_roots.push(roots);
         }
+
         Ok(Self {
             chain_id,
             rotation_epoch,
             retry_nonce: 0,
+            phase: BeaconRoundPhase::CommitPhase,
+            reveal_deadline_secs: 0,
             subcommittees,
+            subcommittee_key_roots,
+            auth_registry,
+            dealer_commitments: core::array::from_fn(|_| vec![None; BEACON_SUBCOMMITTEE_SIZE]),
+            dealer_reveals: core::array::from_fn(|_| vec![None; BEACON_SUBCOMMITTEE_SIZE]),
             finalized_outputs: core::array::from_fn(|_| None),
+            used_wots_leaves: BTreeMap::new(),
             slash_log: Vec::new(),
         })
     }
@@ -453,25 +1018,319 @@ impl HyperscaleBeaconCluster {
         self.retry_nonce
     }
 
+    pub const fn phase(&self) -> BeaconRoundPhase {
+        self.phase
+    }
+
+    pub const fn reveal_deadline_secs(&self) -> u64 {
+        self.reveal_deadline_secs
+    }
+
     pub fn finalized_count(&self) -> usize {
         self.finalized_outputs.iter().filter(|o| o.is_some()).count()
+    }
+
+    pub fn committed_count(&self, subcommittee_id: u8) -> usize {
+        self.dealer_commitments
+            .get(subcommittee_id as usize)
+            .map_or(0, |v| v.iter().filter(|c| c.is_some()).count())
+    }
+
+    pub fn revealed_count(&self, subcommittee_id: u8) -> usize {
+        self.dealer_reveals
+            .get(subcommittee_id as usize)
+            .map_or(0, |v| v.iter().filter(|r| r.is_some()).count())
     }
 
     pub fn slash_log(&self) -> &[BeaconSlashRecord] {
         &self.slash_log
     }
 
+    /// Return the 32-byte WOTS+ key commitment roots of all `256` members of `subcommittee_id`.
     pub fn subcommittee_members(&self, subcommittee_id: u8) -> Option<&[[u8; 32]]> {
+        self.subcommittee_key_roots
+            .get(subcommittee_id as usize)
+            .map(Vec::as_slice)
+    }
+
+    /// Return the registered [`HashOtsPublicKey`]s of all `256` members of `subcommittee_id`.
+    pub fn subcommittee_public_keys(&self, subcommittee_id: u8) -> Option<&[HashOtsPublicKey]> {
         self.subcommittees
             .get(subcommittee_id as usize)
             .map(Vec::as_slice)
     }
 
-    /// Verify and record one sub-committee's `2f + 1` (`>= 171`) finalized beacon output.
+    /// Verify one member's WOTS+ signature via [`ValidatorAuthRegistry`] and enforce single-use
+    /// leaf anti-reuse (allowing only idempotent re-verification of the exact same message digest).
+    fn verify_member_wots_sig(
+        &self,
+        subcommittee_id: u8,
+        member_index: u16,
+        msg_digest: &[u8; 32],
+        sig: &ValidatorVoteSig,
+        pending_leaves: &mut BTreeMap<(ValidatorId, u32), [u8; 32]>,
+    ) -> Result<(), HyperscaleBeaconError> {
+        let pk = &self.subcommittees[subcommittee_id as usize][member_index as usize];
+        if sig.validator_id != pk.validator_id {
+            return Err(HyperscaleBeaconError::InvalidVoteAuthentication {
+                subcommittee_id,
+                signer_index: member_index,
+            });
+        }
+        let leaf_idx = extract_validated_wots_leaf(sig).map_err(|_| {
+            HyperscaleBeaconError::InvalidVoteAuthentication {
+                subcommittee_id,
+                signer_index: member_index,
+            }
+        })?;
+        if !self
+            .auth_registry
+            .verify_validator_vote_non_repudiable(pk.validator_id, msg_digest, sig)
+        {
+            return Err(HyperscaleBeaconError::InvalidVoteAuthentication {
+                subcommittee_id,
+                signer_index: member_index,
+            });
+        }
+        let key = (pk.validator_id, leaf_idx);
+        if let Some(prev_msg) = self.used_wots_leaves.get(&key) {
+            if !ct_eq_32(prev_msg, msg_digest) {
+                return Err(HyperscaleBeaconError::WotsLeafReused {
+                    validator_id: pk.validator_id,
+                    leaf_index: leaf_idx,
+                });
+            }
+        }
+        if let Some(prev_msg) = pending_leaves.get(&key) {
+            if !ct_eq_32(prev_msg, msg_digest) {
+                return Err(HyperscaleBeaconError::WotsLeafReused {
+                    validator_id: pk.validator_id,
+                    leaf_index: leaf_idx,
+                });
+            }
+        }
+        pending_leaves.insert(key, *msg_digest);
+        Ok(())
+    }
+
+    /// Phase 1 (`HIGH-02`): Verify and lock a dealer's WOTS+-signed commitment before any reveal opens.
+    pub fn submit_dealer_commitment(
+        &mut self,
+        msg: SignedDealerCommitment,
+    ) -> Result<(), HyperscaleBeaconError> {
+        if self.phase != BeaconRoundPhase::CommitPhase {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "dealer commitments are only accepted during CommitPhase",
+            ));
+        }
+        let cid = msg.subcommittee_id as usize;
+        if cid >= BEACON_SUBCOMMITTEES_K {
+            return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(
+                msg.subcommittee_id,
+            ));
+        }
+        if (msg.member_index as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+            return Err(HyperscaleBeaconError::InvalidSignerSet(
+                "dealer member_index >= 256",
+            ));
+        }
+        if msg.chain_id != self.chain_id
+            || msg.rotation_epoch != self.rotation_epoch
+            || msg.retry_nonce != self.retry_nonce
+        {
+            return Err(HyperscaleBeaconError::ContextMismatch(
+                "dealer commitment does not match active (chain_id, rotation_epoch, retry_nonce)",
+            ));
+        }
+        let member_root = self.subcommittee_key_roots[cid][msg.member_index as usize];
+        let sign_msg = compute_dealer_commitment_signing_message(
+            self.chain_id,
+            self.rotation_epoch,
+            self.retry_nonce,
+            msg.subcommittee_id,
+            msg.member_index,
+            &member_root,
+            &msg.commitment,
+        );
+        let mut pending_leaves = BTreeMap::new();
+        self.verify_member_wots_sig(
+            msg.subcommittee_id,
+            msg.member_index,
+            &sign_msg,
+            &msg.signature,
+            &mut pending_leaves,
+        )?;
+
+        if let Some(existing) = self.dealer_commitments[cid][msg.member_index as usize] {
+            if !ct_eq_32(&existing, &msg.commitment) {
+                return Err(HyperscaleBeaconError::ConflictingDealerCommitment {
+                    subcommittee_id: msg.subcommittee_id,
+                    member_index: msg.member_index,
+                });
+            }
+            self.used_wots_leaves.extend(pending_leaves);
+            return Ok(());
+        }
+        self.used_wots_leaves.extend(pending_leaves);
+        self.dealer_commitments[cid][msg.member_index as usize] = Some(msg.commitment);
+        Ok(())
+    }
+
+    /// Lock all `K = 10` sub-committees' dealer commitments (requiring `>= t = 86` per
+    /// sub-committee) and open `RevealPhase` with consensus deadline `reveal_deadline_secs`.
+    pub fn open_reveal_phase(
+        &mut self,
+        reveal_deadline_secs: u64,
+    ) -> Result<(), HyperscaleBeaconError> {
+        if self.phase != BeaconRoundPhase::CommitPhase {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "RevealPhase is already open",
+            ));
+        }
+        if reveal_deadline_secs == 0 {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "reveal_deadline_secs must be > 0",
+            ));
+        }
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            let have = self.committed_count(c as u8);
+            if have < BEACON_THRESHOLD_T {
+                return Err(HyperscaleBeaconError::InsufficientCommitments {
+                    subcommittee_id: c as u8,
+                    have,
+                    need: BEACON_THRESHOLD_T,
+                });
+            }
+        }
+        self.phase = BeaconRoundPhase::RevealPhase;
+        self.reveal_deadline_secs = reveal_deadline_secs;
+        Ok(())
+    }
+
+    /// Phase 2a (`HIGH-02`): Verify a committed dealer's WOTS+-signed secret reveal against its
+    /// locked Phase-1 commitment.
+    pub fn submit_dealer_reveal(
+        &mut self,
+        msg: SignedDealerReveal,
+    ) -> Result<(), HyperscaleBeaconError> {
+        if self.phase != BeaconRoundPhase::RevealPhase {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "dealer reveals are only accepted during RevealPhase",
+            ));
+        }
+        let cid = msg.subcommittee_id as usize;
+        if cid >= BEACON_SUBCOMMITTEES_K {
+            return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(
+                msg.subcommittee_id,
+            ));
+        }
+        if (msg.member_index as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+            return Err(HyperscaleBeaconError::InvalidSignerSet(
+                "dealer member_index >= 256",
+            ));
+        }
+        if msg.chain_id != self.chain_id
+            || msg.rotation_epoch != self.rotation_epoch
+            || msg.retry_nonce != self.retry_nonce
+        {
+            return Err(HyperscaleBeaconError::ContextMismatch(
+                "dealer reveal does not match active (chain_id, rotation_epoch, retry_nonce)",
+            ));
+        }
+        if !is_canonical(msg.secret.as_u128()) {
+            return Err(HyperscaleBeaconError::NonCanonicalFieldElement);
+        }
+        let expected_commit = self.dealer_commitments[cid][msg.member_index as usize].ok_or(
+            HyperscaleBeaconError::DealerNotCommitted {
+                subcommittee_id: msg.subcommittee_id,
+                member_index: msg.member_index,
+            },
+        )?;
+        let member_root = self.subcommittee_key_roots[cid][msg.member_index as usize];
+        if !verify_dealer_reveal(
+            self.chain_id,
+            self.rotation_epoch,
+            self.retry_nonce,
+            msg.subcommittee_id,
+            &member_root,
+            msg.secret,
+            &msg.blinding,
+            &expected_commit,
+        ) {
+            return Err(HyperscaleBeaconError::InvalidDealerReveal {
+                subcommittee_id: msg.subcommittee_id,
+                member_index: msg.member_index,
+            });
+        }
+        let sign_msg = compute_dealer_reveal_signing_message(
+            self.chain_id,
+            self.rotation_epoch,
+            self.retry_nonce,
+            msg.subcommittee_id,
+            msg.member_index,
+            &member_root,
+            msg.secret,
+            &msg.blinding,
+        );
+        let mut pending_leaves = BTreeMap::new();
+        self.verify_member_wots_sig(
+            msg.subcommittee_id,
+            msg.member_index,
+            &sign_msg,
+            &msg.signature,
+            &mut pending_leaves,
+        )?;
+        self.used_wots_leaves.extend(pending_leaves);
+        self.dealer_reveals[cid][msg.member_index as usize] = Some(msg.secret);
+        Ok(())
+    }
+
+    /// Deterministically compute the expected `field_output` for `subcommittee_id` from all
+    /// locked dealer reveals. Returns `Ok(None)` if any locked dealer has not yet revealed.
+    pub fn expected_subcommittee_field_output(
+        &self,
+        subcommittee_id: u8,
+    ) -> Result<Option<PublicField>, HyperscaleBeaconError> {
+        let cid = subcommittee_id as usize;
+        if cid >= BEACON_SUBCOMMITTEES_K {
+            return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(
+                subcommittee_id,
+            ));
+        }
+        if self.phase != BeaconRoundPhase::RevealPhase {
+            return Ok(None);
+        }
+        let mut sum = 0u128;
+        let mut committed = 0usize;
+        for m in 0..BEACON_SUBCOMMITTEE_SIZE {
+            if self.dealer_commitments[cid][m].is_some() {
+                committed += 1;
+                let Some(secret) = self.dealer_reveals[cid][m] else {
+                    return Ok(None);
+                };
+                sum = add_mod(sum, secret.as_u128());
+            }
+        }
+        if committed < BEACON_THRESHOLD_T {
+            return Ok(None);
+        }
+        let field = PublicField::new(sum)
+            .map_err(|_| HyperscaleBeaconError::NonCanonicalFieldElement)?;
+        Ok(Some(field))
+    }
+
+    /// Phase 2b (`CRIT-04` + `HIGH-02`): Verify and record one sub-committee's `2f + 1` (`>= 171`)
+    /// WOTS+-authenticated beacon output, strictly verifying `field_output` equals the
+    /// deterministic sum of all locked committed dealer reveals in `subcommittee_id`.
     pub fn submit_subcommittee_output(
         &mut self,
         output: SubCommitteeBeaconOutput,
     ) -> Result<(), HyperscaleBeaconError> {
+        if self.phase != BeaconRoundPhase::RevealPhase {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "sub-committee outputs are only accepted during RevealPhase",
+            ));
+        }
         let cid = output.subcommittee_id as usize;
         if cid >= BEACON_SUBCOMMITTEES_K {
             return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(
@@ -490,6 +1349,23 @@ impl HyperscaleBeaconCluster {
             return Err(HyperscaleBeaconError::NonCanonicalFieldElement);
         }
 
+        // HIGH-02: Require all locked commitments in this sub-committee to be revealed and match.
+        let expected_field = match self.expected_subcommittee_field_output(output.subcommittee_id)? {
+            Some(f) => f,
+            None => {
+                return Err(HyperscaleBeaconError::IncompleteDealerReveals {
+                    subcommittee_id: output.subcommittee_id,
+                    revealed: self.revealed_count(output.subcommittee_id),
+                    committed: self.committed_count(output.subcommittee_id),
+                });
+            }
+        };
+        if output.field_output != expected_field {
+            return Err(HyperscaleBeaconError::FieldOutputMismatch {
+                subcommittee_id: output.subcommittee_id,
+            });
+        }
+
         let expected_digest = compute_subcommittee_output_digest(
             self.chain_id,
             self.rotation_epoch,
@@ -503,9 +1379,9 @@ impl HyperscaleBeaconCluster {
             ));
         }
 
-        if output.signer_indices.len() != output.vote_tags.len() {
+        if output.signer_indices.len() != output.vote_signatures.len() {
             return Err(HyperscaleBeaconError::InvalidSignerSet(
-                "signer_indices and vote_tags length mismatch",
+                "signer_indices and vote_signatures length mismatch",
             ));
         }
         if output.signer_indices.len() < BEACON_BFT_QUORUM {
@@ -520,9 +1396,14 @@ impl HyperscaleBeaconCluster {
             ));
         }
 
-        let members = &self.subcommittees[cid];
+        let member_roots = &self.subcommittee_key_roots[cid];
         let mut prev_idx: Option<u16> = None;
-        for (&idx, tag) in output.signer_indices.iter().zip(output.vote_tags.iter()) {
+        let mut pending_leaves = BTreeMap::new();
+        for (&idx, sig) in output
+            .signer_indices
+            .iter()
+            .zip(output.vote_signatures.iter())
+        {
             if (idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
                 return Err(HyperscaleBeaconError::InvalidSignerSet(
                     "signer index >= 256",
@@ -537,21 +1418,22 @@ impl HyperscaleBeaconCluster {
             }
             prev_idx = Some(idx);
 
-            let expected_tag = compute_subcommittee_vote_tag(
+            let sign_msg = compute_subcommittee_vote_signing_message(
                 self.chain_id,
                 self.rotation_epoch,
                 self.retry_nonce,
                 output.subcommittee_id,
                 idx,
-                &members[idx as usize],
+                &member_roots[idx as usize],
                 &output.output_digest,
             );
-            if !ct_eq_32(tag, &expected_tag) {
-                return Err(HyperscaleBeaconError::InvalidVoteAuthentication {
-                    subcommittee_id: output.subcommittee_id,
-                    signer_index: idx,
-                });
-            }
+            self.verify_member_wots_sig(
+                output.subcommittee_id,
+                idx,
+                &sign_msg,
+                sig,
+                &mut pending_leaves,
+            )?;
         }
 
         if let Some(existing) = &self.finalized_outputs[cid] {
@@ -560,9 +1442,11 @@ impl HyperscaleBeaconCluster {
                     output.subcommittee_id,
                 ));
             }
+            self.used_wots_leaves.extend(pending_leaves);
             return Ok(());
         }
 
+        self.used_wots_leaves.extend(pending_leaves);
         self.finalized_outputs[cid] = Some(output);
         Ok(())
     }
@@ -618,57 +1502,143 @@ impl HyperscaleBeaconCluster {
         })
     }
 
-    /// Abort an incomplete beacon attempt, slash non-revealing dealers in the aborted
-    /// sub-committee(s), wipe all partial outputs (eliminating selective-drop bias), and
-    /// deterministically increment `retry_nonce` for a clean retry round.
+    /// Abort an incomplete beacon attempt (`CRIT-06` hardened):
+    /// Requires a `2f + 1` (`>= 171`) WOTS+-signed [`BeaconAbortCertificate`] from an unfinalized
+    /// sub-committee strictly after `reveal_deadline_secs`, naming ONLY dealers with locked
+    /// Phase-1 commitments lacking valid Phase-2 reveals. Wipes all partial outputs, commitments,
+    /// and reveals across all 10 sub-committees, records slashes, and advances `retry_nonce`.
     pub fn abort_and_retry(
         &mut self,
-        aborted_non_revealers: &[(u8, Vec<u16>)],
+        cert: &BeaconAbortCertificate,
+        now_secs: u64,
     ) -> Result<BeaconRetryReceipt, HyperscaleBeaconError> {
+        if self.phase != BeaconRoundPhase::RevealPhase {
+            return Err(HyperscaleBeaconError::InvalidPhase(
+                "abort_and_retry requires RevealPhase with locked commitments",
+            ));
+        }
         if self.finalized_count() == BEACON_SUBCOMMITTEES_K {
             return Err(HyperscaleBeaconError::InvalidAbortReport(
                 "cannot abort a round where all 10 sub-committees already finalized",
             ));
         }
-        if aborted_non_revealers.is_empty() {
+        if now_secs < self.reveal_deadline_secs {
+            return Err(HyperscaleBeaconError::RevealDeadlineNotReached {
+                now: now_secs,
+                deadline: self.reveal_deadline_secs,
+            });
+        }
+        if cert.chain_id != self.chain_id
+            || cert.rotation_epoch != self.rotation_epoch
+            || cert.retry_nonce != self.retry_nonce
+            || cert.reveal_deadline_secs != self.reveal_deadline_secs
+        {
+            return Err(HyperscaleBeaconError::ContextMismatch(
+                "BeaconAbortCertificate context does not match active round",
+            ));
+        }
+        let cid = cert.subcommittee_id as usize;
+        if cid >= BEACON_SUBCOMMITTEES_K {
+            return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(
+                cert.subcommittee_id,
+            ));
+        }
+        if self.finalized_outputs[cid].is_some() {
             return Err(HyperscaleBeaconError::InvalidAbortReport(
-                "abort report must name at least one non-revealing dealer",
+                "cannot report abort for an already finalized sub-committee",
+            ));
+        }
+        if cert.accused_non_revealers.is_empty() {
+            return Err(HyperscaleBeaconError::InvalidAbortReport(
+                "abort certificate must name at least one committed non-revealer",
             ));
         }
 
-        let mut newly_slashed = Vec::new();
-        let mut dedup = BTreeSet::new();
-        for (sub_id, indices) in aborted_non_revealers {
-            let cid = *sub_id as usize;
-            if cid >= BEACON_SUBCOMMITTEES_K {
-                return Err(HyperscaleBeaconError::SubcommitteeOutOfRange(*sub_id));
-            }
-            if self.finalized_outputs[cid].is_some() {
-                return Err(HyperscaleBeaconError::InvalidAbortReport(
-                    "cannot report abort for an already finalized sub-committee",
+        // Verify accused non-revealers are strictly ascending, in range, AND objectively
+        // committed without a valid reveal (impossible to falsely slash honest revealers!).
+        let mut prev_accused: Option<u16> = None;
+        let mut newly_slashed = Vec::with_capacity(cert.accused_non_revealers.len());
+        for &m_idx in &cert.accused_non_revealers {
+            if (m_idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+                return Err(HyperscaleBeaconError::InvalidSignerSet(
+                    "accused non-revealer member index >= 256",
                 ));
             }
-            if indices.is_empty() {
-                return Err(HyperscaleBeaconError::InvalidAbortReport(
-                    "aborted sub-committee must list non-revealer member indices",
-                ));
-            }
-            for &m_idx in indices {
-                if (m_idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
-                    return Err(HyperscaleBeaconError::InvalidSignerSet(
-                        "non-revealer member index >= 256",
+            if let Some(prev) = prev_accused {
+                if m_idx <= prev {
+                    return Err(HyperscaleBeaconError::InvalidAbortReport(
+                        "accused_non_revealers must be strictly ascending without duplicates",
                     ));
                 }
-                if dedup.insert((*sub_id, m_idx)) {
-                    newly_slashed.push(BeaconSlashRecord {
-                        rotation_epoch: self.rotation_epoch,
-                        retry_nonce: self.retry_nonce,
-                        subcommittee_id: *sub_id,
-                        member_index: m_idx,
-                        offender_pubkey: self.subcommittees[cid][m_idx as usize],
-                    });
+            }
+            prev_accused = Some(m_idx);
+            if self.dealer_commitments[cid][m_idx as usize].is_none() {
+                return Err(HyperscaleBeaconError::InvalidAbortReport(
+                    "accused member did not lock a dealer commitment",
+                ));
+            }
+            if self.dealer_reveals[cid][m_idx as usize].is_some() {
+                return Err(HyperscaleBeaconError::InvalidAbortReport(
+                    "cannot slash an honest dealer who submitted a valid reveal",
+                ));
+            }
+            newly_slashed.push(BeaconSlashRecord {
+                rotation_epoch: self.rotation_epoch,
+                retry_nonce: self.retry_nonce,
+                subcommittee_id: cert.subcommittee_id,
+                member_index: m_idx,
+                offender_pubkey: self.subcommittee_key_roots[cid][m_idx as usize],
+            });
+        }
+
+        // Verify >= 2f + 1 (171) genuine WOTS+ signatures from this sub-committee.
+        if cert.signer_indices.len() != cert.signatures.len() {
+            return Err(HyperscaleBeaconError::InvalidSignerSet(
+                "abort cert signer_indices and signatures length mismatch",
+            ));
+        }
+        if cert.signer_indices.len() < BEACON_BFT_QUORUM {
+            return Err(HyperscaleBeaconError::InsufficientQuorum {
+                have: cert.signer_indices.len(),
+                need: BEACON_BFT_QUORUM,
+            });
+        }
+        if cert.signer_indices.len() > BEACON_SUBCOMMITTEE_SIZE {
+            return Err(HyperscaleBeaconError::InvalidSignerSet(
+                "abort cert signer count exceeds 256",
+            ));
+        }
+        let abort_msg = compute_abort_cert_signing_message(
+            self.chain_id,
+            self.rotation_epoch,
+            self.retry_nonce,
+            cert.subcommittee_id,
+            cert.reveal_deadline_secs,
+            &cert.accused_non_revealers,
+        );
+        let mut prev_signer: Option<u16> = None;
+        let mut pending_leaves = BTreeMap::new();
+        for (&idx, sig) in cert.signer_indices.iter().zip(cert.signatures.iter()) {
+            if (idx as usize) >= BEACON_SUBCOMMITTEE_SIZE {
+                return Err(HyperscaleBeaconError::InvalidSignerSet(
+                    "abort cert signer index >= 256",
+                ));
+            }
+            if let Some(prev) = prev_signer {
+                if idx <= prev {
+                    return Err(HyperscaleBeaconError::InvalidSignerSet(
+                        "abort cert signer_indices must be strictly ascending without duplicates",
+                    ));
                 }
             }
+            prev_signer = Some(idx);
+            self.verify_member_wots_sig(
+                cert.subcommittee_id,
+                idx,
+                &abort_msg,
+                sig,
+                &mut pending_leaves,
+            )?;
         }
 
         let next_retry = self
@@ -677,10 +1647,17 @@ impl HyperscaleBeaconCluster {
             .ok_or(HyperscaleBeaconError::ArithmeticOverflow("retry_nonce"))?;
         let aborted_nonce = self.retry_nonce;
 
-        // Wipe ALL partial outputs so no sub-committee output leaks across retries.
+        // Commit leaf burns, wipe ALL partial outputs, commitments, and reveals, and advance retry_nonce.
+        self.used_wots_leaves.extend(pending_leaves);
         for slot in &mut self.finalized_outputs {
             *slot = None;
         }
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            self.dealer_commitments[c].fill(None);
+            self.dealer_reveals[c].fill(None);
+        }
+        self.phase = BeaconRoundPhase::CommitPhase;
+        self.reveal_deadline_secs = 0;
         self.retry_nonce = next_retry;
         self.slash_log.extend(newly_slashed.iter().copied());
 
@@ -752,12 +1729,6 @@ impl WatchtowerCohortSelector {
 
     /// Deterministically select `w = 48` watchtowers from `incoming_next_epoch_cohort` using
     /// unbiased Fisher-Yates sortition seeded by `beacon.beacon_seed`.
-    ///
-    /// Strictly rejects:
-    /// - Duplicate validator pubkeys in either active or incoming sets,
-    /// - ANY overlap between `active_shard_committee` and `incoming_next_epoch_cohort`
-    ///   (zero overlap with active shard committee!),
-    /// - Fewer than `w = 48` eligible incoming cohort validators.
     pub fn select_watchtowers(
         beacon: &FinalizedHyperscaleBeacon,
         shard_id: u16,
@@ -814,8 +1785,7 @@ impl WatchtowerCohortSelector {
     }
 
     /// Select `w = 48` watchtowers from a broader candidate pool by explicitly excluding BOTH
-    /// `active_shard_committee` AND `reg_agg_committee` (enforcing `RegAgg intersect Watchtower == empty`
-    /// and zero overlap with the active shard committee!).
+    /// `active_shard_committee` AND `reg_agg_committee`.
     pub fn select_watchtowers_disjoint_from_active_and_reg_agg(
         beacon: &FinalizedHyperscaleBeacon,
         shard_id: u16,
@@ -898,6 +1868,85 @@ fn next_unbiased_u64(reader: &mut Shake256Reader, bound: u64) -> u64 {
             return v % bound;
         }
     }
+}
+
+// ============================================================================
+// Objective Cryptographic Fault Commitments & Witnesses (`CRIT-05`)
+// ============================================================================
+
+/// Compute canonical commitment over a shard's verified inbound claim amounts for `ForgedCumIn`.
+pub fn compute_verified_inbound_claims_root(claim_amounts: &[u128]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_WATCHTOWER_INBOUND_ROOT);
+    h.update(&(claim_amounts.len() as u64).to_le_bytes());
+    for &amt in claim_amounts {
+        h.update(&amt.to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// Compute canonical transaction authorization commitment bound into an account leaf.
+pub fn compute_tx_auth_commitment(tx_digest: &[u8; 32], ots_sig_bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_TX_AUTH_COMMIT);
+    h.update(tx_digest);
+    h.update(&(ots_sig_bytes.len() as u32).to_le_bytes());
+    h.update(ots_sig_bytes);
+    h.finalize()
+}
+
+/// Hash a shard account leaf `(account, balance, last_auth_digest)` committed in `accounts_root`.
+pub fn hash_shard_account_leaf(
+    account: &[u8; 32],
+    balance: u64,
+    last_auth_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_SHARD_ACCOUNT_LEAF);
+    h.update(account);
+    h.update(&balance.to_le_bytes());
+    h.update(last_auth_digest);
+    h.finalize()
+}
+
+/// Compute canonical `accounts_root` committing `(account_count, merkle_root_padded(account_leaves))`.
+pub fn compute_shard_accounts_root(account_leaves: &[[u8; 32]]) -> Result<[u8; 32], HyperscaleBeaconError> {
+    if account_leaves.is_empty() {
+        let mut h = Sha3_256::new();
+        h.update(DOMAIN_SHARD_ACCOUNTS_ROOT);
+        h.update(&0u64.to_le_bytes());
+        return Ok(h.finalize());
+    }
+    let tree_root = merkle_root_padded(account_leaves)
+        .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("account merkle tree overflow"))?;
+    Ok(finalize_shard_accounts_root(account_leaves.len() as u64, &tree_root))
+}
+
+fn finalize_shard_accounts_root(account_count: u64, tree_root: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_SHARD_ACCOUNTS_ROOT);
+    h.update(&account_count.to_le_bytes());
+    h.update(tree_root);
+    h.finalize()
+}
+
+/// Compute canonical shard wave header digest binding `(shard_id, wave_height, prev_state_root,
+/// committed_state_root, tx_digest)`.
+pub fn compute_wave_header_digest(
+    shard_id: u16,
+    wave_height: u64,
+    prev_state_root: &[u8; 32],
+    committed_state_root: &[u8; 32],
+    tx_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(DOMAIN_WAVE_HEADER_DIGEST);
+    h.update(&shard_id.to_le_bytes());
+    h.update(&wave_height.to_le_bytes());
+    h.update(prev_state_root);
+    h.update(committed_state_root);
+    h.update(tx_digest);
+    h.finalize()
 }
 
 /// Objective execution fault proven by an external full-execution watchtower within `T_maturity = 64 s`.
@@ -985,7 +2034,6 @@ impl WatchtowerFaultKind {
         }
     }
 
-    /// Encode fault payload into canonical bytes (`1` discriminant byte + `<= 64` payload bytes).
     fn encode_into(&self, out: &mut Vec<u8>) {
         match *self {
             Self::ForgedCumIn {
@@ -1118,7 +2166,368 @@ impl WatchtowerFaultKind {
     }
 }
 
-/// Compact watchtower fraud challenge (`<< 16,384 B`) emitted inside `T_maturity = 64 s`.
+/// Cryptographic fault witness objectively proving a [`WatchtowerFaultKind`] against finalized L1
+/// `GlobalCheckpointRoot`s (`CRIT-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchtowerFaultWitness {
+    /// Proves `ForgedCumIn` via finalized L1 shard inclusion plus either global teleport inflation,
+    /// local conservation failure, or committed inbound-claim ledger mismatch.
+    ForgedCumIn {
+        curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        prev_shard_inclusion_proof: Option<Box<FractalShardInclusionProof>>,
+        accounts_root: [u8; 32],
+        outbox_root: [u8; 32],
+        inbound_claim_amounts: Vec<u128>,
+    },
+    /// Proves `UnauthorizedDebit`: the exact `(debit_tx_digest, committed_invalid_sig)` committed
+    /// in the shard's L1-anchored `accounts_root` fails WOTS+ verification for `account_owner_pk`.
+    UnauthorizedDebit {
+        prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        prev_accounts_root: [u8; 32],
+        prev_outbox_root: [u8; 32],
+        prev_spent_nullifiers_root: [u8; 32],
+        curr_accounts_root: [u8; 32],
+        curr_outbox_root: [u8; 32],
+        curr_spent_nullifiers_root: [u8; 32],
+        account_leaf_index: u64,
+        prev_account_count: u64,
+        curr_account_count: u64,
+        prev_auth_digest: [u8; 32],
+        prev_account_merkle_path: Vec<[u8; 32]>,
+        curr_account_merkle_path: Vec<[u8; 32]>,
+        account_owner_pk: HashOtsPublicKey,
+        debit_tx_digest: [u8; 32],
+        committed_invalid_sig: ValidatorVoteSig,
+    },
+    /// Proves `InvalidStateRoot`: re-executing the L1-committed wave's valid WOTS+-signed debit
+    /// from `prev_shard_state_root` deterministically produces `reexecuted_state_root != committed_state_root`.
+    InvalidStateRoot {
+        prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        prev_accounts_root: [u8; 32],
+        prev_outbox_root: [u8; 32],
+        prev_spent_nullifiers_root: [u8; 32],
+        expected_outbox_root: [u8; 32],
+        expected_spent_nullifiers_root: [u8; 32],
+        account: [u8; 32],
+        account_leaf_index: u64,
+        account_count: u64,
+        prev_balance: u64,
+        prev_auth_digest: [u8; 32],
+        prev_account_merkle_path: Vec<[u8; 32]>,
+        debit_amount: u64,
+        tx_digest: [u8; 32],
+        valid_tx_sig: ValidatorVoteSig,
+        account_owner_pk: HashOtsPublicKey,
+    },
+    /// Proves `TurnstileCapBypass` directly from consecutive L1-anchored shard supply vectors
+    /// (`C - 1 -> C`) and `prev_shard_total_bond`.
+    TurnstileCapBypass {
+        prev_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+        curr_shard_inclusion_proof: Box<FractalShardInclusionProof>,
+    },
+}
+
+impl WatchtowerFaultWitness {
+    /// Encode this witness into canonical bounded bytes.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), HyperscaleBeaconError> {
+        match self {
+            Self::ForgedCumIn {
+                curr_shard_inclusion_proof,
+                prev_shard_inclusion_proof,
+                accounts_root,
+                outbox_root,
+                inbound_claim_amounts,
+            } => {
+                if inbound_claim_amounts.len() > MAX_WATCHTOWER_INBOUND_CLAIMS {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "inbound_claim_amounts exceeds MAX_WATCHTOWER_INBOUND_CLAIMS",
+                    ));
+                }
+                out.push(1);
+                out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+                match prev_shard_inclusion_proof {
+                    None => out.push(0),
+                    Some(prev) => {
+                        out.push(1);
+                        out.extend_from_slice(&prev.to_wire_bytes());
+                    }
+                }
+                out.extend_from_slice(accounts_root);
+                out.extend_from_slice(outbox_root);
+                out.push(inbound_claim_amounts.len() as u8);
+                for &amt in inbound_claim_amounts {
+                    out.extend_from_slice(&amt.to_le_bytes());
+                }
+            }
+            Self::UnauthorizedDebit {
+                prev_shard_inclusion_proof,
+                curr_shard_inclusion_proof,
+                prev_accounts_root,
+                prev_outbox_root,
+                prev_spent_nullifiers_root,
+                curr_accounts_root,
+                curr_outbox_root,
+                curr_spent_nullifiers_root,
+                account_leaf_index,
+                prev_account_count,
+                curr_account_count,
+                prev_auth_digest,
+                prev_account_merkle_path,
+                curr_account_merkle_path,
+                account_owner_pk,
+                debit_tx_digest,
+                committed_invalid_sig,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&prev_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(prev_accounts_root);
+                out.extend_from_slice(prev_outbox_root);
+                out.extend_from_slice(prev_spent_nullifiers_root);
+                out.extend_from_slice(curr_accounts_root);
+                out.extend_from_slice(curr_outbox_root);
+                out.extend_from_slice(curr_spent_nullifiers_root);
+                out.extend_from_slice(&account_leaf_index.to_le_bytes());
+                out.extend_from_slice(&prev_account_count.to_le_bytes());
+                out.extend_from_slice(&curr_account_count.to_le_bytes());
+                out.extend_from_slice(prev_auth_digest);
+                encode_hash_vec(prev_account_merkle_path, out)?;
+                encode_hash_vec(curr_account_merkle_path, out)?;
+                encode_ots_pubkey(account_owner_pk, out)?;
+                out.extend_from_slice(debit_tx_digest);
+                encode_vote_sig(committed_invalid_sig, out)?;
+            }
+            Self::InvalidStateRoot {
+                prev_shard_inclusion_proof,
+                curr_shard_inclusion_proof,
+                prev_accounts_root,
+                prev_outbox_root,
+                prev_spent_nullifiers_root,
+                expected_outbox_root,
+                expected_spent_nullifiers_root,
+                account,
+                account_leaf_index,
+                account_count,
+                prev_balance,
+                prev_auth_digest,
+                prev_account_merkle_path,
+                debit_amount,
+                tx_digest,
+                valid_tx_sig,
+                account_owner_pk,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&prev_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(prev_accounts_root);
+                out.extend_from_slice(prev_outbox_root);
+                out.extend_from_slice(prev_spent_nullifiers_root);
+                out.extend_from_slice(expected_outbox_root);
+                out.extend_from_slice(expected_spent_nullifiers_root);
+                out.extend_from_slice(account);
+                out.extend_from_slice(&account_leaf_index.to_le_bytes());
+                out.extend_from_slice(&account_count.to_le_bytes());
+                out.extend_from_slice(&prev_balance.to_le_bytes());
+                out.extend_from_slice(prev_auth_digest);
+                encode_hash_vec(prev_account_merkle_path, out)?;
+                out.extend_from_slice(&debit_amount.to_le_bytes());
+                out.extend_from_slice(tx_digest);
+                encode_vote_sig(valid_tx_sig, out)?;
+                encode_ots_pubkey(account_owner_pk, out)?;
+            }
+            Self::TurnstileCapBypass {
+                prev_shard_inclusion_proof,
+                curr_shard_inclusion_proof,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&prev_shard_inclusion_proof.to_wire_bytes());
+                out.extend_from_slice(&curr_shard_inclusion_proof.to_wire_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a bounded [`WatchtowerFaultWitness`] from `bytes` starting at `*off`.
+    pub fn decode_from(bytes: &[u8], off: &mut usize) -> Result<Self, HyperscaleBeaconError> {
+        if bytes.len().saturating_sub(*off) < 1 {
+            return Err(HyperscaleBeaconError::WireDecodeError(
+                "missing WatchtowerFaultWitness discriminant",
+            ));
+        }
+        let disc = bytes[*off];
+        *off += 1;
+        match disc {
+            1 => {
+                let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                if bytes.len().saturating_sub(*off) < 1 {
+                    return Err(HyperscaleBeaconError::WireDecodeError(
+                        "truncated ForgedCumIn prev flag",
+                    ));
+                }
+                let has_prev = bytes[*off];
+                *off += 1;
+                let prev_shard_inclusion_proof = match has_prev {
+                    0 => None,
+                    1 => Some(Box::new(read_inclusion_proof(bytes, off)?)),
+                    _ => {
+                        return Err(HyperscaleBeaconError::WireDecodeError(
+                            "invalid ForgedCumIn prev flag",
+                        ));
+                    }
+                };
+                let accounts_root = read_32(bytes, off)?;
+                let outbox_root = read_32(bytes, off)?;
+                if bytes.len().saturating_sub(*off) < 1 {
+                    return Err(HyperscaleBeaconError::WireDecodeError(
+                        "truncated ForgedCumIn claim count",
+                    ));
+                }
+                let count = bytes[*off] as usize;
+                *off += 1;
+                if count > MAX_WATCHTOWER_INBOUND_CLAIMS
+                    || bytes.len().saturating_sub(*off) < count * 16
+                {
+                    return Err(HyperscaleBeaconError::WireDecodeError(
+                        "invalid ForgedCumIn claim count",
+                    ));
+                }
+                let mut inbound_claim_amounts = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let amt = u128::from_le_bytes(
+                        bytes[*off..*off + 16].try_into().expect("16 bytes"),
+                    );
+                    *off += 16;
+                    inbound_claim_amounts.push(amt);
+                }
+                Ok(Self::ForgedCumIn {
+                    curr_shard_inclusion_proof,
+                    prev_shard_inclusion_proof,
+                    accounts_root,
+                    outbox_root,
+                    inbound_claim_amounts,
+                })
+            }
+            2 => {
+                let prev_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let prev_accounts_root = read_32(bytes, off)?;
+                let prev_outbox_root = read_32(bytes, off)?;
+                let prev_spent_nullifiers_root = read_32(bytes, off)?;
+                let curr_accounts_root = read_32(bytes, off)?;
+                let curr_outbox_root = read_32(bytes, off)?;
+                let curr_spent_nullifiers_root = read_32(bytes, off)?;
+                let account_leaf_index = read_u64(bytes, off)?;
+                let prev_account_count = read_u64(bytes, off)?;
+                let curr_account_count = read_u64(bytes, off)?;
+                let prev_auth_digest = read_32(bytes, off)?;
+                let prev_account_merkle_path = decode_hash_vec(bytes, off)?;
+                let curr_account_merkle_path = decode_hash_vec(bytes, off)?;
+                let account_owner_pk = decode_ots_pubkey(bytes, off)?;
+                let debit_tx_digest = read_32(bytes, off)?;
+                let committed_invalid_sig = decode_vote_sig(bytes, off)?;
+                Ok(Self::UnauthorizedDebit {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                    curr_accounts_root,
+                    curr_outbox_root,
+                    curr_spent_nullifiers_root,
+                    account_leaf_index,
+                    prev_account_count,
+                    curr_account_count,
+                    prev_auth_digest,
+                    prev_account_merkle_path,
+                    curr_account_merkle_path,
+                    account_owner_pk,
+                    debit_tx_digest,
+                    committed_invalid_sig,
+                })
+            }
+            3 => {
+                let prev_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let prev_accounts_root = read_32(bytes, off)?;
+                let prev_outbox_root = read_32(bytes, off)?;
+                let prev_spent_nullifiers_root = read_32(bytes, off)?;
+                let expected_outbox_root = read_32(bytes, off)?;
+                let expected_spent_nullifiers_root = read_32(bytes, off)?;
+                let account = read_32(bytes, off)?;
+                let account_leaf_index = read_u64(bytes, off)?;
+                let account_count = read_u64(bytes, off)?;
+                let prev_balance = read_u64(bytes, off)?;
+                let prev_auth_digest = read_32(bytes, off)?;
+                let prev_account_merkle_path = decode_hash_vec(bytes, off)?;
+                let debit_amount = read_u64(bytes, off)?;
+                let tx_digest = read_32(bytes, off)?;
+                let valid_tx_sig = decode_vote_sig(bytes, off)?;
+                let account_owner_pk = decode_ots_pubkey(bytes, off)?;
+                Ok(Self::InvalidStateRoot {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                    expected_outbox_root,
+                    expected_spent_nullifiers_root,
+                    account,
+                    account_leaf_index,
+                    account_count,
+                    prev_balance,
+                    prev_auth_digest,
+                    prev_account_merkle_path,
+                    debit_amount,
+                    tx_digest,
+                    valid_tx_sig,
+                    account_owner_pk,
+                })
+            }
+            4 => {
+                let prev_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                let curr_shard_inclusion_proof = Box::new(read_inclusion_proof(bytes, off)?);
+                Ok(Self::TurnstileCapBypass {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                })
+            }
+            _ => Err(HyperscaleBeaconError::WireDecodeError(
+                "unknown WatchtowerFaultWitness discriminant",
+            )),
+        }
+    }
+
+    /// Domain-separated SHA3-256 commitment over the canonical encoding of this fault witness.
+    pub fn digest(&self) -> Result<[u8; 32], HyperscaleBeaconError> {
+        let mut buf = Vec::with_capacity(4_096);
+        self.encode_into(&mut buf)?;
+        let mut h = Sha3_256::new();
+        h.update(DOMAIN_WATCHTOWER_WITNESS);
+        h.update(&buf);
+        Ok(h.finalize())
+    }
+}
+
+/// Trusted L1 consensus verification context supplied to [`WatchtowerChallengeVerifier::verify_challenge`]
+/// so watchtowers can NEVER spoof timestamps, wave headers, or shard states (`CRIT-05`).
+pub struct WatchtowerL1Context<'a> {
+    /// Trusted finalized `GlobalCheckpointRoot::global_root` at the challenged checkpoint `C`.
+    pub expected_global_root: &'a [u8; 32],
+    /// Finalized L1 `GlobalCheckpointRoot` at checkpoint `C`.
+    pub anchored_global_ckpt: &'a GlobalCheckpointRoot,
+    /// Previous finalized L1 `GlobalCheckpointRoot` at checkpoint `C - 1` and its trusted root.
+    pub prev_global_ckpt: Option<(&'a GlobalCheckpointRoot, &'a [u8; 32])>,
+    /// Current L1 consensus timestamp in seconds (`l1_now_secs - src_ts < T_MATURITY_SECS`).
+    pub l1_now_secs: u64,
+    /// Shard total validator bond at `C - 1` (required for `TurnstileCapBypass`).
+    pub prev_shard_total_bond: Option<u128>,
+    /// L1-committed wave header digest for `wave_height` (required for `InvalidStateRoot`).
+    pub expected_wave_header_digest: Option<&'a [u8; 32]>,
+}
+
+/// Compact WOTS+-signed watchtower fraud challenge (`<= 16,384 B`) emitted inside `T_maturity = 64 s`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchtowerFraudChallenge {
     pub chain_id: u64,
@@ -1133,11 +2542,12 @@ pub struct WatchtowerFraudChallenge {
     pub fault: WatchtowerFaultKind,
     pub committed_wave_header_digest: [u8; 32],
     pub witness_digest: [u8; 32],
-    pub watchtower_auth_tag: [u8; 32],
+    pub witness: WatchtowerFaultWitness,
+    pub watchtower_signature: ValidatorVoteSig,
 }
 
 impl WatchtowerFraudChallenge {
-    /// Compute the canonical challenge transcript digest bound into `watchtower_auth_tag`.
+    /// Compute the canonical challenge transcript digest bound into `watchtower_signature`.
     pub fn challenge_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(DOMAIN_WATCHTOWER_CHALLENGE);
@@ -1158,8 +2568,8 @@ impl WatchtowerFraudChallenge {
         h.finalize()
     }
 
-    /// Compute the canonical watchtower authentication tag for `challenge_digest`.
-    pub fn compute_auth_tag(
+    /// Compute the canonical signing message authenticated by the watchtower's WOTS+ key.
+    pub fn signing_message(
         watchtower_pubkey: &[u8; 32],
         cohort_root: &[u8; 32],
         challenge_digest: &[u8; 32],
@@ -1172,18 +2582,20 @@ impl WatchtowerFraudChallenge {
         h.finalize()
     }
 
-    /// Construct and sign a [`WatchtowerFraudChallenge`] against `assignment`.
+    /// Construct and sign a [`WatchtowerFraudChallenge`] using the assigned watchtower's genuine
+    /// stateful WOTS+ [`HashOtsValidatorKey`] (`CRIT-05`).
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed(
         assignment: &WatchtowerAssignment,
         watchtower_index: u8,
+        signer_key: &HashOtsValidatorKey,
         src_checkpoint_seq: u64,
         src_timestamp_secs: u64,
         challenge_timestamp_secs: u64,
         wave_height: u64,
         fault: WatchtowerFaultKind,
         committed_wave_header_digest: [u8; 32],
-        witness_digest: [u8; 32],
+        witness: WatchtowerFaultWitness,
     ) -> Result<Self, HyperscaleBeaconError> {
         let idx = watchtower_index as usize;
         if idx >= WATCHTOWERS_PER_SHARD {
@@ -1192,6 +2604,12 @@ impl WatchtowerFraudChallenge {
             ));
         }
         let watchtower_pubkey = assignment.watchtowers[idx];
+        if !ct_eq_32(&signer_key.public_commitment, &watchtower_pubkey) {
+            return Err(HyperscaleBeaconError::UnassignedWatchtower(
+                signer_key.public_commitment,
+            ));
+        }
+        let witness_digest = witness.digest()?;
         let mut challenge = Self {
             chain_id: assignment.chain_id,
             shard_id: assignment.shard_id,
@@ -1205,17 +2623,24 @@ impl WatchtowerFraudChallenge {
             fault,
             committed_wave_header_digest,
             witness_digest,
-            watchtower_auth_tag: [0u8; 32],
+            witness,
+            watchtower_signature: ValidatorVoteSig {
+                validator_id: signer_key.validator_id,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
         };
         let digest = challenge.challenge_digest();
-        challenge.watchtower_auth_tag =
-            Self::compute_auth_tag(&watchtower_pubkey, &assignment.cohort_root, &digest);
+        let sign_msg = Self::signing_message(&watchtower_pubkey, &assignment.cohort_root, &digest);
+        challenge.watchtower_signature = signer_key
+            .try_sign_message(&sign_msg)
+            .map_err(|_| HyperscaleBeaconError::WotsSigningFailed("watchtower challenge WOTS+ sign"))?;
         Ok(challenge)
     }
 
-    /// Bounded wire serialization (strictly `<= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES`).
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+    /// Bounded wire serialization (strictly checked `<= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES`).
+    pub fn to_wire_bytes(&self) -> Result<Vec<u8>, HyperscaleBeaconError> {
+        let mut out = Vec::with_capacity(4_096);
         out.extend_from_slice(&self.chain_id.to_le_bytes());
         out.extend_from_slice(&self.shard_id.to_le_bytes());
         out.extend_from_slice(&self.rotation_epoch.0.to_le_bytes());
@@ -1228,9 +2653,15 @@ impl WatchtowerFraudChallenge {
         self.fault.encode_into(&mut out);
         out.extend_from_slice(&self.committed_wave_header_digest);
         out.extend_from_slice(&self.witness_digest);
-        out.extend_from_slice(&self.watchtower_auth_tag);
-        debug_assert!(out.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
-        out
+        self.witness.encode_into(&mut out)?;
+        encode_vote_sig(&self.watchtower_signature, &mut out)?;
+        if out.len() > MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES {
+            return Err(HyperscaleBeaconError::WirePayloadTooLarge {
+                max: MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES,
+                actual: out.len(),
+            });
+        }
+        Ok(out)
     }
 
     /// Strictly bounded wire decoder for [`WatchtowerFraudChallenge`].
@@ -1242,13 +2673,16 @@ impl WatchtowerFraudChallenge {
             });
         }
         let prefix_len = 8 + 2 + 8 + 8 + 8 + 8 + 8 + 1 + 32;
-        if bytes.len() < prefix_len + 1 + 96 {
+        if bytes.len() < prefix_len + 1 + 64 {
             return Err(HyperscaleBeaconError::WireDecodeError(
                 "WatchtowerFraudChallenge truncated",
             ));
         }
         let chain_id = u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes"));
         let shard_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if (shard_id as usize) >= HYPERSCALE_SHARDS {
+            return Err(HyperscaleBeaconError::ShardOutOfRange(shard_id));
+        }
         let rotation_epoch = RotationEpoch(u64::from_le_bytes(
             bytes[10..18].try_into().expect("8 bytes"),
         ));
@@ -1258,22 +2692,31 @@ impl WatchtowerFraudChallenge {
             u64::from_le_bytes(bytes[34..42].try_into().expect("8 bytes"));
         let wave_height = u64::from_le_bytes(bytes[42..50].try_into().expect("8 bytes"));
         let watchtower_index = bytes[50];
+        if (watchtower_index as usize) >= WATCHTOWERS_PER_SHARD {
+            return Err(HyperscaleBeaconError::InvalidWatchtowerIndex(
+                watchtower_index,
+            ));
+        }
         let mut watchtower_pubkey = [0u8; 32];
         watchtower_pubkey.copy_from_slice(&bytes[51..83]);
 
         let (fault, fault_len) = WatchtowerFaultKind::decode_from(&bytes[83..])?;
-        let tail_off = 83 + fault_len;
-        if bytes.len() != tail_off + 96 {
+        let mut off = 83 + fault_len;
+        let committed_wave_header_digest = read_32(bytes, &mut off)?;
+        let witness_digest = read_32(bytes, &mut off)?;
+        let witness = WatchtowerFaultWitness::decode_from(bytes, &mut off)?;
+        let watchtower_signature = decode_vote_sig(bytes, &mut off)?;
+        if off != bytes.len() {
             return Err(HyperscaleBeaconError::WireDecodeError(
-                "WatchtowerFraudChallenge trailing length mismatch",
+                "WatchtowerFraudChallenge trailing bytes after signature",
             ));
         }
-        let mut committed_wave_header_digest = [0u8; 32];
-        committed_wave_header_digest.copy_from_slice(&bytes[tail_off..tail_off + 32]);
-        let mut witness_digest = [0u8; 32];
-        witness_digest.copy_from_slice(&bytes[tail_off + 32..tail_off + 64]);
-        let mut watchtower_auth_tag = [0u8; 32];
-        watchtower_auth_tag.copy_from_slice(&bytes[tail_off + 64..tail_off + 96]);
+        let recomputed_witness_digest = witness.digest()?;
+        if !ct_eq_32(&recomputed_witness_digest, &witness_digest) {
+            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                "decoded witness_digest does not match witness payload",
+            ));
+        }
 
         Ok(Self {
             chain_id,
@@ -1288,7 +2731,8 @@ impl WatchtowerFraudChallenge {
             fault,
             committed_wave_header_digest,
             witness_digest,
-            watchtower_auth_tag,
+            witness,
+            watchtower_signature,
         })
     }
 }
@@ -1304,14 +2748,18 @@ pub struct ShardFreezeOrder {
     pub order_digest: [u8; 32],
 }
 
-/// Verifier enforcing watchtower assignment, `< 64 s` maturity-window timing, non-trivial fault
-/// predicates, and constant-time authentication tags.
+/// Verifier enforcing watchtower assignment, genuine WOTS+ signatures via [`ValidatorAuthRegistry`],
+/// L1 consensus timestamp maturity-window checks, non-trivial fault predicates, and objective
+/// cryptographic fault witnesses (`CRIT-05`).
 pub struct WatchtowerChallengeVerifier;
 
 impl WatchtowerChallengeVerifier {
-    /// Verify `challenge` against `assignment` and emit an objective [`ShardFreezeOrder`].
+    /// Verify `challenge` against `assignment`, `auth_registry`, and trusted L1 `l1_ctx`,
+    /// emitting an objective [`ShardFreezeOrder`] iff cryptographic fraud is proven.
     pub fn verify_challenge(
         assignment: &WatchtowerAssignment,
+        auth_registry: &ValidatorAuthRegistry,
+        l1_ctx: &WatchtowerL1Context<'_>,
         challenge: &WatchtowerFraudChallenge,
     ) -> Result<ShardFreezeOrder, HyperscaleBeaconError> {
         if challenge.chain_id != assignment.chain_id
@@ -1333,33 +2781,72 @@ impl WatchtowerChallengeVerifier {
             ));
         }
 
-        // Challenge must arrive strictly before T_maturity = 64 s expires so destination shards
-        // freeze Shard #42 prior to minting any teleport claim.
-        if challenge.challenge_timestamp_secs < challenge.src_timestamp_secs {
+        // CRIT-05 (Timestamps): Anchor src_checkpoint_seq and src_timestamp_secs strictly to L1
+        // finalized GlobalCheckpointRoot, and verify maturity window against L1 consensus time!
+        if challenge.src_checkpoint_seq != l1_ctx.anchored_global_ckpt.checkpoint_seq.0
+            || challenge.src_timestamp_secs != l1_ctx.anchored_global_ckpt.timestamp_secs
+        {
+            return Err(HyperscaleBeaconError::ContextMismatch(
+                "challenge checkpoint_seq or src_timestamp_secs disagrees with L1 GlobalCheckpointRoot",
+            ));
+        }
+        if challenge.challenge_timestamp_secs < l1_ctx.anchored_global_ckpt.timestamp_secs
+            || challenge.challenge_timestamp_secs > l1_ctx.l1_now_secs
+            || l1_ctx.l1_now_secs < l1_ctx.anchored_global_ckpt.timestamp_secs
+        {
             return Err(HyperscaleBeaconError::ChallengeOutsideMaturityWindow {
-                src_ts: challenge.src_timestamp_secs,
+                src_ts: l1_ctx.anchored_global_ckpt.timestamp_secs,
                 challenge_ts: challenge.challenge_timestamp_secs,
             });
         }
-        let elapsed = challenge.challenge_timestamp_secs - challenge.src_timestamp_secs;
-        if elapsed >= T_MATURITY_SECS {
+        let l1_elapsed = l1_ctx.l1_now_secs - l1_ctx.anchored_global_ckpt.timestamp_secs;
+        let challenge_elapsed =
+            challenge.challenge_timestamp_secs - l1_ctx.anchored_global_ckpt.timestamp_secs;
+        if l1_elapsed >= T_MATURITY_SECS || challenge_elapsed >= T_MATURITY_SECS {
             return Err(HyperscaleBeaconError::ChallengeOutsideMaturityWindow {
-                src_ts: challenge.src_timestamp_secs,
-                challenge_ts: challenge.challenge_timestamp_secs,
+                src_ts: l1_ctx.anchored_global_ckpt.timestamp_secs,
+                challenge_ts: l1_ctx.l1_now_secs,
             });
         }
 
         challenge.fault.validate_non_trivial()?;
 
+        // CRIT-05 (Witness Digest Binding): Witness payload must match signed witness_digest.
+        let recomputed_witness_digest = challenge.witness.digest()?;
+        if !ct_eq_32(&recomputed_witness_digest, &challenge.witness_digest) {
+            return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                "challenge witness_digest does not match witness payload",
+            ));
+        }
+
+        // CRIT-05 (Asymmetric WOTS+ Signature): Verify assigned watchtower's genuine WOTS+ key.
+        let wt_vid = challenge.watchtower_signature.validator_id;
+        let wt_pk = auth_registry
+            .ots_keys
+            .get(&wt_vid)
+            .ok_or(HyperscaleBeaconError::InvalidChallengeSignature)?;
+        validate_ots_pubkey(wt_pk).map_err(|_| HyperscaleBeaconError::InvalidChallengeSignature)?;
+        if !ct_eq_32(&wt_pk.key_root(), &challenge.watchtower_pubkey) {
+            return Err(HyperscaleBeaconError::UnassignedWatchtower(wt_pk.key_root()));
+        }
+        let _leaf = extract_validated_wots_leaf(&challenge.watchtower_signature)
+            .map_err(|_| HyperscaleBeaconError::InvalidChallengeSignature)?;
         let digest = challenge.challenge_digest();
-        let expected_tag = WatchtowerFraudChallenge::compute_auth_tag(
+        let sign_msg = WatchtowerFraudChallenge::signing_message(
             &challenge.watchtower_pubkey,
             &assignment.cohort_root,
             &digest,
         );
-        if !ct_eq_32(&challenge.watchtower_auth_tag, &expected_tag) {
-            return Err(HyperscaleBeaconError::InvalidChallengeAuthTag);
+        if !auth_registry.verify_validator_vote_non_repudiable(
+            wt_vid,
+            &sign_msg,
+            &challenge.watchtower_signature,
+        ) {
+            return Err(HyperscaleBeaconError::InvalidChallengeSignature);
         }
+
+        // CRIT-05 (Objective Cryptographic Fault Witness Verification):
+        Self::verify_fault_witness(l1_ctx, challenge)?;
 
         let mut h = Sha3_256::new();
         h.update(DOMAIN_SHARD_FREEZE_ORDER);
@@ -1377,6 +2864,561 @@ impl WatchtowerChallengeVerifier {
             order_digest,
         })
     }
+
+    fn verify_fault_witness(
+        l1_ctx: &WatchtowerL1Context<'_>,
+        challenge: &WatchtowerFraudChallenge,
+    ) -> Result<(), HyperscaleBeaconError> {
+        match (challenge.fault, &challenge.witness) {
+            (
+                WatchtowerFaultKind::ForgedCumIn {
+                    claimed_cum_in,
+                    verified_cum_in,
+                },
+                WatchtowerFaultWitness::ForgedCumIn {
+                    curr_shard_inclusion_proof,
+                    prev_shard_inclusion_proof,
+                    accounts_root,
+                    outbox_root,
+                    inbound_claim_amounts,
+                },
+            ) => {
+                if curr_shard_inclusion_proof.shard_id != challenge.shard_id {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn inclusion proof shard_id mismatch",
+                    ));
+                }
+                curr_shard_inclusion_proof
+                    .verify_against_checkpoint(
+                        l1_ctx.anchored_global_ckpt,
+                        l1_ctx.expected_global_root,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "ForgedCumIn curr shard inclusion proof failed L1 verification",
+                        )
+                    })?;
+                if curr_shard_inclusion_proof.shard_supply.cum_in != claimed_cum_in {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn claimed_cum_in does not match L1-committed shard cum_in",
+                    ));
+                }
+
+                // Objective Proof Path A: Global teleport inflation (claimed_cum_in > global cum_out).
+                let global_cum_out = l1_ctx.anchored_global_ckpt.global_supply.cum_out;
+                if claimed_cum_in > global_cum_out && verified_cum_in <= global_cum_out {
+                    return Ok(());
+                }
+
+                // Objective Proof Path B: Local shard conservation failure in L1-committed supply.
+                if curr_shard_inclusion_proof
+                    .shard_supply
+                    .check_local_conservation(challenge.shard_id)
+                    .is_err()
+                {
+                    return Ok(());
+                }
+
+                // Objective Proof Path C: Committed inbound-claims ledger sum disagrees with cum_in.
+                let (prev_ckpt, prev_root) = l1_ctx.prev_global_ckpt.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn requires prev_global_ckpt when not globally inflated",
+                    ),
+                )?;
+                let prev_proof = prev_shard_inclusion_proof.as_ref().ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn missing prev_shard_inclusion_proof",
+                    ),
+                )?;
+                if prev_proof.shard_id != challenge.shard_id
+                    || l1_ctx.anchored_global_ckpt.checkpoint_seq.0
+                        != prev_ckpt.checkpoint_seq.0.saturating_add(1)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn prev_shard_inclusion_proof shard or checkpoint mismatch",
+                    ));
+                }
+                prev_proof
+                    .verify_against_checkpoint(prev_ckpt, prev_root)
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "ForgedCumIn prev shard inclusion proof failed L1 verification",
+                        )
+                    })?;
+
+                let claims_root = compute_verified_inbound_claims_root(inbound_claim_amounts);
+                let expected_state_root =
+                    compute_shard_state_root(accounts_root, outbox_root, &claims_root);
+                if !ct_eq_32(
+                    &expected_state_root,
+                    &curr_shard_inclusion_proof.shard_state_root,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn inbound claims root does not match committed shard_state_root",
+                    ));
+                }
+                let mut recomputed = prev_proof.shard_supply.cum_in;
+                for &amt in inbound_claim_amounts {
+                    recomputed = recomputed
+                        .checked_add(amt)
+                        .ok_or(HyperscaleBeaconError::ArithmeticOverflow("verified_cum_in sum"))?;
+                }
+                if recomputed != verified_cum_in || claimed_cum_in == recomputed {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "ForgedCumIn verified_cum_in mismatch or no actual cum_in discrepancy",
+                    ));
+                }
+                Ok(())
+            }
+            (
+                WatchtowerFaultKind::TurnstileCapBypass {
+                    prev_cum_out,
+                    next_cum_out,
+                    max_gross_cap,
+                },
+                WatchtowerFaultWitness::TurnstileCapBypass {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                },
+            ) => {
+                let (prev_ckpt, prev_root) = l1_ctx.prev_global_ckpt.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass requires prev_global_ckpt in WatchtowerL1Context",
+                    ),
+                )?;
+                let prev_bond = l1_ctx.prev_shard_total_bond.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass requires prev_shard_total_bond in WatchtowerL1Context",
+                    ),
+                )?;
+                if prev_shard_inclusion_proof.shard_id != challenge.shard_id
+                    || curr_shard_inclusion_proof.shard_id != challenge.shard_id
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass inclusion proof shard_id mismatch",
+                    ));
+                }
+                let expected_seq = prev_ckpt
+                    .checkpoint_seq
+                    .0
+                    .checked_add(1)
+                    .ok_or(HyperscaleBeaconError::ArithmeticOverflow("checkpoint_seq"))?;
+                if l1_ctx.anchored_global_ckpt.checkpoint_seq.0 != expected_seq {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass checkpoints must be contiguous (C - 1 -> C)",
+                    ));
+                }
+                prev_shard_inclusion_proof
+                    .verify_against_checkpoint(prev_ckpt, prev_root)
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "TurnstileCapBypass prev inclusion proof failed L1 verification",
+                        )
+                    })?;
+                curr_shard_inclusion_proof
+                    .verify_against_checkpoint(
+                        l1_ctx.anchored_global_ckpt,
+                        l1_ctx.expected_global_root,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "TurnstileCapBypass curr inclusion proof failed L1 verification",
+                        )
+                    })?;
+
+                if prev_shard_inclusion_proof.shard_supply.cum_out != prev_cum_out
+                    || curr_shard_inclusion_proof.shard_supply.cum_out != next_cum_out
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass cum_out values do not match L1-committed supply",
+                    ));
+                }
+                let liquid = prev_shard_inclusion_proof
+                    .shard_supply
+                    .express
+                    .checked_add(prev_shard_inclusion_proof.shard_supply.shielded)
+                    .ok_or(HyperscaleBeaconError::ArithmeticOverflow("prev liquid L_s"))?;
+                let ten_pct = liquid / 10;
+                let floor = TURNSTILE_FLOOR_VERN.min(ten_pct);
+                let computed_cap = ten_pct.min(floor.max(prev_bond));
+                if max_gross_cap != computed_cap {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "TurnstileCapBypass max_gross_cap does not match C - 1 TurnstileCap",
+                    ));
+                }
+                let delta = next_cum_out.checked_sub(prev_cum_out).ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness("next_cum_out < prev_cum_out"),
+                )?;
+                if delta <= computed_cap {
+                    return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                        "gross delta_out does not exceed computed TurnstileCap",
+                    ));
+                }
+                Ok(())
+            }
+            (
+                WatchtowerFaultKind::UnauthorizedDebit {
+                    account,
+                    claimed_balance,
+                    expected_balance,
+                },
+                WatchtowerFaultWitness::UnauthorizedDebit {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                    curr_accounts_root,
+                    curr_outbox_root,
+                    curr_spent_nullifiers_root,
+                    account_leaf_index,
+                    prev_account_count,
+                    curr_account_count,
+                    prev_auth_digest,
+                    prev_account_merkle_path,
+                    curr_account_merkle_path,
+                    account_owner_pk,
+                    debit_tx_digest,
+                    committed_invalid_sig,
+                },
+            ) => {
+                let (prev_ckpt, prev_root) = l1_ctx.prev_global_ckpt.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit requires prev_global_ckpt in WatchtowerL1Context",
+                    ),
+                )?;
+                if claimed_balance >= expected_balance {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit requires claimed_balance < expected_balance",
+                    ));
+                }
+                if prev_shard_inclusion_proof.shard_id != challenge.shard_id
+                    || curr_shard_inclusion_proof.shard_id != challenge.shard_id
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit inclusion proof shard_id mismatch",
+                    ));
+                }
+                prev_shard_inclusion_proof
+                    .verify_against_checkpoint(prev_ckpt, prev_root)
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "UnauthorizedDebit prev shard inclusion proof failed",
+                        )
+                    })?;
+                curr_shard_inclusion_proof
+                    .verify_against_checkpoint(
+                        l1_ctx.anchored_global_ckpt,
+                        l1_ctx.expected_global_root,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "UnauthorizedDebit curr shard inclusion proof failed",
+                        )
+                    })?;
+
+                let prev_state = compute_shard_state_root(
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                );
+                let curr_state = compute_shard_state_root(
+                    curr_accounts_root,
+                    curr_outbox_root,
+                    curr_spent_nullifiers_root,
+                );
+                if !ct_eq_32(&prev_state, &prev_shard_inclusion_proof.shard_state_root)
+                    || !ct_eq_32(&curr_state, &curr_shard_inclusion_proof.shard_state_root)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit state root preimage mismatch",
+                    ));
+                }
+
+                // Verify (account, expected_balance, prev_auth_digest) in prev_accounts_root.
+                if *prev_account_count == 0
+                    || *account_leaf_index >= *prev_account_count
+                    || *curr_account_count == 0
+                    || *account_leaf_index >= *curr_account_count
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit account_leaf_index out of bounds",
+                    ));
+                }
+                let prev_depth = padded_merkle_depth(*prev_account_count as usize)
+                    .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("bad prev_account_count"))?;
+                let curr_depth = padded_merkle_depth(*curr_account_count as usize)
+                    .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("bad curr_account_count"))?;
+                if prev_account_merkle_path.len() != prev_depth
+                    || curr_account_merkle_path.len() != curr_depth
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit account Merkle path depth mismatch",
+                    ));
+                }
+                let prev_leaf = hash_shard_account_leaf(&account, expected_balance, prev_auth_digest);
+                let prev_tree_root = fold_merkle_path_slice(
+                    prev_leaf,
+                    *account_leaf_index as usize,
+                    prev_account_merkle_path,
+                )
+                .map_err(|_| {
+                    HyperscaleBeaconError::InvalidFaultWitness("prev account Merkle fold failed")
+                })?;
+                if !ct_eq_32(
+                    &finalize_shard_accounts_root(*prev_account_count, &prev_tree_root),
+                    prev_accounts_root,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit prev account leaf not committed in prev_accounts_root",
+                    ));
+                }
+
+                // Verify (account, claimed_balance, auth_commit(debit_tx_digest, committed_invalid_sig))
+                // is ACTUALLY committed in curr_accounts_root (prevents framing an honest shard!).
+                let committed_auth = compute_tx_auth_commitment(
+                    debit_tx_digest,
+                    &committed_invalid_sig.ots_sig_bytes,
+                );
+                let curr_leaf = hash_shard_account_leaf(&account, claimed_balance, &committed_auth);
+                let curr_tree_root = fold_merkle_path_slice(
+                    curr_leaf,
+                    *account_leaf_index as usize,
+                    curr_account_merkle_path,
+                )
+                .map_err(|_| {
+                    HyperscaleBeaconError::InvalidFaultWitness("curr account Merkle fold failed")
+                })?;
+                if !ct_eq_32(
+                    &finalize_shard_accounts_root(*curr_account_count, &curr_tree_root),
+                    curr_accounts_root,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit curr account leaf/sig not committed in curr_accounts_root",
+                    ));
+                }
+
+                // Verify account_owner_pk binds to `account` AND the committed signature is INVALID!
+                validate_ots_pubkey(account_owner_pk)?;
+                if !ct_eq_32(&account_owner_pk.key_root(), &account) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit account_owner_pk does not match account",
+                    ));
+                }
+                if account_owner_pk.verify(debit_tx_digest, committed_invalid_sig) {
+                    return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                        "committed WOTS+ signature for debit is valid; no unauthorized debit",
+                    ));
+                }
+
+                let expected_wave_hdr = compute_wave_header_digest(
+                    challenge.shard_id,
+                    challenge.wave_height,
+                    &prev_state,
+                    &curr_state,
+                    debit_tx_digest,
+                );
+                if !ct_eq_32(&challenge.committed_wave_header_digest, &expected_wave_hdr) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "UnauthorizedDebit committed_wave_header_digest mismatch",
+                    ));
+                }
+                Ok(())
+            }
+            (
+                WatchtowerFaultKind::InvalidStateRoot {
+                    committed_state_root,
+                    reexecuted_state_root,
+                },
+                WatchtowerFaultWitness::InvalidStateRoot {
+                    prev_shard_inclusion_proof,
+                    curr_shard_inclusion_proof,
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                    expected_outbox_root,
+                    expected_spent_nullifiers_root,
+                    account,
+                    account_leaf_index,
+                    account_count,
+                    prev_balance,
+                    prev_auth_digest,
+                    prev_account_merkle_path,
+                    debit_amount,
+                    tx_digest,
+                    valid_tx_sig,
+                    account_owner_pk,
+                },
+            ) => {
+                let (prev_ckpt, prev_root) = l1_ctx.prev_global_ckpt.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot requires prev_global_ckpt in WatchtowerL1Context",
+                    ),
+                )?;
+                let l1_wave_hdr = l1_ctx.expected_wave_header_digest.ok_or(
+                    HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot requires expected_wave_header_digest in WatchtowerL1Context",
+                    ),
+                )?;
+                if prev_shard_inclusion_proof.shard_id != challenge.shard_id
+                    || curr_shard_inclusion_proof.shard_id != challenge.shard_id
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot inclusion proof shard_id mismatch",
+                    ));
+                }
+                prev_shard_inclusion_proof
+                    .verify_against_checkpoint(prev_ckpt, prev_root)
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "InvalidStateRoot prev shard inclusion proof failed",
+                        )
+                    })?;
+                curr_shard_inclusion_proof
+                    .verify_against_checkpoint(
+                        l1_ctx.anchored_global_ckpt,
+                        l1_ctx.expected_global_root,
+                    )
+                    .map_err(|_| {
+                        HyperscaleBeaconError::InvalidFaultWitness(
+                            "InvalidStateRoot curr shard inclusion proof failed",
+                        )
+                    })?;
+                if !ct_eq_32(
+                    &committed_state_root,
+                    &curr_shard_inclusion_proof.shard_state_root,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot committed_state_root disagrees with L1 checkpoint",
+                    ));
+                }
+                let prev_state = compute_shard_state_root(
+                    prev_accounts_root,
+                    prev_outbox_root,
+                    prev_spent_nullifiers_root,
+                );
+                if !ct_eq_32(&prev_state, &prev_shard_inclusion_proof.shard_state_root) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot prev state root preimage mismatch",
+                    ));
+                }
+
+                // Bind the exact wave transaction to the L1-committed wave header digest!
+                let expected_wave_hdr = compute_wave_header_digest(
+                    challenge.shard_id,
+                    challenge.wave_height,
+                    &prev_state,
+                    &committed_state_root,
+                    tx_digest,
+                );
+                if !ct_eq_32(&challenge.committed_wave_header_digest, &expected_wave_hdr)
+                    || !ct_eq_32(&expected_wave_hdr, l1_wave_hdr)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot wave header digest does not match L1 committed wave",
+                    ));
+                }
+
+                // Verify the pre-state leaf and valid WOTS+ transaction signature, then deterministically
+                // re-execute the transition and confirm reexecuted_state_root != committed_state_root.
+                if *account_count == 0
+                    || *account_leaf_index >= *account_count
+                    || *debit_amount == 0
+                    || *debit_amount > *prev_balance
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot invalid account or debit_amount",
+                    ));
+                }
+                let depth = padded_merkle_depth(*account_count as usize)
+                    .map_err(|_| HyperscaleBeaconError::InvalidFaultWitness("bad account_count"))?;
+                if prev_account_merkle_path.len() != depth {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot account Merkle path depth mismatch",
+                    ));
+                }
+                let prev_leaf = hash_shard_account_leaf(account, *prev_balance, prev_auth_digest);
+                let prev_tree_root = fold_merkle_path_slice(
+                    prev_leaf,
+                    *account_leaf_index as usize,
+                    prev_account_merkle_path,
+                )
+                .map_err(|_| {
+                    HyperscaleBeaconError::InvalidFaultWitness("prev account Merkle fold failed")
+                })?;
+                if !ct_eq_32(
+                    &finalize_shard_accounts_root(*account_count, &prev_tree_root),
+                    prev_accounts_root,
+                ) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot prev account leaf not committed in prev_accounts_root",
+                    ));
+                }
+
+                validate_ots_pubkey(account_owner_pk)?;
+                if !ct_eq_32(&account_owner_pk.key_root(), account)
+                    || !account_owner_pk.verify(tx_digest, valid_tx_sig)
+                {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot transaction signature failed verification",
+                    ));
+                }
+
+                let new_balance = prev_balance - debit_amount;
+                let new_auth = compute_tx_auth_commitment(tx_digest, &valid_tx_sig.ots_sig_bytes);
+                let new_leaf = hash_shard_account_leaf(account, new_balance, &new_auth);
+                let new_tree_root = fold_merkle_path_slice(
+                    new_leaf,
+                    *account_leaf_index as usize,
+                    prev_account_merkle_path,
+                )
+                .map_err(|_| {
+                    HyperscaleBeaconError::InvalidFaultWitness("reexecuted account Merkle fold failed")
+                })?;
+                let reexec_accounts_root =
+                    finalize_shard_accounts_root(*account_count, &new_tree_root);
+                let computed_reexec = compute_shard_state_root(
+                    &reexec_accounts_root,
+                    expected_outbox_root,
+                    expected_spent_nullifiers_root,
+                );
+                if !ct_eq_32(&computed_reexec, &reexecuted_state_root) {
+                    return Err(HyperscaleBeaconError::InvalidFaultWitness(
+                        "InvalidStateRoot reexecuted_state_root does not match deterministic replay",
+                    ));
+                }
+                if ct_eq_32(&computed_reexec, &committed_state_root) {
+                    return Err(HyperscaleBeaconError::TrivialNoFaultChallenge(
+                        "reexecuted state root matches committed state root",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(HyperscaleBeaconError::InvalidFaultWitness(
+                "WatchtowerFaultWitness variant does not match WatchtowerFaultKind",
+            )),
+        }
+    }
+}
+
+/// Helper computing `TurnstileCap(s, C - 1)` from previous supply and bond for callers.
+pub fn compute_expected_turnstile_cap(
+    prev_express: u128,
+    prev_shielded: u128,
+    prev_shard_total_bond: u128,
+) -> Result<u128, HyperscaleBeaconError> {
+    let liquid = prev_express
+        .checked_add(prev_shielded)
+        .ok_or(HyperscaleBeaconError::ArithmeticOverflow("liquid L_s"))?;
+    let ten_pct = liquid / 10;
+    let floor = TURNSTILE_FLOOR_VERN.min(ten_pct);
+    Ok(ten_pct.min(floor.max(prev_shard_total_bond)))
+}
+
+/// Re-export `VERN_PER_VRNM` unit constant check helper for watchtower supply tests.
+#[inline]
+pub const fn turnstile_floor_vrnm() -> u128 {
+    TURNSTILE_FLOOR_VERN / (VERN_PER_VRNM as u128)
 }
 
 // ============================================================================
@@ -1386,34 +3428,129 @@ impl WatchtowerChallengeVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hyperscale_das::{
+        CheckpointSeq, EmissionEpoch, FractalSumTree, FractalSupplyVectorV3, merkle_path_padded,
+    };
     use vernam_primitives::field::PRIME_P;
 
-    fn make_pubkey(tag: u32) -> [u8; 32] {
+    const TEST_WOTS_HEIGHT: u8 = 4; // 16 strictly single-use WOTS+ leaves per test validator
+
+    fn make_validator_key(validator_id: ValidatorId) -> HashOtsValidatorKey {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_TEST_PK_V6");
-        h.update(&tag.to_le_bytes());
-        h.finalize()
+        h.update(b"VRNM_TEST_BEACON_SK_V6");
+        h.update(&validator_id.to_le_bytes());
+        let seed = h.finalize();
+        HashOtsValidatorKey::from_seed_with_height(validator_id, seed, TEST_WOTS_HEIGHT)
     }
 
-    fn make_10x256_subcommittees(base: u32) -> Vec<Vec<[u8; 32]>> {
-        let mut out = Vec::with_capacity(BEACON_SUBCOMMITTEES_K);
+    fn make_10x256_keys(base: u64) -> (Vec<Vec<HashOtsValidatorKey>>, Vec<Vec<HashOtsPublicKey>>) {
+        let mut sks = Vec::with_capacity(BEACON_SUBCOMMITTEES_K);
+        let mut pks = Vec::with_capacity(BEACON_SUBCOMMITTEES_K);
         for c in 0..BEACON_SUBCOMMITTEES_K {
-            let mut members = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+            let mut sub_sks = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
+            let mut sub_pks = Vec::with_capacity(BEACON_SUBCOMMITTEE_SIZE);
             for m in 0..BEACON_SUBCOMMITTEE_SIZE {
-                members.push(make_pubkey(base + (c * 1_000 + m) as u32));
+                let vid = base + (c * 1_000 + m) as u64;
+                let sk = make_validator_key(vid);
+                sub_pks.push(sk.public_key());
+                sub_sks.push(sk);
             }
-            out.push(members);
+            sks.push(sub_sks);
+            pks.push(sub_pks);
         }
-        out
+        (sks, pks)
     }
 
-    fn make_valid_subcommittee_output(
-        cluster: &HyperscaleBeaconCluster,
+    fn dealer_secret_and_blinding(sub_id: u8, member_idx: usize, seed_tag: u64) -> (PublicField, [u8; 32]) {
+        let val = ((seed_tag as u128)
+            .wrapping_mul(65_537)
+            .wrapping_add((sub_id as u128) * 10_000)
+            .wrapping_add((member_idx as u128) + 1))
+            % PRIME_P;
+        let secret = PublicField::new(val).unwrap();
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_TEST_BLIND_V6");
+        h.update(&seed_tag.to_le_bytes());
+        h.update(&[sub_id]);
+        h.update(&(member_idx as u16).to_le_bytes());
+        (secret, h.finalize())
+    }
+
+    /// Run Phase-1 commits for `num_dealers` (`>= 86`) across all 10 sub-committees and open RevealPhase.
+    fn run_commit_phase_all_10(
+        cluster: &mut HyperscaleBeaconCluster,
+        sks: &[Vec<HashOtsValidatorKey>],
+        num_dealers: usize,
+        seed_tag: u64,
+        reveal_deadline_secs: u64,
+    ) {
+        let chain_id = cluster.chain_id();
+        let epoch = cluster.rotation_epoch();
+        let nonce = cluster.retry_nonce();
+        for c in 0..BEACON_SUBCOMMITTEES_K {
+            for m in 0..num_dealers {
+                let (secret, blinding) = dealer_secret_and_blinding(c as u8, m, seed_tag);
+                let commit = compute_dealer_commitment(
+                    chain_id,
+                    epoch,
+                    nonce,
+                    c as u8,
+                    &sks[c][m].public_commitment,
+                    secret,
+                    &blinding,
+                );
+                let signed = SignedDealerCommitment::sign(
+                    chain_id,
+                    epoch,
+                    nonce,
+                    c as u8,
+                    m as u16,
+                    commit,
+                    &sks[c][m],
+                )
+                .unwrap();
+                cluster.submit_dealer_commitment(signed).unwrap();
+            }
+        }
+        cluster.open_reveal_phase(reveal_deadline_secs).unwrap();
+    }
+
+    /// Submit Phase-2 reveals for `0..reveal_count` dealers in `sub_id`.
+    fn run_reveals_for_subcommittee(
+        cluster: &mut HyperscaleBeaconCluster,
+        sks: &[Vec<HashOtsValidatorKey>],
         sub_id: u8,
-        field_val: u128,
+        reveal_count: usize,
+        seed_tag: u64,
+    ) {
+        let chain_id = cluster.chain_id();
+        let epoch = cluster.rotation_epoch();
+        let nonce = cluster.retry_nonce();
+        let cid = sub_id as usize;
+        for m in 0..reveal_count {
+            let (secret, blinding) = dealer_secret_and_blinding(sub_id, m, seed_tag);
+            let signed = SignedDealerReveal::sign(
+                chain_id,
+                epoch,
+                nonce,
+                sub_id,
+                m as u16,
+                secret,
+                blinding,
+                &sks[cid][m],
+            )
+            .unwrap();
+            cluster.submit_dealer_reveal(signed).unwrap();
+        }
+    }
+
+    fn sign_subcommittee_output(
+        cluster: &HyperscaleBeaconCluster,
+        sks: &[Vec<HashOtsValidatorKey>],
+        sub_id: u8,
+        field_output: PublicField,
         num_signers: usize,
     ) -> SubCommitteeBeaconOutput {
-        let field_output = PublicField::new(field_val % PRIME_P).unwrap();
         let output_digest = compute_subcommittee_output_digest(
             cluster.chain_id(),
             cluster.rotation_epoch(),
@@ -1421,21 +3558,22 @@ mod tests {
             sub_id,
             field_output,
         );
-        let members = cluster.subcommittee_members(sub_id).unwrap();
+        let cid = sub_id as usize;
         let mut signer_indices = Vec::with_capacity(num_signers);
-        let mut vote_tags = Vec::with_capacity(num_signers);
+        let mut vote_signatures = Vec::with_capacity(num_signers);
         for idx in 0..num_signers {
             let m = idx as u16;
-            signer_indices.push(m);
-            vote_tags.push(compute_subcommittee_vote_tag(
+            let sign_msg = compute_subcommittee_vote_signing_message(
                 cluster.chain_id(),
                 cluster.rotation_epoch(),
                 cluster.retry_nonce(),
                 sub_id,
                 m,
-                &members[idx],
+                &sks[cid][idx].public_commitment,
                 &output_digest,
-            ));
+            );
+            signer_indices.push(m);
+            vote_signatures.push(sks[cid][idx].try_sign_message(&sign_msg).unwrap());
         }
         SubCommitteeBeaconOutput {
             chain_id: cluster.chain_id(),
@@ -1445,56 +3583,71 @@ mod tests {
             field_output,
             output_digest,
             signer_indices,
-            vote_tags,
+            vote_signatures,
         }
     }
 
+    fn finalize_full_beacon(
+        chain_id: u64,
+        epoch: RotationEpoch,
+        base_id: u64,
+    ) -> FinalizedHyperscaleBeacon {
+        let (sks, pks) = make_10x256_keys(base_id);
+        let mut cluster = HyperscaleBeaconCluster::new(chain_id, epoch, pks).unwrap();
+        run_commit_phase_all_10(&mut cluster, &sks, BEACON_THRESHOLD_T, base_id, 5_000);
+        for c in 0..BEACON_SUBCOMMITTEES_K as u8 {
+            run_reveals_for_subcommittee(&mut cluster, &sks, c, BEACON_THRESHOLD_T, base_id);
+            let field = cluster.expected_subcommittee_field_output(c).unwrap().unwrap();
+            let out = sign_subcommittee_output(&cluster, &sks, c, field, BEACON_BFT_QUORUM);
+            cluster.submit_subcommittee_output(out).unwrap();
+        }
+        cluster.finalize_round().unwrap()
+    }
+
     #[test]
-    fn test_10x256_strict_all_k_beacon_fails_on_9_of_10_and_succeeds_on_10_of_10() {
-        let subs = make_10x256_subcommittees(10_000);
-        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(5), subs).unwrap();
+    fn test_10x256_strict_all_k_beacon_wots_commit_reveal_and_crit04_high02_low01() {
+        let (sks, pks) = make_10x256_keys(10_000);
+        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(5), pks).unwrap();
 
-        // Verify dealer commitment & reveal helper roundtrip.
-        let dealer_pk = cluster.subcommittee_members(0).unwrap()[0];
-        let secret = PublicField::from_u64(0xCAFE_BABE_1234);
-        let blinding = [0x33u8; 32];
-        let commit = compute_dealer_commitment(
-            1,
-            RotationEpoch(5),
-            0,
-            0,
-            &dealer_pk,
-            secret,
-            &blinding,
-        );
-        assert!(verify_dealer_reveal(
-            1,
-            RotationEpoch(5),
-            0,
-            0,
-            &dealer_pk,
-            secret,
-            &blinding,
-            &commit
-        ));
-        assert!(!verify_dealer_reveal(
-            1,
-            RotationEpoch(5),
-            0,
-            0,
-            &dealer_pk,
-            secret.add(PublicField::ONE),
-            &blinding,
-            &commit
+        // HIGH-02: Cannot open RevealPhase before all 10 sub-committees have >= t=86 commitments.
+        assert!(matches!(
+            cluster.open_reveal_phase(10_000),
+            Err(HyperscaleBeaconError::InsufficientCommitments {
+                subcommittee_id: 0,
+                have: 0,
+                need: 86
+            })
         ));
 
-        // Submit 9 of 10 sub-committees (each with exact 2f + 1 = 171 valid votes).
+        // Phase 1: Lock >= 86 WOTS+-signed dealer commitments across all 10 sub-committees.
+        run_commit_phase_all_10(&mut cluster, &sks, BEACON_THRESHOLD_T, 42, 10_000);
+        assert_eq!(cluster.phase(), BeaconRoundPhase::RevealPhase);
+
+        // HIGH-02: Late dealer commitment after RevealPhase opened MUST be rejected.
+        let late_commit = SignedDealerCommitment::sign(
+            1,
+            RotationEpoch(5),
+            0,
+            0,
+            200,
+            [0x77u8; 32],
+            &sks[0][200],
+        )
+        .unwrap();
+        assert!(matches!(
+            cluster.submit_dealer_commitment(late_commit),
+            Err(HyperscaleBeaconError::InvalidPhase(_))
+        ));
+
+        // Phase 2: Reveal & finalize 9 of 10 sub-committees with genuine WOTS+ 2f+1 quorum votes.
         let mut expected_xor = [0u8; 32];
         let mut expected_field = 0u128;
         for c in 0..9u8 {
-            let val = 100_000u128 + (c as u128) * 7_777;
-            let out = make_valid_subcommittee_output(&cluster, c, val, BEACON_BFT_QUORUM);
-            // Wire roundtrip check on every output.
+            run_reveals_for_subcommittee(&mut cluster, &sks, c, BEACON_THRESHOLD_T, 42);
+            let field = cluster.expected_subcommittee_field_output(c).unwrap().unwrap();
+            let out = sign_subcommittee_output(&cluster, &sks, c, field, BEACON_BFT_QUORUM);
+
+            // Wire roundtrip check on WOTS+-signed output.
             let wire = out.to_wire_bytes().unwrap();
             let decoded = SubCommitteeBeaconOutput::from_wire_bytes(&wire).unwrap();
             assert_eq!(decoded, out);
@@ -1507,10 +3660,9 @@ mod tests {
         }
         assert_eq!(cluster.finalized_count(), 9);
 
-        // STRICT All-K gate: 9 / 10 MUST FAIL (zero selective-abort grinding)!
-        let err = cluster.finalize_round().unwrap_err();
+        // STRICT All-K gate: 9 / 10 MUST FAIL!
         assert_eq!(
-            err,
+            cluster.finalize_round().unwrap_err(),
             HyperscaleBeaconError::IncompleteSubcommittees {
                 finalized: 9,
                 required: 10,
@@ -1518,34 +3670,92 @@ mod tests {
             }
         );
 
-        // Sub-quorum (170 < 171) on sub-committee 9 MUST be rejected.
-        let sub_quorum = make_valid_subcommittee_output(&cluster, 9, 999_999, 170);
+        // HIGH-02: Sub-committee 9 with only 85/86 reveals MUST NOT finalize!
+        run_reveals_for_subcommittee(&mut cluster, &sks, 9, BEACON_THRESHOLD_T - 1, 42);
+        let premature_out =
+            sign_subcommittee_output(&cluster, &sks, 9, PublicField::from_u64(1), BEACON_BFT_QUORUM);
         assert!(matches!(
-            cluster.submit_subcommittee_output(sub_quorum),
-            Err(HyperscaleBeaconError::InsufficientQuorum {
-                have: 170,
-                need: 171
+            cluster.submit_subcommittee_output(premature_out),
+            Err(HyperscaleBeaconError::IncompleteDealerReveals {
+                subcommittee_id: 9,
+                revealed: 85,
+                committed: 86
             })
         ));
 
-        // Tampered vote tag MUST be rejected.
-        let mut bad_vote = make_valid_subcommittee_output(&cluster, 9, 999_999, BEACON_BFT_QUORUM);
-        bad_vote.vote_tags[42][0] ^= 0x01;
+        // Reveal the 86th dealer of sub-committee 9.
+        let (last_secret, last_blind) = dealer_secret_and_blinding(9, BEACON_THRESHOLD_T - 1, 42);
+        let last_reveal = SignedDealerReveal::sign(
+            1,
+            RotationEpoch(5),
+            0,
+            9,
+            (BEACON_THRESHOLD_T - 1) as u16,
+            last_secret,
+            last_blind,
+            &sks[9][BEACON_THRESHOLD_T - 1],
+        )
+        .unwrap();
+        cluster.submit_dealer_reveal(last_reveal).unwrap();
+        let true_field9 = cluster.expected_subcommittee_field_output(9).unwrap().unwrap();
+
+        // HIGH-02: Attacker trying to submit biased/arbitrary field_output != deterministic reveal sum MUST fail!
+        let biased_out = sign_subcommittee_output(
+            &cluster,
+            &sks,
+            9,
+            true_field9.add(PublicField::ONE),
+            BEACON_BFT_QUORUM,
+        );
         assert!(matches!(
-            cluster.submit_subcommittee_output(bad_vote),
+            cluster.submit_subcommittee_output(biased_out),
+            Err(HyperscaleBeaconError::FieldOutputMismatch { subcommittee_id: 9 })
+        ));
+
+        // CRIT-04: Forged / tampered WOTS+ signature (e.g., outsider without private key) MUST fail!
+        let mut forged = sign_subcommittee_output(&cluster, &sks, 9, true_field9, BEACON_BFT_QUORUM);
+        forged.vote_signatures[42].ots_sig_bytes[100] ^= 0xFF;
+        assert!(matches!(
+            cluster.submit_subcommittee_output(forged),
             Err(HyperscaleBeaconError::InvalidVoteAuthentication {
                 subcommittee_id: 9,
                 signer_index: 42
             })
         ));
 
-        // Submitting the 10th valid 171-signer output finalizes the Strict All-K beacon!
-        let out9 = make_valid_subcommittee_output(&cluster, 9, 999_999, BEACON_BFT_QUORUM);
-        for (a, &b) in expected_xor.iter_mut().zip(out9.output_digest.iter()) {
+        // CRIT-04: Sub-quorum (170 < 171) MUST fail.
+        let sub_q = sign_subcommittee_output(&cluster, &sks, 9, true_field9, 170);
+        assert!(matches!(
+            cluster.submit_subcommittee_output(sub_q),
+            Err(HyperscaleBeaconError::InsufficientQuorum {
+                have: 170,
+                need: 171
+            })
+        ));
+
+        // LOW-01: Decode-time rejection of unsorted / duplicate / >= 256 signer_indices!
+        let valid_out9 = sign_subcommittee_output(&cluster, &sks, 9, true_field9, BEACON_BFT_QUORUM);
+        let mut wire9 = valid_out9.to_wire_bytes().unwrap();
+        // First signer index is at byte offset 75..77 -> corrupt to 256 (out of range).
+        wire9[75..77].copy_from_slice(&256u16.to_le_bytes());
+        assert!(matches!(
+            SubCommitteeBeaconOutput::from_wire_bytes(&wire9),
+            Err(HyperscaleBeaconError::InvalidSignerSet(_))
+        ));
+        // Duplicate / unsorted signer_indices: set index[0] = 1 (equal to index[1] = 1).
+        let mut unsorted_wire = valid_out9.to_wire_bytes().unwrap();
+        unsorted_wire[75..77].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            SubCommitteeBeaconOutput::from_wire_bytes(&unsorted_wire),
+            Err(HyperscaleBeaconError::InvalidSignerSet(_))
+        ));
+
+        // Submitting valid 10th output finalizes Strict All-K beacon!
+        for (a, &b) in expected_xor.iter_mut().zip(valid_out9.output_digest.iter()) {
             *a ^= b;
         }
-        expected_field = add_mod(expected_field, out9.field_output.as_u128());
-        cluster.submit_subcommittee_output(out9).unwrap();
+        expected_field = add_mod(expected_field, valid_out9.field_output.as_u128());
+        cluster.submit_subcommittee_output(valid_out9).unwrap();
 
         let finalized = cluster.finalize_round().unwrap();
         assert_eq!(finalized.finalized_subcommittees, 10);
@@ -1555,36 +3765,120 @@ mod tests {
     }
 
     #[test]
-    fn test_beacon_abort_slashes_non_revealers_and_prevents_cross_retry_mixing() {
-        let subs = make_10x256_subcommittees(50_000);
-        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(9), subs).unwrap();
+    fn test_crit06_authenticated_abort_cert_deadline_and_honest_dealer_protection() {
+        let (sks, pks) = make_10x256_keys(50_000);
+        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(9), pks).unwrap();
+        run_commit_phase_all_10(&mut cluster, &sks, BEACON_THRESHOLD_T, 77, 20_000);
 
-        // 9/10 finalize on attempt 0; sub-committee 7 aborts with 3 non-revealers.
+        // Reveal and finalize 9 sub-committees; in sub-committee 7, dealers 0..83 reveal while
+        // committed dealers 83, 84, 85 withhold their reveals!
         for c in 0..10u8 {
             if c != 7 {
-                let out = make_valid_subcommittee_output(&cluster, c, 555 + c as u128, 171);
+                run_reveals_for_subcommittee(&mut cluster, &sks, c, BEACON_THRESHOLD_T, 77);
+                let f = cluster.expected_subcommittee_field_output(c).unwrap().unwrap();
+                let out = sign_subcommittee_output(&cluster, &sks, c, f, BEACON_BFT_QUORUM);
                 cluster.submit_subcommittee_output(out).unwrap();
+            } else {
+                run_reveals_for_subcommittee(&mut cluster, &sks, 7, BEACON_THRESHOLD_T - 3, 77);
             }
         }
-        let stale_out0 = make_valid_subcommittee_output(&cluster, 0, 555, 171);
+        let stale_field0 = cluster.expected_subcommittee_field_output(0).unwrap().unwrap();
+        let stale_out0 = sign_subcommittee_output(&cluster, &sks, 0, stale_field0, BEACON_BFT_QUORUM);
 
-        let receipt = cluster.abort_and_retry(&[(7, vec![12, 88, 201])]).unwrap();
+        let build_abort_cert = |cl: &HyperscaleBeaconCluster,
+                                accused: Vec<u16>,
+                                num_signers: usize|
+         -> BeaconAbortCertificate {
+            let msg = compute_abort_cert_signing_message(
+                cl.chain_id(),
+                cl.rotation_epoch(),
+                cl.retry_nonce(),
+                7,
+                cl.reveal_deadline_secs(),
+                &accused,
+            );
+            let mut signer_indices = Vec::with_capacity(num_signers);
+            let mut signatures = Vec::with_capacity(num_signers);
+            for i in 0..num_signers {
+                signer_indices.push(i as u16);
+                signatures.push(sks[7][i].try_sign_message(&msg).unwrap());
+            }
+            BeaconAbortCertificate {
+                chain_id: cl.chain_id(),
+                rotation_epoch: cl.rotation_epoch(),
+                retry_nonce: cl.retry_nonce(),
+                subcommittee_id: 7,
+                reveal_deadline_secs: cl.reveal_deadline_secs(),
+                accused_non_revealers: accused,
+                signer_indices,
+                signatures,
+            }
+        };
+
+        // 1. CRIT-06: Aborting BEFORE reveal_deadline_secs MUST fail!
+        let valid_cert = build_abort_cert(&cluster, vec![83, 84, 85], BEACON_BFT_QUORUM);
+        assert!(matches!(
+            cluster.abort_and_retry(&valid_cert, 19_999),
+            Err(HyperscaleBeaconError::RevealDeadlineNotReached {
+                now: 19_999,
+                deadline: 20_000
+            })
+        ));
+
+        // 2. CRIT-06: Accusing an HONEST dealer who DID reveal (index 0) MUST fail!
+        let false_accuse_honest = build_abort_cert(&cluster, vec![0], BEACON_BFT_QUORUM);
+        assert!(matches!(
+            cluster.abort_and_retry(&false_accuse_honest, 20_000),
+            Err(HyperscaleBeaconError::InvalidAbortReport(_))
+        ));
+
+        // 3. CRIT-06: Accusing a member who never committed (index 200) MUST fail!
+        let false_accuse_uncommitted = build_abort_cert(&cluster, vec![200], BEACON_BFT_QUORUM);
+        assert!(matches!(
+            cluster.abort_and_retry(&false_accuse_uncommitted, 20_000),
+            Err(HyperscaleBeaconError::InvalidAbortReport(_))
+        ));
+
+        // 4. CRIT-06: Sub-quorum (< 171) or forged signature abort cert MUST fail!
+        let sub_q_cert = build_abort_cert(&cluster, vec![83, 84, 85], 170);
+        assert!(matches!(
+            cluster.abort_and_retry(&sub_q_cert, 20_000),
+            Err(HyperscaleBeaconError::InsufficientQuorum {
+                have: 170,
+                need: 171
+            })
+        ));
+        let mut forged_cert = valid_cert.clone();
+        forged_cert.signatures[10].ots_sig_bytes[50] ^= 0x01;
+        assert!(matches!(
+            cluster.abort_and_retry(&forged_cert, 20_000),
+            Err(HyperscaleBeaconError::InvalidVoteAuthentication {
+                subcommittee_id: 7,
+                signer_index: 10
+            })
+        ));
+
+        // 5. Valid post-deadline 2f+1 WOTS+-signed abort certificate slashes ONLY proven non-revealers!
+        let receipt = cluster.abort_and_retry(&valid_cert, 20_000).unwrap();
         assert_eq!(receipt.aborted_retry_nonce, 0);
         assert_eq!(receipt.next_retry_nonce, 1);
         assert_eq!(receipt.slashed_offenders.len(), 3);
         assert_eq!(cluster.slash_log().len(), 3);
-        assert_eq!(cluster.finalized_count(), 0); // All partial outputs wiped!
+        assert_eq!(cluster.finalized_count(), 0);
+        assert_eq!(cluster.phase(), BeaconRoundPhase::CommitPhase);
         assert_eq!(cluster.retry_nonce(), 1);
 
-        // Replaying an output from retry_nonce = 0 into retry_nonce = 1 MUST fail!
+        // Fresh retry_nonce = 1 completes cleanly with all 10 sub-committees.
+        run_commit_phase_all_10(&mut cluster, &sks, BEACON_THRESHOLD_T, 99, 25_000);
+        // Replaying stale retry_nonce = 0 output into retry_nonce = 1 MUST fail!
         assert!(matches!(
             cluster.submit_subcommittee_output(stale_out0),
             Err(HyperscaleBeaconError::ContextMismatch(_))
         ));
-
-        // Fresh retry_nonce = 1 completes cleanly with all 10 sub-committees.
         for c in 0..10u8 {
-            let out = make_valid_subcommittee_output(&cluster, c, 9_000 + c as u128, 180);
+            run_reveals_for_subcommittee(&mut cluster, &sks, c, BEACON_THRESHOLD_T, 99);
+            let f = cluster.expected_subcommittee_field_output(c).unwrap().unwrap();
+            let out = sign_subcommittee_output(&cluster, &sks, c, f, BEACON_BFT_QUORUM);
             cluster.submit_subcommittee_output(out).unwrap();
         }
         let beacon = cluster.finalize_round().unwrap();
@@ -1594,30 +3888,23 @@ mod tests {
 
     #[test]
     fn test_beacon_rejects_duplicate_validator_across_subcommittees() {
-        let mut subs = make_10x256_subcommittees(90_000);
-        // Copy a member from sub-committee 0 into sub-committee 4.
-        subs[4][17] = subs[0][3];
+        let (_, mut pks) = make_10x256_keys(90_000);
+        pks[4][17] = pks[0][3].clone();
         assert!(matches!(
-            HyperscaleBeaconCluster::new(1, RotationEpoch(1), subs),
-            Err(HyperscaleBeaconError::DuplicateValidatorPubkey(_))
+            HyperscaleBeaconCluster::new(1, RotationEpoch(1), pks),
+            Err(HyperscaleBeaconError::DuplicateValidatorId(_))
         ));
     }
 
     #[test]
     fn test_watchtower_cohort_selection_zero_overlap_and_disjoint_reg_agg() {
-        let subs = make_10x256_subcommittees(200_000);
-        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(21), subs).unwrap();
-        for c in 0..10u8 {
-            let out = make_valid_subcommittee_output(&cluster, c, 42_000 + c as u128, 171);
-            cluster.submit_subcommittee_output(out).unwrap();
-        }
-        let beacon = cluster.finalize_round().unwrap();
+        let beacon = finalize_full_beacon(1, RotationEpoch(21), 200_000);
 
-        let active_committee: Vec<[u8; 32]> = (0..384).map(|i| make_pubkey(500_000 + i)).collect();
-        let incoming_cohort: Vec<[u8; 32]> = (0..96).map(|i| make_pubkey(600_000 + i)).collect();
-        let reg_aggs: Vec<[u8; 32]> = (0..64).map(|i| make_pubkey(700_000 + i)).collect();
+        let make_pk = |id: u64| make_validator_key(id).public_commitment;
+        let active_committee: Vec<[u8; 32]> = (0..384).map(|i| make_pk(500_000 + i)).collect();
+        let incoming_cohort: Vec<[u8; 32]> = (0..96).map(|i| make_pk(600_000 + i)).collect();
+        let reg_aggs: Vec<[u8; 32]> = (0..64).map(|i| make_pk(700_000 + i)).collect();
 
-        // Deterministic unbiased selection of w = 48 watchtowers from incoming cohort.
         let assign1 = WatchtowerCohortSelector::select_watchtowers(
             &beacon,
             42,
@@ -1635,13 +3922,11 @@ mod tests {
         assert_eq!(assign1, assign2);
         assert_eq!(assign1.watchtowers.len(), WATCHTOWERS_PER_SHARD);
 
-        // Zero overlap with active shard committee & all 48 watchtowers distinct.
         let active_set: BTreeSet<[u8; 32]> = active_committee.iter().copied().collect();
         let wt_set: BTreeSet<[u8; 32]> = assign1.watchtowers.iter().copied().collect();
         assert_eq!(wt_set.len(), WATCHTOWERS_PER_SHARD);
         assert!(wt_set.is_disjoint(&active_set));
 
-        // Disjoint from RegAgg passes; injecting a watchtower into RegAgg MUST fail.
         WatchtowerCohortSelector::verify_disjoint_from_reg_agg(&assign1, &reg_aggs).unwrap();
         let mut overlapping_reg = reg_aggs.clone();
         overlapping_reg[0] = assign1.watchtowers[7];
@@ -1650,7 +3935,6 @@ mod tests {
             Err(HyperscaleBeaconError::RegAggWatchtowerOverlap(_))
         ));
 
-        // Attempting to sneak an active shard validator into incoming_cohort MUST fail!
         let mut tainted_incoming = incoming_cohort.clone();
         tainted_incoming[10] = active_committee[100];
         assert!(matches!(
@@ -1663,7 +3947,6 @@ mod tests {
             Err(HyperscaleBeaconError::ActiveCommitteeOverlap(_))
         ));
 
-        // Combined pool selector excludes BOTH active committee and RegAgg cleanly.
         let mut pool = Vec::new();
         pool.extend_from_slice(&active_committee);
         pool.extend_from_slice(&reg_aggs);
@@ -1688,183 +3971,596 @@ mod tests {
     }
 
     #[test]
-    fn test_watchtower_fraud_challenge_verification_maturity_window_and_wire() {
-        let subs = make_10x256_subcommittees(300_000);
-        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(30), subs).unwrap();
-        for c in 0..10u8 {
-            let out = make_valid_subcommittee_output(&cluster, c, 88_000 + c as u128, 171);
-            cluster.submit_subcommittee_output(out).unwrap();
-        }
-        let beacon = cluster.finalize_round().unwrap();
+    fn test_crit05_watchtower_wots_signature_l1_timestamps_and_all_4_objective_fault_witnesses() {
+        let beacon = finalize_full_beacon(1, RotationEpoch(30), 300_000);
+        let vrnm = VERN_PER_VRNM as u128;
 
-        let active_committee: Vec<[u8; 32]> = (0..384).map(|i| make_pubkey(800_000 + i)).collect();
-        let incoming_cohort: Vec<[u8; 32]> = (0..64).map(|i| make_pubkey(900_000 + i)).collect();
+        // Build real WOTS+ validator keys for watchtower cohort and register them in ValidatorAuthRegistry.
+        let active_committee: Vec<[u8; 32]> = (0..384)
+            .map(|i| {
+                let mut h = Sha3_256::new();
+                h.update(b"ACT");
+                h.update(&(i as u64).to_le_bytes());
+                h.finalize()
+            })
+            .collect();
+        let mut incoming_keys: Vec<HashOtsValidatorKey> =
+            (0..64).map(|i| make_validator_key(900_000 + i)).collect();
+        let mut auth_registry = ValidatorAuthRegistry::new();
+        let mut root_to_pos = BTreeMap::new();
+        let mut incoming_roots = Vec::with_capacity(incoming_keys.len());
+        for (pos, sk) in incoming_keys.iter().enumerate() {
+            let pk = sk.public_key();
+            let root = pk.key_root();
+            auth_registry.register_public_key(pk);
+            root_to_pos.insert(root, pos);
+            incoming_roots.push(root);
+        }
         let assign = WatchtowerCohortSelector::select_watchtowers(
             &beacon,
             42,
             &active_committee,
-            &incoming_cohort,
+            &incoming_roots,
         )
         .unwrap();
+        let wt_idx = 11u8;
+        let wt_key = &mut incoming_keys[*root_to_pos.get(&assign.watchtowers[wt_idx as usize]).unwrap()];
+        let outsider_key = make_validator_key(999_999);
+        auth_registry.register_public_key(outsider_key.public_key());
 
-        // Watchtower #11 catches Shard #42 forging cum_in at t = +12 s (< 64 s maturity!).
+        // ------------------------------------------------------------------
+        // Fault 1: ForgedCumIn (committed inbound claims sum == 100 VRNM, shard claimed 500 VRNM!)
+        // ------------------------------------------------------------------
+        let mut tree = FractalSumTree::new();
+        let s0_out = FractalSupplyVectorV3 {
+            express: 9_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_000 * vrnm,
+            cum_out: 500 * vrnm,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        let s42_prev = FractalSupplyVectorV3 {
+            express: 10_000 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        tree.update_shard(0, [0x01u8; 32], s0_out).unwrap();
+        tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
+        let ckpt_prev = tree
+            .finalize_checkpoint(CheckpointSeq(99), 9_968, EmissionEpoch(0))
+            .unwrap();
+        let prev_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+        // Shard 42 only has 100 VRNM in verified inbound claims, yet claims cum_in = 500 VRNM!
+        let verified_claims = vec![60 * vrnm, 40 * vrnm];
+        let claims_root = compute_verified_inbound_claims_root(&verified_claims);
+        let forged_s42_root = compute_shard_state_root(&[0xA1u8; 32], &[0xB1u8; 32], &claims_root);
+        let s42_forged_cum_in = FractalSupplyVectorV3 {
+            express: 10_500 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 0,
+            cum_in: 500 * vrnm, // Forged! Only 100 VRNM in claims_root!
+            cum_refunded: 0,
+        };
+        tree.update_shard(42, forged_s42_root, s42_forged_cum_in)
+            .unwrap();
+        let ckpt_curr = tree
+            .finalize_checkpoint(CheckpointSeq(100), 10_000, EmissionEpoch(0))
+            .unwrap();
+        let curr_incl = tree.build_shard_inclusion_proof(42).unwrap();
+
+        let l1_ctx = WatchtowerL1Context {
+            expected_global_root: &ckpt_curr.global_root,
+            anchored_global_ckpt: &ckpt_curr,
+            prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
+            l1_now_secs: 10_015,
+            prev_shard_total_bond: Some(500 * vrnm),
+            expected_wave_header_digest: None,
+        };
+
+        let forged_cum_in_witness = WatchtowerFaultWitness::ForgedCumIn {
+            curr_shard_inclusion_proof: Box::new(curr_incl.clone()),
+            prev_shard_inclusion_proof: Some(Box::new(prev_incl.clone())),
+            accounts_root: [0xA1u8; 32],
+            outbox_root: [0xB1u8; 32],
+            inbound_claim_amounts: verified_claims,
+        };
         let challenge = WatchtowerFraudChallenge::create_signed(
             &assign,
-            11,
+            wt_idx,
+            wt_key,
             100,
             10_000,
             10_012,
             45_000,
             WatchtowerFaultKind::ForgedCumIn {
-                claimed_cum_in: 5_000_000,
-                verified_cum_in: 0,
+                claimed_cum_in: 500 * vrnm,
+                verified_cum_in: 100 * vrnm,
             },
             [0xAAu8; 32],
-            [0xBBu8; 32],
+            forged_cum_in_witness.clone(),
         )
         .unwrap();
 
-        // Wire roundtrip & bounded size check.
-        let wire = challenge.to_wire_bytes();
+        let wire = challenge.to_wire_bytes().unwrap();
         assert!(wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
         let decoded = WatchtowerFraudChallenge::from_wire_bytes(&wire).unwrap();
         assert_eq!(decoded, challenge);
 
-        let freeze_order = WatchtowerChallengeVerifier::verify_challenge(&assign, &decoded).unwrap();
+        let freeze_order = WatchtowerChallengeVerifier::verify_challenge(
+            &assign,
+            &auth_registry,
+            &l1_ctx,
+            &decoded,
+        )
+        .unwrap();
         assert_eq!(freeze_order.shard_id, 42);
         assert_eq!(freeze_order.freeze_from_checkpoint, 100);
-        assert_eq!(freeze_order.challenger_pubkey, assign.watchtowers[11]);
+        assert_eq!(freeze_order.challenger_pubkey, assign.watchtowers[wt_idx as usize]);
 
-        // Late challenge at t = +64 s (at/past T_maturity) MUST be rejected.
-        let late = WatchtowerFraudChallenge::create_signed(
-            &assign,
-            11,
-            100,
-            10_000,
-            10_064,
-            45_000,
-            WatchtowerFaultKind::ForgedCumIn {
-                claimed_cum_in: 5_000_000,
-                verified_cum_in: 0,
-            },
-            [0xAAu8; 32],
-            [0xBBu8; 32],
-        )
-        .unwrap();
-        assert!(matches!(
-            WatchtowerChallengeVerifier::verify_challenge(&assign, &late),
-            Err(HyperscaleBeaconError::ChallengeOutsideMaturityWindow { .. })
-        ));
+        // CRIT-05 Adversarial #1: Tampered WOTS+ signature MUST fail!
+        let mut bad_sig = challenge.clone();
+        bad_sig.watchtower_signature.ots_sig_bytes[120] ^= 0xFF;
+        assert_eq!(
+            WatchtowerChallengeVerifier::verify_challenge(
+                &assign,
+                &auth_registry,
+                &l1_ctx,
+                &bad_sig
+            ),
+            Err(HyperscaleBeaconError::InvalidChallengeSignature)
+        );
 
-        // Trivial challenge (claimed == verified) MUST be rejected.
-        let trivial = WatchtowerFraudChallenge::create_signed(
-            &assign,
-            11,
-            100,
-            10_000,
-            10_010,
-            45_000,
-            WatchtowerFaultKind::ForgedCumIn {
-                claimed_cum_in: 500,
-                verified_cum_in: 500,
-            },
-            [0xAAu8; 32],
-            [0xBBu8; 32],
-        )
-        .unwrap();
+        // CRIT-05 Adversarial #2: Unassigned outsider key cannot sign a challenge!
         assert!(matches!(
-            WatchtowerChallengeVerifier::verify_challenge(&assign, &trivial),
-            Err(HyperscaleBeaconError::TrivialNoFaultChallenge(_))
-        ));
-
-        // Unassigned / spoofed watchtower pubkey MUST be rejected.
-        let mut spoofed = challenge.clone();
-        spoofed.watchtower_pubkey = active_committee[0];
-        assert!(matches!(
-            WatchtowerChallengeVerifier::verify_challenge(&assign, &spoofed),
+            WatchtowerFraudChallenge::create_signed(
+                &assign,
+                wt_idx,
+                &outsider_key,
+                100,
+                10_000,
+                10_012,
+                45_000,
+                challenge.fault,
+                [0xAAu8; 32],
+                forged_cum_in_witness.clone(),
+            ),
             Err(HyperscaleBeaconError::UnassignedWatchtower(_))
         ));
 
-        // Tampered auth tag MUST be rejected.
-        let mut bad_tag = challenge;
-        bad_tag.watchtower_auth_tag[31] ^= 0x01;
-        assert_eq!(
-            WatchtowerChallengeVerifier::verify_challenge(&assign, &bad_tag),
-            Err(HyperscaleBeaconError::InvalidChallengeAuthTag)
+        // CRIT-05 Adversarial #3: Self-supplied fake timestamps when L1 l1_now_secs is past T_maturity MUST fail!
+        let late_l1_ctx = WatchtowerL1Context {
+            l1_now_secs: 10_064, // elapsed == 64 >= T_MATURITY_SECS!
+            ..l1_ctx
+        };
+        assert!(matches!(
+            WatchtowerChallengeVerifier::verify_challenge(
+                &assign,
+                &auth_registry,
+                &late_l1_ctx,
+                &challenge
+            ),
+            Err(HyperscaleBeaconError::ChallengeOutsideMaturityWindow { .. })
+        ));
+
+        // CRIT-05 Adversarial #4: Byzantine watchtower trying to frame an HONEST shard with fake numbers MUST fail!
+        let mut honest_tree = FractalSumTree::new();
+        honest_tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
+        let honest_ckpt = honest_tree
+            .finalize_checkpoint(CheckpointSeq(100), 10_000, EmissionEpoch(0))
+            .unwrap();
+        let honest_l1 = WatchtowerL1Context {
+            expected_global_root: &honest_ckpt.global_root,
+            anchored_global_ckpt: &honest_ckpt,
+            prev_global_ckpt: Some((&ckpt_prev, &ckpt_prev.global_root)),
+            l1_now_secs: 10_015,
+            prev_shard_total_bond: Some(500 * vrnm),
+            expected_wave_header_digest: None,
+        };
+        assert!(matches!(
+            WatchtowerChallengeVerifier::verify_challenge(
+                &assign,
+                &auth_registry,
+                &honest_l1,
+                &challenge
+            ),
+            Err(HyperscaleBeaconError::InvalidFaultWitness(_))
+        ));
+
+        // ------------------------------------------------------------------
+        // Fault 2: TurnstileCapBypass (delta_out = 800 VRNM > TurnstileCap = 500 VRNM!)
+        // ------------------------------------------------------------------
+        let mut cap_tree = FractalSumTree::new();
+        cap_tree.update_shard(42, [0x42u8; 32], s42_prev).unwrap();
+        let cap_prev_ckpt = cap_tree
+            .finalize_checkpoint(CheckpointSeq(10), 20_000, EmissionEpoch(0))
+            .unwrap();
+        let cap_prev_incl = cap_tree.build_shard_inclusion_proof(42).unwrap();
+        let s42_bypass = FractalSupplyVectorV3 {
+            express: 9_200 * vrnm,
+            shielded: 0,
+            bonded: 500 * vrnm,
+            burned: 0,
+            minted: 10_500 * vrnm,
+            cum_out: 800 * vrnm, // > 500 VRNM gross TurnstileCap!
+            cum_in: 0,
+            cum_refunded: 0,
+        };
+        cap_tree.update_shard(42, [0x43u8; 32], s42_bypass).unwrap();
+        let cap_curr_ckpt = cap_tree
+            .finalize_checkpoint(CheckpointSeq(11), 20_032, EmissionEpoch(0))
+            .unwrap();
+        let cap_curr_incl = cap_tree.build_shard_inclusion_proof(42).unwrap();
+        let cap_ctx = WatchtowerL1Context {
+            expected_global_root: &cap_curr_ckpt.global_root,
+            anchored_global_ckpt: &cap_curr_ckpt,
+            prev_global_ckpt: Some((&cap_prev_ckpt, &cap_prev_ckpt.global_root)),
+            l1_now_secs: 20_050,
+            prev_shard_total_bond: Some(500 * vrnm),
+            expected_wave_header_digest: None,
+        };
+        let cap_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            wt_key,
+            11,
+            20_032,
+            20_045,
+            50_000,
+            WatchtowerFaultKind::TurnstileCapBypass {
+                prev_cum_out: 0,
+                next_cum_out: 800 * vrnm,
+                max_gross_cap: 500 * vrnm,
+            },
+            [0x11u8; 32],
+            WatchtowerFaultWitness::TurnstileCapBypass {
+                prev_shard_inclusion_proof: Box::new(cap_prev_incl),
+                curr_shard_inclusion_proof: Box::new(cap_curr_incl),
+            },
+        )
+        .unwrap();
+        let cap_wire = cap_ch.to_wire_bytes().unwrap();
+        assert!(cap_wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
+        let cap_dec = WatchtowerFraudChallenge::from_wire_bytes(&cap_wire).unwrap();
+        WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &cap_ctx, &cap_dec)
+            .unwrap();
+
+        // ------------------------------------------------------------------
+        // Fault 3: UnauthorizedDebit (shard commits invalid WOTS+ signature on debit!)
+        // ------------------------------------------------------------------
+        let victim_key = make_validator_key(777_777);
+        let victim_pk = victim_key.public_key();
+        let victim_addr = victim_pk.key_root();
+        let prev_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 1_000, &[0x00u8; 32]),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0x00u8; 32]),
+        ];
+        let prev_acct_root = compute_shard_accounts_root(&prev_leaves).unwrap();
+        let prev_acct_path = merkle_path_padded(&prev_leaves, 0).unwrap();
+        let prev_st_root = compute_shard_state_root(&prev_acct_root, &[0x01u8; 32], &[0x02u8; 32]);
+
+        let debit_tx = [0xDEu8; 32];
+        let mut forged_victim_sig = victim_key.try_sign_message(&debit_tx).unwrap();
+        forged_victim_sig.ots_sig_bytes[60] ^= 0xFF; // Corrupt signature committed by rogue shard!
+        let bad_auth_commit =
+            compute_tx_auth_commitment(&debit_tx, &forged_victim_sig.ots_sig_bytes);
+        let curr_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 100, &bad_auth_commit),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0x00u8; 32]),
+        ];
+        let curr_acct_root = compute_shard_accounts_root(&curr_leaves).unwrap();
+        let curr_acct_path = merkle_path_padded(&curr_leaves, 0).unwrap();
+        let curr_st_root = compute_shard_state_root(&curr_acct_root, &[0x01u8; 32], &[0x02u8; 32]);
+
+        let mut deb_tree = FractalSumTree::new();
+        deb_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
+        let deb_prev_ckpt = deb_tree
+            .finalize_checkpoint(CheckpointSeq(20), 30_000, EmissionEpoch(0))
+            .unwrap();
+        let deb_prev_incl = deb_tree.build_shard_inclusion_proof(42).unwrap();
+        deb_tree.update_shard(42, curr_st_root, s42_prev).unwrap();
+        let deb_curr_ckpt = deb_tree
+            .finalize_checkpoint(CheckpointSeq(21), 30_032, EmissionEpoch(0))
+            .unwrap();
+        let deb_curr_incl = deb_tree.build_shard_inclusion_proof(42).unwrap();
+
+        let deb_wave_hdr =
+            compute_wave_header_digest(42, 60_000, &prev_st_root, &curr_st_root, &debit_tx);
+        let deb_ctx = WatchtowerL1Context {
+            expected_global_root: &deb_curr_ckpt.global_root,
+            anchored_global_ckpt: &deb_curr_ckpt,
+            prev_global_ckpt: Some((&deb_prev_ckpt, &deb_prev_ckpt.global_root)),
+            l1_now_secs: 30_040,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: None,
+        };
+        let deb_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            wt_key,
+            21,
+            30_032,
+            30_038,
+            60_000,
+            WatchtowerFaultKind::UnauthorizedDebit {
+                account: victim_addr,
+                claimed_balance: 100,
+                expected_balance: 1_000,
+            },
+            deb_wave_hdr,
+            WatchtowerFaultWitness::UnauthorizedDebit {
+                prev_shard_inclusion_proof: Box::new(deb_prev_incl),
+                curr_shard_inclusion_proof: Box::new(deb_curr_incl),
+                prev_accounts_root: prev_acct_root,
+                prev_outbox_root: [0x01u8; 32],
+                prev_spent_nullifiers_root: [0x02u8; 32],
+                curr_accounts_root: curr_acct_root,
+                curr_outbox_root: [0x01u8; 32],
+                curr_spent_nullifiers_root: [0x02u8; 32],
+                account_leaf_index: 0,
+                prev_account_count: 2,
+                curr_account_count: 2,
+                prev_auth_digest: [0x00u8; 32],
+                prev_account_merkle_path: prev_acct_path,
+                curr_account_merkle_path: curr_acct_path,
+                account_owner_pk: victim_pk.clone(),
+                debit_tx_digest: debit_tx,
+                committed_invalid_sig: forged_victim_sig,
+            },
+        )
+        .unwrap();
+        let deb_wire = deb_ch.to_wire_bytes().unwrap();
+        assert!(deb_wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
+        let deb_dec = WatchtowerFraudChallenge::from_wire_bytes(&deb_wire).unwrap();
+        WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &deb_ctx, &deb_dec)
+            .unwrap();
+
+        // ------------------------------------------------------------------
+        // Fault 4: InvalidStateRoot (valid tx executed deterministically != committed root!)
+        // ------------------------------------------------------------------
+        let valid_tx = [0xABu8; 32];
+        let valid_sig = victim_key.try_sign_message(&valid_tx).unwrap();
+        let valid_auth = compute_tx_auth_commitment(&valid_tx, &valid_sig.ots_sig_bytes);
+        let reexec_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 700, &valid_auth),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0x00u8; 32]),
+        ];
+        let reexec_acct_root = compute_shard_accounts_root(&reexec_leaves).unwrap();
+        let reexec_state_root =
+            compute_shard_state_root(&reexec_acct_root, &[0x01u8; 32], &[0x02u8; 32]);
+        let wrong_committed_state_root = [0xFAu8; 32];
+
+        let mut isr_tree = FractalSumTree::new();
+        isr_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
+        let isr_prev_ckpt = isr_tree
+            .finalize_checkpoint(CheckpointSeq(30), 40_000, EmissionEpoch(0))
+            .unwrap();
+        let isr_prev_incl = isr_tree.build_shard_inclusion_proof(42).unwrap();
+        isr_tree
+            .update_shard(42, wrong_committed_state_root, s42_prev)
+            .unwrap();
+        let isr_curr_ckpt = isr_tree
+            .finalize_checkpoint(CheckpointSeq(31), 40_032, EmissionEpoch(0))
+            .unwrap();
+        let isr_curr_incl = isr_tree.build_shard_inclusion_proof(42).unwrap();
+        let isr_wave_hdr = compute_wave_header_digest(
+            42,
+            70_000,
+            &prev_st_root,
+            &wrong_committed_state_root,
+            &valid_tx,
         );
+        let isr_ctx = WatchtowerL1Context {
+            expected_global_root: &isr_curr_ckpt.global_root,
+            anchored_global_ckpt: &isr_curr_ckpt,
+            prev_global_ckpt: Some((&isr_prev_ckpt, &isr_prev_ckpt.global_root)),
+            l1_now_secs: 40_045,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: Some(&isr_wave_hdr),
+        };
+        let isr_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            wt_key,
+            31,
+            40_032,
+            40_040,
+            70_000,
+            WatchtowerFaultKind::InvalidStateRoot {
+                committed_state_root: wrong_committed_state_root,
+                reexecuted_state_root: reexec_state_root,
+            },
+            isr_wave_hdr,
+            WatchtowerFaultWitness::InvalidStateRoot {
+                prev_shard_inclusion_proof: Box::new(isr_prev_incl),
+                curr_shard_inclusion_proof: Box::new(isr_curr_incl),
+                prev_accounts_root: prev_acct_root,
+                prev_outbox_root: [0x01u8; 32],
+                prev_spent_nullifiers_root: [0x02u8; 32],
+                expected_outbox_root: [0x01u8; 32],
+                expected_spent_nullifiers_root: [0x02u8; 32],
+                account: victim_addr,
+                account_leaf_index: 0,
+                account_count: 2,
+                prev_balance: 1_000,
+                prev_auth_digest: [0x00u8; 32],
+                prev_account_merkle_path: merkle_path_padded(&prev_leaves, 0).unwrap(),
+                debit_amount: 300,
+                tx_digest: valid_tx,
+                valid_tx_sig: valid_sig,
+                account_owner_pk: victim_pk,
+            },
+        )
+        .unwrap();
+        let isr_wire = isr_ch.to_wire_bytes().unwrap();
+        assert!(isr_wire.len() <= MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES);
+        let isr_dec = WatchtowerFraudChallenge::from_wire_bytes(&isr_wire).unwrap();
+        WatchtowerChallengeVerifier::verify_challenge(&assign, &auth_registry, &isr_ctx, &isr_dec)
+            .unwrap();
+
+        // Adversarial: Byzantine watchtower cannot frame an honest shard on InvalidStateRoot by
+        // passing a mismatched L1 wave header digest.
+        let wrong_wave_ctx = WatchtowerL1Context {
+            expected_wave_header_digest: Some(&[0xEEu8; 32]),
+            ..isr_ctx
+        };
+        assert!(matches!(
+            WatchtowerChallengeVerifier::verify_challenge(
+                &assign,
+                &auth_registry,
+                &wrong_wave_ctx,
+                &isr_dec
+            ),
+            Err(HyperscaleBeaconError::InvalidFaultWitness(_))
+        ));
+
+        // Adversarial: Honest shard debit with a VALID committed WOTS+ signature MUST reject
+        // UnauthorizedDebit (a Byzantine watchtower cannot freeze an honest shard!).
+        let honest_debit_tx = [0xC1u8; 32];
+        let honest_sig = victim_key.try_sign_message(&honest_debit_tx).unwrap();
+        let honest_auth = compute_tx_auth_commitment(&honest_debit_tx, &honest_sig.ots_sig_bytes);
+        let honest_curr_leaves = vec![
+            hash_shard_account_leaf(&victim_addr, 700, &honest_auth),
+            hash_shard_account_leaf(&[0x99u8; 32], 500, &[0x00u8; 32]),
+        ];
+        let honest_curr_acct_root = compute_shard_accounts_root(&honest_curr_leaves).unwrap();
+        let honest_curr_path = merkle_path_padded(&honest_curr_leaves, 0).unwrap();
+        let honest_curr_st =
+            compute_shard_state_root(&honest_curr_acct_root, &[0x01u8; 32], &[0x02u8; 32]);
+        let mut honest_deb_tree = FractalSumTree::new();
+        honest_deb_tree.update_shard(42, prev_st_root, s42_prev).unwrap();
+        let hd_prev = honest_deb_tree
+            .finalize_checkpoint(CheckpointSeq(40), 50_000, EmissionEpoch(0))
+            .unwrap();
+        let hd_prev_incl = honest_deb_tree.build_shard_inclusion_proof(42).unwrap();
+        honest_deb_tree
+            .update_shard(42, honest_curr_st, s42_prev)
+            .unwrap();
+        let hd_curr = honest_deb_tree
+            .finalize_checkpoint(CheckpointSeq(41), 50_032, EmissionEpoch(0))
+            .unwrap();
+        let hd_curr_incl = honest_deb_tree.build_shard_inclusion_proof(42).unwrap();
+        let hd_wave_hdr = compute_wave_header_digest(
+            42,
+            80_000,
+            &prev_st_root,
+            &honest_curr_st,
+            &honest_debit_tx,
+        );
+        let hd_ctx = WatchtowerL1Context {
+            expected_global_root: &hd_curr.global_root,
+            anchored_global_ckpt: &hd_curr,
+            prev_global_ckpt: Some((&hd_prev, &hd_prev.global_root)),
+            l1_now_secs: 50_040,
+            prev_shard_total_bond: None,
+            expected_wave_header_digest: None,
+        };
+        let framing_ch = WatchtowerFraudChallenge::create_signed(
+            &assign,
+            wt_idx,
+            wt_key,
+            41,
+            50_032,
+            50_038,
+            80_000,
+            WatchtowerFaultKind::UnauthorizedDebit {
+                account: victim_addr,
+                claimed_balance: 700,
+                expected_balance: 1_000,
+            },
+            hd_wave_hdr,
+            WatchtowerFaultWitness::UnauthorizedDebit {
+                prev_shard_inclusion_proof: Box::new(hd_prev_incl),
+                curr_shard_inclusion_proof: Box::new(hd_curr_incl),
+                prev_accounts_root: prev_acct_root,
+                prev_outbox_root: [0x01u8; 32],
+                prev_spent_nullifiers_root: [0x02u8; 32],
+                curr_accounts_root: honest_curr_acct_root,
+                curr_outbox_root: [0x01u8; 32],
+                curr_spent_nullifiers_root: [0x02u8; 32],
+                account_leaf_index: 0,
+                prev_account_count: 2,
+                curr_account_count: 2,
+                prev_auth_digest: [0x00u8; 32],
+                prev_account_merkle_path: merkle_path_padded(&prev_leaves, 0).unwrap(),
+                curr_account_merkle_path: honest_curr_path,
+                account_owner_pk: victim_key.public_key(),
+                debit_tx_digest: honest_debit_tx,
+                committed_invalid_sig: honest_sig,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            WatchtowerChallengeVerifier::verify_challenge(
+                &assign,
+                &auth_registry,
+                &hd_ctx,
+                &framing_ch
+            ),
+            Err(HyperscaleBeaconError::TrivialNoFaultChallenge(_))
+        ));
+
+        // Oversized wire payloads MUST be rejected before allocation.
+        let oversized_sub = vec![0u8; MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES + 1];
+        assert!(matches!(
+            SubCommitteeBeaconOutput::from_wire_bytes(&oversized_sub),
+            Err(HyperscaleBeaconError::WirePayloadTooLarge { .. })
+        ));
+        let oversized_wt = vec![0u8; MAX_WATCHTOWER_CHALLENGE_WIRE_BYTES + 1];
+        assert!(matches!(
+            WatchtowerFraudChallenge::from_wire_bytes(&oversized_wt),
+            Err(HyperscaleBeaconError::WirePayloadTooLarge { .. })
+        ));
     }
 
     #[test]
-    fn test_all_watchtower_fault_kinds_and_bounded_beacon_wire_decoders() {
-        let subs = make_10x256_subcommittees(400_000);
-        let mut cluster = HyperscaleBeaconCluster::new(7, RotationEpoch(40), subs).unwrap();
-        for c in 0..10u8 {
-            let out = make_valid_subcommittee_output(&cluster, c, 12_345 + c as u128, 171);
-            cluster.submit_subcommittee_output(out).unwrap();
-        }
-        let beacon = cluster.finalize_round().unwrap();
-        let active: Vec<[u8; 32]> = (0..384).map(|i| make_pubkey(1_000_000 + i)).collect();
-        let incoming: Vec<[u8; 32]> = (0..64).map(|i| make_pubkey(1_100_000 + i)).collect();
-        let assign =
-            WatchtowerCohortSelector::select_watchtowers(&beacon, 100, &active, &incoming).unwrap();
+    fn test_crit04_wots_leaf_reuse_across_messages_rejected() {
+        let (sks, pks) = make_10x256_keys(400_000);
+        let mut cluster = HyperscaleBeaconCluster::new(1, RotationEpoch(40), pks).unwrap();
 
-        let faults = [
-            WatchtowerFaultKind::ForgedCumIn {
-                claimed_cum_in: 100,
-                verified_cum_in: 50,
-            },
-            WatchtowerFaultKind::UnauthorizedDebit {
-                account: [0x12u8; 32],
-                claimed_balance: 0,
-                expected_balance: 999,
-            },
-            WatchtowerFaultKind::InvalidStateRoot {
-                committed_state_root: [0x11u8; 32],
-                reexecuted_state_root: [0x22u8; 32],
-            },
-            WatchtowerFaultKind::TurnstileCapBypass {
-                prev_cum_out: 1_000,
-                next_cum_out: 2_500,
-                max_gross_cap: 1_000,
-            },
-        ];
-        for (i, fault) in faults.into_iter().enumerate() {
-            let ch = WatchtowerFraudChallenge::create_signed(
-                &assign,
-                i as u8,
-                50,
-                20_000,
-                20_005,
-                12_345,
-                fault,
-                [0x01u8; 32],
-                [0x02u8; 32],
-            )
-            .unwrap();
-            let wire = ch.to_wire_bytes();
-            let decoded = WatchtowerFraudChallenge::from_wire_bytes(&wire).unwrap();
-            assert_eq!(decoded, ch);
-            WatchtowerChallengeVerifier::verify_challenge(&assign, &decoded).unwrap();
-        }
+        // Legitimate commit on leaf 0 from member 0 of sub-committee 0.
+        let c1 = SignedDealerCommitment::sign(
+            1,
+            RotationEpoch(40),
+            0,
+            0,
+            0,
+            [0x11u8; 32],
+            &sks[0][0],
+        )
+        .unwrap();
+        cluster.submit_dealer_commitment(c1).unwrap();
 
-        // Non-canonical PRIME_P field value in SubCommitteeBeaconOutput wire MUST be rejected.
-        let sample_out = make_valid_subcommittee_output(&cluster, 0, 777, 171);
-        let mut bad_wire = sample_out.to_wire_bytes().unwrap();
-        bad_wire[25..41].copy_from_slice(&PRIME_P.to_le_bytes());
+        // Clone the same validator's secret seed (simulating a rogue validator reusing leaf 0
+        // on a different commitment digest!).
+        let cloned_sk0 = make_validator_key(400_000);
+        let reused_leaf_commit = SignedDealerCommitment::sign(
+            1,
+            RotationEpoch(40),
+            0,
+            0,
+            0,
+            [0x22u8; 32],
+            &cloned_sk0,
+        )
+        .unwrap();
         assert_eq!(
-            SubCommitteeBeaconOutput::from_wire_bytes(&bad_wire),
-            Err(HyperscaleBeaconError::NonCanonicalFieldElement)
+            cluster.submit_dealer_commitment(reused_leaf_commit),
+            Err(HyperscaleBeaconError::WotsLeafReused {
+                validator_id: 400_000,
+                leaf_index: 0,
+            })
         );
-
-        // Oversized wire payloads MUST be rejected before allocation.
-        let oversized = vec![0u8; MAX_SUBCOMMITTEE_OUTPUT_WIRE_BYTES + 1];
-        assert!(matches!(
-            SubCommitteeBeaconOutput::from_wire_bytes(&oversized),
-            Err(HyperscaleBeaconError::WirePayloadTooLarge { .. })
-        ));
-        assert!(matches!(
-            WatchtowerFraudChallenge::from_wire_bytes(&oversized),
-            Err(HyperscaleBeaconError::WirePayloadTooLarge { .. })
-        ));
     }
 }
