@@ -1557,6 +1557,7 @@ impl BftValidator {
             seal_key,
             self.config.max_batch_txs,
         )?;
+        self.verified_seals.insert((height, view), block.block_tag);
 
         self.round.clear_for_view(view);
         self.round.proposed_block = Some(block.clone());
@@ -1875,11 +1876,14 @@ impl BftValidator {
         Ok(())
     }
 
-    /// Construct the canonical `VotePhase::Prepare` [`BlockHeader`] for `block` used in
-    /// transferable Prepare QCs (MED-03: shared between standalone `BftValidator` and `BftCluster`).
+    /// Construct the canonical `VotePhase::Prepare` / `VotePhase::Commit` [`BlockHeader`] for
+    /// `block` used in transferable QCs (MED-03, R16-CRIT-03: binds `block.block_tag` into
+    /// `state_root[..16]` so QCs authenticate `block_tag` even after `seal_deck` is consumed).
     pub fn build_prepare_qc_header(block: &TxBatchBlock) -> crate::safety_finality::BlockHeader {
         let mut prev_header_hash = [0u8; 32];
         prev_header_hash[..16].copy_from_slice(&block.prev_tag);
+        let mut state_root = [0u8; 32];
+        state_root[..16].copy_from_slice(&block.block_tag);
         crate::safety_finality::BlockHeader {
             shard_id: 0,
             height: block.height,
@@ -1888,7 +1892,7 @@ impl BftValidator {
             proposer_id: block.leader_id as u64,
             prev_header_hash,
             tx_root: block.content_digest(),
-            state_root: [0u8; 32],
+            state_root,
             validator_set_root: [0u8; 32],
             nullifier_root: [0u8; 32],
             total_minted: 0,
@@ -2376,22 +2380,32 @@ impl BftValidator {
         }
         let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
         let empty_slashed = BTreeSet::new();
-        commit_qc
-            .verify(
+        // R16-HIGH-05 & R16-LOW-01: Use `verify_non_repudiable(..., false)` so Hybrid-Dual mode
+        // never deadlocks asymmetric Commit QC catch-up, and retain only the verified `valid_signers`
+        // for `BlockCertificate::commit_voters`.
+        let valid_signers = commit_qc
+            .verify_non_repudiable(
                 &commit_hdr,
                 self.config.quorum(),
                 Some(&committee),
                 &empty_slashed,
                 verifier,
+                false,
             )
             .map_err(|_| BftError::InvalidMac)?;
 
-        // Verify local seal if still unconsumed (preserving single-use seal check when available).
-        let already_verified = self
-            .verified_seals
-            .get(&(block.height, block.view))
-            .is_some_and(|cached_tag| ct_eq_16(cached_tag, &block.block_tag));
-        if !already_verified && self.seal_deck.contains(block.height, block.view) {
+        // R16-CRIT-03: `build_prepare_qc_header` cryptographically commits `block.block_tag` into
+        // `commit_hdr.state_root[..16]` (verified above under >= 2f+1 non-repudiable WOTS+ sigs).
+        // Additionally check `verified_seals` for tag mismatch when cached for the same `(h, v)`,
+        // and verify local `seal_deck` when still unconsumed.
+        if let Some(cached_tag) = self.verified_seals.get(&(block.height, block.view)) {
+            if !ct_eq_16(cached_tag, &block.block_tag) {
+                return Err(BftError::InvalidBlockSeal {
+                    height: block.height,
+                    view: block.view,
+                });
+            }
+        } else if self.seal_deck.contains(block.height, block.view) {
             if !self
                 .seal_deck
                 .verify_and_consume_block_seal(block.height, block.view, &block)?
@@ -2404,10 +2418,9 @@ impl BftValidator {
         }
 
         self.ledger.apply_committed_block(&block)?;
-        let commit_voters: Vec<u32> = commit_qc
-            .signatures
-            .iter()
-            .filter_map(|s| u32::try_from(s.validator_id).ok())
+        let commit_voters: Vec<u32> = valid_signers
+            .into_iter()
+            .filter_map(|vid| u32::try_from(vid).ok())
             .collect();
         let cert = BlockCertificate {
             height: block.height,
@@ -3007,53 +3020,33 @@ pub fn sync_validator_from_quorum_with_verifier(
             })
             .collect();
 
-        let mut advanced_with_peer: Option<u32> = None;
-        for (peer_id, blk, qc) in candidates {
+        let mut advanced = false;
+        for (_peer_id, blk, qc) in candidates {
             if validators[idx]
                 .catch_up_block_with_commit_qc(blk, qc, verifier)
                 .is_ok()
             {
-                advanced_with_peer = Some(peer_id);
+                advanced = true;
                 break;
             }
         }
 
-        let Some(qc_peer_id) = advanced_with_peer else {
+        if !advanced {
             break;
-        };
+        }
 
-        // Synchronize `account_pubkeys`: prefer `>= f + 1` peer agreement across online peers at
-        // height `>= h`, and if only `1..=f` peers hold height `h` (asymmetric single-honest-peer
-        // finalization), only populate missing local pubkeys from the verified QC peer without
-        // ever overwriting an existing local binding.
-        let peers_at_h: Vec<u32> = validators
-            .iter()
-            .filter(|p| p.id != target_id && p.online && p.ledger.height >= h)
-            .map(|p| p.id)
-            .collect();
-        if peers_at_h.len() >= required_body_matches {
-            let mut pk_tallies: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
-            for &pid in &peers_at_h {
-                for (&acct_id, pk) in &validators[pid as usize].ledger.account_pubkeys {
-                    *pk_tallies.entry((acct_id, pk.clone())).or_insert(0) += 1;
-                }
+        // R16-HIGH-06: Never copy unauthenticated `account_pubkeys` from a single untrusted peer
+        // (`< f + 1`) during asymmetric Commit QC catch-up. Require `>= f + 1` online peer
+        // agreement so a single Byzantine peer cannot permanently poison immutable pubkey bindings.
+        let mut pk_tallies: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
+        for peer in validators.iter().filter(|p| p.id != target_id && p.online) {
+            for (&acct_id, pk) in &peer.ledger.account_pubkeys {
+                *pk_tallies.entry((acct_id, pk.clone())).or_insert(0) += 1;
             }
-            for ((acct_id, pk), cnt) in pk_tallies {
-                if cnt >= required_body_matches {
-                    validators[idx].ledger.register_account_pubkey(acct_id, pk);
-                }
-            }
-        } else {
-            let peer_pks: Vec<(u32, Vec<u8>)> = validators[qc_peer_id as usize]
-                .ledger
-                .account_pubkeys
-                .iter()
-                .map(|(&acct_id, pk)| (acct_id, pk.clone()))
-                .collect();
-            for (acct_id, pk) in peer_pks {
-                if validators[idx].ledger.account_pubkey(acct_id).is_none() {
-                    validators[idx].ledger.register_account_pubkey(acct_id, pk);
-                }
+        }
+        for ((acct_id, pk), cnt) in pk_tallies {
+            if cnt >= required_body_matches {
+                validators[idx].ledger.register_account_pubkey(acct_id, pk);
             }
         }
 
@@ -6690,5 +6683,94 @@ mod tests {
             assert_eq!(cluster2.validators[vid].ledger.height, 2);
             assert_eq!(cluster2.validators[vid].ledger.balance_of(4), 1_005_000);
         }
+    }
+
+    #[test]
+    fn test_r16_crit03_high05_high06_low01_commit_qc_tag_binding_hybrid_dual_and_pubkey_poison() {
+        // 1. CRIT-03: After V1 consumes seal_deck[(1, 0)] during leader_propose (and V2 during
+        //    on_pre_prepare), a network attacker flipping 1 bit in block.block_tag MUST be
+        //    rejected by catch_up_block_with_commit_qc (never corrupting ledger.tip_tag)!
+        let config = BftConfig::default();
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 128, 16, 8);
+        let online = cluster.online_ids();
+        let batch = vec![BinaryTx::new(0, 1, 5_000, 1, 1)];
+        let (blk1, pp_frames, mut prep_frames) = cluster.validators[1]
+            .leader_propose(batch, &online)
+            .unwrap();
+        for f in &pp_frames {
+            let fp =
+                on_pre_prepare_auth_test(&mut cluster, f.to as usize, f, blk1.clone(), &online)
+                    .unwrap();
+            prep_frames.extend(fp);
+        }
+        // Build a valid transferable Commit QC over blk1.
+        let hdr1 = BftValidator::build_prepare_qc_header(&blk1);
+        assert_eq!(
+            &hdr1.state_root[..16],
+            &blk1.block_tag,
+            "R16-CRIT-03: build_prepare_qc_header MUST bind block.block_tag"
+        );
+        let c_sigs: Vec<_> = [0usize, 1, 2]
+            .iter()
+            .map(|&v| BftValidator::sign_commit_qc_vote(&blk1, &cluster.consensus_keys[v]).unwrap())
+            .collect();
+        let commit_qc = QuorumCertificate {
+            height: 1,
+            view: 0,
+            phase: VotePhase::Commit,
+            header_hash: hdr1.header_hash(),
+            signatures: c_sigs,
+        };
+        let mut fake_blk1 = blk1.clone();
+        fake_blk1.block_tag[0] ^= 0x01; // Flip 1 bit in block_tag!
+        assert!(
+            cluster.validators[1]
+                .catch_up_block_with_commit_qc(
+                    fake_blk1.clone(),
+                    commit_qc.clone(),
+                    &cluster.consensus_auth
+                )
+                .is_err(),
+            "R16-CRIT-03: mutated block_tag MUST be rejected even after leader seal_deck is consumed!"
+        );
+        assert!(
+            cluster.validators[2]
+                .catch_up_block_with_commit_qc(
+                    fake_blk1,
+                    commit_qc.clone(),
+                    &cluster.consensus_auth
+                )
+                .is_err(),
+            "R16-CRIT-03: mutated block_tag MUST be rejected even after follower seal_deck is consumed!"
+        );
+
+        // 2. HIGH-05 & LOW-01: Under Hybrid-Dual mode (require_hybrid_dual = true, NO local IT
+        //    shares), catch_up_block_with_commit_qc MUST succeed with pure WOTS+ Commit QC!
+        cluster.consensus_auth.require_hybrid_dual = true;
+        let cert_v1 = cluster.validators[1]
+            .catch_up_block_with_commit_qc(blk1.clone(), commit_qc.clone(), &cluster.consensus_auth)
+            .expect("R16-HIGH-05: Hybrid-Dual mode MUST NOT deadlock Commit QC catch-up!");
+        assert_eq!(cert_v1.commit_voters, vec![0, 1, 2]);
+        assert_eq!(cluster.validators[1].ledger.tip_tag, blk1.block_tag);
+
+        // 3. HIGH-06: Single Byzantine peer V1 at height 1 holding a valid Commit QC injects
+        //    (victim_acct = 99, attacker_pk) into its local account_pubkeys. Catching-up honest
+        //    V2 MUST NOT adopt V1's unauthenticated pubkey binding!
+        cluster.validators[1]
+            .ledger
+            .register_account_pubkey(99, vec![0xDE; 32]);
+        let synced = sync_validator_from_quorum_with_verifier(
+            2,
+            &mut cluster.validators,
+            &cluster.consensus_auth,
+        )
+        .unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(cluster.validators[2].ledger.height, 1);
+        assert_eq!(
+            cluster.validators[2].ledger.account_pubkey(99),
+            None,
+            "R16-HIGH-06: single Byzantine peer MUST NOT poison immutable account_pubkeys during catch-up!"
+        );
     }
 }

@@ -1366,10 +1366,20 @@ impl ValidatorRegistry {
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<Vec<ValidatorId>, RegistryError> {
         let recovery_epoch = plan.recovery_epoch;
-        // R15-CRIT-04: Require `recovery_epoch` strictly greater than BOTH `self.current_epoch`
-        // AND every fraud cert's epoch (preventing recovery epoch collision when pre-recovery
-        // blocks at `cp.height + 1` advanced to `current_epoch + 1`!), while strictly bounding
-        // `recovery_epoch <= max(current_epoch, max_cert_epoch) + 2` to block epoch-skip inflation.
+        // R15-CRIT-04 & R16-HIGH-03: Bound every fraud cert epoch to `<= current_epoch + 1` and
+        // `< u64::MAX`, then require `recovery_epoch` strictly greater than BOTH `current_epoch`
+        // AND `max_cert_epoch` while capped at `current_epoch + 2` to block epoch-skip inflation.
+        let max_allowed_cert_epoch = self.current_epoch.checked_add(1).ok_or_else(|| {
+            RegistryError::InvalidLifecycleTransition("current_epoch overflow".into())
+        })?;
+        for cert in fraud_certs {
+            if cert.epoch > max_allowed_cert_epoch || cert.epoch == u64::MAX {
+                return Err(RegistryError::InvalidSignature(format!(
+                    "R16-HIGH-03: fraud cert epoch {} exceeds allowed bound <= {}",
+                    cert.epoch, max_allowed_cert_epoch
+                )));
+            }
+        }
         let max_cert_epoch = fraud_certs
             .iter()
             .map(|c| c.epoch)
@@ -1379,7 +1389,7 @@ impl ValidatorRegistry {
         let min_recovery_epoch = base_epoch.checked_add(1).ok_or_else(|| {
             RegistryError::InvalidLifecycleTransition("current_epoch overflow".into())
         })?;
-        let max_recovery_epoch = base_epoch.saturating_add(2);
+        let max_recovery_epoch = self.current_epoch.saturating_add(2);
         if recovery_epoch < min_recovery_epoch || recovery_epoch > max_recovery_epoch {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
                 "Glass-Break recovery_epoch {recovery_epoch} must be in {min_recovery_epoch}..={max_recovery_epoch}"
@@ -1498,6 +1508,45 @@ impl ValidatorRegistry {
                         )));
                     }
                     _ => {}
+                }
+            }
+            // R16-HIGH-04: Check `self.recovery_link_pairs` on decoded EQP2/EQPF equivocation
+            // certs identically to `apply_equivocation_proof`, preventing same-epoch pre-recovery
+            // vs post-recovery parent-link equivocation certs from falsely slashing honest survivors!
+            if cert.kind == crate::glass_break::UniversalFraudKind::Equivocation
+                && (cert.evidence_bytes.starts_with(b"EQP2")
+                    || cert.evidence_bytes.starts_with(b"EQPF"))
+            {
+                let eq = crate::safety_finality::EquivocationProof::from_compact_bytes(
+                    &cert.evidence_bytes,
+                )
+                .ok_or_else(|| {
+                    RegistryError::InvalidSignature(
+                        "malformed EQP2/EQPF equivocation evidence".into(),
+                    )
+                })?;
+                let straddles_link_pair = self.recovery_link_pairs.iter().any(
+                    |&(rec_height, pre_hash, rec_hash)| {
+                        rec_height.checked_add(1) == Some(eq.height)
+                            && ((crate::keccak::ct_eq_32(&eq.header_a.prev_header_hash, &pre_hash)
+                                && crate::keccak::ct_eq_32(
+                                    &eq.header_b.prev_header_hash,
+                                    &rec_hash,
+                                ))
+                                || (crate::keccak::ct_eq_32(
+                                    &eq.header_a.prev_header_hash,
+                                    &rec_hash,
+                                ) && crate::keccak::ct_eq_32(
+                                    &eq.header_b.prev_header_hash,
+                                    &pre_hash,
+                                )))
+                    },
+                );
+                if straddles_link_pair {
+                    return Err(RegistryError::InvalidSignature(format!(
+                        "R16-HIGH-04: equivocation at height {} straddles a Glass-Break recovery link pair",
+                        eq.height
+                    )));
                 }
             }
             let effective_ctx = crate::glass_break::UniversalFraudVerifyContext {
@@ -4682,6 +4731,306 @@ mod tests {
             reg.record(1).unwrap().verified_pop_epochs,
             0,
             "R15-LOW-01: unjail_validator MUST reset verified_pop_epochs to 0"
+        );
+    }
+
+    #[test]
+    fn test_r16_high03_high04_epoch_skip_bound_and_recovery_link_pairs_in_reconstitute() {
+        use crate::glass_break::{
+            GlassBreakCoordinator, RecoveryCandidate, RecoveryCommitteePlan, UniversalFraudCert,
+            UniversalFraudVerifyContext,
+        };
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, SubjectiveCheckpoint, VotePhase,
+        };
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=10u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid as u8) + 81; 32], 6);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(1_000_000 * VERN_PER_VRNM).unwrap();
+        let prof = |i: usize| QuorumDiversityProfile {
+            os_family: (i % 4) as u8,
+            cpu_isa: (i % 4) as u8,
+            compiler_lineage: (i % 4) as u8,
+            asn: 65_300 + i as u32,
+            geo_cell_id: (400 + i) as u16,
+        };
+        let gen_vals: Vec<ValidatorIdentity> = (1..=4u64)
+            .map(|vid| ValidatorIdentity {
+                validator_id: vid,
+                node_id: derive_node_id(b"r16_high03_04", vid),
+                ots_merkle_root: keys[&vid].public_key().key_root(),
+                uss_commitment: None,
+                diversity: prof(vid as usize),
+            })
+            .collect();
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.outer_pool_probation_epochs = 1;
+        let bond_policy_ref = bond_policy.clone();
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-r16-high03-04".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: gen_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 16,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Admit outer pool validators 5..=10 with full demand-scaled bond and PoP epochs.
+        for vid in 5..=10u64 {
+            let req_bond = bond_policy_ref
+                .demand_scaled_bond(tok.circulating_supply(), 4, (vid - 5) as usize)
+                .unwrap()
+                .max(tok.config().required_bond);
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-r16-high03-04".into(),
+                identity: ValidatorIdentity {
+                    validator_id: vid,
+                    node_id: derive_node_id(b"r16_high03_04", vid),
+                    ots_merkle_root: keys[&vid].public_key().key_root(),
+                    uss_commitment: None,
+                    diversity: prof(vid as usize),
+                },
+                bond_amount: req_bond,
+                epoch: 0,
+                sig: keys[&vid].sign_message(&[0u8]),
+            };
+            btx.sig = keys[&vid].sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(vid, 0, PopTransportProvenance::SimulatedDevnet)
+                .unwrap();
+        }
+
+        let make_eq = |vid: u64, height: u64, ep: u64, prev_a: [u8; 32], prev_b: [u8; 32], tag: u8| {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height,
+                epoch: ep,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: prev_a,
+                tx_root: [tag; 32],
+                state_root: [0x11; 32],
+                validator_set_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_000,
+            };
+            let mut hb = ha.clone();
+            hb.prev_header_hash = prev_b;
+            hb.tx_root = [tag ^ 0xFF; 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[&vid].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[&vid].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap()
+        };
+
+        let genesis_cp = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: reg.genesis_hash(),
+            state_root: reg.genesis_state_root(),
+            validator_set_root: reg.genesis_validator_set_root(),
+        };
+
+        // 1. HIGH-03: Byzantine offenders {3, 4} sign dummy conflicting headers at epoch = 1_000_000
+        //    to jump current_epoch from 0 -> 1_000_001 -> MUST be rejected!
+        let c3_far = make_eq(3, 1, 1_000_000, GENESIS_HEADER_HASH, GENESIS_HEADER_HASH, 0x10);
+        let c4_far = make_eq(4, 1, 1_000_000, GENESIS_HEADER_HASH, GENESIS_HEADER_HASH, 0x20);
+        let mut far_keys_set: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for c in [&c3_far, &c4_far] {
+            for k in c.canonical_offender_offense_keys() {
+                far_keys_set.insert(k);
+            }
+        }
+        let far_bundle_root = {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_GB_FRAUD_BUNDLE_V3");
+            h.update(&(far_keys_set.len() as u64).to_le_bytes());
+            for k in &far_keys_set {
+                h.update(k);
+            }
+            h.finalize()
+        };
+        let far_plan = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1_000_001,
+            last_safe_checkpoint: genesis_cp.clone(),
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: vec![1, 2, 5, 6],
+            recovery_seed: [0xAA; 32],
+            fraud_bundle_root: far_bundle_root,
+        };
+        let mut far_hdr = far_plan.build_genesis_header();
+        let fmsg = far_hdr.sign_bytes();
+        for &vid in &far_plan.reconstituted_committee {
+            far_hdr.signatures.push(keys[&vid].sign_message(&fmsg));
+        }
+        let fraud_ctx = UniversalFraudVerifyContext {
+            chain_id: 1,
+            ..Default::default()
+        };
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &far_plan,
+                &far_hdr,
+                &[c3_far, c4_far],
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "R16-HIGH-03: far-future cert.epoch (1_000_000) MUST NOT jump current_epoch!"
+        );
+        assert_eq!(reg.current_epoch(), 0);
+
+        // 2. HIGH-04: Perform a legitimate first Glass-Break recovery (0 -> 1) recording
+        //    `recovery_link_pairs` at height 0 -> (genesis_hash, rec_hash_1).
+        let mut coord1 = GlassBreakCoordinator::new(
+            0,
+            0,
+            vec![1, 2, 3, 4],
+            genesis_cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        let mut tok_c1 = tok.clone();
+        let c3_ok = make_eq(3, 1, 0, reg.genesis_hash(), reg.genesis_hash(), 0x30);
+        let c4_ok = make_eq(4, 1, 0, reg.genesis_hash(), reg.genesis_hash(), 0x40);
+        coord1
+            .ingest_fraud_cert(c3_ok.clone(), &auth, &mut tok_c1)
+            .unwrap();
+        coord1
+            .ingest_fraud_cert(c4_ok.clone(), &auth, &mut tok_c1)
+            .unwrap();
+        let cands1: Vec<RecoveryCandidate> = [1u64, 2, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                was_honest_core_survivor: vid <= 4,
+                verified_pop_epochs: 4,
+                diversity: prof(vid as usize),
+            })
+            .collect();
+        let plan1 = coord1.propose_reconstitution(&cands1, 4).unwrap();
+        let mut hdr1 = plan1.build_genesis_header();
+        let msg1 = hdr1.sign_bytes();
+        for &vid in &plan1.reconstituted_committee {
+            hdr1.signatures.push(keys[&vid].sign_message(&msg1));
+        }
+        reg.reconstitute_after_glass_break(
+            &plan1,
+            &hdr1,
+            &[c3_ok, c4_ok],
+            &fraud_ctx,
+            &auth,
+            &mut tok,
+        )
+        .unwrap();
+        assert_eq!(reg.current_epoch(), 1);
+        let rec_cp1 = hdr1.to_subjective_checkpoint();
+
+        // Now construct a same-epoch EQP2 UniversalFraudCert for honest survivor `1` pairing
+        // pre-recovery parent (reg.genesis_hash()) vs post-recovery parent (rec_cp1.header_hash)
+        // at height = 1 (`cp_height + 1`) and pass it to `reconstitute_after_glass_break` with
+        // `fraud_ctx.recovery_parent_anchors = None`!
+        let straddle_cert_v1 =
+            make_eq(1, 1, 1, reg.genesis_hash(), rec_cp1.header_hash, 0x55);
+        let real_offender = plan1
+            .reconstituted_committee
+            .iter()
+            .copied()
+            .find(|&v| v != 1 && v != 2)
+            .unwrap();
+        let real_cert =
+            make_eq(real_offender, 1, 1, rec_cp1.header_hash, rec_cp1.header_hash, 0x66);
+        let mut bkeys2: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for c in [&straddle_cert_v1, &real_cert] {
+            for k in c.canonical_offender_offense_keys() {
+                bkeys2.insert(k);
+            }
+        }
+        let bundle_root_2 = {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_GB_FRAUD_BUNDLE_V3");
+            h.update(&(bkeys2.len() as u64).to_le_bytes());
+            for k in &bkeys2 {
+                h.update(k);
+            }
+            h.finalize()
+        };
+        let mut slashed2 = vec![1, real_offender];
+        slashed2.sort_unstable();
+        let mut new_comm2: Vec<ValidatorId> = plan1
+            .reconstituted_committee
+            .iter()
+            .copied()
+            .filter(|v| !slashed2.contains(v))
+            .collect();
+        for vid in 5..=10u64 {
+            if new_comm2.len() == 4 {
+                break;
+            }
+            if !new_comm2.contains(&vid) && !slashed2.contains(&vid) {
+                new_comm2.push(vid);
+            }
+        }
+        new_comm2.sort_unstable();
+        let plan2 = RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: rec_cp1,
+            slashed_offenders: slashed2,
+            reconstituted_committee: new_comm2.clone(),
+            recovery_seed: [0xBB; 32],
+            fraud_bundle_root: bundle_root_2,
+        };
+        let mut hdr2 = plan2.build_genesis_header();
+        let msg2 = hdr2.sign_bytes();
+        for &vid in &new_comm2 {
+            hdr2.signatures.push(keys[&vid].sign_message(&msg2));
+        }
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &plan2,
+                &hdr2,
+                &[straddle_cert_v1, real_cert],
+                &fraud_ctx, // Note: recovery_parent_anchors is None!
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "R16-HIGH-04: reconstitute_after_glass_break MUST check self.recovery_link_pairs and reject straddling EQP2 certs!"
+        );
+        assert!(
+            !matches!(
+                reg.record(1).unwrap().lifecycle,
+                ValidatorLifecycle::Ejected { .. }
+            ),
+            "R16-HIGH-04: honest survivor 1 MUST NOT be falsely slashed!"
         );
     }
 }
