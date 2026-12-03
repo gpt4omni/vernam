@@ -134,16 +134,22 @@ pub fn compute_public_mining_challenge(
 }
 
 /// Compute the canonical domain-separated SHA3-256 PoW digest for permissionless public mining:
-/// `SHA3-256("VRNM-PUB-MINE-POW-V1" || challenge(32B) || payout_address.as_bytes() || nonce_le(8B))`.
+/// `SHA3-256("VRNM-PUB-MINE-POW-V2" || challenge(32B) || payout_len_le(4B) || payout_address.as_bytes() || solve_timestamp_secs_le(8B) || nonce_le(8B))`.
+///
+/// CRIT-01: Cryptographically binds `solve_timestamp_secs` into the PoW digest so a gossiped
+/// mined block's timestamp is immutable and cannot be altered between peers to diverge LWMA-1.
 pub fn compute_public_mining_pow_digest(
     challenge: &[u8; 32],
     payout_address: &str,
+    solve_timestamp_secs: u64,
     nonce: u64,
 ) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(20 + 32 + payout_address.len() + 8);
-    preimage.extend_from_slice(b"VRNM-PUB-MINE-POW-V1");
+    let mut preimage = Vec::with_capacity(20 + 32 + 4 + payout_address.len() + 8 + 8);
+    preimage.extend_from_slice(b"VRNM-PUB-MINE-POW-V2");
     preimage.extend_from_slice(challenge);
+    preimage.extend_from_slice(&(payout_address.len() as u32).to_le_bytes());
     preimage.extend_from_slice(payout_address.as_bytes());
+    preimage.extend_from_slice(&solve_timestamp_secs.to_le_bytes());
     preimage.extend_from_slice(&nonce.to_le_bytes());
     sha3_256(&preimage)
 }
@@ -1826,6 +1832,7 @@ struct TestnetRollbackCheckpoint {
     bft_heights: Vec<u64>,
     bft_treasury_balance: u64,
     recent_public_miners: VecDeque<(String, u64)>,
+    last_public_mining_ts: u64,
 }
 
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
@@ -1950,6 +1957,10 @@ pub struct TestnetState {
     /// Bounded sliding window (`<= 16` recent blocks) of `(payout_address, timestamp_secs)` for
     /// public mining anti-cartel enforcement and `vernam_public_mining_unique_miners_window`.
     pub recent_public_miners: VecDeque<(String, u64)>,
+    /// CRIT-01: Anchored node startup unix timestamp used as monotonic genesis floor when `mtp == 0`.
+    pub genesis_boot_ts: u64,
+    /// CRIT-01: Monotonic timestamp of the most recently accepted public mining block.
+    pub last_public_mining_ts: u64,
     /// Monotonic node startup instant used for `vernam_uptime_seconds` in `GET /metrics`.
     started_at: Instant,
     /// Peer misbehavior & backoff tracker respected by the background peer health probe loop.
@@ -2552,6 +2563,8 @@ impl TestnetState {
             public_mining_height: restored_public_mining_height,
             prev_work_hash: restored_prev_work_hash,
             recent_public_miners: VecDeque::with_capacity(PUBLIC_MINING_ANTI_CARTEL_WINDOW),
+            genesis_boot_ts: now_unix_secs(),
+            last_public_mining_ts: 0,
             started_at: Instant::now(),
             peer_ban_manager: PeerBanManager::new(
                 DEFAULT_BAN_THRESHOLD,
@@ -2890,6 +2903,7 @@ impl TestnetState {
             bft_heights,
             bft_treasury_balance,
             recent_public_miners: self.recent_public_miners.clone(),
+            last_public_mining_ts: self.last_public_mining_ts,
         })
     }
 
@@ -3028,6 +3042,7 @@ impl TestnetState {
         self.cosigned_pop_sessions = cp.cosigned_pop_sessions;
         self.bft_spent_nullifiers = cp.bft_spent_nullifiers;
         self.recent_public_miners = cp.recent_public_miners;
+        self.last_public_mining_ts = cp.last_public_mining_ts;
     }
 
     /// Persist the current node state crash-atomically across `chain.snap`, `aux_state.bin`,
@@ -4123,6 +4138,42 @@ impl TestnetState {
             .min(supply_headroom)
     }
 
+    /// Compute the strict monotonic lower bound for public mining `solve_timestamp_secs` (CRIT-01).
+    /// When `difficulty_controller` has no samples yet (`mtp == 0`), anchors at the wall-clock and
+    /// node startup floor (`now_secs - MAX_FUTURE_DRIFT_SECS`) so fabricated `solve_ts = 0` or
+    /// ancient timestamps can NEVER seed LWMA-1 and pin difficulty to its floor.
+    pub fn public_mining_min_solve_timestamp(&self, now_secs: u64) -> u64 {
+        let mtp = self.difficulty_controller.median_time_past();
+        if self.difficulty_controller.sample_count() == 0 || mtp == 0 {
+            let wall_floor = now_secs.saturating_sub(crate::tokenomics::MAX_FUTURE_DRIFT_SECS);
+            let boot_floor = self
+                .genesis_boot_ts
+                .saturating_sub(crate::tokenomics::MAX_FUTURE_DRIFT_SECS);
+            wall_floor.max(boot_floor).max(self.last_public_mining_ts)
+        } else {
+            mtp.max(self.last_public_mining_ts)
+        }
+    }
+
+    /// Validate a PoW-committed `solve_timestamp_secs` against BOTH the monotonic floor
+    /// (`>= min_solve_ts`, anchored even when `mtp == 0` and `>= last_public_mining_ts`) AND the
+    /// bounded future skew ceiling (`<= now_secs + MAX_FUTURE_DRIFT_SECS`) (CRIT-01).
+    pub fn validate_public_mining_timestamp(
+        &self,
+        solve_ts: u64,
+        now_secs: u64,
+    ) -> Result<(), &'static str> {
+        let max_ts = now_secs.saturating_add(crate::tokenomics::MAX_FUTURE_DRIFT_SECS);
+        if solve_ts > max_ts {
+            return Err("solve_timestamp_secs exceeds wall_clock + MAX_FUTURE_DRIFT_SECS");
+        }
+        let min_ts = self.public_mining_min_solve_timestamp(now_secs);
+        if solve_ts < min_ts {
+            return Err("solve_timestamp_secs is below monotonic LWMA-1 timestamp floor");
+        }
+        Ok(())
+    }
+
     /// JSON work template for `GET /mine/work` (and `409 Conflict` resync responses).
     pub fn public_mining_work_json(&self) -> String {
         let height = self.public_mining_height;
@@ -4131,6 +4182,9 @@ impl TestnetState {
         let diff = self.public_mining_required_difficulty();
         let reward = self.public_mining_reward_vern();
         let enabled = !self.is_safety_or_kernel_frozen();
+        let now_secs = now_unix_secs();
+        let min_ts = self.public_mining_min_solve_timestamp(now_secs);
+        let suggested_ts = now_secs.max(min_ts);
         format!(
             concat!(
                 "{{",
@@ -4141,6 +4195,8 @@ impl TestnetState {
                 "\"prev_work_hash\":\"{}\",",
                 "\"network_difficulty\":{},",
                 "\"reward_vern\":{},",
+                "\"solve_timestamp_secs\":{},",
+                "\"min_solve_timestamp_secs\":{},",
                 "\"hardened_mode\":{}",
                 "}}"
             ),
@@ -4151,6 +4207,8 @@ impl TestnetState {
             hex_encode(&self.prev_work_hash),
             diff,
             reward,
+            suggested_ts,
+            min_ts,
             self.hardened_mode,
         )
     }
@@ -6903,6 +6961,13 @@ impl TestnetServer {
                 let Some(nonce) = parse_json_u64(&req.body, "nonce") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing integer field 'nonce'");
                 };
+                let Some(solve_ts) = parse_json_u64(&req.body, "solve_timestamp_secs") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing integer field 'solve_timestamp_secs'",
+                    );
+                };
 
                 let (resp, gossip_job) = {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6931,8 +6996,17 @@ impl TestnetServer {
                             ),
                         );
                     }
+                    let now_secs = now_unix_secs();
+                    if let Err(msg) = guard.validate_public_mining_timestamp(solve_ts, now_secs) {
+                        return HttpResponse::err_json(400, "Bad Request", msg);
+                    }
                     let required_diff = guard.public_mining_required_difficulty();
-                    let digest = compute_public_mining_pow_digest(&expected_chal, &payout_str, nonce);
+                    let digest = compute_public_mining_pow_digest(
+                        &expected_chal,
+                        &payout_str,
+                        solve_ts,
+                        nonce,
+                    );
                     if !NetworkDifficultyController::meets_target(&digest, required_diff) {
                         return HttpResponse::err_json(
                             400,
@@ -6941,7 +7015,6 @@ impl TestnetServer {
                         );
                     }
 
-                    let solve_ts = now_unix_secs();
                     let canonical_payout = payout_str.to_ascii_lowercase();
                     if guard.mining_anti_cartel_enforced() {
                         // 1. Sliding-window dominance cap: reject if accepting this block would give
@@ -7022,7 +7095,23 @@ impl TestnetServer {
                     if guard.tokenomics.minted_in_current_epoch() >= smooth_epoch_reward(active_ep) {
                         let _ = guard.tokenomics.settle_epoch();
                     }
-                    let next_diff_raw = guard.difficulty_controller.record_solve(solve_ts);
+                    let next_diff_raw = match guard
+                        .difficulty_controller
+                        .record_solve_validated(solve_ts, now_secs)
+                    {
+                        Ok(d) => d,
+                        Err(e) => {
+                            if let Some(cp) = rollback_cp {
+                                guard.restore_rollback_checkpoint(cp);
+                            }
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("invalid solve_timestamp_secs for LWMA-1: {e}"),
+                            );
+                        }
+                    };
+                    guard.last_public_mining_ts = guard.last_public_mining_ts.max(solve_ts);
                     guard.public_mining_height = guard.public_mining_height.saturating_add(1);
                     guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
                     guard.prev_work_hash = digest;
@@ -7134,8 +7223,20 @@ impl TestnetServer {
                 let Some(nonce) = parse_json_u64(&req.body, "nonce") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing integer field 'nonce'");
                 };
-                let claimed_diff = parse_json_u64(&req.body, "required_diff").unwrap_or(0);
-                let solve_ts_opt = parse_json_u64(&req.body, "solve_timestamp_secs");
+                let Some(claimed_diff) = parse_json_u64(&req.body, "required_diff") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing integer field 'required_diff'",
+                    );
+                };
+                let Some(solve_ts) = parse_json_u64(&req.body, "solve_timestamp_secs") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing integer field 'solve_timestamp_secs'",
+                    );
+                };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_safety_or_kernel_frozen() {
@@ -7174,10 +7275,29 @@ impl TestnetServer {
                         "gossiped mined block challenge does not match local chain_id/height/prev_work_hash",
                     );
                 }
+                // CRIT-01: Require exact match against local LWMA-1 required difficulty AND strict
+                // monotonic bounded solve timestamp BEFORE committing any state!
                 let local_diff = guard.public_mining_required_difficulty();
-                let verify_diff = local_diff.max(claimed_diff);
-                let digest = compute_public_mining_pow_digest(&expected_chal, &payout_str, nonce);
-                if !NetworkDifficultyController::meets_target(&digest, verify_diff) {
+                if claimed_diff != local_diff {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!(
+                            "gossiped mined block required_diff mismatch (claimed {claimed_diff} != local {local_diff})"
+                        ),
+                    );
+                }
+                let now_secs = now_unix_secs();
+                if let Err(msg) = guard.validate_public_mining_timestamp(solve_ts, now_secs) {
+                    return HttpResponse::err_json(400, "Bad Request", msg);
+                }
+                let digest = compute_public_mining_pow_digest(
+                    &expected_chal,
+                    &payout_str,
+                    solve_ts,
+                    nonce,
+                );
+                if !NetworkDifficultyController::meets_target(&digest, local_diff) {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
@@ -7222,19 +7342,28 @@ impl TestnetServer {
                 if guard.tokenomics.minted_in_current_epoch() >= smooth_epoch_reward(active_ep) {
                     let _ = guard.tokenomics.settle_epoch();
                 }
-                let now_secs = now_unix_secs();
-                let mtp = guard.difficulty_controller.median_time_past();
-                let max_ts = now_secs.saturating_add(crate::tokenomics::MAX_FUTURE_DRIFT_SECS);
-                let bounded_ts = solve_ts_opt.unwrap_or(now_secs).clamp(mtp, max_ts);
-                let _ = guard.difficulty_controller.record_solve(bounded_ts);
+                if let Err(e) = guard
+                    .difficulty_controller
+                    .record_solve_validated(solve_ts, now_secs)
+                {
+                    if let Some(cp) = rollback_cp {
+                        guard.restore_rollback_checkpoint(cp);
+                    }
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!("gossiped mined block failed LWMA-1 timestamp validation: {e}"),
+                    );
+                }
+                guard.last_public_mining_ts = guard.last_public_mining_ts.max(solve_ts);
                 guard.public_mining_height = guard.public_mining_height.saturating_add(1);
                 guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
                 guard.prev_work_hash = digest;
                 // Record gossiped winner for metrics/window accuracy without ever rejecting valid
                 // cross-node gossip blocks (anti-cartel guard applies ONLY to POST /mine/submit).
-                guard.record_recent_public_miner(payout_str.to_ascii_lowercase(), bounded_ts);
+                guard.record_recent_public_miner(payout_str.to_ascii_lowercase(), solve_ts);
                 guard.push_event(format!(
-                    "P2P MINED BLOCK: height #{height} synced for {payout_str} (+{reward_vern} vern, diff={verify_diff})"
+                    "P2P MINED BLOCK: height #{height} synced for {payout_str} (+{reward_vern} vern, diff={local_diff})"
                 ));
                 if let Err(e) = guard.try_persist_snapshot() {
                     if let Some(cp) = rollback_cp {
@@ -16339,6 +16468,7 @@ mod tests {
             assert_eq!(reward, PUBLIC_MINING_BLOCK_REWARD_VERN);
             let chal_hex = parse_json_str(&work_resp.body, "challenge_hex").unwrap();
             let chal = parse_hex_32(&chal_hex).unwrap();
+            let solve_ts = parse_json_u64(&work_resp.body, "solve_timestamp_secs").unwrap();
 
             // Zero address rejected (400).
             let r_zero = TestnetServer::route_request(
@@ -16346,7 +16476,7 @@ mod tests {
                 &HttpRequest::post_json(
                     "/mine/submit",
                     format!(
-                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{zero_bech32}\",\"nonce\":0}}"
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{zero_bech32}\",\"nonce\":0,\"solve_timestamp_secs\":{solve_ts}}}"
                     ),
                 ),
             );
@@ -16356,7 +16486,7 @@ mod tests {
             let mut bad_nonce = None;
             let mut good_nonce = None;
             for n in 0..100_000u64 {
-                let d = compute_public_mining_pow_digest(&chal, &payout_bech32, n);
+                let d = compute_public_mining_pow_digest(&chal, &payout_bech32, solve_ts, n);
                 if NetworkDifficultyController::meets_target(&d, diff) {
                     if good_nonce.is_none() {
                         good_nonce = Some((n, d));
@@ -16377,7 +16507,7 @@ mod tests {
                 &HttpRequest::post_json(
                     "/mine/submit",
                     format!(
-                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{bad_n}}}"
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{bad_n},\"solve_timestamp_secs\":{solve_ts}}}"
                     ),
                 ),
             );
@@ -16389,7 +16519,7 @@ mod tests {
                 &HttpRequest::post_json(
                     "/mine/submit",
                     format!(
-                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n}}}"
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n},\"solve_timestamp_secs\":{solve_ts}}}"
                     ),
                 ),
             );
@@ -16403,7 +16533,7 @@ mod tests {
                 &HttpRequest::post_json(
                     "/mine/submit",
                     format!(
-                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n}}}"
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n},\"solve_timestamp_secs\":{solve_ts}}}"
                     ),
                 ),
             );
@@ -16441,12 +16571,13 @@ mod tests {
             assert_eq!(work_frozen.status_code, 200);
             assert!(work_frozen.body.contains("\"mining_enabled\":false"));
             let chal1 = parse_json_str(&work_frozen.body, "challenge_hex").unwrap();
+            let ts1 = parse_json_u64(&work_frozen.body, "solve_timestamp_secs").unwrap();
             let r_frozen = TestnetServer::route_request(
                 &state2,
                 &HttpRequest::post_json(
                     "/mine/submit",
                     format!(
-                        "{{\"height\":1,\"challenge_hex\":\"{chal1}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":0}}"
+                        "{{\"height\":1,\"challenge_hex\":\"{chal1}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":0,\"solve_timestamp_secs\":{ts1}}}"
                     ),
                 ),
             );
@@ -16500,10 +16631,11 @@ mod tests {
         let chal = parse_hex_32(&chal_hex).unwrap();
         let diff = parse_json_u64(&work.body, "network_difficulty").unwrap();
         let reward = parse_json_u64(&work.body, "reward_vern").unwrap();
+        let solve_ts = parse_json_u64(&work.body, "solve_timestamp_secs").unwrap();
 
         let mut winning_nonce = 0u64;
         for n in 0..100_000u64 {
-            let d = compute_public_mining_pow_digest(&chal, &payout_bech32, n);
+            let d = compute_public_mining_pow_digest(&chal, &payout_bech32, solve_ts, n);
             if NetworkDifficultyController::meets_target(&d, diff) {
                 winning_nonce = n;
                 break;
@@ -16514,7 +16646,7 @@ mod tests {
             &HttpRequest::post_json(
                 "/mine/submit",
                 format!(
-                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce}}}"
+                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce},\"solve_timestamp_secs\":{solve_ts}}}"
                 ),
             ),
         );
@@ -16552,7 +16684,7 @@ mod tests {
             &HttpRequest::post_json(
                 "/p2p/mined_block",
                 format!(
-                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce},\"required_diff\":{diff}}}",
+                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce},\"required_diff\":{diff},\"solve_timestamp_secs\":{solve_ts}}}",
                     hex_encode(&[0u8; 32])
                 ),
             ),
@@ -16787,9 +16919,10 @@ mod tests {
         let chal_hex = parse_json_str(&work.body, "challenge_hex").unwrap();
         let chal = parse_hex_32(&chal_hex).unwrap();
         let diff = parse_json_u64(&work.body, "network_difficulty").unwrap();
+        let solve_ts = parse_json_u64(&work.body, "solve_timestamp_secs").unwrap();
         let mut winning_nonce = None;
         for n in 0..2_000_000u64 {
-            let d = compute_public_mining_pow_digest(&chal, payout_bech32, n);
+            let d = compute_public_mining_pow_digest(&chal, payout_bech32, solve_ts, n);
             if NetworkDifficultyController::meets_target(&d, diff) {
                 winning_nonce = Some(n);
                 break;
@@ -16801,7 +16934,7 @@ mod tests {
             &HttpRequest::post_json(
                 "/mine/submit",
                 format!(
-                    "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{nonce}}}"
+                    "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{nonce},\"solve_timestamp_secs\":{solve_ts}}}"
                 ),
             ),
         )
@@ -16962,17 +17095,19 @@ mod tests {
 
         // Cross-node gossip (POST /p2p/mined_block) MUST STILL accept a valid block from Miner A
         // even when Miner A is at 8/16 in the window so nodes never diverge out of sync!
-        let (h_gossip, prev_gossip, chal_gossip, diff_gossip) = {
+        let (h_gossip, prev_gossip, chal_gossip, diff_gossip, ts_gossip) = {
             let g = state.lock().unwrap();
             let h = g.public_mining_height;
             let prev = g.prev_work_hash;
             let chal = compute_public_mining_challenge(g.chain_id, h, &prev);
             let diff = g.public_mining_required_difficulty();
-            (h, prev, chal, diff)
+            let now_s = now_unix_secs();
+            let ts = now_s.max(g.public_mining_min_solve_timestamp(now_s));
+            (h, prev, chal, diff, ts)
         };
         let mut gossip_nonce = 0u64;
         for n in 0..2_000_000u64 {
-            let d = compute_public_mining_pow_digest(&chal_gossip, &miner_a, n);
+            let d = compute_public_mining_pow_digest(&chal_gossip, &miner_a, ts_gossip, n);
             if NetworkDifficultyController::meets_target(&d, diff_gossip) {
                 gossip_nonce = n;
                 break;
@@ -16983,7 +17118,7 @@ mod tests {
             &HttpRequest::post_json(
                 "/p2p/mined_block",
                 format!(
-                    "{{\"height\":{h_gossip},\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{miner_a}\",\"nonce\":{gossip_nonce},\"required_diff\":{diff_gossip}}}",
+                    "{{\"height\":{h_gossip},\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{miner_a}\",\"nonce\":{gossip_nonce},\"required_diff\":{diff_gossip},\"solve_timestamp_secs\":{ts_gossip}}}",
                     hex_encode(&chal_gossip),
                     hex_encode(&prev_gossip),
                 ),
@@ -16995,5 +17130,164 @@ mod tests {
             r_gossip.body
         );
         assert!(state.lock().unwrap().tokenomics.check_invariants().is_ok());
+    }
+
+    #[test]
+    fn test_crit01_p2p_mined_block_lwma1_timestamp_and_diff_hardening() {
+        let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+        st.hardened_mode = true;
+        let state = Arc::new(Mutex::new(st));
+
+        let payout_addr = VernamAddress::from_bytes([0x99; 32]);
+        let payout = payout_addr.to_bech32m(Network::Testnet);
+
+        let (chal0, prev0, diff0) = {
+            let g = state.lock().unwrap();
+            assert_eq!(g.difficulty_controller.median_time_past(), 0);
+            let c = compute_public_mining_challenge(g.chain_id, 0, &g.prev_work_hash);
+            let d = g.public_mining_required_difficulty();
+            assert_eq!(d, PUBLIC_MINING_MIN_DIFF_HARDENED);
+            (c, g.prev_work_hash, d)
+        };
+
+        let find_nonce = |chal: &[u8; 32], addr: &str, ts: u64, diff: u64| -> u64 {
+            for n in 0..5_000_000u64 {
+                let d = compute_public_mining_pow_digest(chal, addr, ts, n);
+                if NetworkDifficultyController::meets_target(&d, diff) {
+                    return n;
+                }
+            }
+            panic!("failed to find PoW nonce for diff={diff}");
+        };
+
+        // 1. Path A: Fabricated solve_timestamp_secs = 0 when mtp == 0 MUST be rejected (400)!
+        let n_zero_ts = find_nonce(&chal0, &payout, 0, diff0);
+        let r_zero_ts = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_zero_ts},\"required_diff\":{diff0},\"solve_timestamp_secs\":0}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                ),
+            ),
+        );
+        assert_eq!(
+            r_zero_ts.status_code, 400,
+            "CRIT-01: solve_timestamp_secs=0 at genesis must be rejected: {}",
+            r_zero_ts.body
+        );
+        assert_eq!(state.lock().unwrap().public_mining_height, 0);
+
+        // 2. Ancient timestamp (now - MAX_FUTURE_DRIFT_SECS - 10) MUST be rejected (400)!
+        let now_s = now_unix_secs();
+        let ancient_ts = now_s.saturating_sub(crate::tokenomics::MAX_FUTURE_DRIFT_SECS + 10);
+        let n_ancient = find_nonce(&chal0, &payout, ancient_ts, diff0);
+        let r_ancient = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_ancient},\"required_diff\":{diff0},\"solve_timestamp_secs\":{ancient_ts}}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                ),
+            ),
+        );
+        assert_eq!(r_ancient.status_code, 400);
+
+        // 3. Future skew beyond now + MAX_FUTURE_DRIFT_SECS MUST be rejected (400)!
+        let future_ts = now_s.saturating_add(crate::tokenomics::MAX_FUTURE_DRIFT_SECS + 10);
+        let n_future = find_nonce(&chal0, &payout, future_ts, diff0);
+        let r_future = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_future},\"required_diff\":{diff0},\"solve_timestamp_secs\":{future_ts}}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                ),
+            ),
+        );
+        assert_eq!(r_future.status_code, 400);
+
+        // 4. Mismatched required_diff (e.g. 0 or diff0 - 1) MUST be rejected (400)!
+        let n_valid0 = find_nonce(&chal0, &payout, now_s, diff0);
+        let r_bad_diff = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_valid0},\"required_diff\":0,\"solve_timestamp_secs\":{now_s}}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                ),
+            ),
+        );
+        assert_eq!(
+            r_bad_diff.status_code, 400,
+            "CRIT-01: mismatched required_diff must be rejected"
+        );
+
+        // 5. Path B: Tampering solve_timestamp_secs by even +1s MUST fail PoW verification (400)!
+        let r_tampered_ts = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_valid0},\"required_diff\":{diff0},\"solve_timestamp_secs\":{}}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                    now_s + 1,
+                ),
+            ),
+        );
+        assert_eq!(
+            r_tampered_ts.status_code, 400,
+            "CRIT-01: altering solve_timestamp_secs on a mined block must invalidate PoW"
+        );
+
+        // 6. Exact valid block with committed timestamp and exact required_diff MUST succeed (200)!
+        let r_ok0 = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_valid0},\"required_diff\":{diff0},\"solve_timestamp_secs\":{now_s}}}",
+                    hex_encode(&chal0),
+                    hex_encode(&prev0),
+                ),
+            ),
+        );
+        assert_eq!(r_ok0.status_code, 200, "valid gossip block failed: {}", r_ok0.body);
+
+        // 7. Monotonic floor: height 1 with solve_ts < prev_ts (now_s - 1) MUST be rejected (400)!
+        let (chal1, prev1, diff1) = {
+            let g = state.lock().unwrap();
+            assert_eq!(g.public_mining_height, 1);
+            assert_eq!(g.last_public_mining_ts, now_s);
+            let c = compute_public_mining_challenge(g.chain_id, 1, &g.prev_work_hash);
+            let d = g.public_mining_required_difficulty();
+            (c, g.prev_work_hash, d)
+        };
+        let back_ts = now_s.saturating_sub(1);
+        let n_back = find_nonce(&chal1, &payout, back_ts, diff1);
+        let r_back = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":1,\"challenge_hex\":\"{}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout}\",\"nonce\":{n_back},\"required_diff\":{diff1},\"solve_timestamp_secs\":{back_ts}}}",
+                    hex_encode(&chal1),
+                    hex_encode(&prev1),
+                ),
+            ),
+        );
+        assert_eq!(
+            r_back.status_code, 400,
+            "CRIT-01: non-monotonic solve_timestamp_secs < prev_ts must be rejected"
+        );
     }
 }

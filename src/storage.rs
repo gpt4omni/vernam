@@ -3981,11 +3981,13 @@ pub struct ProdL1BenchReport {
     pub txs_per_wave: usize,
     pub total_txs: usize,
     pub per_tx_auth_verified: usize,
+    pub verify_threads: usize,
     pub total_wall_secs: f64,
     pub durable_tps: f64,
     pub avg_wave_ms: f64,
     pub p50_wave_ms: f64,
     pub p95_wave_ms: f64,
+    pub reboot_verify_ms: f64,
     pub final_height: u64,
     pub final_manifest_seq: u64,
     pub total_burned_vern: u64,
@@ -4012,13 +4014,14 @@ impl ProdL1BenchReport {
         };
         format!(
             "[G]  Production L1 DurableKernel ({}):\n\
-             \x20    Durable L1 TPS  : {:>15.0} TPS ({} txs, {} per-tx VerifiedAuth checks, {} waves x {} txs, {} accts, {:.4} s wall)\n\
-             \x20    Wave Finality   : avg {:.3} ms | p50 {:.3} ms | p95 {:.3} ms (real per-tx auth + delta+hwm+MANIFEST sync_all+rename+readback)\n\
+             \x20    Durable L1 TPS  : {:>15.0} TPS ({} txs, {} per-tx VerifiedAuth checks on {} CPU threads, {} waves x {} txs, {} accts, {:.4} s total wall incl. reboot verify)\n\
+             \x20    Wave Finality   : avg {:.3} ms | p50 {:.3} ms | p95 {:.3} ms | reboot verify {:.3} ms (parallel WOTS+ verify + delta+hwm+MANIFEST sync_all+rename+readback)\n\
              \x20    State Proof     : height={} | manifest_seq={} | burned={} vern | crash_reboot_verified={}{}",
             self.scope_label,
             self.durable_tps,
             self.total_txs,
             self.per_tx_auth_verified,
+            self.verify_threads,
             self.waves_committed,
             self.txs_per_wave,
             self.num_accounts,
@@ -4026,6 +4029,7 @@ impl ProdL1BenchReport {
             self.avg_wave_ms,
             self.p50_wave_ms,
             self.p95_wave_ms,
+            self.reboot_verify_ms,
             self.final_height,
             self.final_manifest_seq,
             self.total_burned_vern,
@@ -4068,7 +4072,12 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
 
     let waves = waves.max(1);
     let txs_per_wave = txs_per_wave.max(1);
-    let num_accounts = 1_024usize;
+    let num_accounts = txs_per_wave.clamp(1_024, 4_096);
+    let hw_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let verify_threads = hw_threads.min(txs_per_wave).max(1);
     let total_txs = waves
         .checked_mul(txs_per_wave)
         .ok_or_else(|| "waves * txs_per_wave overflow".to_string())?;
@@ -4139,16 +4148,39 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     let (filesystem_type, is_tmpfs) = detect_filesystem_type(&dir);
     let data_dir_path = dir.display().to_string();
 
-    let mut account_signers: Vec<PqSignerKey> = Vec::with_capacity(num_accounts);
-    for i in 0..num_accounts {
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM_TRKG_ACCT_KEY_V1");
-        h.update(&(i as u64).to_le_bytes());
-        let seed = h.finalize();
-        let signer = PqSignerKey::from_seed(seed, acct_tree_height)
-            .map_err(|e| format!("account signer {i}: {e:?}"))?;
-        account_signers.push(signer);
-    }
+    let setup_threads = hw_threads.min(num_accounts).max(1);
+    let account_signers: Vec<PqSignerKey> = std::thread::scope(|s| -> Result<Vec<PqSignerKey>, String> {
+        let chunk_sz = num_accounts.div_ceil(setup_threads);
+        let mut handles = Vec::with_capacity(setup_threads);
+        for tid in 0..setup_threads {
+            let start = tid * chunk_sz;
+            if start >= num_accounts {
+                break;
+            }
+            let end = (start + chunk_sz).min(num_accounts);
+            handles.push(s.spawn(move || -> Result<Vec<PqSignerKey>, String> {
+                let mut local = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let mut h = Sha3_256::new();
+                    h.update(b"VRNM_TRKG_ACCT_KEY_V1");
+                    h.update(&(i as u64).to_le_bytes());
+                    let seed = h.finalize();
+                    let signer = PqSignerKey::from_seed(seed, acct_tree_height)
+                        .map_err(|e| format!("account signer {i}: {e:?}"))?;
+                    local.push(signer);
+                }
+                Ok(local)
+            }));
+        }
+        let mut all = Vec::with_capacity(num_accounts);
+        for h in handles {
+            let part = h
+                .join()
+                .map_err(|_| "account keygen worker panicked".to_string())??;
+            all.extend(part);
+        }
+        Ok(all)
+    })?;
     let account_pubkeys: Vec<[u8; 32]> = account_signers
         .iter()
         .map(PqSignerKey::public_key)
@@ -4173,30 +4205,66 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             .map_err(|e| format!("DurableKernel reserve: {e:?}"))?;
 
         let mut next_leaf = vec![1u64; num_accounts];
-        let mut prebuilt_waves: Vec<Vec<(ExpressTx, PqSignature)>> = Vec::with_capacity(waves);
+        let mut wave_specs: Vec<Vec<ExpressTx>> = Vec::with_capacity(waves);
         for w in 0..waves {
-            let mut wave_txs = Vec::with_capacity(txs_per_wave);
+            let mut specs = Vec::with_capacity(txs_per_wave);
             for i in 0..txs_per_wave {
                 let s_idx = (w * txs_per_wave + i) % num_accounts;
                 let r_idx = (s_idx + 17) % num_accounts;
                 let leaf = next_leaf[s_idx];
                 next_leaf[s_idx] = leaf + 1;
-                let tx = ExpressTx {
+                specs.push(ExpressTx {
                     sender_id: AccountId(s_idx as u32),
                     recipient_id: AccountId(r_idx as u32),
                     amount: 100,
                     fee: MIN_BASE_FEE_VERN,
                     ots_leaf: leaf,
-                };
-                let payload_digest = tx.canonical_payload_digest();
-                let ctx = ReplayContext::new(chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
-                let sig = account_signers[s_idx]
-                    .sign_auth(leaf, &ctx, &payload_digest)
-                    .map_err(|e| format!("sign_auth acct {s_idx} leaf {leaf}: {e:?}"))?;
-                wave_txs.push((tx, sig));
+                });
             }
-            prebuilt_waves.push(wave_txs);
+            wave_specs.push(specs);
         }
+        // Pre-sign all WOTS+ transactions in parallel across CPU threads (outside timed verify+commit loop).
+        let signers_ref = &account_signers;
+        let prebuilt_waves: Vec<Vec<(ExpressTx, PqSignature)>> =
+            std::thread::scope(|s| -> Result<Vec<Vec<(ExpressTx, PqSignature)>>, String> {
+                let mut out_waves = Vec::with_capacity(waves);
+                for specs in &wave_specs {
+                    let chunk_sz = specs.len().div_ceil(verify_threads);
+                    let mut handles = Vec::with_capacity(verify_threads);
+                    for chunk in specs.chunks(chunk_sz) {
+                        handles.push(s.spawn(move || -> Result<Vec<(ExpressTx, PqSignature)>, String> {
+                            let mut part = Vec::with_capacity(chunk.len());
+                            for &tx in chunk {
+                                let s_idx = tx.sender_id.0 as usize;
+                                let payload_digest = tx.canonical_payload_digest();
+                                let ctx = ReplayContext::new(
+                                    chain_id,
+                                    0,
+                                    0,
+                                    tx.ots_leaf,
+                                    DomainTag::ExpressTxAuth,
+                                );
+                                let sig = signers_ref[s_idx]
+                                    .sign_auth(tx.ots_leaf, &ctx, &payload_digest)
+                                    .map_err(|e| {
+                                        format!("sign_auth acct {s_idx} leaf {}: {e:?}", tx.ots_leaf)
+                                    })?;
+                                part.push((tx, sig));
+                            }
+                            Ok(part)
+                        }));
+                    }
+                    let mut wave_txs = Vec::with_capacity(specs.len());
+                    for h in handles {
+                        let part = h
+                            .join()
+                            .map_err(|_| "pre-sign worker panicked".to_string())??;
+                        wave_txs.extend(part);
+                    }
+                    out_waves.push(wave_txs);
+                }
+                Ok(out_waves)
+            })?;
 
         let mut wave_latencies_ms = Vec::with_capacity(waves);
         let mut per_tx_auth_verified = 0usize;
@@ -4207,24 +4275,78 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             let val_leaf = w as u64;
             let t_wave = Instant::now();
 
-            // BENCH-01: Execute real per-tx VerifiedAuth verification for EVERY tx inside the timed loop!
-            let mut batch: Vec<VerifiedAuth<ExpressTx>> = Vec::with_capacity(wave_inputs.len());
-            for (tx, sig) in wave_inputs {
-                let s_idx = tx.sender_id.0 as usize;
-                let ctx = ReplayContext::new(chain_id, 0, 0, tx.ots_leaf, DomainTag::ExpressTxAuth);
-                let verified = VerifiedAuth::verify_and_mint(
-                    *tx,
-                    ctx,
-                    DomainTag::ExpressTxAuth,
-                    genesis_accounts[s_idx].0,
-                    &account_pubkeys[s_idx],
-                    tx.ots_leaf,
-                    sig,
-                )
-                .map_err(|e| format!("per-tx VerifiedAuth failed wave {new_height}: {e:?}"))?;
-                batch.push(std::hint::black_box(verified));
-                per_tx_auth_verified += 1;
-            }
+            // BENCH-01 / Track G Multi-Core: Execute REAL per-tx PQ WOTS+ Merkle proof
+            // `VerifiedAuth::verify_and_mint` for EVERY tx in parallel across all CPU cores
+            // (`std::thread::scope`) strictly inside the timed wave loop BEFORE Ring 0 commit!
+            let batch: Vec<VerifiedAuth<ExpressTx>> = if verify_threads <= 1 {
+                let mut single = Vec::with_capacity(wave_inputs.len());
+                for (tx, sig) in wave_inputs {
+                    let s_idx = tx.sender_id.0 as usize;
+                    let ctx =
+                        ReplayContext::new(chain_id, 0, 0, tx.ots_leaf, DomainTag::ExpressTxAuth);
+                    let verified = VerifiedAuth::verify_and_mint(
+                        *tx,
+                        ctx,
+                        DomainTag::ExpressTxAuth,
+                        genesis_accounts[s_idx].0,
+                        &account_pubkeys[s_idx],
+                        tx.ots_leaf,
+                        sig,
+                    )
+                    .map_err(|e| format!("per-tx VerifiedAuth failed wave {new_height}: {e:?}"))?;
+                    single.push(std::hint::black_box(verified));
+                }
+                single
+            } else {
+                let gen_ref = &genesis_accounts;
+                let pk_ref = &account_pubkeys;
+                let chunk_sz = wave_inputs.len().div_ceil(verify_threads);
+                std::thread::scope(|s| -> Result<Vec<VerifiedAuth<ExpressTx>>, String> {
+                    let mut handles = Vec::with_capacity(verify_threads);
+                    for chunk in wave_inputs.chunks(chunk_sz) {
+                        handles.push(s.spawn(
+                            move || -> Result<Vec<VerifiedAuth<ExpressTx>>, String> {
+                                let mut verified_chunk = Vec::with_capacity(chunk.len());
+                                for (tx, sig) in chunk {
+                                    let s_idx = tx.sender_id.0 as usize;
+                                    let ctx = ReplayContext::new(
+                                        chain_id,
+                                        0,
+                                        0,
+                                        tx.ots_leaf,
+                                        DomainTag::ExpressTxAuth,
+                                    );
+                                    let verified = VerifiedAuth::verify_and_mint(
+                                        *tx,
+                                        ctx,
+                                        DomainTag::ExpressTxAuth,
+                                        gen_ref[s_idx].0,
+                                        &pk_ref[s_idx],
+                                        tx.ots_leaf,
+                                        sig,
+                                    )
+                                    .map_err(|e| {
+                                        format!(
+                                            "per-tx VerifiedAuth failed wave {new_height}: {e:?}"
+                                        )
+                                    })?;
+                                    verified_chunk.push(std::hint::black_box(verified));
+                                }
+                                Ok(verified_chunk)
+                            },
+                        ));
+                    }
+                    let mut merged = Vec::with_capacity(wave_inputs.len());
+                    for h in handles {
+                        let part = h
+                            .join()
+                            .map_err(|_| "parallel VerifiedAuth worker panicked".to_string())??;
+                        merged.extend(part);
+                    }
+                    Ok(merged)
+                })?
+            };
+            per_tx_auth_verified += batch.len();
 
             let mut proposal = WaveProposal {
                 proposed_header_hash: [0u8; 32],
@@ -4292,14 +4414,15 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             wave_latencies_ms.push(t_wave.elapsed().as_secs_f64() * 1e3);
         }
 
-        let total_wall_secs = t_total.elapsed().as_secs_f64().max(1e-9);
         let final_height = dk.header().height();
         let final_manifest_seq = dk.header().manifest_seq();
         let final_mst_root = dk.header().mst_root();
         let total_burned_vern = dk.header().supply().total_burned;
         drop(dk);
 
-        // Full crash-reboot read-back verification from MANIFEST.current + delta + hwm.
+        // Full crash-reboot read-back verification from MANIFEST.current + delta + hwm
+        // (explicitly included inside `total_wall_secs` for honest end-to-end Durable L1 TPS).
+        let t_reboot = Instant::now();
         let dk_reboot = DurableKernel::open_or_genesis(
             &dir,
             chain_id,
@@ -4313,6 +4436,8 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             && dk_reboot.header().manifest_seq() == final_manifest_seq
             && dk_reboot.header().mst_root() == final_mst_root
             && dk_reboot.header().supply().total_burned == total_burned_vern;
+        let reboot_verify_ms = t_reboot.elapsed().as_secs_f64() * 1e3;
+        let total_wall_secs = t_total.elapsed().as_secs_f64().max(1e-9);
 
         let total_txs = waves * txs_per_wave;
         let durable_tps = (total_txs as f64) / total_wall_secs;
@@ -4328,11 +4453,13 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             txs_per_wave,
             total_txs,
             per_tx_auth_verified,
+            verify_threads,
             total_wall_secs,
             durable_tps,
             avg_wave_ms,
             p50_wave_ms: wave_latencies_ms[p50_idx],
             p95_wave_ms: wave_latencies_ms[p95_idx],
+            reboot_verify_ms,
             final_height,
             final_manifest_seq,
             total_burned_vern,
@@ -4340,7 +4467,9 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             data_dir_path,
             filesystem_type,
             is_tmpfs,
-            scope_label: "single-node local-QC + per-tx VerifiedAuth + DurableKernel atomic MANIFEST.current fsync (non-networked)".to_string(),
+            scope_label: format!(
+                "multi-core {verify_threads}T parallel PQ WOTS+ VerifiedAuth + local-QC + DurableKernel atomic MANIFEST.current fsync + reboot verify (non-networked)"
+            ),
         })
     })();
 
@@ -5822,6 +5951,16 @@ impl LiveDurableKernelGuard {
         )
         .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
 
+        // MED-01: DurableKernel::open_or_genesis ignores `active_committee_root` on reopen;
+        // verify it explicitly BEFORE modifying any sidecar anchor so mismatched committee keys
+        // fail closed immediately!
+        if !ct_eq_32(&kernel.header().active_committee_root(), &committee_root) {
+            return Err(
+                "MED-01: MANIFEST.current active_committee_root does not match supplied HardenedCommittee keys"
+                    .to_string(),
+            );
+        }
+
         let mut next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
         reconcile_leaf_table_with_kernel_hwm(&kernel_dir, &mut next_leaf_by_acct)?;
         let latch_freeze = load_safety_freeze_latch(&kernel_dir, &manifest_seed, chain_id)?;
@@ -6035,7 +6174,9 @@ impl LiveDurableKernelGuard {
             }
         }
         let next_bridge_leaf = if rolled_over_on_crash {
-            0
+            // HIGH-04: Never initialize a crash-recovered generation rollover to Leaf 0 so neither
+            // a mid-rollover crash nor a sidecar anchor rollback can ever trigger two-time reuse of Leaf 0.
+            1
         } else if active_gen == 0 && anchor.next_bridge_leaf == 0 && kernel.header().height() > 0 {
             kernel.header().height().saturating_add(1)
         } else if active_gen == 0 {
@@ -6239,7 +6380,9 @@ impl LiveDurableKernelGuard {
             }
         }
         let next_bridge_leaf = if rolled_over_on_crash {
-            0
+            // HIGH-04: Never initialize a crash-recovered generation rollover to Leaf 0 so neither
+            // a mid-rollover crash nor a sidecar anchor rollback can ever trigger two-time reuse of Leaf 0.
+            1
         } else if active_gen == 0 && anchor.next_bridge_leaf == 0 && kernel.header().height() > 0 {
             kernel.header().height().saturating_add(1)
         } else if active_gen == 0 {
@@ -6570,15 +6713,22 @@ impl LiveDurableKernelGuard {
             .ok_or_else(|| "CRIT-1/HIGH-5: manifest_seq overflow".to_string())?;
         self.pending_manifest_seq = Some(target_seq);
         self.persist_guard_anchor()?;
-        let _new_seq = match self.advance_manifest_metadata_in_place(
+        let seq_after_rotate = match self.advance_manifest_metadata_in_place(
             ManifestMetaMutation::RotateCommitteeRoot(new_committee_root),
             reopen_nonce,
         ) {
             Ok(seq) => seq,
             Err(e) => {
-                if self.kernel.is_some() {
+                // HIGH-03: Only clear write-ahead `pending_manifest_seq` if MANIFEST.current did
+                // NOT already advance to `target_seq` and Ring 0 is not `io_halted`.
+                let safe_to_clear = self.kernel.as_ref().is_some_and(|k| {
+                    !k.is_io_halted() && k.header().manifest_seq() < target_seq
+                });
+                if safe_to_clear {
                     self.pending_manifest_seq = None;
                     let _ = self.persist_guard_anchor();
+                } else {
+                    self.io_poisoned = true;
                 }
                 return Err(e);
             }
@@ -6592,11 +6742,37 @@ impl LiveDurableKernelGuard {
         self.local_committee_signers = Some(new_signers);
 
         if was_active {
-            // Persist `next_bridge_leaf = 1` BEFORE signing leaf 0 of the new generation!
+            // HIGH-04: Advance `MANIFEST.current` seq (`S + 1 -> S + 2`) with write-ahead
+            // `next_bridge_leaf = 1, pending_manifest_seq = Some(S + 2)` BEFORE signing Gen `G + 1`
+            // Leaf 0 so any sidecar anchor rollback to Anchor A (`bound_manifest_seq = S, pending = S + 1`)
+            // is cryptographically rejected on reopen and Leaf 0 can NEVER be signed twice!
+            let seq_for_leaf0 = seq_after_rotate
+                .checked_add(1)
+                .ok_or_else(|| "HIGH-04: manifest_seq overflow before Leaf 0 burn".to_string())?;
             let mut candidate_anchor = self.current_anchor();
             candidate_anchor.next_bridge_leaf = 1;
+            candidate_anchor.pending_manifest_seq = Some(seq_for_leaf0);
             self.persist_candidate_anchor(&candidate_anchor)?;
             self.next_bridge_leaf = 1;
+            self.pending_manifest_seq = Some(seq_for_leaf0);
+
+            if let Err(e) = self.advance_manifest_metadata_in_place(
+                ManifestMetaMutation::BumpSeqOnly,
+                reopen_nonce,
+            ) {
+                let safe_to_clear = self.kernel.as_ref().is_some_and(|k| {
+                    !k.is_io_halted() && k.header().manifest_seq() < seq_for_leaf0
+                });
+                if safe_to_clear {
+                    self.pending_manifest_seq = None;
+                    let _ = self.persist_guard_anchor();
+                } else {
+                    self.io_poisoned = true;
+                }
+                return Err(e);
+            }
+            self.pending_manifest_seq = None;
+            self.persist_guard_anchor()?;
 
             let params = compute_bft_params(self.committee_keys.len())
                 .map_err(|e| format!("bft params: {e:?}"))?;
@@ -7344,9 +7520,17 @@ impl LiveDurableKernelGuard {
         let committed_hdr = match self.kernel_mut_checked()?.commit_wave(&proposal, &qc) {
             Ok(committed) => *committed,
             Err(e) => {
-                self.pending_commit = None;
-                self.pending_manifest_seq = None;
-                let _ = self.persist_guard_anchor();
+                // HIGH-03: If Ring 0 latched `io_halted` (post-rename I/O error where
+                // `MANIFEST.current` may already be at `S + 1` on disk), NEVER wipe the
+                // write-ahead `pending_commit` / `pending_manifest_seq` anchor! Latch
+                // `io_poisoned = true` so reboot recovery reconciles `S + 1` cleanly.
+                if self.kernel.as_ref().is_some_and(|k| k.is_io_halted()) {
+                    self.io_poisoned = true;
+                } else {
+                    self.pending_commit = None;
+                    self.pending_manifest_seq = None;
+                    let _ = self.persist_guard_anchor();
+                }
                 return Err(format!("DurableKernel commit_wave failed: {e:?}"));
             }
         };
@@ -7923,9 +8107,15 @@ impl LiveDurableKernelGuard {
         let committed_hdr = match self.kernel_mut_checked()?.commit_wave(&proposal, &kernel_qc) {
             Ok(committed) => *committed,
             Err(e) => {
-                self.pending_commit = None;
-                self.pending_manifest_seq = None;
-                let _ = self.persist_guard_anchor();
+                // HIGH-03: Never wipe write-ahead `pending_commit` / `pending_manifest_seq` when
+                // Ring 0 latched `io_halted` on a post-rename I/O error!
+                if self.kernel.as_ref().is_some_and(|k| k.is_io_halted()) {
+                    self.io_poisoned = true;
+                } else {
+                    self.pending_commit = None;
+                    self.pending_manifest_seq = None;
+                    let _ = self.persist_guard_anchor();
+                }
                 return Err(format!("DurableKernel commit_wave failed: {e:?}"));
             }
         };
@@ -10971,6 +11161,204 @@ mod tests {
             let _ = fs::remove_dir_all(&dir3);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r17_high03_post_rename_commit_wave_io_error_preserves_pending_anchor() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r17_high03_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let seed = [0x61u8; 32];
+
+        {
+            let mut dk = LiveDurableKernelGuard::open_or_genesis(&dir, 7, seed, &[]).unwrap();
+            assert_eq!(dk.manifest_seq(), 0);
+            // Force MANIFEST.anchor.tmp.1 creation to fail strictly AFTER MANIFEST.current rename
+            // at seq = 1 inside Ring 0 `commit_wave`!
+            let anchor_blocker = dir.join("nest_durable_kernel").join("MANIFEST.anchor.tmp.1");
+            fs::create_dir(&anchor_blocker).unwrap();
+
+            let err = dk.commit_block_checkpoint_at_epoch(0, 1, 0).unwrap_err();
+            assert!(
+                err.contains("commit_wave failed"),
+                "expected post-rename commit_wave I/O failure, got: {err}"
+            );
+            assert!(
+                dk.io_poisoned,
+                "HIGH-03: guard must latch io_poisoned after Ring 0 io_halted"
+            );
+            assert_eq!(
+                dk.pending_manifest_seq,
+                Some(1),
+                "HIGH-03: write-ahead pending_manifest_seq must NOT be wiped on io_halted"
+            );
+            assert!(
+                dk.pending_commit.is_some(),
+                "HIGH-03: write-ahead pending_commit must NOT be wiped on io_halted"
+            );
+            fs::remove_dir(&anchor_blocker).unwrap();
+        }
+
+        // Reboot recovery MUST cleanly reconcile seq = 1 (height = 1, epoch = 1) against the
+        // preserved write-ahead anchor instead of permanently bricking startup!
+        let dk_reopen = LiveDurableKernelGuard::open_or_genesis(&dir, 7, seed, &[])
+            .expect("HIGH-03: reboot recovery after post-rename commit_wave error must succeed");
+        assert_eq!(dk_reopen.height(), 1);
+        assert_eq!(dk_reopen.manifest_seq(), 2); // seq 1 reconciled + seq 2 local devnet boot ack
+        assert_eq!(dk_reopen.last_verified_epoch(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r17_high04_bridge_rollover_sidecar_rollback_never_reuses_leaf_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r17_high04_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let seed = [0x62u8; 32];
+        let anchor_path = dir
+            .join("nest_durable_kernel")
+            .join(KERNEL_GUARD_ANCHOR_FILENAME);
+
+        // 1. Trigger an active in-place bridge rollover (was_active == true, Gen 0 -> Gen 1).
+        let (pre_rollover_anchor_a, manifest_seed) = {
+            let mut dk = LiveDurableKernelGuard::open_or_genesis(&dir, 7, seed, &[]).unwrap();
+            let _ = dk.commit_block_checkpoint_at_epoch(0, 0, 0).unwrap();
+            let seq_before = dk.manifest_seq();
+            let mseed = dk.manifest_seed;
+            // Construct the exact Anchor A written right before RotateCommitteeRoot:
+            // bridge_generation = 0, bound_manifest_seq = S, pending_manifest_seq = Some(S + 1).
+            let mut anchor_a = dk.current_anchor();
+            anchor_a.pending_manifest_seq = Some(seq_before + 1);
+            save_kernel_guard_anchor(&dk.root_kernel_dir, &mseed, 7, &anchor_a).unwrap();
+            let anchor_a_bytes = fs::read(&anchor_path).unwrap();
+
+            // Exhaust Gen 0 leaves to force in-place rollover with was_active == true.
+            let max_leaves = dk.local_committee_signers.as_ref().unwrap()[0].max_leaves();
+            dk.next_bridge_leaf = max_leaves;
+            dk.rotate_bridge_generation_in_place().unwrap();
+            assert_eq!(dk.bridge_generation(), 1);
+            assert_eq!(dk.next_bridge_leaf(), 1);
+            // HIGH-04: MANIFEST.current MUST have advanced to S + 2 (RotateCommitteeRoot + BumpSeqOnly)
+            // before Gen 1 Leaf 0 signed BootStatusAck!
+            assert_eq!(dk.manifest_seq(), seq_before + 2);
+            (anchor_a_bytes, mseed)
+        };
+
+        // 2. Roll back kernel_guard_anchor.bin to Anchor A (Gen 0, bound = S, pending = S + 1).
+        //    Reopen MUST fail closed (preventing Gen 1 Leaf 0 two-time reuse!).
+        fs::write(&anchor_path, &pre_rollover_anchor_a).unwrap();
+        let err = LiveDurableKernelGuard::open_or_genesis(&dir, 7, seed, &[]).unwrap_err();
+        assert!(
+            err.contains("rollback detected"),
+            "HIGH-04: sidecar rollback to pre-rollover Anchor A must be rejected, got: {err}"
+        );
+
+        // 3. Defense-in-depth: even if a crash happened right after RotateCommitteeRoot at S + 1
+        //    (rolled_over_on_crash == true), reopen MUST initialize next_bridge_leaf >= 1 (NEVER 0)!
+        let dir2 = std::env::temp_dir().join(format!(
+            "vernam_r17_high04_crash_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir2);
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(&dir2, 7, seed, &[]).unwrap();
+            let anchor_before = fs::read(
+                dir2.join("nest_durable_kernel")
+                    .join(KERNEL_GUARD_ANCHOR_FILENAME),
+            )
+            .unwrap();
+            // Simulate RotateCommitteeRoot only (S -> S + 1) followed by immediate crash before Anchor B.
+            let (_ns, _np, gen1_root, _) = derive_bridge_signers_for_generation(
+                &dk.root_kernel_dir,
+                &manifest_seed,
+                7,
+                &seed,
+                1,
+            )
+            .unwrap();
+            let _ = dk
+                .advance_manifest_metadata_in_place(
+                    ManifestMetaMutation::RotateCommitteeRoot(gen1_root),
+                    dk.boot_nonce,
+                )
+                .unwrap();
+            fs::write(
+                dir2.join("nest_durable_kernel")
+                    .join(KERNEL_GUARD_ANCHOR_FILENAME),
+                anchor_before,
+            )
+            .unwrap();
+        }
+        let dk_crash_rec =
+            LiveDurableKernelGuard::open_or_genesis_qc_bridge(&dir2, 7, seed, &[]).unwrap();
+        assert_eq!(dk_crash_rec.bridge_generation(), 1);
+        assert_eq!(
+            dk_crash_rec.next_bridge_leaf(),
+            1,
+            "HIGH-04: crash-recovered generation rollover must start at leaf >= 1, never leaf 0"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_r17_med01_open_or_genesis_hardened_verifies_committee_root_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r17_med01_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let manifest_key = [0x71u8; 32];
+        let comm_a = vec![[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]];
+        let comm_b = vec![[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x55u8; 32]];
+
+        {
+            let dk = LiveDurableKernelGuard::open_or_genesis_hardened(
+                &dir,
+                9,
+                manifest_key,
+                comm_a.clone(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(dk.height(), 0);
+        }
+
+        // Reopening with mismatched committee keys MUST fail closed immediately (MED-01)!
+        let err = LiveDurableKernelGuard::open_or_genesis_hardened(
+            &dir,
+            9,
+            manifest_key,
+            comm_b,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("MED-01") && err.contains("active_committee_root"),
+            "MED-01: mismatched committee keys must be rejected on reopen, got: {err}"
+        );
+
+        // Reopening with the original matching committee keys MUST still succeed cleanly!
+        let dk_ok = LiveDurableKernelGuard::open_or_genesis_hardened(
+            &dir,
+            9,
+            manifest_key,
+            comm_a,
+            &[],
+        )
+        .expect("matching committee keys must reopen cleanly");
+        assert_eq!(dk_ok.height(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
