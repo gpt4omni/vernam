@@ -23,9 +23,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
-use crate::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
-use crate::keccak::{Sha3_256, ct_eq_32};
-use crate::privacy_mpc::{
+use vernam_rs::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
+use vernam_rs::keccak::{Sha3_256, ct_eq_32};
+use vernam_rs::privacy_mpc::{
     BeaverPool, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD, LagrangeCache, MpcError, mpc_add,
     mpc_add_const, mpc_mul, mpc_scale, mpc_sub, mpc_sub_const, proactive_refresh_epoch_batch,
     split_secret,
@@ -226,7 +226,7 @@ fn commit_then_reveal_nonzero_challenge(
     }
     let mut commits = Vec::with_capacity(num_validators);
     for i in 0..num_validators {
-        let mut h = crate::keccak::Sha3_256::new();
+        let mut h = vernam_rs::keccak::Sha3_256::new();
         h.update(b"VRNM_DEFI_COIN_V1");
         h.update(domain);
         h.update(&(i as u32).to_le_bytes());
@@ -236,7 +236,7 @@ fn commit_then_reveal_nonzero_challenge(
     }
     let mut sum = 0u128;
     for i in 0..num_validators {
-        let mut h = crate::keccak::Sha3_256::new();
+        let mut h = vernam_rs::keccak::Sha3_256::new();
         h.update(b"VRNM_DEFI_COIN_V1");
         h.update(domain);
         h.update(&(i as u32).to_le_bytes());
@@ -251,7 +251,7 @@ fn commit_then_reveal_nonzero_challenge(
     }
     zeroize_u128_slice(&mut rands);
     zeroize_u128_slice(&mut nonces);
-    Ok(crate::ct_hardening::ct_nonzero_or_one(sum))
+    Ok(vernam_rs::ct_hardening::ct_nonzero_or_one(sum))
 }
 
 /// Compute the binary check constraint `[b * (b - 1)]` (consumes 1 sacrificed Beaver triple = 2 raw
@@ -1420,7 +1420,7 @@ impl ConfidentialBid {
         let amount_shares = split_secret(amount, threshold, num_validators)?;
         let amount_bits = split_bits(amount, bit_width, threshold, num_validators)?;
         let mut bid_salt = [0u8; 32];
-        crate::field::fill_os_random(&mut bid_salt);
+        vernam_rs::field::fill_os_random(&mut bid_salt);
         Ok(Self {
             bidder_id,
             amount: amount_shares,
@@ -1575,7 +1575,7 @@ impl ConfidentialSealedBidAuction {
         }
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let mut auction_id = [0u8; 32];
-        crate::field::fill_os_random(&mut auction_id);
+        vernam_rs::field::fill_os_random(&mut auction_id);
         Ok(Self {
             auction_id,
             cache,
@@ -2297,7 +2297,7 @@ impl ConfidentialBallotBox {
             tally_shares.push(split_secret(0, threshold, num_validators)?);
         }
         let mut proposal_id = [0u8; 32];
-        crate::field::fill_os_random(&mut proposal_id);
+        vernam_rs::field::fill_os_random(&mut proposal_id);
         Ok(Self {
             proposal_id,
             cache,
@@ -2980,8 +2980,8 @@ impl ConfidentialBallotBox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{PRIME_P, sub_mod};
-    use crate::field::try_inv_mod;
+    use vernam_rs::field::{PRIME_P, sub_mod};
+    use vernam_rs::field::try_inv_mod;
 
     /// Construct a valid degree-`(t - 1)` polynomial passing through `(0, fake_secret)` and the
     /// first `t - 1` real validator shares `(1, shares[0]), ..., (t - 1, shares[t - 2])`, proving

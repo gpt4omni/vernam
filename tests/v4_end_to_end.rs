@@ -1,17 +1,16 @@
 //! Vernam (VRNM) v4.0.0 End-to-End Cross-Subsystem Integration Tests.
 //!
-//! Verifies the complete unified v4.0 stack across all merged Phase 3B subsystems:
+//! Verifies the complete unified core L1 stack across all subsystems:
 //! 1. All 6 compact fraud proofs (`state_validity`, `spdz_mpc`, `agent_capability`,
-//!    `it_stream_channel`, `ots_session`, `fractal_wan_mesh`) bridged cleanly into `<= 4,096 B`
+//!    `it_stream_channel`, `ots_session`, `shard_fraud_proof`) bridged cleanly into `<= 16,384 B`
 //!    `glass_break::UniversalFraudCert`.
 //! 2. Glass-Break honest-minority `RecoveryCommitteePlan` bridged directly into
 //!    `epoch_ratchet::EpochRatchetEngine::handover_spdz_committee` with exact balance preservation.
 //! 3. Zero-copy `ots_session::SessionDelegationHeader` -> `agent_capability::SessionDelegationHeader`
 //!    unification driving `ItStreamChannel` ticks & `ChannelDisputeProof` slashing.
-//! 4. `FractalShardMesh` + `HomomorphicDeltaNetter` + `RsErasureDa (8,12)` + `ShardDynamicFeeMarket`
-//!    (`1 vern` Express / `25 vern` Shielded floor, per-shard spam isolation, exact 20%/80% burn).
-//! 5. Adaptive AGI Runtime (`.vca` v2 Express + Confidential SPDZ), `AntiMevDarkPoolBatch` (0 MEV),
-//!    and `BlindComputeEscrow`.
+//! 4. `ShardDynamicFeeMarket` (`1 vern` Express / `25 vern` Shielded floor, per-shard spam
+//!    isolation, exact 20%/80% burn).
+//! 5. 4-node live TCP P2P sync, offline restart recovery, and network partition heal.
 
 use std::fs;
 use std::path::PathBuf;
@@ -22,16 +21,7 @@ use vernam_rs::agent_capability::{
     AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker,
     DelegatedAgentWallet, SessionDelegationHeader as AgentSessionHeader,
 };
-use vernam_rs::agi_runtime::{
-    AgiIntentBundle, AgiOp, AgiProgram, AgiRuntime, AgiRuntimeError, AgiSchema, IntentLeg,
-    ObjectOwner,
-};
-use vernam_rs::blind_compute_escrow::{BlindComputeEscrow, EscrowState};
 use vernam_rs::epoch_ratchet::EpochRatchetEngine;
-use vernam_rs::field::{add_mod, random_nonzero_field_elem};
-use vernam_rs::fractal_wan_mesh::{
-    FractalShardMesh, HomomorphicDeltaNetter, RsErasureDa, ShardDeltaFraudProof,
-};
 use vernam_rs::glass_break::{
     ChannelAnchorRecord, MAX_UNIVERSAL_FRAUD_CERT_BYTES,
     UniversalFraudCert, UniversalFraudKind, UniversalFraudVerifyContext,
@@ -51,10 +41,13 @@ use vernam_rs::protocol_bridge::{
     bridge_state_fraud_to_universal_cert, handover_spdz_for_glass_break_plan,
 };
 use vernam_rs::safety_finality::SubjectiveCheckpoint;
+use vernam_rs::shard_fraud_proof::{
+    AccountNetDelta, HomomorphicDeltaNetter, ShardCheckpointHeader, ShardDeltaFraudProof,
+    derive_shard_rlc_gamma,
+};
 use vernam_rs::spdz_mpc::{
     BlameCertificate, CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig, SpdzProtocolEngine,
 };
-use vernam_rs::spdz_simd_batch::{AntiMevDarkPoolBatch, OrderSide};
 use vernam_rs::state_validity::{DeterministicStateEngine, TxKind, ValidatedTx};
 use vernam_rs::tokenomics::{
     FeeLane, MAX_SUPPLY, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket,
@@ -411,20 +404,20 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     };
     assert!(c5.verify_with_context(&auth, &ctx_sess).is_ok());
 
-    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06/C-28: offender-signed SDFQ!)
+    // 6. ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06/C-28: offender-signed SDFQ!)
     let bad_deltas = vec![
-        vernam_rs::fractal_wan_mesh::AccountNetDelta {
+        AccountNetDelta {
             account_id: 1,
             net_delta: 500,
         },
-        vernam_rs::fractal_wan_mesh::AccountNetDelta {
+        AccountNetDelta {
             account_id: 2,
             net_delta: -400, // +100 supply inflation!
         },
     ];
     let bad_digest = HomomorphicDeltaNetter::compute_deltas_digest(&bad_deltas);
     let bad_state_root = HomomorphicDeltaNetter::compute_state_commit(&[0u8; 32], &bad_digest);
-    let bad_shard_hdr = vernam_rs::fractal_wan_mesh::ShardCheckpointHeader {
+    let bad_shard_hdr = ShardCheckpointHeader {
         shard_id: 7,
         flags: 1,
         tx_count: 2,
@@ -439,7 +432,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         da_root: [0u8; 32],
         supply_zero_tag: [0u8; 8],
     };
-    let derived_gamma = vernam_rs::fractal_wan_mesh::derive_shard_rlc_gamma(&bad_shard_hdr);
+    let derived_gamma = derive_shard_rlc_gamma(&bad_shard_hdr);
     let shard_fp = ShardDeltaFraudProof {
         bad_header: bad_shard_hdr,
         claimed_supply_sum_mod_p: 100,
@@ -600,30 +593,8 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
 }
 
 #[test]
-fn test_v4_fractal_mesh_rs_da_and_per_shard_1_vern_fee_market() {
-    // 1. FractalShardMesh + HomomorphicDeltaNetter + RsErasureDa (8, 12) exact recovery.
-    // B-01/B-02: Honest 3x proposer fanout + client ingress + full RsErasureDa shred DAS accounting:
-    // 1,000,000 TPS/shard across 1,024 shards honestly exceeds even a 10 Gbps NIC, whereas a
-    // 16-shard / 10k TPS/shard deployment fits comfortably inside a 1 Gbps commodity VPS NIC.
-    let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
-    let budget = mesh.evaluate_wan_budget(1_000_000.0, 48.0);
-    assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-    assert!(budget.das_sampling_mbps > 10_000.0);
-    assert!(!budget.fits_1gbps_commodity_vps);
-    assert!(!budget.fits_10gbps_datacenter_nic);
-
-    let mesh_1g = FractalShardMesh::new(16, 8, 12).unwrap();
-    let budget_1g = mesh_1g.evaluate_wan_budget(10_000.0, 48.0);
-    assert!(budget_1g.fits_1gbps_commodity_vps);
-
-    let da = RsErasureDa::new(8, 12).unwrap();
-    let data = b"Vernam v4.0 Fractal WAN Reed-Solomon Data Availability Shred Payload!".repeat(8);
-    let (shreds, root) = da.try_encode_bytes_merkle(&data).unwrap();
-    // Drop 4 of 12 shreds -> exact Lagrange reconstruction from remaining 8!
-    let recovered = da.decode_bytes_verified(&shreds[4..12], &root).unwrap();
-    assert_eq!(&recovered[..data.len()], data.as_slice());
-
-    // 2. Per-Shard Dynamic 1-Vern Micro-Fee Market: spam on Shard 7 leaves Shard 0 at 1 vern!
+fn test_v4_per_shard_1_vern_fee_market() {
+    // Per-Shard Dynamic 1-Vern Micro-Fee Market: spam on Shard 7 leaves Shard 0 at 1 vern!
     let mut fees = ShardDynamicFeeMarket::new();
     assert_eq!(fees.quote_fee(0, FeeLane::Express), 1);
     assert_eq!(fees.quote_fee(0, FeeLane::Shielded), 25);
@@ -635,201 +606,6 @@ fn test_v4_fractal_mesh_rs_da_and_per_shard_1_vern_fee_market() {
     let rcpt = fees.collect_shard_fee(7, FeeLane::Express);
     assert_eq!(rcpt.burned_vern + rcpt.validator_reward_vern, rcpt.total_fee_vern);
     assert_eq!(rcpt.burned_vern, rcpt.total_fee_vern / 5);
-}
-
-#[test]
-fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
-    let commit = ItCwCommitmentScheme::new_random();
-    let spdz = SpdzProtocolEngine::new(SpdzCommitteeConfig::default_for_parties(8).unwrap()).unwrap();
-
-    // 1. Anti-MEV Dark-Pool: order-independent clearing price & tamper abort.
-    let grid = vec![90, 95, 100, 105, 110];
-    let mut b1 = AntiMevDarkPoolBatch::new(1, grid.clone()).unwrap();
-    let mut b2 = AntiMevDarkPoolBatch::new(1, grid.clone()).unwrap();
-    let specs = [
-        ([1u8; 32], OrderSide::Buy, 3usize, 100u64),
-        ([2u8; 32], OrderSide::Buy, 2, 60),
-        ([3u8; 32], OrderSide::Sell, 1, 90),
-        ([4u8; 32], OrderSide::Sell, 2, 50),
-    ];
-    for &(tid, side, lvl, qty) in &specs {
-        b1.submit_blind_order(
-            AntiMevDarkPoolBatch::encrypt_order(&spdz, tid, side, lvl, qty, grid.len()).unwrap(),
-        )
-        .unwrap();
-    }
-    for &(tid, side, lvl, qty) in specs.iter().rev() {
-        b2.submit_blind_order(
-            AntiMevDarkPoolBatch::encrypt_order(&spdz, tid, side, lvl, qty, grid.len()).unwrap(),
-        )
-        .unwrap();
-    }
-    let r1 = b1.seal_and_clear(100, &spdz, &commit).unwrap();
-    let r2 = b2.seal_and_clear(200, &spdz, &commit).unwrap();
-    assert_eq!(r1, r2);
-    assert_eq!(r1.clearing_price, 100);
-    assert_eq!(r1.matched_volume, 140);
-
-    // 2. BlindComputeEscrow: valid confidential inference -> atomic release; bogus -> 100% refund.
-    let enc_x: Vec<_> = [4u128, 6].iter().map(|&v| spdz.deal_secret(v).unwrap()).collect();
-    let enc_w: Vec<_> = [5u128, 7].iter().map(|&v| spdz.deal_secret(v).unwrap()).collect();
-    let bias = spdz.deal_secret(3).unwrap(); // 4*5 + 6*7 + 3 = 65
-    let make_triples = |base: u64| {
-        (0..5u64)
-            .map(|i| {
-                let p = spdz.generate_beaver_triple().unwrap();
-                let s = spdz.generate_beaver_triple().unwrap();
-                spdz.sacrifice_verify_triple(base + i * 10, p, s, random_nonzero_field_elem(), &commit)
-                    .unwrap()
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut esc_ok = BlindComputeEscrow::lock_verified(
-        1,
-        299,
-        [1; 32],
-        [2; 32],
-        10_000,
-        100,
-        enc_x.clone(),
-        enc_w.clone(),
-        bias.clone(),
-        &spdz,
-        &commit,
-    )
-    .unwrap();
-    let settled = esc_ok
-        .execute_and_settle(
-            &[2; 32],
-            300,
-            50,
-            &spdz,
-            &enc_w,
-            &bias,
-            spdz.deal_secret(65).unwrap(),
-            make_triples(400),
-            &commit,
-        )
-        .unwrap();
-    assert_eq!(settled.state, EscrowState::ReleasedToProvider);
-    assert_eq!(settled.provider_payout, 10_000);
-
-    let mut esc_bad = BlindComputeEscrow::lock_verified(
-        2,
-        499,
-        [1; 32],
-        [2; 32],
-        10_000,
-        100,
-        enc_x,
-        enc_w.clone(),
-        bias.clone(),
-        &spdz,
-        &commit,
-    )
-    .unwrap();
-    let refunded = esc_bad
-        .execute_and_settle(
-            &[2; 32],
-            500,
-            50,
-            &spdz,
-            &enc_w,
-            &bias,
-            spdz.deal_secret(66).unwrap(),
-            make_triples(600),
-            &commit,
-        )
-        .unwrap();
-    assert_eq!(refunded.state, EscrowState::RefundedInvalidCompute);
-    assert_eq!(refunded.buyer_refund, 10_000);
-
-    // 3. AgiRuntime atomic rollback on slippage guard failure + SPDZ VM tamper detection.
-    let mut rt = AgiRuntime::new();
-    let treasury_seed = OtsSecretSeed::from_parts([0x51u8; 32], [0x52u8; 32]);
-    let treasury_tree =
-        OtsMerkleTree::from_seed(&treasury_seed, treasury_seed.derive_pub_seed(), 4).unwrap();
-    let treasury = treasury_tree.public_key().root;
-    let agent = [2u8; 32];
-    rt.credit_account(treasury, 50_000);
-    let schema = AgiSchema::define("Vault", vec!["val".into()], true).unwrap();
-    let sid = rt.register_schema(schema);
-    let prog = AgiProgram::compile_and_verify(
-        "mul_conf",
-        sid,
-        100,
-        vec![
-            AgiOp::LoadInput { dst: 1, input_idx: 0 },
-            AgiOp::LoadField { dst: 2, field_idx: 0 },
-            AgiOp::Mul { dst: 0, a: 1, b: 2 },
-            AgiOp::Halt,
-        ],
-    )
-    .unwrap();
-    rt.deploy_program(prog.clone()).unwrap();
-    let mut fields = vec![spdz.deal_secret(9).unwrap()];
-    let inputs = vec![spdz.deal_secret(11).unwrap()];
-    let ok_rcpt = rt
-        .execute_confidential_spdz_for_schema(
-            700,
-            &spdz,
-            &prog,
-            &fields,
-            &inputs,
-            vec![make_triples(800).remove(0)],
-            &commit,
-        )
-        .unwrap();
-    assert_eq!(spdz.open_and_mac_check(701, &ok_rcpt.output_reg0, &commit).unwrap(), 99);
-
-    // Tamper 1 vern on share -> immediate BlameCertificate abort!
-    fields[0].shares_mut()[0].value = add_mod(fields[0].shares()[0].value, 1);
-    assert!(matches!(
-        rt.execute_confidential_spdz_for_schema(
-            702,
-            &spdz,
-            &prog,
-            &fields,
-            &inputs,
-            vec![make_triples(900).remove(0)],
-            &commit,
-        ),
-        Err(AgiRuntimeError::Blame(_))
-    ));
-
-    // Express atomic bundle rollback check.
-    let bad_bundle = AgiIntentBundle {
-        bundle_id: 9,
-        legs: vec![
-            IntentLeg::CreateObject {
-                creator: treasury,
-                object_id: 1,
-                schema_id: sid,
-                owner: ObjectOwner::Address(treasury),
-                initial_fields: vec![10],
-                fund_escrow_vern: 1_000,
-            },
-            IntentLeg::AssertMinBalance {
-                account: agent,
-                min_balance: 500,
-            },
-        ],
-    };
-    let bad_auth = vernam_rs::agi_runtime::BundleAuth::new().with_principal_sig(
-        vernam_rs::agi_runtime::PrincipalBundleSig::sign(
-            &treasury_tree,
-            &treasury_seed,
-            0,
-            rt.chain_id(),
-            &bad_bundle,
-        )
-        .unwrap(),
-    );
-    assert!(matches!(
-        rt.execute_intent_bundle(&bad_bundle, &bad_auth),
-        Err(AgiRuntimeError::SlippageGuardFailed { .. })
-    ));
-    assert_eq!(rt.balance_of(&treasury), 50_000);
 }
 
 #[test]

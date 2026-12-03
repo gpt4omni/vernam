@@ -30,7 +30,7 @@ use crate::agent_capability::{
 };
 use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch};
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
-use crate::fractal_wan_mesh::ShardDeltaFraudProof;
+use crate::shard_fraud_proof::ShardDeltaFraudProof;
 use crate::glass_break::{
     ChannelAnchorRecord, GlassBreakCoordinator, GlassBreakError, GlassBreakState,
     MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, RecoveryGenesisHeader,
@@ -1383,7 +1383,7 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
     consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     // C-05: Always bind `gamma` deterministically to the committed ShardCheckpointHeader transcript!
-    let derived_gamma = crate::fractal_wan_mesh::derive_shard_rlc_gamma(&proof.bad_header);
+    let derived_gamma = crate::shard_fraud_proof::derive_shard_rlc_gamma(&proof.bad_header);
     if rlc_gamma != derived_gamma {
         return Err(GlassBreakError::InvalidProof(
             "ShardDeltaFraud rlc_gamma does not match deterministic committed header transcript"
@@ -2800,23 +2800,23 @@ mod tests {
         auth.register_public_key(k1.public_key());
 
         let bad_deltas = vec![
-            crate::fractal_wan_mesh::AccountNetDelta {
+            crate::shard_fraud_proof::AccountNetDelta {
                 account_id: 1,
                 net_delta: 500,
             },
-            crate::fractal_wan_mesh::AccountNetDelta {
+            crate::shard_fraud_proof::AccountNetDelta {
                 account_id: 2,
                 net_delta: -400, // +100 supply inflation!
             },
         ];
         let bad_digest =
-            crate::fractal_wan_mesh::HomomorphicDeltaNetter::compute_deltas_digest(&bad_deltas);
+            crate::shard_fraud_proof::HomomorphicDeltaNetter::compute_deltas_digest(&bad_deltas);
         let bad_state_root =
-            crate::fractal_wan_mesh::HomomorphicDeltaNetter::compute_state_commit(
+            crate::shard_fraud_proof::HomomorphicDeltaNetter::compute_state_commit(
                 &[0u8; 32],
                 &bad_digest,
             );
-        let bad_hdr = crate::fractal_wan_mesh::ShardCheckpointHeader {
+        let bad_hdr = crate::shard_fraud_proof::ShardCheckpointHeader {
             shard_id: 3,
             flags: 1,
             tx_count: 2,
@@ -2831,7 +2831,7 @@ mod tests {
             da_root: [0u8; 32],
             supply_zero_tag: [0u8; 8],
         };
-        let derived_gamma = crate::fractal_wan_mesh::derive_shard_rlc_gamma(&bad_hdr);
+        let derived_gamma = crate::shard_fraud_proof::derive_shard_rlc_gamma(&bad_hdr);
         let prod_sign_msg = bad_hdr.signing_bytes();
         let sigs = vec![
             k0.sign_message(&prod_sign_msg),

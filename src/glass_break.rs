@@ -1299,12 +1299,12 @@ impl UniversalFraudCert {
                     decode_authenticated_evidence(&self.evidence_bytes, b"SDFQ", 16)?;
                 let prefix_gamma = u128::from_le_bytes(prefix.try_into().unwrap());
                 let sdfp =
-                    crate::fractal_wan_mesh::ShardDeltaFraudProof::from_compact_fraud_bytes(
+                    crate::shard_fraud_proof::ShardDeltaFraudProof::from_compact_fraud_bytes(
                         sdfp_bytes,
                     )
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
                 let derived_gamma =
-                    crate::fractal_wan_mesh::derive_shard_rlc_gamma(&sdfp.bad_header);
+                    crate::shard_fraud_proof::derive_shard_rlc_gamma(&sdfp.bad_header);
                 if prefix_gamma != derived_gamma {
                     return Err(GlassBreakError::InvalidProof(
                         "ShardDeltaFraud gamma does not match deterministic committed transcript"

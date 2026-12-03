@@ -33,10 +33,10 @@ use std::thread;
 #[cfg(not(feature = "mainnet"))]
 use std::time::{Duration, Instant};
 
-use crate::address::VernamAddress;
-use crate::ct_hardening::ct_eq_bytes;
-use crate::keccak::{Sha3_256, ct_eq_32};
-use crate::ots_sig::{
+use vernam_rs::address::VernamAddress;
+use vernam_rs::ct_hardening::ct_eq_bytes;
+use vernam_rs::keccak::{Sha3_256, ct_eq_32};
+use vernam_rs::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
     TxDomain, verify_ots_signature,
 };
@@ -1760,12 +1760,12 @@ impl SignedTurnstileExitProof {
         h.finalize()
     }
 
-    /// Production constructor consuming a durably WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    /// Production constructor consuming a durably WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         authorizer_tree: &OtsMerkleTree,
         authorizer_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         subnet_id: SubnetId,
         asset_id: AssetId,
@@ -2839,12 +2839,12 @@ impl SubnetStateAnchor {
     }
 
     /// Production constructor signing a state-root anchor using a WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         sequencer_tree: &OtsMerkleTree,
         sequencer_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         subnet_id: SubnetId,
         crypto_suite: CryptoSuiteId,
@@ -3351,7 +3351,7 @@ impl OptimisticSubnetRollup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ots_sig::MIN_TREE_HEIGHT;
+    use vernam_rs::ots_sig::MIN_TREE_HEIGHT;
 
     fn make_keypair(seed_byte: u8) -> (OtsSecretSeed, OtsMerkleTree, VernamAddress) {
         let seed = OtsSecretSeed::from_master_seed(&[seed_byte; 32]);

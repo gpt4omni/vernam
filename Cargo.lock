@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "vernam-bench"
+version = "6.1.0"
+dependencies = [
+ "vernam-primitives",
+ "vernam-rs",
+]
+
+[[package]]
 name = "vernam-kernel"
 version = "1.0.0"
 dependencies = [
@@ -36,7 +44,7 @@ version = "0.1.0"
 
 [[package]]
 name = "vernam-rs"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "vernam-mem",
  "vernam-persist",
@@ -48,3 +56,12 @@ dependencies = [
 [[package]]
 name = "vernam-simd"
 version = "0.1.0"
+
+[[package]]
+name = "vernam-subnet-kit"
+version = "6.1.0"
+dependencies = [
+ "vernam-mem",
+ "vernam-primitives",
+ "vernam-rs",
+]

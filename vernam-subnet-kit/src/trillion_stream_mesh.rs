@@ -52,15 +52,15 @@ use vernam_primitives::multi_asset_turnstile::{
     TeleportNullifier,
 };
 
-use crate::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader};
-use crate::ct_hardening::ZeroizeU128Vec;
-use crate::field::{PRIME_P, fill_os_random, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
-use crate::it_stream_channel::{
+use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader};
+use vernam_rs::ct_hardening::ZeroizeU128Vec;
+use vernam_rs::field::{PRIME_P, fill_os_random, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
+use vernam_rs::it_stream_channel::{
     CHANNEL_DISPUTE_PROOF_MAX_BYTES, ChannelDisputeProof, ChannelError, CooperativeCloseAuth,
     ItStreamChannel, MAX_HASHCHAIN_STEPS, STREAM_CHECKPOINT_INTERVAL, UnilateralCloseClaim,
 };
-use crate::keccak::{Sha3_256, Shake256Xof, ct_eq_32};
-use crate::ots_sig::{
+use vernam_rs::keccak::{Sha3_256, Shake256Xof, ct_eq_32};
+use vernam_rs::ots_sig::{
     MAX_TREE_HEIGHT, MIN_TREE_HEIGHT, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed,
     OtsSignature, TxDomain, verify_ots_signature,
 };

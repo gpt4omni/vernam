@@ -32,31 +32,31 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::dag_consensus::{
+use vernam_rs::dag_consensus::{
     DagBatchHeader, DagBatchPayload, DagError, DagTcpBenchReport, MysticetiDagEngine,
 };
-use crate::dynamic_quorum::{
+use vernam_rs::dynamic_quorum::{
     COMPILER_GCCRS, COMPILER_MRUSTC, COMPILER_RUSTC_CRANELIFT, COMPILER_RUSTC_LLVM,
     CPU_ISA_AARCH64, CPU_ISA_POWERPC64, CPU_ISA_RISCV64, CPU_ISA_X86_64, OS_FAMILY_FREEBSD,
     OS_FAMILY_LINUX, OS_FAMILY_MACOS, OS_FAMILY_OPENBSD, QuorumDiversityPolicy,
     QuorumDiversityProfile,
 };
-use crate::field::{random_field_elem, random_nonzero_field_elem};
-use crate::fractal_wan_mesh::SHARD_CHECKPOINT_HEADER_LEN;
-use crate::glass_break::{
+use vernam_rs::field::{random_field_elem, random_nonzero_field_elem};
+use vernam_rs::shard_fraud_proof::SHARD_CHECKPOINT_HEADER_LEN;
+use vernam_rs::glass_break::{
     ForkChoiceWinner, GlassBreakCoordinator, GlassBreakState, MAX_UNIVERSAL_FRAUD_CERT_BYTES,
     RecoveryCandidate, UniversalFraudCert,
 };
-use crate::keccak::Sha3_256;
-use crate::p2p_mesh::{BanReason, PeerBanManager};
-use crate::p2p_node::P2pTx;
-use crate::safety_finality::{
+use vernam_rs::keccak::Sha3_256;
+use vernam_rs::p2p_mesh::{BanReason, PeerBanManager};
+use vernam_rs::p2p_node::P2pTx;
+use vernam_rs::safety_finality::{
     ConsensusAuthVerifier, HashOtsValidatorKey, SubjectiveCheckpoint, ValidatorAuthRegistry,
     ValidatorVoteSig,
 };
-use crate::testnet_server::{parse_json_str, parse_json_u64};
-use crate::tokenomics::{TokenomicsEngine, VERN_PER_VRNM, ValidatorId, ValidatorStatus};
-use crate::wire_transport::{
+use vernam_rs::wire_json::{parse_json_str, parse_json_u64};
+use vernam_rs::tokenomics::{TokenomicsEngine, VERN_PER_VRNM, ValidatorId, ValidatorStatus};
+use vernam_rs::wire_transport::{
     WIRE_FLAG_FOLDED_BATCH, WIRE_MAGIC, WIRE_VERSION, WanDelayPipe, WireError, WireFrameV3,
     WireHeader, WireLinkKey, WireMsgKind, read_frame_bounded, write_frame_vectored,
 };
@@ -164,7 +164,7 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
     .unwrap_or_default();
 
     let valid_cert = UniversalFraudCert::new(
-        crate::glass_break::UniversalFraudKind::Equivocation,
+        vernam_rs::glass_break::UniversalFraudKind::Equivocation,
         0,
         1,
         5,

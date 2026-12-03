@@ -27,18 +27,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::address::{Network, VernamAddress};
-use crate::agent_capability::{
+use vernam_rs::address::{Network, VernamAddress};
+use vernam_rs::agent_capability::{
     AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader,
 };
-use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_bytes, zeroize_bytes};
-use crate::field::{PRIME_P, fill_os_random, zeroize_u128};
-use crate::it_stream_channel::{
+use vernam_rs::ct_hardening::{ZeroizeU128Vec, ct_eq_bytes, zeroize_bytes};
+use vernam_rs::field::{PRIME_P, fill_os_random, zeroize_u128};
+use vernam_rs::it_stream_channel::{
     ChannelError, ItCwTick, ItStreamChannel, MAX_HASHCHAIN_VERIFY_DELTA, StreamAmountCheckpoint,
 };
-use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
-use crate::ots_sig::{
-    AuthTier, OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
+use vernam_rs::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+use vernam_rs::ots_sig::AuthTier;
+use vernam_rs::ots_sig::{
+    OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
     SignedTx, SpentLeafRegistry, TxAuthProof, TxDomain, UnsignedTx,
 };
 
@@ -1608,6 +1610,7 @@ pub struct X402CallOutcome {
 pub struct X402AgentClient {
     network: Network,
     cert: AgentCapabilityCert,
+    #[cfg_attr(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))), allow(dead_code))]
     agent_seed: OtsSecretSeed,
     agent_tree: OtsMerkleTree,
     current_epoch: u64,
@@ -1993,36 +1996,47 @@ impl X402AgentClient {
                     &challenge.resource_path,
                     self.network.chain_id(),
                 );
-                let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
-                let sig = self.agent_tree.sign_leaf_raw(
-                    &self.agent_seed,
-                    leaf,
-                    TxDomain::Express,
-                    self.network.chain_id(),
-                    &msg,
-                )?;
-                let signed_tx = SignedTx {
-                    tx: utx,
-                    auth: TxAuthProof::OtsHash {
-                        sender_pubkey: self.agent_tree.public_key(),
-                        sig,
-                    },
-                };
-                self.next_leaf = leaf + 1;
-                self.next_tx_nonce = self.next_tx_nonce.saturating_add(1);
-                self.total_spent = next_total_spent;
-                self.epoch_spent.insert(self.current_epoch, next_epoch_spent);
-                self.paid_quotes.insert(challenge.quote_id);
-                Ok(X402PaymentHeader::DirectOts(DirectOtsPayment {
-                    quote_id: challenge.quote_id,
-                    signed_tx,
-                    cert_id: Some(self.cert.cert_id),
-                    capability_cert: if self.include_cert_in_ots_header {
-                        Some(self.cert.clone())
-                    } else {
-                        None
-                    },
-                }))
+                #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+                {
+                    let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+                    let sig = self.agent_tree.sign_leaf_raw(
+                        &self.agent_seed,
+                        leaf,
+                        TxDomain::Express,
+                        self.network.chain_id(),
+                        &msg,
+                    )?;
+                    let signed_tx = SignedTx {
+                        tx: utx,
+                        auth: TxAuthProof::OtsHash {
+                            sender_pubkey: self.agent_tree.public_key(),
+                            sig,
+                        },
+                    };
+                    self.next_leaf = leaf + 1;
+                    self.next_tx_nonce = self.next_tx_nonce.saturating_add(1);
+                    self.total_spent = next_total_spent;
+                    self.epoch_spent.insert(self.current_epoch, next_epoch_spent);
+                    self.paid_quotes.insert(challenge.quote_id);
+                    Ok(X402PaymentHeader::DirectOts(DirectOtsPayment {
+                        quote_id: challenge.quote_id,
+                        signed_tx,
+                        cert_id: Some(self.cert.cert_id),
+                        capability_cert: if self.include_cert_in_ots_header {
+                            Some(self.cert.clone())
+                        } else {
+                            None
+                        },
+                    }))
+                }
+                #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+                {
+                    let _ = (leaf, &utx, next_total_spent, next_epoch_spent);
+                    Err(X402Error::UnsupportedScheme(
+                        "direct-ots in-memory signing is disabled in mainnet builds (use WAL-backed OneTimeOtsLeaf or ItStreamChannel)"
+                            .to_string(),
+                    ))
+                }
             }
         }
     }

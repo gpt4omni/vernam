@@ -24,12 +24,12 @@
 
 use std::fmt;
 
-use crate::ct_hardening::{ct_eq_u128, ct_nonzero_or_one};
-use crate::field::{PRIME_P, mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
-use crate::ots_sig::{
+use vernam_rs::ct_hardening::{ct_eq_u128, ct_nonzero_or_one};
+use vernam_rs::field::{PRIME_P, mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
+use vernam_rs::ots_sig::{
     OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, TxDomain, verify_ots_signature,
 };
-use crate::spdz_mpc::{
+use vernam_rs::spdz_mpc::{
     AuthBeaverTriple, AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
 };
@@ -174,7 +174,7 @@ impl BlindComputeEscrow {
         committed_weights: &[AuthValue],
         committed_bias: &AuthValue,
     ) -> [u8; 32] {
-        let mut h = crate::keccak::Sha3_256::new();
+        let mut h = vernam_rs::keccak::Sha3_256::new();
         h.update(b"VRNM_BCE_MODEL_COMMIT_V2");
         h.update(&chain_id.to_le_bytes());
         h.update(&escrow_id.to_le_bytes());
@@ -198,8 +198,44 @@ impl BlindComputeEscrow {
         h.finalize()
     }
 
+    /// Sign a provider model commitment `(committed_weights, committed_bias)` using a crash-safe
+    /// WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (required in `mainnet` builds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_model_commitment_with_verified_leaf(
+        provider_tree: &OtsMerkleTree,
+        provider_seed: &OtsSecretSeed,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        escrow_id: u64,
+        engine: &SpdzProtocolEngine,
+        committed_weights: &[AuthValue],
+        committed_bias: &AuthValue,
+    ) -> Result<ProviderModelCommitmentAuth, BlindEscrowError> {
+        let provider_pubkey = provider_tree.public_key();
+        let fp = Self::compute_spdz_epoch_fingerprint(engine);
+        let digest = Self::compute_model_commitment_digest(
+            chain_id,
+            escrow_id,
+            &provider_pubkey.root,
+            &fp,
+            committed_weights,
+            committed_bias,
+        );
+        let signature = provider_tree
+            .sign_with_verified_leaf(provider_seed, leaf, TxDomain::Shielded, chain_id, &digest)
+            .map_err(|_| {
+                BlindEscrowError::InvalidParameters("failed to sign provider model commitment")
+            })?;
+        Ok(ProviderModelCommitmentAuth {
+            provider_pubkey,
+            chain_id,
+            signature,
+        })
+    }
+
     /// Sign a provider model commitment `(committed_weights, committed_bias)` bound to
     /// `(chain_id, escrow_id, spdz_epoch_fingerprint)` using the provider's WOTS+ Merkle tree (`H-13` / `LOW-04`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn sign_model_commitment(
         provider_tree: &OtsMerkleTree,
@@ -245,7 +281,7 @@ impl BlindComputeEscrow {
         auth: &ProviderModelCommitmentAuth,
     ) -> Result<(), BlindEscrowError> {
         if auth.chain_id != expected_chain_id
-            || !crate::keccak::ct_eq_32(&auth.provider_pubkey.root, provider_addr)
+            || !vernam_rs::keccak::ct_eq_32(&auth.provider_pubkey.root, provider_addr)
         {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
@@ -282,8 +318,8 @@ impl BlindComputeEscrow {
             preimage.extend_from_slice(&pk.party_id().to_le_bytes());
             preimage.extend_from_slice(&pk.alpha_share().to_le_bytes());
         }
-        let fp = crate::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_V1", &preimage);
-        crate::ct_hardening::zeroize_bytes(&mut preimage);
+        let fp = vernam_rs::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_V1", &preimage);
+        vernam_rs::ct_hardening::zeroize_bytes(&mut preimage);
         fp
     }
 
@@ -599,7 +635,7 @@ impl BlindComputeEscrow {
         // aborting penalty-free (100% buyer refund, zero engine taint) instead of slashing the buyer.
         if let Some(expected_fp) = self.locked_spdz_epoch_fingerprint {
             let current_fp = Self::compute_spdz_epoch_fingerprint(engine);
-            if !crate::keccak::ct_eq_32(&expected_fp, &current_fp) {
+            if !vernam_rs::keccak::ct_eq_32(&expected_fp, &current_fp) {
                 self.state = EscrowState::AbortedMacTamper;
                 return Err(BlindEscrowError::SpdzEpochMismatch);
             }
@@ -627,7 +663,7 @@ impl BlindComputeEscrow {
         // loops so a poisoned provider model commitment can NEVER be misattributed to
         // `AbortedBuyerInputTamper` to steal 20% of the honest buyer's escrowed funds!
         for target in &self.buyer_inputs {
-            let sid = crate::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
+            let sid = vernam_rs::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
             step = step.wrapping_add(1);
             let mut r_mask = random_field_elem();
             let r_auth = engine.deal_secret(r_mask)?;
@@ -636,9 +672,9 @@ impl BlindComputeEscrow {
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
                 let is_validator_equivocation = matches!(
                     cert.reason,
-                    crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
                 );
                 if is_validator_equivocation {
                     self.state = EscrowState::AbortedMacTamper;
@@ -655,7 +691,7 @@ impl BlindComputeEscrow {
             }
         }
         for target in cw.iter().chain(std::iter::once(cb)) {
-            let sid = crate::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
+            let sid = vernam_rs::spdz_mpc::derive_sub_session_id(base_sid, b"ESCLOCK1", step, 0);
             step = step.wrapping_add(1);
             let mut r_mask = random_field_elem();
             let r_auth = engine.deal_secret(r_mask)?;
@@ -664,9 +700,9 @@ impl BlindComputeEscrow {
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
                 let is_validator_equivocation = matches!(
                     cert.reason,
-                    crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
                 );
                 if is_validator_equivocation {
                     self.state = EscrowState::AbortedMacTamper;
@@ -708,7 +744,7 @@ impl BlindComputeEscrow {
         &mut self,
         caller_addr: &[u8; 32],
     ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
-        if !crate::keccak::ct_eq_32(caller_addr, &self.provider_addr) {
+        if !vernam_rs::keccak::ct_eq_32(caller_addr, &self.provider_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         if self.state != EscrowState::AbortedBuyerInputTamper {
@@ -821,7 +857,7 @@ impl BlindComputeEscrow {
         committed_weights: Vec<AuthValue>,
         committed_bias: AuthValue,
     ) -> Result<(), BlindEscrowError> {
-        if !crate::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
+        if !vernam_rs::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         if self.state != EscrowState::Locked {
@@ -878,7 +914,7 @@ impl BlindComputeEscrow {
     ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
         // H-20: Strictly authenticate `caller_addr == self.provider_addr` so a malicious buyer
         // or third party can NEVER submit bogus outputs to trigger early cancellation/griefing!
-        if !crate::keccak::ct_eq_32(caller_addr, &self.provider_addr) {
+        if !vernam_rs::keccak::ct_eq_32(caller_addr, &self.provider_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         if engine.is_tainted() {
@@ -893,7 +929,7 @@ impl BlindComputeEscrow {
         // aborting penalty-free (100% buyer refund, zero engine taint).
         if let Some(expected_fp) = self.locked_spdz_epoch_fingerprint {
             let current_fp = Self::compute_spdz_epoch_fingerprint(engine);
-            if !crate::keccak::ct_eq_32(&expected_fp, &current_fp) {
+            if !vernam_rs::keccak::ct_eq_32(&expected_fp, &current_fp) {
                 self.state = EscrowState::AbortedMacTamper;
                 return Err(BlindEscrowError::SpdzEpochMismatch);
             }
@@ -954,9 +990,9 @@ impl BlindComputeEscrow {
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
                 let is_validator_equivocation = matches!(
                     cert.reason,
-                    crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
                 );
                 if self.buyer_inputs_verified_at_lock || is_validator_equivocation {
                     self.state = EscrowState::AbortedMacTamper;
@@ -977,9 +1013,9 @@ impl BlindComputeEscrow {
                 if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
                     let is_validator_equivocation = matches!(
                         cert.reason,
-                        crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                            | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                            | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                        vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                            | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                            | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
                     );
                     if self.model_commitment_verified_at_lock || is_validator_equivocation {
                         self.state = EscrowState::AbortedMacTamper;
@@ -1224,7 +1260,7 @@ impl BlindComputeEscrow {
         &mut self,
         caller_addr: &[u8; 32],
     ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
-        if !crate::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
+        if !vernam_rs::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         if self.state != EscrowState::AbortedMacTamper
@@ -1252,7 +1288,7 @@ impl BlindComputeEscrow {
         caller_addr: &[u8; 32],
         current_epoch: u64,
     ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
-        if !crate::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
+        if !vernam_rs::keccak::ct_eq_32(caller_addr, &self.buyer_addr) {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         if self.state == EscrowState::AbortedMacTamper
@@ -1294,8 +1330,8 @@ impl BlindComputeEscrow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::add_mod;
-    use crate::spdz_mpc::{CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig};
+    use vernam_rs::field::add_mod;
+    use vernam_rs::spdz_mpc::{CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig};
 
     fn make_triples(
         engine: &SpdzProtocolEngine,
@@ -1739,7 +1775,7 @@ mod tests {
             engine.deal_secret(9).unwrap(),
         ];
         bad_inputs[0].shares_mut()[0].mac =
-            crate::field::add_mod(bad_inputs[0].shares()[0].mac, 123);
+            vernam_rs::field::add_mod(bad_inputs[0].shares()[0].mac, 123);
 
         let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
         let b = engine.deal_secret(2).unwrap();
@@ -1786,7 +1822,7 @@ mod tests {
             engine2.deal_secret(9).unwrap(),
         ];
         bad_inputs2[0].shares_mut()[0].mac =
-            crate::field::add_mod(bad_inputs2[0].shares()[0].mac, 123);
+            vernam_rs::field::add_mod(bad_inputs2[0].shares()[0].mac, 123);
         let w2 = vec![engine2.deal_secret(3).unwrap(), engine2.deal_secret(5).unwrap()];
         let b2 = engine2.deal_secret(2).unwrap();
 
@@ -1851,7 +1887,7 @@ mod tests {
         let good_w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
         let mut bad_committed_b = engine.deal_secret(2).unwrap();
         bad_committed_b.shares_mut()[0].mac =
-            crate::field::add_mod(bad_committed_b.shares()[0].mac, 777);
+            vernam_rs::field::add_mod(bad_committed_b.shares()[0].mac, 777);
 
         // H-13: Unauthenticated `lock_verified` with tampered `committed_bias` slashes the buyer
         // (20% bond) to prevent zero-cost SPDZ epoch tainting DoS.
@@ -1865,7 +1901,7 @@ mod tests {
             engine_unauth.deal_secret(5).unwrap(),
         ];
         let mut bad_b_u = engine_unauth.deal_secret(2).unwrap();
-        bad_b_u.shares_mut()[0].mac = crate::field::add_mod(bad_b_u.shares()[0].mac, 777);
+        bad_b_u.shares_mut()[0].mac = vernam_rs::field::add_mod(bad_b_u.shares()[0].mac, 777);
         assert!(matches!(
             BlindComputeEscrow::lock_verified(
                 30,
@@ -1937,7 +1973,7 @@ mod tests {
             engine_h21.deal_secret(9).unwrap(),
         ];
         bad_x_h21[0].shares_mut()[0].mac =
-            crate::field::add_mod(bad_x_h21[0].shares()[0].mac, 555);
+            vernam_rs::field::add_mod(bad_x_h21[0].shares()[0].mac, 555);
         let good_w_h21 = vec![
             engine_h21.deal_secret(3).unwrap(),
             engine_h21.deal_secret(5).unwrap(),
@@ -1979,7 +2015,7 @@ mod tests {
         let honest_b2 = engine2.deal_secret(2).unwrap();
         let mut bad_committed_b2 = honest_b2.clone();
         bad_committed_b2.shares_mut()[0].mac =
-            crate::field::add_mod(bad_committed_b2.shares()[0].mac, 999);
+            vernam_rs::field::add_mod(bad_committed_b2.shares()[0].mac, 999);
 
         let prov_auth2 = BlindComputeEscrow::sign_model_commitment(
             &prov_tree,
@@ -2219,7 +2255,7 @@ mod tests {
             engine_h11.deal_secret(5).unwrap(),
         ];
         poisoned_w[1].shares_mut()[2].mac =
-            crate::field::add_mod(poisoned_w[1].shares()[2].mac, 1);
+            vernam_rs::field::add_mod(poisoned_w[1].shares()[2].mac, 1);
         let bias = engine_h11.deal_secret(2).unwrap();
         let prov_auth_h11 = BlindComputeEscrow::sign_model_commitment(
             &prov_tree_h11,
@@ -2356,7 +2392,7 @@ mod tests {
         let x = vec![engine.deal_secret(5).unwrap(), engine.deal_secret(9).unwrap()];
         let mut tampered_w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(7).unwrap()];
         tampered_w[0].shares_mut()[0].mac =
-            crate::field::add_mod(tampered_w[0].shares()[0].mac, 1);
+            vernam_rs::field::add_mod(tampered_w[0].shares()[0].mac, 1);
         let bias = engine.deal_secret(4).unwrap();
 
         let mut esc = BlindComputeEscrow::lock_bonded(
@@ -2395,7 +2431,7 @@ mod tests {
         let good_w2 = vec![engine2.deal_secret(3).unwrap(), engine2.deal_secret(7).unwrap()];
         let mut tampered_w2 = good_w2.clone();
         tampered_w2[0].shares_mut()[1].mac =
-            crate::field::add_mod(tampered_w2[0].shares()[1].mac, 1);
+            vernam_rs::field::add_mod(tampered_w2[0].shares()[1].mac, 1);
         let bias2 = engine2.deal_secret(4).unwrap();
         let mut esc2 = BlindComputeEscrow::lock_bonded(
             902,

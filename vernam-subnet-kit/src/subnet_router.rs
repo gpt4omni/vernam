@@ -29,12 +29,12 @@ use vernam_primitives::multi_asset_turnstile::{
     AssetId as PrimitiveAssetId, MultiAssetTurnstileError, TeleportNullifier,
 };
 
-use crate::address::VernamAddress;
-use crate::hyperscale_das::{
+use vernam_rs::address::VernamAddress;
+use vernam_rs::hyperscale_das::{
     GlobalCheckpointRoot, HYPERSCALE_SHARDS, HyperscaleDasError, TeleportNullifierBitmap,
 };
-use crate::keccak::{Sha3_256, ct_eq_32, sha3_256};
-use crate::ots_sig::{
+use vernam_rs::keccak::{Sha3_256, ct_eq_32, sha3_256};
+use vernam_rs::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
     TxDomain, verify_ots_signature,
 };
@@ -42,7 +42,7 @@ use crate::sovereign_vm::{
     MAX_VM_ARGS, MAX_VM_GAS_LIMIT, VernamCustomVm, VmError, VmExecutionContext, VmKvStore,
     VmProgram,
 };
-use crate::uss_it::{UssMessageLimbs, UssSignature, UssVerifierShare};
+use vernam_rs::uss_it::{UssMessageLimbs, UssSignature, UssVerifierShare};
 
 /// Strict upper bound on routable subnet IDs matching L1 `GlobalCheckpointRoot` freeze bitmap
 /// (`CRIT-14`).
@@ -1106,13 +1106,13 @@ impl RotateSuiteTx {
     }
 
     /// Production constructor signing a live [`RotateSuiteTx`] with a durably WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] and explicit `account` address (works post-rotation,
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] and explicit `account` address (works post-rotation,
     /// `HIGH-08`, `MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         signer_tree: &OtsMerkleTree,
         signer_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         account: VernamAddress,
         old_suite: CryptoSuiteId,
@@ -1568,12 +1568,12 @@ impl SignedCreateEscrowAuth {
         h.finalize()
     }
 
-    /// Production constructor consuming a WAL-burned [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// Production constructor consuming a WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         buyer_tree: &OtsMerkleTree,
         buyer_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         seller: VernamAddress,
         asset_id: PrimitiveAssetId,
@@ -2117,12 +2117,12 @@ pub fn pack_delivery_vm_args(delivered_output: &[u8], digest: &[u8; 32]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hyperscale_das::{
+    use vernam_rs::hyperscale_das::{
         CheckpointSeq, EmissionEpoch, FractalSupplyVectorV3, HYPERSCALE_BUCKETS,
     };
-    use crate::ots_sig::MIN_TREE_HEIGHT;
+    use vernam_rs::ots_sig::MIN_TREE_HEIGHT;
     use crate::sovereign_vm::compile_vernam_script;
-    use crate::uss_it::{UssParams, UssSigningSlot};
+    use vernam_rs::uss_it::{UssParams, UssSigningSlot};
     use vernam_primitives::multi_asset_turnstile::NATIVE_VRNM_ASSET_ID;
 
     fn make_keypair(seed_byte: u8) -> (OtsSecretSeed, OtsMerkleTree, VernamAddress) {

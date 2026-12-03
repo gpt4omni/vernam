@@ -27,7 +27,7 @@ ARG CARGO_FEATURES="mainnet,simd"
 
 WORKDIR /build
 
-# Copy manifest, root source, and all 6 workspace crates (zero external crates; no network fetch needed)
+# Copy manifest, root source, and all 8 workspace crates (zero external crates; no network fetch needed)
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 COPY vernam-mem ./vernam-mem
@@ -36,6 +36,8 @@ COPY vernam-simd ./vernam-simd
 COPY vernam-primitives ./vernam-primitives
 COPY vernam-kernel ./vernam-kernel
 COPY vernam-persist ./vernam-persist
+COPY vernam-subnet-kit ./vernam-subnet-kit
+COPY vernam-bench ./vernam-bench
 
 # Build hardened release binary offline and normalize name to `vrnm`
 RUN cargo build --release --offline --no-default-features --features "${CARGO_FEATURES}" && \

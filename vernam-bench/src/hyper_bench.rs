@@ -31,24 +31,76 @@
 //!   calculator using actual `RsErasureDa` shred-leaf DAS bytes and `tcp_wan_100ms.wire_bytes_per_tx`
 //!   (explicitly NOT a measured multi-billion WAN TPS claim).
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::field::{random_field_elem, random_nonzero_field_elem};
-use crate::fractal_wan_mesh::{
-    FractalShardMesh, FractalWanScalingBudget, HomomorphicDeltaNetter, RsErasureDa,
-};
-use crate::hyper_engine::{
+use vernam_primitives::field::PublicField;
+use vernam_rs::field::{random_field_elem, random_nonzero_field_elem};
+use vernam_rs::hyper_engine::{
     HyperShardedCluster, ModeAVerifierKey, ShardBatchAuth, ShardTxBatchSoA,
     compute_batch_poly_words_scalar, compute_per_owner_object_tag, compute_per_sender_tx_tag,
 };
-use crate::pipelined_tcp_cluster::{
+use vernam_rs::hyperscale_das::{
+    DAS_2R, DAS_CELL_ELEMS, DAS_MATRIX_RAW_BYTES, DAS_R, TwoDimRsDas,
+};
+use vernam_rs::pipelined_tcp_cluster::{
     PipelinedTcpConfig, PipelinedTcpReport, run_pipelined_tcp_consensus,
 };
-use crate::simd_field::{Field8x, active_field_simd_backend};
-use crate::turbo_spdz::{
+use vernam_rs::shard_fraud_proof::{
+    ACCOUNT_NET_DELTA_WIRE_LEN, AccountNetDelta, HomomorphicDeltaNetter,
+    SHARD_CHECKPOINT_HEADER_LEN,
+};
+use vernam_rs::simd_field::{Field8x, active_field_simd_backend};
+use vernam_rs::turbo_spdz::{
     SpdzBeaverReservoir, SpdzTransferGroup8x, TurboSpdzCommittee, execute_parallel_spdz_transfers,
     verify_spdz_wave_macs_soa,
 };
+
+/// Analytical per-validator NIC bandwidth and linear-scaling budget across `num_shards`
+/// autonomous shards (explicitly NOT a measured multi-shard WAN TPS claim).
+#[derive(Debug, Clone)]
+pub struct ShardWanScalingBudget {
+    pub num_shards: usize,
+    pub measured_per_shard_tcp_tps: f64,
+    pub projected_global_wan_tps: f64,
+    pub is_calculated_linear_scaling: bool,
+    pub per_validator_shard_mbps: f64,
+    pub bft_fanout_and_tcp_overhead_mbps: f64,
+    pub global_beacon_mbps_at_10hz: f64,
+    pub das_sampling_mbps: f64,
+    pub total_validator_nic_mbps: f64,
+    pub fits_1gbps_commodity_vps: bool,
+    pub fits_10gbps_datacenter_nic: bool,
+}
+
+impl ShardWanScalingBudget {
+    pub fn evaluate(num_shards: usize, measured_shard_tps: f64, wire_bytes_per_tx: f64) -> Self {
+        let projected_global_wan_tps = (num_shards as f64) * measured_shard_tps;
+        let per_validator_shard_mbps = (measured_shard_tps * wire_bytes_per_tx * 8.0) / 1e6;
+        let bft_fanout_and_tcp_overhead_mbps = per_validator_shard_mbps * 0.25;
+        let global_beacon_mbps_at_10hz =
+            ((num_shards * SHARD_CHECKPOINT_HEADER_LEN) as f64 * 10.0 * 8.0) / 1e6;
+        // 2D-RS-DAS orthogonal stripe / random cell sampling budget across shards at 10 Hz.
+        let das_sampling_mbps = ((num_shards as f64) * 1_904.0 * 10.0 * 8.0) / 1e6;
+        let total_validator_nic_mbps = per_validator_shard_mbps
+            + bft_fanout_and_tcp_overhead_mbps
+            + global_beacon_mbps_at_10hz
+            + das_sampling_mbps;
+        Self {
+            num_shards,
+            measured_per_shard_tcp_tps: measured_shard_tps,
+            projected_global_wan_tps,
+            is_calculated_linear_scaling: true,
+            per_validator_shard_mbps,
+            bft_fanout_and_tcp_overhead_mbps,
+            global_beacon_mbps_at_10hz,
+            das_sampling_mbps,
+            total_validator_nic_mbps,
+            fits_1gbps_commodity_vps: total_validator_nic_mbps <= 1_000.0,
+            fits_10gbps_datacenter_nic: total_validator_nic_mbps <= 10_000.0,
+        }
+    }
+}
 
 /// Complete honest multi-track report returned by [`run_hyper_benchmark`].
 #[derive(Debug, Clone)]
@@ -86,11 +138,11 @@ pub struct HyperBenchmarkReport {
     pub owned_fast_sign_us: f64,
     pub owned_fast_batch_us: f64,
 
-    // (E) Fractal WAN Mesh Scaling (Realistic Netting + RS-DA Encode/Decode + Calculated Extrapolation)
+    // (E) 2D-RS-DAS + Homomorphic Netting + Analytical NIC Budget
     pub homomorphic_netting_ratio: f64,
     pub rs_da_encode_mb_per_sec: f64,
     pub rs_da_decode_verify_mb_per_sec: f64,
-    pub fractal_1024_wan_budget: FractalWanScalingBudget,
+    pub fractal_1024_wan_budget: ShardWanScalingBudget,
 }
 
 impl HyperBenchmarkReport {
@@ -658,57 +710,66 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let owned_fast_sign_us = (owned_fast_sign_secs * 1e6) / (own_rounds as f64);
     let owned_fast_batch_us = (own_secs * 1e6) / (own_rounds as f64);
 
-    // (E) Realistic 1,024-account netting (176B header + exact 20B/delta, C-05/H-16) + RS-DA encode AND verified decode!
+    // (E) Realistic 1,024-account netting (176B header + exact 20B/delta, C-05/H-16) + 2D-RS-DAS encode AND verified decode!
     let net_n = 16_384usize;
-    let ns: Vec<u32> = (0..net_n).map(|i| (i % 1_024) as u32).collect();
-    let nr: Vec<u32> = (0..net_n).map(|i| ((i * 7 + 13) % 1_024) as u32).collect();
-    let na: Vec<u64> = (0..net_n).map(|i| 1 + (i as u64 % 50)).collect();
-    let net_pkg = HomomorphicDeltaNetter::net_epoch_batch(
-        0,
-        1,
-        [0u8; 32],
-        8,
-        12,
-        [0u8; 32],
-        &ns,
-        &nr,
-        &na,
-        0,
-    )
-    .unwrap();
-
-    let da = RsErasureDa::new(8, 12).unwrap();
-    let da_buf: Vec<u8> = (0..(256 * 1024))
-        .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+    let mut delta_map: BTreeMap<u32, i128> = BTreeMap::new();
+    for i in 0..net_n {
+        let s = (i % 1_024) as u32;
+        let r = ((i * 7 + 13) % 1_024) as u32;
+        let a = (1 + (i as u64 % 50)) as i128;
+        *delta_map.entry(s).or_insert(0) -= a;
+        *delta_map.entry(r).or_insert(0) += a;
+    }
+    let deltas: Vec<AccountNetDelta> = delta_map
+        .into_iter()
+        .filter(|(_, v)| *v != 0)
+        .map(|(account_id, net_delta)| AccountNetDelta {
+            account_id,
+            net_delta,
+        })
         .collect();
+    let _digest = HomomorphicDeltaNetter::compute_deltas_digest(&deltas);
+    let raw_tx_bytes = net_n * 16;
+    let netted_delta_bytes =
+        SHARD_CHECKPOINT_HEADER_LEN + deltas.len() * ACCOUNT_NET_DELTA_WIRE_LEN;
+    let homomorphic_netting_ratio = (raw_tx_bytes as f64) / (netted_delta_bytes.max(1) as f64);
+
+    let das = TwoDimRsDas::new();
+    let mut data_cells = [[[PublicField::ZERO; DAS_CELL_ELEMS]; DAS_R]; DAS_R];
+    for (r, row) in data_cells.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            for (e, slot) in cell.iter_mut().enumerate() {
+                let v = ((r * 131 + c * 37 + e * 17 + 1) as u128) | 1;
+                *slot = PublicField::new(v).unwrap();
+            }
+        }
+    }
     let t_da_enc = Instant::now();
-    let (shreds, da_root_32) = da.try_encode_bytes_merkle(&da_buf).unwrap();
+    let extended = das.encode_square(0, 1, 0, &data_cells).unwrap();
     let da_enc_secs = t_da_enc.elapsed().as_secs_f64().max(1e-9);
-    let rs_da_encode_mb_per_sec = (da_buf.len() as f64) / (da_enc_secs * 1e6);
+    let rs_da_encode_mb_per_sec = (DAS_MATRIX_RAW_BYTES as f64) / (da_enc_secs * 1e6);
 
-    // Time full verified decode + Merkle check + codeword re-encoding from k=8 surviving shreds!
-    let surviving = vec![
-        shreds[0].clone(),
-        shreds[2].clone(),
-        shreds[4].clone(),
-        shreds[6].clone(),
-        shreds[8].clone(),
-        shreds[9].clone(),
-        shreds[10].clone(),
-        shreds[11].clone(),
-    ];
+    // Keep 16 of 32 rows x 16 of 32 columns (even coordinates) and time full 2D-RS-DAS reconstruction!
+    let mut partial_full: Vec<Vec<Option<[PublicField; DAS_CELL_ELEMS]>>> =
+        vec![vec![None; DAS_2R]; DAS_2R];
+    for (r, prow) in partial_full.iter_mut().enumerate() {
+        if r % 2 == 0 {
+            for (c, slot) in prow.iter_mut().enumerate() {
+                if c % 2 == 0 {
+                    *slot = Some(extended.cells[r][c]);
+                }
+            }
+        }
+    }
     let t_da_dec = Instant::now();
-    let recovered = da.decode_bytes_verified(&surviving, &da_root_32).unwrap();
+    let recovered = das.reconstruct_square(0, 1, 0, &partial_full).unwrap();
     let da_dec_secs = t_da_dec.elapsed().as_secs_f64().max(1e-9);
-    assert_eq!(recovered, da_buf);
-    let rs_da_decode_verify_mb_per_sec = (da_buf.len() as f64) / (da_dec_secs * 1e6);
+    assert_eq!(recovered.commitment.da_root, extended.commitment.da_root);
+    let rs_da_decode_verify_mb_per_sec = (DAS_MATRIX_RAW_BYTES as f64) / (da_dec_secs * 1e6);
 
-    // B-01: Pass matching `tcp_wan_100ms.wire_bytes_per_tx` (NOT `tcp_loopback.wire_bytes_per_tx`)
-    // and compute honest full-shred RsErasureDa DAS bandwidth!
-    let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
     let measured_shard_tps = tcp_wan_100ms.wall_tps;
     let fractal_1024_wan_budget =
-        mesh.evaluate_wan_budget(measured_shard_tps, tcp_wan_100ms.wire_bytes_per_tx);
+        ShardWanScalingBudget::evaluate(1_024, measured_shard_tps, tcp_wan_100ms.wire_bytes_per_tx);
 
     HyperBenchmarkReport {
         simd_backend: active_field_simd_backend(),
@@ -733,7 +794,7 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
         owned_fast_tps,
         owned_fast_sign_us,
         owned_fast_batch_us,
-        homomorphic_netting_ratio: net_pkg.compression_ratio,
+        homomorphic_netting_ratio,
         rs_da_encode_mb_per_sec,
         rs_da_decode_verify_mb_per_sec,
         fractal_1024_wan_budget,

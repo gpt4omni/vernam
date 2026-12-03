@@ -26,9 +26,9 @@ use std::fmt;
 
 use vernam_primitives::field::{add_mod, mul_mod};
 
-use crate::address::VernamAddress;
-use crate::keccak::{Sha3_256, ct_eq_32};
-use crate::ots_sig::{
+use vernam_rs::address::VernamAddress;
+use vernam_rs::keccak::{Sha3_256, ct_eq_32};
+use vernam_rs::ots_sig::{
     OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
     SpentLeafRegistry, TxDomain, verify_ots_signature,
 };
@@ -2401,12 +2401,12 @@ impl VmBlockPayload {
     }
 
     /// Production constructor signing a [`VmBlockPayload`] with a durably WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`, `MED-07`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`, `MED-07`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         sender_tree: &OtsMerkleTree,
         sender_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         nonce: u64,
         program_id: [u8; 32],
@@ -2897,12 +2897,12 @@ impl RootCapGrant {
     }
 
     /// Production constructor issuing a cold human root grant using a WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_verified_leaf(
         owner_tree: &OtsMerkleTree,
         owner_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         delegate_pubkey: OtsPublicKey,
         chain_id: u64,
         max_spend: u64,
@@ -3143,12 +3143,12 @@ impl SubDelegationCert {
     }
 
     /// Production constructor issuing a sub-delegation certificate using a WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_verified_leaf(
         parent_tree: &OtsMerkleTree,
         parent_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         child_pubkey: OtsPublicKey,
         chain_id: u64,
         root_cap_id: [u8; 32],
@@ -3407,12 +3407,12 @@ impl SwarmSpendRequest {
     }
 
     /// Production constructor signing a bounded spend request using a WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         agent_tree: &OtsMerkleTree,
         agent_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         cap_id: [u8; 32],
         asset_id: [u8; 32],
@@ -3519,11 +3519,11 @@ impl CapTreeRevokeRequest {
     }
 
     /// Production constructor signing a revocation using a WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`HIGH-05`, `MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`HIGH-05`, `MED-03`).
     pub fn sign_with_verified_leaf(
         revoker_tree: &OtsMerkleTree,
         revoker_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         cap_id: [u8; 32],
         nonce: u64,
@@ -4017,7 +4017,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::ots_sig::MIN_TREE_HEIGHT;
+    use vernam_rs::ots_sig::MIN_TREE_HEIGHT;
     use crate::sovereign_subnet::{
         ConsensusProfile, ExecutionEngine, OptimisticStfFraudProof, OptimisticSubnetRollup,
         SubnetPreset, SubnetStateAnchor, compute_stf_payload_hash, compute_stf_state_root,

@@ -15,7 +15,6 @@ use vernam_primitives::field::{self as kfield, PRIME_P};
 use vernam_primitives::spdz as kspdz;
 use vernam_primitives::supply::{self as ksupply, DEFAULT_FEE_BURN_BPS, BPS_DENOMINATOR};
 
-use vernam_rs::fast_engine::{CompactTx, FastExpressCluster};
 use vernam_rs::simd_field::{
     self, Field8x, add_mod_8x, cw_mac_bytes_simd_checked, fma_mod_8x,
     horner_stride8_batch_f127, mac_rlc_8x_checked, mul_mod_8x, mul_scalar_8x,
@@ -35,7 +34,6 @@ use vernam_rs::turbo_crypto::{
     CwFastKey, cw_mac_4way, cw_mac_u128_stream_4way, otp_xor_turbo,
     otp_xor_turbo_in_place,
 };
-use vernam_rs::turbo_express::{TurboExpressCluster, TurboTx};
 use vernam_rs::turbo_spdz::{
     SpdzTransferGroup8x, TurboSpdzCommittee, verify_and_apply_spdz_group8x,
 };
@@ -856,7 +854,7 @@ fn oracle_turbo_crypto_vs_kernel_cw_mac_and_scalar() {
 }
 
 // ============================================================================
-// 5. Express Execution Conservation Oracle (FastExpress, TurboExpress, StateValidity)
+// 5. Express Execution Conservation Oracle (StateValidity + Supply Burn)
 // ============================================================================
 
 struct TestTxVerifier;
@@ -872,116 +870,9 @@ impl TxAuthVerifier for TestTxVerifier {
 
 #[test]
 fn oracle_express_execution_conservation_and_fee_burn() {
-    let waves = scaled_iters(40, 250, 8);
     let mut rng = SplitMix64::new(0xD1FF_E99E_5500_0006);
 
-    // 5a. FastExpressCluster & TurboExpressCluster vs minimal reference ledger.
-    let num_accounts = 64usize;
-    let mut init_bals = Vec::with_capacity(num_accounts);
-    let mut total_supply: u128 = 0;
-    for _ in 0..num_accounts {
-        let b = 10_000 + (rng.next_u64() % 1_000_000);
-        init_bals.push(b);
-        total_supply += b as u128;
-    }
-
-    let mut fast_cluster = FastExpressCluster::new(init_bals.clone(), waves + 4);
-    let mut turbo_cluster = TurboExpressCluster::new(init_bals.clone(), waves + 4);
-    let mut ref_bals = init_bals.clone();
-    let mut ref_pages = vec![0u64; num_accounts];
-
-    for wave in 0..waves {
-        let batch_len = 8 + (wave % 24);
-        let mut fast_txs = Vec::with_capacity(batch_len);
-        let mut turbo_txs = Vec::with_capacity(batch_len);
-
-        // Track staged reference balances within this wave so every generated tx is valid.
-        let mut wave_ref = ref_bals.clone();
-        let mut wave_pages = ref_pages.clone();
-
-        for _ in 0..batch_len {
-            let s = (rng.next_u64() as usize) % num_accounts;
-            let mut r = (rng.next_u64() as usize) % num_accounts;
-            if r == s {
-                r = (s + 1) % num_accounts;
-            }
-            if wave_ref[s] == 0 {
-                continue;
-            }
-            let amt = 1 + (rng.next_u64() % wave_ref[s].min(50_000));
-            let next_page = wave_pages[s] + 1;
-
-            wave_ref[s] -= amt;
-            wave_ref[r] += amt;
-            wave_pages[s] = next_page;
-
-            let mut ftx = CompactTx::new(s as u32, r as u32, amt, next_page);
-            fast_cluster.sign_tx(&mut ftx).expect("sign fast tx");
-            fast_txs.push(ftx);
-
-            let mut ttx = TurboTx::new(s as u32, r as u32, amt, next_page);
-            turbo_cluster.sign_tx(&mut ttx).expect("sign turbo tx");
-            turbo_txs.push(ttx);
-        }
-
-        if fast_txs.is_empty() {
-            continue;
-        }
-
-        fast_cluster
-            .commit_batch(&fast_txs)
-            .expect("honest FastExpress wave must commit");
-        turbo_cluster
-            .commit_slice(&turbo_txs)
-            .expect("honest TurboExpress wave must commit");
-
-        ref_bals = wave_ref;
-        ref_pages = wave_pages;
-
-        // Every validator in BOTH clusters MUST match the independent reference ledger bit-for-bit!
-        let ref_sum: u128 = ref_bals.iter().map(|&b| b as u128).sum();
-        assert_eq!(ref_sum, total_supply, "reference ledger conservation violated");
-
-        for vid in 0..4 {
-            let fb = fast_cluster.validator_ledger(vid).balances();
-            assert_eq!(fb, ref_bals.as_slice(), "FastExpress val {vid} diverged at wave {wave}");
-            let fb_sum: u128 = fb.iter().map(|&b| b as u128).sum();
-            assert_eq!(fb_sum, total_supply, "FastExpress conservation violated");
-        }
-        let snaps = turbo_cluster.all_validator_snapshots();
-        for (vid, snap) in snaps.iter().enumerate() {
-            assert_eq!(
-                snap.balances.as_slice(),
-                ref_bals.as_slice(),
-                "TurboExpress val {vid} diverged at wave {wave}"
-            );
-            let tb_sum: u128 = snap.balances.iter().map(|&b| b as u128).sum();
-            assert_eq!(tb_sum, total_supply, "TurboExpress conservation violated");
-        }
-    }
-
-    // Overdraft rejection check on FastExpressCluster & TurboExpressCluster (no negative balance).
-    let poor_s = 0usize;
-    let poor_r = 1usize;
-    let over_amt = ref_bals[poor_s].saturating_add(1);
-    let over_page = ref_pages[poor_s] + 1;
-    let mut bad_ftx = CompactTx::new(poor_s as u32, poor_r as u32, over_amt, over_page);
-    fast_cluster.sign_tx(&mut bad_ftx).unwrap();
-    assert!(
-        fast_cluster.commit_batch(&[bad_ftx]).is_err(),
-        "FastExpress must reject overdraft"
-    );
-    assert_eq!(fast_cluster.validator_ledger(0).balances(), ref_bals.as_slice());
-
-    let mut bad_ttx = TurboTx::new(poor_s as u32, poor_r as u32, over_amt, over_page);
-    turbo_cluster.sign_tx(&mut bad_ttx).unwrap();
-    assert!(
-        turbo_cluster.commit_slice(&[bad_ttx]).is_err(),
-        "TurboExpress must reject overdraft"
-    );
-    assert_eq!(turbo_cluster.validator_snapshot(0).balances.as_slice(), ref_bals.as_slice());
-
-    // 5b. DeterministicStateEngine + vernam_primitives::supply 20%/80% fee-burn conservation oracle.
+    // DeterministicStateEngine + vernam_primitives::supply 20%/80% fee-burn conservation oracle.
     let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
     let mut ref_map: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let mut ref_minted: u64 = 0;

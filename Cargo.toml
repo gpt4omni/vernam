@@ -7,13 +7,15 @@ members = [
     "vernam-primitives",
     "vernam-kernel",
     "vernam-persist",
+    "vernam-subnet-kit",
+    "vernam-bench",
 ]
 
 [package]
 name = "vernam-rs"
-version = "6.0.0"
+version = "6.1.0"
 edition = "2024"
-description = "Vernam (VRNM) v6.0: Zero-dependency post-quantum ledger with 86 audited Lean 4 theorems, VernamAsset sovereign tokens, 6-axis VernamSubnetManifest subnets, native x402 V2 + MCP agent payments, and 1B+ TPS 2D-RS-DAS hyperscale core"
+description = "Vernam (VRNM) v6.1: Zero-dependency post-quantum L1 ledger core with 86 audited Lean 4 theorems, 2D-RS-DAS hyperscale DA, and modular vernam-subnet-kit / vernam-bench workspace crates"
 
 [features]
 default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim"]

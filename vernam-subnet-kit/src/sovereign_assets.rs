@@ -12,20 +12,20 @@
 //!   (`circulating + stream_escrow + backing_locked + burned == minted <= cap`), zero cross-asset
 //!   bleed, anti-replay nonces + spent-leaf tracking, `AgentCapabilityCert`-compatible
 //!   asset-scoped AI agent spending caps ([`AssetAgentCap`]), and native multi-asset
-//!   [`crate::it_stream_channel::ItStreamChannel`] settlement hooks.
+//!   [`vernam_rs::it_stream_channel::ItStreamChannel`] settlement hooks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use crate::address::VernamAddress;
-use crate::agent_capability::{
+use vernam_rs::address::VernamAddress;
+use vernam_rs::agent_capability::{
     AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader,
 };
-use crate::ct_hardening::ct_eq_bytes;
-use crate::it_stream_channel::ChannelSettlement;
-use crate::keccak::{Sha3_256, ct_eq_32};
-use crate::ots_sig::{
+use vernam_rs::ct_hardening::ct_eq_bytes;
+use vernam_rs::it_stream_channel::ChannelSettlement;
+use vernam_rs::keccak::{Sha3_256, ct_eq_32};
+use vernam_rs::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
     TxDomain, verify_ots_signature,
 };
@@ -1442,7 +1442,7 @@ impl VernamAsset {
 /// Asset-scoped AI agent spending capability strictly isolated to one [`AssetId`].
 ///
 /// Embeds [`SessionDelegationHeader`] for direct wire/policy compatibility with
-/// [`crate::agent_capability::AgentCapabilityCert`]. An `AssetAgentCap` approved for Asset A
+/// [`vernam_rs::agent_capability::AgentCapabilityCert`]. An `AssetAgentCap` approved for Asset A
 /// can never spend Asset B or `VRNM`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetAgentCap {
@@ -1491,11 +1491,11 @@ impl AssetCertBinding {
         h.finalize()
     }
 
-    /// Production constructor consuming a WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    /// Production constructor consuming a WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
     pub fn sign_with_verified_leaf(
         owner_tree: &OtsMerkleTree,
         owner_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         cert_id: [u8; 32],
         asset_id: AssetId,
@@ -1597,7 +1597,7 @@ impl AssetAgentCap {
     }
 
     /// Construct a verified [`AssetAgentCap`] directly from a root-signed
-    /// [`crate::agent_capability::AgentCapabilityCert`] paired with an owner-signed
+    /// [`vernam_rs::agent_capability::AgentCapabilityCert`] paired with an owner-signed
     /// [`AssetCertBinding`] that cryptographically binds `cert.cert_id` to `binding.asset_id`
     /// (`CRIT-07`).
     pub fn from_agent_capability_cert(
@@ -1939,11 +1939,11 @@ impl SignedAssetOp {
     }
 
     /// Production constructor signing an [`AssetOpPayload`] with a durably WAL-burned
-    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
     pub fn sign_with_verified_leaf(
         tree: &OtsMerkleTree,
         seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         nonce: u64,
         payload: AssetOpPayload,
@@ -2068,7 +2068,7 @@ pub enum AssetOpReceipt {
 // Multi-Asset ItStreamChannel Settlement Escrow Hook
 // ============================================================================
 
-/// Active or settled multi-asset [`crate::it_stream_channel::ItStreamChannel`] L1 escrow record.
+/// Active or settled multi-asset [`vernam_rs::it_stream_channel::ItStreamChannel`] L1 escrow record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiAssetStreamEscrow {
     pub channel_id: u64,
@@ -2117,12 +2117,12 @@ impl SignedStreamOpenAuth {
         h.finalize()
     }
 
-    /// Production constructor consuming a durably WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    /// Production constructor consuming a durably WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         payer_tree: &OtsMerkleTree,
         payer_seed: &OtsSecretSeed,
-        leaf: vernam_persist::OneTimeOtsLeaf,
+        leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         channel_id: u64,
         asset_id: AssetId,
@@ -2287,10 +2287,10 @@ impl MultiAssetStreamCloseAuth {
         payer_refund: u64,
         payer_tree: &OtsMerkleTree,
         payer_seed: &OtsSecretSeed,
-        payer_leaf: vernam_persist::OneTimeOtsLeaf,
+        payer_leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         payee_tree: &OtsMerkleTree,
         payee_seed: &OtsSecretSeed,
-        payee_leaf: vernam_persist::OneTimeOtsLeaf,
+        payee_leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
     ) -> Result<Self, SovereignAssetError> {
         let payer_pubkey = payer_tree.public_key();
         let payee_pubkey = payee_tree.public_key();
@@ -3526,7 +3526,7 @@ impl MultiAssetLedger {
         Ok(())
     }
 
-    /// Settle a multi-asset [`crate::it_stream_channel::ItStreamChannel`] using its final
+    /// Settle a multi-asset [`vernam_rs::it_stream_channel::ItStreamChannel`] using its final
     /// [`ChannelSettlement`] and mandatory dual WOTS+-signed [`MultiAssetStreamCloseAuth`] bound
     /// cryptographically to `escrow.asset_id` (`CRIT-08`).
     ///
@@ -3806,7 +3806,7 @@ impl MultiAssetLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ots_sig::MIN_TREE_HEIGHT;
+    use vernam_rs::ots_sig::MIN_TREE_HEIGHT;
 
     fn make_keypair(seed_byte: u8) -> (OtsSecretSeed, OtsMerkleTree, VernamAddress) {
         let seed = OtsSecretSeed::from_master_seed(&[seed_byte; 32]);

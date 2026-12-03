@@ -1081,6 +1081,8 @@ fn test_zero_em_en_dashes() {
         "vernam-mem",
         "vernam-rdtsc",
         "vernam-simd",
+        "vernam-subnet-kit",
+        "vernam-bench",
         "formal",
     ];
     let mut files = Vec::new();

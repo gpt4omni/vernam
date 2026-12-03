@@ -2681,7 +2681,7 @@ pub fn run_live_tcp_dag_cluster_bench(
     })
 }
 
-/// Thread-safe handle used by [`crate::localnet_harness::LocalnetController`].
+/// Thread-safe handle used by multi-node DAG localnet harnesses.
 pub type SharedDagEngine = Arc<Mutex<MysticetiDagEngine>>;
 
 // ============================================================================

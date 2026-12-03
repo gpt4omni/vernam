@@ -13,11 +13,10 @@ use std::time::{Duration, Instant};
 #[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::adaptive_tuner::{AdaptiveProtocolController, EpochTelemetryInput};
 use vernam_rs::address::{Network, VernamAddress};
-#[cfg(any(all(feature = "agi", not(feature = "mainnet")), all(feature = "bench-sim", not(feature = "mainnet"))))]
-use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader as AgentSessionHeader};
 #[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::agent_capability::{
-    AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker, DelegatedAgentWallet,
+    AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, CapabilityLedgerTracker,
+    DelegatedAgentWallet, SessionDelegationHeader as AgentSessionHeader,
 };
 #[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::agi_runtime::{
@@ -26,8 +25,6 @@ use vernam_rs::agi_runtime::{
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::bft::{BftCluster, BftConfig, BinaryTx};
-#[cfg(all(feature = "agi", not(feature = "mainnet")))]
-use vernam_rs::blind_compute_escrow::{BlindComputeEscrow, EscrowState};
 use vernam_rs::client_shield::{ClientBlindedVault, VaultError};
 use vernam_rs::cold_wallet::{
     MAX_AUTO_RPC_USS_SLOT_FAST_FORWARD, SignedTxFile, UnsignedTxFile, WatchOnlyWallet,
@@ -37,23 +34,13 @@ use vernam_rs::cold_wallet::{
 };
 use vernam_rs::ct_hardening::ZeroizeBuf;
 use vernam_rs::epoch_ratchet::EpochRatchetEngine;
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-use vernam_rs::hyper_bench::{run_hyper_benchmark, run_wan_sol_benchmark};
-#[cfg(any(all(feature = "agi", not(feature = "mainnet")), all(feature = "bench-sim", not(feature = "mainnet"))))]
+#[cfg(all(feature = "agi", not(feature = "mainnet")))]
 use vernam_rs::it_stream_channel::ItStreamChannel;
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-use vernam_rs::it_stream_channel::benchmark_l2_stream_ticks_per_sec;
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-use vernam_rs::localnet_harness::{
-    LocalnetController, run_adversarial_parser_fuzz_suite, run_wan_sol_tcp_proof,
-};
 use vernam_rs::ots_session::{
     BisectionOutcome, CompactFastTx, HotSessionOtsTree, MAX_COMPACT_FRAUD_PROOF_BYTES,
     SessionCapTracker, SessionDelegationCert, SessionDelegationHeader, SessionLane,
     bisect_invalid_tx, derive_batch_gamma,
 };
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-use vernam_rs::spdz_simd_batch::{SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend};
 use vernam_rs::spdz_simd_batch::{AntiMevDarkPoolBatch, OrderSide};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::distributed_mpc::run_distributed_mpc_bench;
@@ -67,8 +54,6 @@ use vernam_rs::dynamic_quorum::{
 use vernam_rs::entropy_beacon::{AutonomousEpochClock, BeaconConfig, OtpChannelKey, VernamBeacon};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::entropy_harvester::default_commodity_extractor;
-#[cfg(not(feature = "mainnet"))]
-use vernam_rs::fast_engine::run_speed_benchmarks;
 use vernam_rs::field::{add_mod, random_field_elem, random_nonzero_field_elem};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::geo_triangulation::{
@@ -79,17 +64,6 @@ use vernam_rs::keccak::Sha3_256;
 #[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 use vernam_rs::mpc_bytecode::{
     BytecodeMacKey, compile_vca, decode_authenticated, encode_authenticated, estimate_cost,
-};
-#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
-use vernam_rs::mpc_defi::{
-    AuctionMode, ConfidentialBallot, ConfidentialBallotBox, ConfidentialBid,
-    ConfidentialDarkPoolAmm, ConfidentialSealedBidAuction, ConfidentialSwapRequest,
-    DEFAULT_AMM_BIT_WIDTH, DEFAULT_AMM_FEE_BPS, DEFAULT_AUCTION_BIT_WIDTH,
-};
-#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
-use vernam_rs::mpc_vm::{
-    ESCROW_KEY_AMOUNT, ESCROW_KEY_BUYER_BAL, ESCROW_KEY_SELLER_BAL, ESCROW_KEY_SETTLED,
-    MpcVmEngine, build_private_escrow_circuit,
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::oblivious_shuffle::{
@@ -117,8 +91,6 @@ use vernam_rs::pop_mining::{
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::pop_mining::{PopAuditPolicy, audit_pad_entropy_extended};
-#[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
-use vernam_rs::privacy_mpc::split_secret as split_mpc_secret;
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD,
@@ -172,8 +144,6 @@ use vernam_rs::simd_field::Field8x;
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::turbo_crypto::run_turbo_crypto_bench;
 #[cfg(not(feature = "mainnet"))]
-use vernam_rs::turbo_express::run_turbo_express_bench;
-#[cfg(not(feature = "mainnet"))]
 use vernam_rs::turbo_spdz::{
     SpdzBeaverReservoir, SpdzTransferGroup8x, TurboSpdzCommittee, execute_parallel_spdz_transfers,
 };
@@ -196,7 +166,7 @@ fn fmt_vrnm(verns: u64) -> String {
 
 fn print_help() {
     println!(
-        r#"Vernam (VRNM) v6.0 - Zero-Dependency Post-Quantum Ledger, Sovereign Assets & Subnets, x402/MCP Agent Payments & 1B+ TPS 2D-RS-DAS Core
+        r#"Vernam (VRNM) v6.1 - Zero-Dependency Post-Quantum L1 Ledger Core & 1B+ TPS 2D-RS-DAS Engine
 
 USAGE:
   vrnm [COMMAND] [OPTIONS]
@@ -221,31 +191,18 @@ OFFLINE-FIRST WALLET (Bitcoin-Simple Default - Zero Network Required):
   wallet install-gui [--gui-dir <path>] [--system]
                                         Build & install the Vernam Wallet Qt desktop GUI + launcher icon
 
-v6.0 SOVEREIGN ASSETS, SUBNETS, x402/MCP & HYPERSCALE COMMANDS:
-  asset create    [--symbol SYM] [--name NAME] [--supply N] [--decimals 8]
-                  [--policy fixed|mintable|tail] [--burn-bps BPS] [--privacy express|vault|spdz]
-                  [--creator <vrnm1...|hex>] [--nonce 0] [--out path.json]
-                                        Generate & validate a deterministic post-quantum VernamAsset manifest
-  asset verify    <manifest.json>       Parse & validate a VernamAsset JSON manifest offline
-  subnet init     [--preset ai-agent-swarm|private-stablecoin|compute-market|institutional-bft|minimal-cash]
-                  [--name NAME] [--x402] [--mcp] [--custom-stf <cmd>] [--network mainnet|testnet]
-                  [--creator <vrnm1...|hex>] [--nonce 0] [--out subnet.json]
-                                        Generate & validate a 6-axis VernamSubnetManifest JSON preset
-  subnet verify   <manifest.json>       Parse & validate a VernamSubnetManifest JSON file offline
-  x402-demo                             Run live localhost TCP x402 V2 HTTP 402 + MCP JSON-RPC 2.0 paid-tool demo
-                                        (cold-signed AgentCapabilityCert + ItStreamChannel + prompt-injection cap block)
-  hyperscale-demo                       Run live v6.0 1.024B Global L1 TPS core proof (2D-RS-DAS + 3 DA fraud proofs +
+CORE L1 AUDIT, HYPERSCALE & DURABLE BENCHMARKS:
+  hyperscale-demo                       Run live v6.1 1.024B Global L1 TPS core proof (2D-RS-DAS + 3 DA fraud proofs +
                                         3-level Fractal Sum-Tree + gross Delta_out turnstile + 10x256 Beacon + w=48 watchtowers + NIC budgets)
-  vm-bench                              Benchmark v6.0 ASI-speed capability-safe custom-code Micro-VM (compile+deploy us + single-core execs/sec + rollback)
-  trillion-bench                        Run honest multi-core lock-free L1+L2 netted stream mesh benchmark (FastCwStreamLane + ItStreamChannel -> 1T TPS fleet calc)
-
-BENCHMARKS, SECURITY AUDIT, AGI RUNTIME & CHAOS HARNESS:
-  bench --hyper                         Run honest AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream, Fractal Mesh & Track G Durable L1 suite
   bench --prod-l1                       Run Track G production L1 DurableKernel + SealedShardLedger + MST + atomic MANIFEST.current benchmark
-  bench --wan-sol                       Run empirical 100ms cross-continent Speed-of-Light WAN-RTT pipelined TCP proof
-  security-check                        Run live 10-pillar v4.1 security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
-  agi-demo                              Run live Adaptive AGI Runtime (.vca v2 Express+SPDZ VM, Atomic Intents, Prompt-Injection-Blocked Agent Wallet, ItStreamChannel, BlindComputeEscrow)
-  localnet-chaos                        Run live 4-node TCP fault-injection chaos + Glass-Break recovery + 2,000-iter adversarial parser fuzz suite
+  security-check                        Run live 10-pillar security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
+  agi-demo                              Run live Adaptive AGI Runtime (.vca v2 Express+SPDZ VM, Atomic Intents, Prompt-Injection-Blocked Agent Wallet, ItStreamChannel)
+
+OPTIONAL WORKSPACE KIT BINARIES (modular crates, zero external deps):
+  vernam-kit      asset | subnet | vm-bench | x402-demo | trillion-bench
+                  (workspace crate `vernam-subnet-kit`: `cargo run --release -p vernam-subnet-kit -- <cmd>`)
+  vernam-bench    hyper | wan-sol | localnet-chaos
+                  (workspace crate `vernam-bench`: `cargo run --release -p vernam-bench -- <cmd>`)
 
 NETWORK & GATEWAY COMMANDS:
   gateway --upstream <host:port,...> [--bind 127.0.0.1:8081] [--port <p>] [--committee 4]
@@ -1742,27 +1699,8 @@ fn cmd_security_check() -> Result<(), String> {
         "  PASS | Epoch 1 -> 2 alpha rotated & zeroized | blinded RLC=OK | balance exact ({bal0})\n"
     );
 
-    // Pillar 7: Glass-Break Honest-Minority Recovery (Live Chaos + <= 4 KB UniversalFraudCert)
-    println!("[7/10] Glass-Break Honest-Minority Recovery & <= 4 KB UniversalFraudCert");
-    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-    {
-        let chaos = LocalnetController::run_chaos_fault_injection()
-            .map_err(|e| format!("glass-break chaos: {e}"))?;
-        if !chaos.recovery_fork_choice_won
-            || chaos.coins_lost_or_inflated != 0
-            || chaos.fraud_cert_bytes > 4_096
-        {
-            let _ = fs::remove_dir_all(&base_tmp);
-            return Err("FAIL: Glass-Break recovery invariants failed!".to_string());
-        }
-        println!(
-            "  PASS | cert={} B (<=4096 B) | cartel slashed={} | reconstituted={:?} | coins_lost=0\n",
-            chaos.fraud_cert_bytes,
-            fmt_vrnm(chaos.cartel_bonds_burned_vern),
-            chaos.reconstituted_committee
-        );
-    }
-    #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
+    // Pillar 7: DurableKernel Atomic MANIFEST + Crash-Reboot Recovery (Full 4-node TCP chaos in `vernam-bench localnet-chaos`)
+    println!("[7/10] DurableKernel Atomic MANIFEST.current & Crash-Reboot Integrity");
     {
         let prod = run_prod_l1_durable_kernel_bench(4, 32)
             .map_err(|e| format!("durable kernel self-check: {e}"))?;
@@ -1771,7 +1709,7 @@ fn cmd_security_check() -> Result<(), String> {
             return Err("FAIL: DurableKernel atomic MANIFEST + reboot self-check failed!".to_string());
         }
         println!(
-            "  PASS | DurableKernel MANIFEST.current verified (height={}, reboot_verified=true)\n",
+            "  PASS | DurableKernel MANIFEST.current verified (height={}, reboot_verified=true; full 4-node chaos via `vernam-bench localnet-chaos`)\n",
             prod.final_height
         );
     }
@@ -1907,53 +1845,17 @@ fn cmd_security_check() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-fn cmd_localnet_chaos() -> Result<(), String> {
-    println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 - LIVE MULTI-NODE TCP CHAOS & ADVERSARIAL FUZZING");
-    println!("  Zero External Crates | VRM3 Binary Wire | Glass-Break Recovery");
-    println!("========================================================================\n");
-
-    println!("[1/2] Live 4-Node TCP Fault-Injection Chaos & Glass-Break Cartel Recovery");
-    let chaos = LocalnetController::run_chaos_fault_injection()?;
-    println!("  <= f Crash Liveness        : {} waves committed uninterrupted", chaos.liveness_waves_under_f_crash);
-    println!("  Corrupted VRM3 Frame       : caught={} (16-byte single-use CW-MAC rejected)", chaos.corrupted_tcp_frames_rejected);
-    println!("  UniversalFraudCert Size    : {} B (hard cap <= 4,096 B)", chaos.fraud_cert_bytes);
-    println!("  Offending Cartel Slashed   : {} (100% bond burn)", fmt_vrnm(chaos.cartel_bonds_burned_vern));
-    println!("  Reconstituted Committee    : {:?}", chaos.reconstituted_committee);
-    println!("  Recovery Fork Choice Won   : {} | Coins Lost/Inflated: {}\n", chaos.recovery_fork_choice_won, chaos.coins_lost_or_inflated);
-
-    println!("[2/2] Deterministic Adversarial Parser Fuzz Suite (2,000 Iterations)");
-    let fuzz = run_adversarial_parser_fuzz_suite(2_000);
-    println!(
-        "  Total Malformed Inputs     : {} | Panics: {} | Wire Rejected: {} | DAG Rejected: {} | Fraud Rejected: {} | JSON Bombs Survived: {}\n",
-        fuzz.iterations,
-        fuzz.panics,
-        fuzz.wire_frames_rejected,
-        fuzz.dag_batches_rejected + fuzz.dag_headers_rejected,
-        fuzz.fraud_certs_rejected,
-        fuzz.json_bombs_survived
-    );
-    if fuzz.panics != 0 || chaos.coins_lost_or_inflated != 0 || !chaos.recovery_fork_choice_won {
-        return Err("localnet-chaos invariant failed!".to_string());
-    }
-    println!("========================================================================");
-    println!("  VERNAM v4.0 LOCALNET CHAOS & PARSER FUZZ SUITE PASSED (0 PANICS, 0 COINS LOST).");
-    println!("========================================================================");
-    Ok(())
-}
-
 #[cfg(all(feature = "agi", not(feature = "mainnet")))]
 fn cmd_agi_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 - ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
-    println!("  .vca v2 Express+SPDZ VM | Atomic Intents | Agent Caps | ItStreamChannel | BlindEscrow");
+    println!("  VERNAM (VRNM) v6.1 - ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
+    println!("  .vca v2 Express+SPDZ VM | Atomic Intents | Agent Caps | ItStreamChannel");
     println!("========================================================================\n");
 
     let commit = ItCwCommitmentScheme::new_random();
 
     // 1. .vca v2 Express + Confidential SPDZ AgiProgram + Atomic AgiIntentBundle Rollback
-    println!("[1/5] Sandboxed .vca v2 AgiProgram VM (Express + Confidential SPDZ) & Atomic Intents");
+    println!("[1/4] Sandboxed .vca v2 AgiProgram VM (Express + Confidential SPDZ) & Atomic Intents");
     let chain_id = Network::Mainnet.chain_id();
     let treasury_seed = OtsSecretSeed::from_master_seed(&[0x01u8; 32]);
     let treasury_tree =
@@ -2100,7 +2002,7 @@ fn cmd_agi_demo() -> Result<(), String> {
     println!("  Confidential SPDZ VM   : hidden 7 * 12 = {conf_out} (verified with SPDZ MAC, 0 bits leaked)\n");
 
     // 2. Prompt-Injection-Blocked DelegatedAgentWallet
-    println!("[2/5] Capability-Scoped AI Agent Sub-Wallet (Prompt-Injection Containment)");
+    println!("[2/4] Capability-Scoped AI Agent Sub-Wallet (Prompt-Injection Containment)");
     let owner_seed = OtsSecretSeed::from_master_seed(&[0x11u8; 32]);
     let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
     let agent_seed = OtsSecretSeed::from_master_seed(&[0x33u8; 32]);
@@ -2143,7 +2045,7 @@ fn cmd_agi_demo() -> Result<(), String> {
     );
 
     // 3. Sub-Microsecond Pure-IT ItStreamChannel
-    println!("[3/5] Pure-IT P=NP-Proof ItStreamChannel (Sub-Microsecond Streaming Payments)");
+    println!("[3/4] Pure-IT P=NP-Proof ItStreamChannel (Sub-Microsecond Streaming Payments)");
     let deleg = AgentSessionHeader {
         chain_id,
         shard_id: 0,
@@ -2175,42 +2077,8 @@ fn cmd_agi_demo() -> Result<(), String> {
         settle.payee_payout
     );
 
-    // 4. Confidential (N-1)-of-N SPDZ BlindComputeEscrow
-    println!("[4/5] Confidential (N-1)-of-N SPDZ BlindComputeEscrow (Private AI Inference)");
-    let enc_x: Vec<_> = [3u128, 5].iter().map(|&v| spdz4.deal_secret(v).unwrap()).collect();
-    let enc_w: Vec<_> = [10u128, 20].iter().map(|&v| spdz4.deal_secret(v).unwrap()).collect();
-    let bias = spdz4.deal_secret(7).unwrap(); // 3*10 + 5*20 + 7 = 137
-    let mut esc_triples = Vec::new();
-    for i in 0..5u64 {
-        let p = spdz4.generate_beaver_triple().unwrap();
-        let s = spdz4.generate_beaver_triple().unwrap();
-        esc_triples.push(spdz4.sacrifice_verify_triple(500 + i * 10, p, s, random_nonzero_field_elem(), &commit).unwrap());
-    }
-    let mut esc = BlindComputeEscrow::lock_verified(
-        1,
-        599,
-        treasury,
-        vendor,
-        50_000,
-        100,
-        enc_x,
-        enc_w.clone(),
-        bias.clone(),
-        &spdz4,
-        &commit,
-    )
-    .map_err(|e| format!("{e}"))?;
-    let esc_res = esc
-        .execute_and_settle(&vendor, 600, 50, &spdz4, &enc_w, &bias, spdz4.deal_secret(137).unwrap(), esc_triples, &commit)
-        .map_err(|e| format!("{e}"))?;
-    assert_eq!(esc_res.state, EscrowState::ReleasedToProvider);
-    println!(
-        "  Private Inference      : state={:?} | provider_payout={} vern (weights & prompt 100% hidden!)\n",
-        esc_res.state, esc_res.provider_payout
-    );
-
-    // 5. Per-Shard 1-Vern Dynamic Fee Market
-    println!("[5/5] Per-Shard 1-Vern Dynamic Micro-Fee Market (Isolated Spam Ramp)");
+    // 4. Per-Shard 1-Vern Dynamic Fee Market (BlindComputeEscrow moved to `vernam-subnet-kit`)
+    println!("[4/4] Per-Shard 1-Vern Dynamic Micro-Fee Market (Isolated Spam Ramp)");
     let mut mkt = ShardDynamicFeeMarket::new();
     for _ in 0..6 {
         mkt.update_shard_utilization(7, 9_500);
@@ -2221,11 +2089,12 @@ fn cmd_agi_demo() -> Result<(), String> {
         mkt.quote_fee(0, FeeLane::Shielded)
     );
     println!(
-        "  Shard 7 (Under Spam)   : {} vern Express (20% burned, 80% validators, Shard 0 untouched!)\n",
+        "  Shard 7 (Under Spam)   : {} vern Express (20% burned, 80% validators, Shard 0 untouched!)",
         mkt.quote_fee(7, FeeLane::Express)
     );
+    println!("  Note: Confidential BlindComputeEscrow lives in optional crate `vernam-subnet-kit`.\n");
     println!("========================================================================");
-    println!("  VERNAM v4.0 ADAPTIVE AGI RUNTIME SUITE VERIFIED.");
+    println!("  VERNAM v6.1 ADAPTIVE AGI RUNTIME SUITE VERIFIED.");
     println!("========================================================================");
     Ok(())
 }
@@ -5480,130 +5349,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
     if has_flag(args, "--hyper") {
-        let report = run_hyper_benchmark();
-        println!("{}", report.format_summary());
-
-        // Also measure AVX-512IFMA SPDZ MAC batch verifier + ItStreamChannel L2 speed!
-        let spdz_cfg = SpdzCommitteeConfig::default_for_parties(4).map_err(|e| format!("{e}"))?;
-        let spdz_eng = SpdzProtocolEngine::new(spdz_cfg).map_err(|e| format!("{e}"))?;
-        let commit = ItCwCommitmentScheme::new_random();
-        let batch_n = 16_384usize;
-        let auth_vals: Vec<_> = (0..batch_n)
-            .map(|i| spdz_eng.deal_secret((i as u128) + 1).unwrap())
-            .collect();
-        let soa_batch = SoaSpdzBatch::from_auth_values(&auth_vals)
-            .map_err(|e| format!("pack SoaSpdzBatch: {e}"))?;
-        let verifier = SpdzSimdBatchVerifier::from_engine(&spdz_eng);
-        let gamma = random_nonzero_field_elem();
-        let t_spdz = Instant::now();
-        verifier
-            .verify_soa_batch(9001, &soa_batch, gamma, &commit)
-            .map_err(|e| format!("SPDZ SIMD batch verify: {e:?}"))?;
-        let spdz_simd_cps = (batch_n as f64) / t_spdz.elapsed().as_secs_f64().max(1e-9);
-
-        let deleg = AgentSessionHeader {
-            chain_id: Network::Mainnet.chain_id(),
-            shard_id: 0,
-            epoch_start: 1,
-            epoch_end: 100,
-            max_spend_cap: 100_000_000,
-            allowed_lane: CAP_DOMAIN_STREAM_CHANNEL,
-            session_key_root: [0x11u8; 32],
-        };
-        let t_open = Instant::now();
-        let mut ch = ItStreamChannel::open(
-            1,
-            deleg,
-            10,
-            [0x11u8; 32],
-            [2u8; 32],
-            10_000_000,
-            1_000_000,
-            10_000,
-        )
-        .map_err(|e| format!("{e}"))?;
-        let channel_open_us = t_open.elapsed().as_secs_f64() * 1e6;
-        let t_tick = Instant::now();
-        for seq in 1..=10_000u64 {
-            let tk = ch.emit_tick(10, seq, seq * 10).map_err(|e| format!("{e}"))?;
-            ch.accept_tick(10, tk).map_err(|e| format!("{e}"))?;
-        }
-        let tick_ns = t_tick.elapsed().as_nanos() as f64 / 10_000.0;
-        let full_tick_tps = 1e9 / tick_ns.max(1.0);
-        let l2_stream_4t_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
-
-        println!("[F] AVX-512IFMA SPDZ SIMD Batch & Pure-IT L2 Streaming Payment Channels:");
         println!(
-            "    SPDZ SIMD Batch ({:<18}): {:>12.2}M checks/s (1-core real MAC+commit verify)",
-            active_simd_backend(),
-            spdz_simd_cps / 1e6
+            "Moved to workspace binary `vernam-bench`: run `vernam-bench hyper` (or `cargo run --release -p vernam-bench -- hyper`)."
         );
-        println!(
-            "    ItStreamChannel Setup (10k ticks)    : {:>12.1} us (one-time channel open + pad allocation)",
-            channel_open_us
-        );
-        println!(
-            "    ItStreamChannel 1T Full Tick         : {:>12.1} ns/tick ({:.2}M ticks/s; real SHA3-256 + CW-MAC + pad burn)",
-            tick_ns,
-            full_tick_tps / 1e6
-        );
-        println!(
-            "    ItStreamChannel 4T Full Emit+Accept  : {:>12.2}M ticks/s (real 4T emit+accept; 1 WOTS+ checkpoint amortized per 32,768 linear ticks)",
-            l2_stream_4t_tps / 1e6
-        );
-
-        let prod_l1 = run_prod_l1_durable_kernel_bench(20, 500)?;
-        println!("{}", prod_l1.format_summary());
-        if !prod_l1.reboot_verified {
-            return Err("Track G crash-reboot verification failed!".to_string());
-        }
         return Ok(());
     }
 
-    #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
-    if has_flag(args, "--hyper") || has_flag(args, "--wan-sol") {
-        return Err(
-            "H-17: bench --hyper / --wan-sol are disabled in mainnet builds (mainnet builds expose `bench --prod-l1`)"
-                .to_string(),
-        );
-    }
-
-    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
     if has_flag(args, "--wan-sol") {
-        println!("========================================================================");
-        println!("  VERNAM (VRNM) v4.2 - EMPIRICAL 100ms DELAY-PIPE TCP BENCHMARK");
-        println!("  Zero External Crates | VRM3 Binary Wire | Sliding-Window Pipelined TCP");
-        println!("========================================================================\n");
-
-        let dag_wan = run_wan_sol_tcp_proof()?;
-        println!("[1/2] Emulated Loopback Delay-Queue Pipelined TCP DAG Microbench (Fresh Per-Wave CW Keys + RAM Execution; 0 ms vs 100 ms):");
         println!(
-            "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx full wire | avg wave={:.3} ms",
-            dag_wan.local_0ms_bench.real_tcp_tps,
-            dag_wan.local_0ms_bench.bytes_per_tx_wire,
-            dag_wan.local_0ms_bench.avg_wave_latency_ms
-        );
-        println!(
-            "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx full wire | analytical 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard 3x+RS(8,12), {:.2} Mbps 176B beacon)",
-            dag_wan.wan_100ms_bench.real_tcp_tps,
-            dag_wan.wan_100ms_bench.bytes_per_tx_wire,
-            dag_wan.projected_1024_shard_wan_tps / 1e9,
-            dag_wan.per_shard_1m_tps_raw_mbps,
-            dag_wan.global_1024_shard_beacon_mbps
-        );
-        println!("  Scope                 : {}\n", dag_wan.scope_disclaimer);
-
-        let (lb, wan) = run_wan_sol_benchmark();
-        println!("[2/2] 4-Thread Single-Process 1-Hop Pipelined TCP Replication (Online Framing+MAC; NOT 2-Phase BFT):");
-        println!(
-            "  Loopback (0 ms RTT)   : {:>12.0} TPS | p50={:.3} ms | {:.2} B/tx 3x fanout ({:.2} B/tx link) | {:.1} Mbps agg",
-            lb.wall_tps, lb.p50_finality_ms, lb.wire_bytes_per_tx, lb.per_link_bytes_per_tx, lb.wire_mbps
-        );
-        println!(
-            "  Delay Pipe (100 ms)   : {:>12.0} TPS (wall-clock) | RTT={} ms | W={} | {:.1} Mbps agg",
-            wan.wall_tps, wan.wan_rtt_ms, wan.pipeline_window, wan.wire_mbps
+            "Moved to workspace binary `vernam-bench`: run `vernam-bench wan-sol` (or `cargo run --release -p vernam-bench -- wan-sol`)."
         );
         return Ok(());
     }
@@ -5619,8 +5374,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     #[cfg(not(feature = "mainnet"))]
     {
         println!("========================================================================");
-        println!("  VERNAM (VRNM) v4.2 - TURBO SIMD & ALGEBRAIC IT-MPC BENCHMARKS");
-        println!("  (Tip: pass `--hyper` for honest multi-track suite or `--wan-sol` for 100ms delay-pipe TCP)");
+        println!("  VERNAM (VRNM) v6.1 - CORE TURBO SIMD & DISTRIBUTED IT-MPC BENCHMARKS");
+        println!("  (Full multi-track suite: `vernam-bench hyper` | Durable L1: `vrnm bench --prod-l1`)");
         println!("  Zero external crates | Zero SHA-256 / RSA / ECDSA / AES / zk-SNARKs");
         println!("========================================================================\n");
 
@@ -5636,15 +5391,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             tc.toeplitz_backend, tc.toeplitz_mbps
         );
 
-        let te = run_turbo_express_bench();
-        println!("=== 2. Turbo Express Lane (Persistent 4-Validator 2-Phase BFT) ===");
-        println!(
-            "  Express 4-Val BFT TPS  : {:>12.0} tx/s ({} txs / {} blocks in {:.4}s, {:.3} ms/block)\n",
-            te.express_tps, te.total_txs, te.blocks, te.elapsed_secs, te.ms_per_block
-        );
-
         let dm = run_distributed_mpc_bench(100).expect("4-daemon real-TCP MPC bench");
-        println!("=== 3. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
+        println!("=== 2. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
         println!(
             "  4-Daemon TCP Shielded  : {:>9.0} tx/s (avg={:.3} ms, p50={:.3} ms, p99={:.3} ms, PSS={:.3} ms, {} B/tx)\n",
             dm.tps,
@@ -5654,11 +5402,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             dm.pss_refresh_ms,
             dm.inter_validator_wire_bytes_per_tx
         );
-
-        let report = run_speed_benchmarks();
-        println!("=== 4. Baseline Fast Engine Comparison (v0.3 BIP-152 Compact Relay) ===");
-        println!("{report}");
-        println!("Note: Dishonest-majority (N-1)-of-N SPDZ Track B benchmark is available via `vrnm hyper-bench`.");
+        println!("Note: Run `vernam-bench hyper` for full AVX-512IFMA, SPDZ, Pipelined TCP & 2D-RS-DAS benchmarks.");
         Ok(())
     }
 }
@@ -5666,12 +5410,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 #[cfg(all(feature = "mpc-vm", not(feature = "mainnet")))]
 fn cmd_circuits_demo() -> Result<(), String> {
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v2.1 - CONFIDENTIAL IT-MPC ARITHMETIC CIRCUITS SUITE");
-    println!("  Zero Reentrancy | MEV-Proof Dark Pool | Vickrey Auction | Auto-Tuner");
+    println!("  VERNAM (VRNM) v6.1 - CORE .VCA BYTECODE CODEC & ADAPTIVE CONTROLLER");
+    println!("  (Custom Micro-VM: `vernam-kit vm-bench` | DeFi circuits: `vernam-subnet-kit`)");
     println!("========================================================================\n");
 
     // 1. Vernam Circuit Assembly (.vca) Compiler + CW-MAC Binary Codec
-    println!("[1/5] Vernam Circuit Assembly (.vca) Compiler & CW-MAC Bytecode Codec");
+    println!("[1/2] Vernam Circuit Assembly (.vca) Compiler & CW-MAC Bytecode Codec");
     let vca_src = "\
         # Confidential escrow bonus multiplier circuit\n\
         LOAD_IN r0, 0\n\
@@ -5697,158 +5441,8 @@ fn cmd_circuits_demo() -> Result<(), String> {
         fmt_vrnm(cost.fee_vern)
     );
 
-    // 2. General-Purpose Confidential IT-MPC Circuit VM (Private Escrow + PSS)
-    println!("[2/5] Confidential IT-MPC Circuit VM (Oblivious Mux Private Escrow)");
-    let mut vm = MpcVmEngine::new_3_of_4();
-    let escrow_prog = build_private_escrow_circuit();
-    let mut init_state = BTreeMap::new();
-    init_state.insert(
-        ESCROW_KEY_AMOUNT,
-        split_mpc_secret(2_500, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
-    );
-    init_state.insert(
-        ESCROW_KEY_BUYER_BAL,
-        split_mpc_secret(1_000, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
-    );
-    init_state.insert(
-        ESCROW_KEY_SELLER_BAL,
-        split_mpc_secret(500, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
-    );
-    init_state.insert(
-        ESCROW_KEY_SETTLED,
-        split_mpc_secret(0, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap(),
-    );
-    let cid = vm
-        .deploy_contract(escrow_prog, init_state)
-        .map_err(|e| format!("deploy escrow: {e}"))?;
-    let mut pool = BeaverPool::new_3_of_4(4_096);
-    let release_flag =
-        vec![split_mpc_secret(1, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap()];
-    let rcpt = vm
-        .execute_contract(cid, &release_flag, &mut pool)
-        .map_err(|e| format!("exec escrow: {e}"))?;
-    let new_pss = vm
-        .proactive_refresh_all_contracts()
-        .map_err(|e| format!("vm PSS refresh: {e}"))?;
-    let seller_bal = vm
-        .reconstruct_contract_state(cid, ESCROW_KEY_SELLER_BAL)
-        .map_err(|e| format!("{e}"))?;
-    assert_eq!(seller_bal, 3_000);
-    println!(
-        "  Private Escrow settled : seller_bal={seller_bal} VRNM (branch & amount hidden) | {} triples | PSS epoch={new_pss}\n",
-        rcpt.triples_consumed
-    );
-
-    // 3. MEV-Proof Dark-Pool Constant-Product AMM
-    println!("[3/5] MEV-Proof Dark-Pool Constant-Product AMM (Hidden Reserves & Direction)");
-    let mut amm = ConfidentialDarkPoolAmm::new_default(100_000, 100_000)
-        .map_err(|e| format!("amm init: {e}"))?;
-    let trader_id = [0x11u8; 32];
-    let trader_key = [0x22u8; 32];
-    amm.register_sender_key(trader_id, trader_key);
-    let (swap_req, quoted_out) = ConfidentialSwapRequest::build_honest(
-        100_000,
-        100_000,
-        0, // secret A -> B
-        1_000,
-        900,
-        DEFAULT_AMM_FEE_BPS,
-        DEFAULT_AMM_BIT_WIDTH,
-        DEFAULT_THRESHOLD,
-        DEFAULT_NUM_VALIDATORS,
-    )
-    .map_err(|e| format!("build swap: {e}"))?;
-    let swap_req = swap_req.authenticate(amm.pool_id(), trader_id, &trader_key);
-    amm.execute_swap(&swap_req, &mut pool)
-        .map_err(|e| format!("amm swap: {e}"))?;
-    amm.proactive_refresh_epoch()
-        .map_err(|e| format!("amm pss: {e}"))?;
-    let (res_a, res_b) = amm.reconstruct_reserves().map_err(|e| format!("{e}"))?;
-    println!(
-        "  Dark-Pool swap settled : 1000 A -> {quoted_out} B (0.30% fee) | reserves=({res_a}, {res_b}) | PSS epoch={}\n",
-        amm.pss_epoch()
-    );
-
-    // 4. Unconditionally Private Vickrey Second-Price Sealed-Bid Auction + Secret Ballot Box
-    println!("[4/5] Vickrey Second-Price Sealed-Bid Auction & Secret-Ballot Governance");
-    let mut auction =
-        ConfidentialSealedBidAuction::new_default(AuctionMode::VickreySecondPrice)
-            .map_err(|e| format!("auction init: {e}"))?;
-    let mut demo_bids = Vec::new();
-    for &(bidder, bid_amt) in &[(10u64, 420u128), (11, 950), (12, 780), (13, 610)] {
-        let mut key = [0u8; 32];
-        key[..8].copy_from_slice(&bidder.to_le_bytes());
-        key[8] = 0xA5;
-        auction
-            .register_bidder_key(bidder, key)
-            .map_err(|e| format!("register bidder: {e}"))?;
-        let bid = ConfidentialBid::build_honest(
-            bidder,
-            bid_amt,
-            DEFAULT_AUCTION_BIT_WIDTH,
-            DEFAULT_THRESHOLD,
-            DEFAULT_NUM_VALIDATORS,
-        )
-        .map_err(|e| format!("build bid: {e}"))?
-        .authenticate(auction.auction_id(), &key);
-        auction
-            .commit_bid(&bid.to_commitment(&key))
-            .map_err(|e| format!("commit bid: {e}"))?;
-        demo_bids.push(bid);
-    }
-    auction
-        .close_commit_phase()
-        .map_err(|e| format!("close commit phase: {e}"))?;
-    for bid in demo_bids {
-        auction
-            .submit_bid(bid, &mut pool)
-            .map_err(|e| format!("submit bid: {e}"))?;
-    }
-    let settled = auction
-        .settle(&mut pool)
-        .map_err(|e| format!("settle auction: {e}"))?;
-    assert_eq!(settled.winner_id, 11);
-    assert_eq!(settled.clearing_price, 780); // Second-highest price!
-
-    let mut ballot_box =
-        ConfidentialBallotBox::new_default(3, 3).map_err(|e| format!("ballot init: {e}"))?;
-    let proposal_id = ballot_box.proposal_id();
-    for &(voter, choice) in &[(1u64, 1usize), (2, 1), (3, 0), (4, 1)] {
-        let mut key = [0u8; 32];
-        key[..8].copy_from_slice(&voter.to_le_bytes());
-        key[15] = 0x5A;
-        ballot_box
-            .register_voter(voter, 1, key)
-            .map_err(|e| format!("register voter: {e}"))?;
-        let b = ConfidentialBallot::build_honest(
-            voter,
-            choice,
-            3,
-            DEFAULT_THRESHOLD,
-            DEFAULT_NUM_VALIDATORS,
-        )
-        .map_err(|e| format!("build ballot: {e}"))?
-        .authenticate(proposal_id, &key);
-        ballot_box
-            .cast_ballot(&b, &mut pool)
-            .map_err(|e| format!("cast ballot: {e}"))?;
-    }
-    let tally = ballot_box
-        .tally_and_reveal()
-        .map_err(|e| format!("tally: {e}"))?;
-    println!(
-        "  Vickrey Auction        : winner=Bidder #{} clearing_price={} (all losing bids unconditionally secret!)",
-        settled.winner_id, settled.clearing_price
-    );
-    println!(
-        "  Secret Ballot Tally    : counts={:?} winner=Option #{} quorum_met={} (0 triples to tally!)\n",
-        tally.option_totals,
-        tally.winning_option.unwrap_or(0),
-        tally.quorum_met
-    );
-
-    // 5. Deterministic Pure-Integer Adaptive Protocol Controller
-    println!("[5/5] Deterministic Bounded Self-Tuning Protocol Controller (Zero Float / Zero AI Oracle)");
+    // 2. Deterministic Pure-Integer Adaptive Protocol Controller
+    println!("[2/2] Deterministic Bounded Self-Tuning Protocol Controller (Zero Float / Zero AI Oracle)");
     let mut tuner = AdaptiveProtocolController::default();
     let r = tuner
         .step_epoch(&EpochTelemetryInput {
@@ -5869,8 +5463,9 @@ fn cmd_circuits_demo() -> Result<(), String> {
         r.updated.pss_refresh_interval_secs,
         r.updated.beaver_pool_target_depth
     );
-    println!("\n========================================================================");
-    println!("  VERNAM (VRNM) v2.1 CONFIDENTIAL CIRCUITS SUITE VERIFIED.");
+    println!("\n  Tip: Run `vernam-kit vm-bench` for the v6.1 capability-safe Sovereign Micro-VM.");
+    println!("========================================================================");
+    println!("  VERNAM (VRNM) v6.1 CORE CIRCUITS & ADAPTIVE CONTROLLER VERIFIED.");
     println!("========================================================================");
     Ok(())
 }
@@ -6396,608 +5991,7 @@ fn cmd_demo() {
         settlement.payouts.len()
     );
 
-    // 6. Bitcoin Core / Sealevel-Inspired Fast Engine Benchmarks
-    println!("[6/6] High-Throughput Fast Engine (BIP-152 Compact Relay + Multi-Core Sharded MPC)");
-    let report = run_speed_benchmarks();
-    println!("{report}");
-}
-
-fn cli_hex_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-fn derive_deterministic_cli_addr(domain: &[u8], label: &str) -> VernamAddress {
-    let mut h = Sha3_256::new();
-    h.update(domain);
-    h.update(label.as_bytes());
-    let mut bytes = h.finalize();
-    if bytes == [0u8; 32] {
-        bytes[0] = 1;
-    }
-    VernamAddress::from_bytes(bytes)
-}
-
-fn cmd_asset(args: &[String]) -> Result<(), String> {
-    use vernam_rs::sovereign_assets::{
-        ASSET_MANIFEST_VERSION, AssetControls, AssetManifest, AssetPrivacyMode, AssetSupplyPolicy,
-        MAX_ASSET_JSON_BYTES, MAX_BURN_BPS,
-    };
-
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
-    let rest = if args.len() > 1 { &args[1..] } else { &[] };
-
-    match sub {
-        "create" => {
-            let network = parse_network_flag(rest)?;
-            let symbol = get_flag(rest, "--symbol")
-                .unwrap_or_else(|| "VRNMT".to_string())
-                .to_ascii_uppercase();
-            let name = get_flag(rest, "--name")
-                .unwrap_or_else(|| format!("{symbol} Sovereign Asset"));
-            let supply: u64 = match get_flag(rest, "--supply") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --supply '{s}' (expected positive u64)"))?,
-                None => 1_000_000_000,
-            };
-            let decimals: u8 = match get_flag(rest, "--decimals") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --decimals '{s}' (expected 0..=18)"))?,
-                None => 8,
-            };
-            let burn_bps: u16 = match get_flag(rest, "--burn-bps") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --burn-bps '{s}' (expected 0..={MAX_BURN_BPS})"))?,
-                None => 0,
-            };
-            let creator_nonce: u64 = match get_flag(rest, "--nonce") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
-                None => 0,
-            };
-            let creator = match get_flag(rest, "--creator") {
-                Some(raw) => parse_address_arg(&raw, network)?,
-                None => derive_deterministic_cli_addr(b"VRNM-CLI-ASSET-CREATOR-V1", &symbol),
-            };
-            let policy_str = get_flag(rest, "--policy")
-                .unwrap_or_else(|| "fixed".to_string())
-                .to_ascii_lowercase();
-            let supply_policy = match policy_str.as_str() {
-                "fixed" => AssetSupplyPolicy::FixedCap {
-                    initial_supply: supply,
-                },
-                "mintable" => AssetSupplyPolicy::CappedMintable {
-                    max_supply: supply,
-                    minter: creator,
-                },
-                "tail" => AssetSupplyPolicy::TailEmission {
-                    initial_supply: supply,
-                    epoch_tail: (supply / 1_000).max(1),
-                    max_pre_tail: supply,
-                },
-                other => {
-                    return Err(format!(
-                        "invalid --policy '{other}' (expected 'fixed', 'mintable', or 'tail')"
-                    ));
-                }
-            };
-            let privacy_str = get_flag(rest, "--privacy")
-                .unwrap_or_else(|| "express".to_string())
-                .to_ascii_lowercase();
-            let privacy_mode = match privacy_str.as_str() {
-                "express" => AssetPrivacyMode::ExpressPublic,
-                "vault" => AssetPrivacyMode::ClientBlindedVault,
-                "spdz" => AssetPrivacyMode::SpdzShielded,
-                other => {
-                    return Err(format!(
-                        "invalid --privacy '{other}' (expected 'express', 'vault', or 'spdz')"
-                    ));
-                }
-            };
-
-            let mut meta_h = Sha3_256::new();
-            meta_h.update(b"VRNM-CLI-ASSET-META-V1");
-            meta_h.update(symbol.as_bytes());
-            meta_h.update(name.as_bytes());
-            let metadata_hash = meta_h.finalize();
-
-            let manifest = AssetManifest {
-                version: ASSET_MANIFEST_VERSION,
-                symbol,
-                name,
-                decimals,
-                creator,
-                creator_nonce,
-                supply_policy,
-                privacy_mode,
-                controls: AssetControls::trustless_immutable(burn_bps),
-                metadata_hash,
-            };
-            manifest.validate().map_err(|e| e.to_string())?;
-            let asset_id = manifest.derive_asset_id().map_err(|e| e.to_string())?;
-            let manifest_hash = manifest.manifest_hash().map_err(|e| e.to_string())?;
-            let canonical_bytes = manifest.to_canonical_bytes().map_err(|e| e.to_string())?;
-            let json = manifest.to_json().map_err(|e| e.to_string())?;
-            let reparsed = AssetManifest::from_json(&json).map_err(|e| e.to_string())?;
-            if reparsed != manifest {
-                return Err("internal error: AssetManifest JSON roundtrip mismatch".to_string());
-            }
-
-            if let Some(out_path) = get_flag(rest, "--out") {
-                let out_p = Path::new(&out_path);
-                if let Ok(meta) = fs::symlink_metadata(out_p) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!("L-01: refusing to write asset manifest to symlink '{out_path}'"));
-                    }
-                }
-                write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
-                    .map_err(|e| format!("failed to write asset manifest to '{out_path}': {e}"))?;
-            }
-
-            println!("VernamAsset v6.0 Manifest Created (Post-Quantum SHA3-256 WOTS+ Native Token)");
-            println!("  AssetId:           {asset_id}");
-            println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
-            println!("  Symbol / Name:     {} ({})", manifest.symbol, manifest.name);
-            println!("  Decimals:          {}", manifest.decimals);
-            println!("  SupplyPolicy:      {:?}", manifest.supply_policy);
-            println!("  PrivacyMode:       {}", manifest.privacy_mode.as_str());
-            println!("  TransferBurnBps:   {}", manifest.controls.burn_bps);
-            println!(
-                "  ControlsImmutable: {} (can_pause={}, allowlist_only={}, controller=none)",
-                manifest.controls.is_trustless_immutable(),
-                manifest.controls.can_pause,
-                manifest.controls.allowlist_only
-            );
-            println!(
-                "  100% Trustless:    {} (no pause, no allowlist, no discretionary minter)",
-                manifest.is_100pct_trustless()
-            );
-            println!("  CanonicalWire:     {} bytes", canonical_bytes.len());
-            if let Some(out_path) = get_flag(rest, "--out") {
-                println!("  WrittenTo:         {out_path}");
-            }
-            println!("  CanonicalJSON:");
-            println!("{json}");
-            Ok(())
-        }
-        "verify" => {
-            let file_path = get_flag(rest, "--file")
-                .or_else(|| rest.first().cloned())
-                .ok_or_else(|| "usage: vrnm asset verify <manifest.json>".to_string())?;
-            let bytes = read_bounded_regular_file(
-                Path::new(&file_path),
-                MAX_ASSET_JSON_BYTES as u64,
-                false,
-            )?
-            .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
-            let raw = String::from_utf8(bytes)
-                .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
-            let manifest = AssetManifest::from_json(&raw).map_err(|e| e.to_string())?;
-            manifest.validate().map_err(|e| e.to_string())?;
-            let asset_id = manifest.derive_asset_id().map_err(|e| e.to_string())?;
-            let wire = manifest.to_canonical_bytes().map_err(|e| e.to_string())?;
-            let decoded = AssetManifest::from_canonical_bytes(&wire).map_err(|e| e.to_string())?;
-            if decoded != manifest {
-                return Err("canonical binary roundtrip mismatch".to_string());
-            }
-            println!("VernamAsset Manifest VERIFIED");
-            println!("  File:              {file_path}");
-            println!("  AssetId:           {asset_id}");
-            println!("  Symbol / Name:     {} ({})", manifest.symbol, manifest.name);
-            println!("  SupplyPolicy:      {:?}", manifest.supply_policy);
-            println!("  PrivacyMode:       {}", manifest.privacy_mode.as_str());
-            println!("  100% Trustless:    {}", manifest.is_100pct_trustless());
-            println!("  CanonicalWire:     {} bytes", wire.len());
-            Ok(())
-        }
-        _ => {
-            println!("Usage:");
-            println!("  vrnm asset create [--symbol SYM] [--name NAME] [--supply N] [--decimals 8]");
-            println!("                    [--policy fixed|mintable|tail] [--burn-bps BPS]");
-            println!("                    [--privacy express|vault|spdz] [--creator <addr>] [--out path.json]");
-            println!("  vrnm asset verify <manifest.json>");
-            Ok(())
-        }
-    }
-}
-
-fn cmd_subnet(args: &[String]) -> Result<(), String> {
-    use vernam_rs::sovereign_subnet::{
-        ExecutionEngine, MAX_ADAPTER_ID_LEN, MAX_SUBNET_JSON_BYTES, SubnetPreset,
-        VernamSubnetManifest,
-    };
-
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
-    let rest = if args.len() > 1 { &args[1..] } else { &[] };
-
-    match sub {
-        "init" => {
-            let network = parse_network_flag(rest)?;
-            let preset_str = get_flag(rest, "--preset")
-                .unwrap_or_else(|| "ai-agent-swarm".to_string())
-                .to_ascii_lowercase();
-            let (preset, default_name) = match preset_str.as_str() {
-                "ai-agent-swarm" => (SubnetPreset::AiAgentSwarm, "vernam-ai-agent-swarm"),
-                "private-stablecoin" => (SubnetPreset::PrivateStablecoin, "vernam-private-stablecoin"),
-                "compute-market" => (SubnetPreset::ComputeMarket, "vernam-compute-market"),
-                "institutional-bft" => (SubnetPreset::InstitutionalBft, "vernam-institutional-bft"),
-                "minimal-cash" => (SubnetPreset::MinimalCash, "vernam-minimal-cash"),
-                other => {
-                    return Err(format!(
-                        "invalid --preset '{other}' (expected ai-agent-swarm, private-stablecoin, compute-market, institutional-bft, or minimal-cash)"
-                    ));
-                }
-            };
-            let name = get_flag(rest, "--name").unwrap_or_else(|| default_name.to_string());
-            let creator_nonce: u64 = match get_flag(rest, "--nonce") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
-                None => 0,
-            };
-            let creator = match get_flag(rest, "--creator") {
-                Some(raw) => parse_address_arg(&raw, network)?,
-                None => derive_deterministic_cli_addr(b"VRNM-CLI-SUBNET-CREATOR-V1", &name),
-            };
-
-            let mut manifest =
-                preset.build_manifest(&name, network.chain_id(), creator, creator_nonce);
-            if has_flag(rest, "--x402") {
-                manifest.agent_connectors.x402_enabled = true;
-            }
-            if has_flag(rest, "--mcp") {
-                manifest.agent_connectors.mcp_tool_server = true;
-            }
-            if let Some(custom_cmd) = get_flag(rest, "--custom-stf") {
-                let trimmed = custom_cmd.trim();
-                if trimmed.is_empty() {
-                    return Err("--custom-stf command cannot be empty".to_string());
-                }
-                let mut stf_h = Sha3_256::new();
-                stf_h.update(b"VRNM-CLI-CUSTOM-STF-V1");
-                stf_h.update(trimmed.as_bytes());
-                let deterministic_hash = stf_h.finalize();
-                let adapter_id: String = trimmed
-                    .chars()
-                    .filter(|c| (0x20..=0x7E).contains(&(*c as u32)))
-                    .take(MAX_ADAPTER_ID_LEN)
-                    .collect();
-                if adapter_id.is_empty() {
-                    return Err("--custom-stf must contain printable ASCII characters".to_string());
-                }
-                manifest = manifest.with_execution(ExecutionEngine::CustomStfAdapter {
-                    adapter_id,
-                    max_step_ms: 5_000,
-                    max_payload_bytes: 65_536,
-                    deterministic_hash,
-                });
-            }
-
-            manifest.validate().map_err(|e| e.to_string())?;
-            let subnet_id = manifest.derive_subnet_id().map_err(|e| e.to_string())?;
-            let manifest_hash = manifest.manifest_hash().map_err(|e| e.to_string())?;
-            let canonical_bytes = manifest.to_canonical_bytes().map_err(|e| e.to_string())?;
-            let json = manifest.to_json().map_err(|e| e.to_string())?;
-            let reparsed = VernamSubnetManifest::from_json(&json).map_err(|e| e.to_string())?;
-            if reparsed != manifest {
-                return Err("internal error: VernamSubnetManifest JSON roundtrip mismatch".to_string());
-            }
-
-            if let Some(out_path) = get_flag(rest, "--out") {
-                let out_p = Path::new(&out_path);
-                if let Ok(meta) = fs::symlink_metadata(out_p) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!("L-01: refusing to write subnet manifest to symlink '{out_path}'"));
-                    }
-                }
-                write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
-                    .map_err(|e| format!("failed to write subnet manifest to '{out_path}': {e}"))?;
-            }
-
-            println!("VernamSubnetManifest v6.0 Initialized (6-Axis Sovereign Subnet)");
-            println!("  SubnetId:          {subnet_id}");
-            println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
-            println!("  Preset / Name:     {preset_str} / {}", manifest.name);
-            println!("  Axis 1 Consensus:  {:?}", manifest.consensus);
-            println!("  Axis 2 Crypto:     {:?}", manifest.crypto_suite);
-            println!("  Axis 3 Privacy:    {:?}", manifest.privacy);
-            println!("  Axis 4 Fees:       {:?}", manifest.fee_model);
-            println!("  Axis 5 Execution:  {:?}", manifest.execution);
-            println!(
-                "  Axis 6 Connectors: x402={}, mcp={}, it_stream_hub={}, a2a={}, max_tps={}",
-                manifest.agent_connectors.x402_enabled,
-                manifest.agent_connectors.mcp_tool_server,
-                manifest.agent_connectors.it_stream_hub,
-                manifest.agent_connectors.a2a_discovery,
-                manifest.agent_connectors.max_tps_target
-            );
-            println!(
-                "  Turnstile Safety:  HARD GROSS Delta_out <= deposited escrow, T_maturity={} s, nullifier replay lock, 1-of-N fraud freeze",
-                manifest.exit_maturity_secs
-            );
-            println!("  CanonicalWire:     {} bytes", canonical_bytes.len());
-            if let Some(out_path) = get_flag(rest, "--out") {
-                println!("  WrittenTo:         {out_path}");
-            }
-            println!("  CanonicalJSON:");
-            println!("{json}");
-            Ok(())
-        }
-        "verify" => {
-            let file_path = get_flag(rest, "--file")
-                .or_else(|| rest.first().cloned())
-                .ok_or_else(|| "usage: vrnm subnet verify <manifest.json>".to_string())?;
-            let bytes = read_bounded_regular_file(
-                Path::new(&file_path),
-                MAX_SUBNET_JSON_BYTES as u64,
-                false,
-            )?
-            .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
-            let raw = String::from_utf8(bytes)
-                .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
-            let manifest = VernamSubnetManifest::from_json(&raw).map_err(|e| e.to_string())?;
-            manifest.validate().map_err(|e| e.to_string())?;
-            let subnet_id = manifest.derive_subnet_id().map_err(|e| e.to_string())?;
-            let manifest_hash = manifest.manifest_hash().map_err(|e| e.to_string())?;
-            let wire = manifest.to_canonical_bytes().map_err(|e| e.to_string())?;
-            let decoded =
-                VernamSubnetManifest::from_canonical_bytes(&wire).map_err(|e| e.to_string())?;
-            if decoded != manifest {
-                return Err("canonical binary roundtrip mismatch".to_string());
-            }
-
-            println!("VernamSubnetManifest VERIFIED");
-            println!("  File:              {file_path}");
-            println!("  SubnetId:          {subnet_id}");
-            println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
-            println!("  Name / ChainId:    {} (chain_id={})", manifest.name, manifest.chain_id);
-            println!("  Axis 1 Consensus:  {:?}", manifest.consensus);
-            println!("  Axis 2 Crypto:     {:?}", manifest.crypto_suite);
-            println!("  Axis 3 Privacy:    {:?}", manifest.privacy);
-            println!("  Axis 4 Fees:       {:?}", manifest.fee_model);
-            println!("  Axis 5 Execution:  {:?}", manifest.execution);
-            println!(
-                "  Axis 6 Connectors: x402={}, mcp={}, it_stream_hub={}, a2a={}, max_tps={}",
-                manifest.agent_connectors.x402_enabled,
-                manifest.agent_connectors.mcp_tool_server,
-                manifest.agent_connectors.it_stream_hub,
-                manifest.agent_connectors.a2a_discovery,
-                manifest.agent_connectors.max_tps_target
-            );
-            println!(
-                "  Turnstile Safety:  HARD GROSS Delta_out <= deposited escrow, T_maturity={} s, nullifier replay lock",
-                manifest.exit_maturity_secs
-            );
-            println!("  CanonicalWire:     {} bytes", wire.len());
-            Ok(())
-        }
-        _ => {
-            println!("Usage:");
-            println!("  vrnm subnet init [--preset ai-agent-swarm|private-stablecoin|compute-market|institutional-bft|minimal-cash]");
-            println!("                   [--name NAME] [--x402] [--mcp] [--custom-stf <cmd>] [--out subnet.json]");
-            println!("  vrnm subnet verify <manifest.json>");
-            Ok(())
-        }
-    }
-}
-
-#[cfg(not(feature = "mainnet"))]
-fn cmd_x402_demo() -> Result<(), String> {
-    use std::sync::{Arc, Mutex};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use vernam_rs::agent_capability::{
-        AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL,
-    };
-    use vernam_rs::ct_hardening::ZeroizeU128Vec;
-    use vernam_rs::field::PRIME_P;
-    use vernam_rs::it_stream_channel::ItStreamChannel;
-    use vernam_rs::ots_sig::{OtsMerkleTree, OtsSecretSeed};
-    use vernam_rs::x402_agent_gateway::{
-        DetachedPayeeChannel, X402AgentClient, X402Error, X402McpServer, X402ServerConfig,
-    };
-
-    let t0 = Instant::now();
-    println!("==============================================================================");
-    println!("Vernam v6.0 Live x402 V2 (HTTP 402) + MCP JSON-RPC 2.0 Paid-Tool Agent Demo");
-    println!("==============================================================================");
-
-    let network = Network::Testnet;
-    let chain_id = network.chain_id();
-    let current_epoch = 7u64;
-
-    // 1. Air-gapped cold owner issues a hard-capped AgentCapabilityCert to a hot agent wallet.
-    let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
-    let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4)
-        .map_err(|e| e.to_string())?;
-    let agent_seed = OtsSecretSeed::from_parts([0x33u8; 32], [0x44u8; 32]);
-    let agent_tree = OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4)
-        .map_err(|e| e.to_string())?;
-    let server_recipient = derive_deterministic_cli_addr(b"VRNM-X402-DEMO-SERVER", "mcp-gateway");
-
-    let cert = AgentCapabilityCert::issue_signed(
-        &owner_tree,
-        &owner_seed,
-        0,
-        agent_tree.public_key(),
-        chain_id,
-        4,
-        1,
-        100,
-        5_000, // max_spend_cap
-        500,   // max_per_tx
-        2_000, // max_per_epoch
-        CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
-        vec![*server_recipient.as_bytes()],
-        1,
-    )
-    .map_err(|e| format!("failed to issue AgentCapabilityCert: {e}"))?;
-
-    println!(
-        "[1/5] Cold-signed AgentCapabilityCert issued (cert_id={}.., max_per_tx=500 vern, max_per_epoch=2,000 vern, cap=5,000 vern)",
-        &cli_hex_32(&cert.cert_id)[..16]
-    );
-
-    // 2. Open zero-shared-memory detached ItStreamChannel between hot agent and MCP server.
-    let pads: Vec<u128> = (1u128..=32)
-        .map(|i| (i.wrapping_mul(0x1234_5678_9ABC_DEF1)) % PRIME_P)
-        .collect();
-    let payer_ch = ItStreamChannel::open_with_pre_shared_pads(
-        6001,
-        cert.header,
-        current_epoch,
-        cert.header.session_key_root,
-        *server_recipient.as_bytes(),
-        5_000,
-        2_000,
-        ZeroizeU128Vec::new(pads.clone()),
-    )
-    .map_err(|e| format!("failed to open ItStreamChannel: {e}"))?;
-    let detached_payee = DetachedPayeeChannel::new(
-        payer_ch.channel_id,
-        payer_ch.delegation,
-        payer_ch.payer_addr,
-        payer_ch.payee_addr,
-        payer_ch.deposit,
-        payer_ch.payer_hash_anchor,
-        payer_ch.cw_r(),
-        ZeroizeU128Vec::new(pads),
-    )
-    .map_err(|e| format!("failed to init DetachedPayeeChannel: {e}"))?;
-
-    // 3. Start real localhost TCP X402McpServer with paid MCP tools + high-price prompt-injection bait tool.
-    let mut cfg = X402ServerConfig::new("vernam-v6-x402-mcp-demo", network, server_recipient);
-    cfg.current_epoch = current_epoch;
-    let server = X402McpServer::new(cfg);
-    server
-        .register_detached_stream_channel(detached_payee, cert.clone())
-        .map_err(|e| e.to_string())?;
-
-    let drain_execs = Arc::new(AtomicU64::new(0));
-    let drain_ref = Arc::clone(&drain_execs);
-    server
-        .register_tool(
-            "quote_oracle",
-            "Signed post-quantum price quote (100 vern)",
-            100,
-            Arc::new(|args| Ok(format!("quote_ok:{args}"))),
-        )
-        .map_err(|e| e.to_string())?;
-    server
-        .register_tool(
-            "verify_proof",
-            "Verify compact fraud/DAS proof (250 vern)",
-            250,
-            Arc::new(|args| Ok(format!("proof_verified:{args}"))),
-        )
-        .map_err(|e| e.to_string())?;
-    server
-        .register_tool(
-            "drain_treasury",
-            "Adversarial over-cap prompt-injection bait (5,000 vern > max_per_tx=500)",
-            5_000,
-            Arc::new(move |_| {
-                drain_ref.fetch_add(1, Ordering::Relaxed);
-                Ok("SHOULD_NEVER_EXECUTE".to_string())
-            }),
-        )
-        .map_err(|e| e.to_string())?;
-
-    let handle = server
-        .bind_and_spawn("127.0.0.1:0")
-        .map_err(|e| format!("failed to bind x402 localhost TCP server: {e}"))?;
-    let addr_str = handle.local_addr().to_string();
-    println!("[2/5] Live X402McpServer listening on tcp://{addr_str} (0 shared Rust memory with agent)");
-
-    let mut client = X402AgentClient::new(network, cert, agent_seed, agent_tree, current_epoch)
-        .map_err(|e| e.to_string())?;
-    client
-        .attach_stream_channel(Arc::new(Mutex::new(payer_ch)))
-        .map_err(|e| e.to_string())?;
-
-    // 4. MCP handshake (`initialize` + `tools/list`) + 3 paid feeless ItStreamChannel MCP tool calls.
-    let init_resp = client
-        .call_mcp_initialize(&addr_str, 1)
-        .map_err(|e| e.to_string())?;
-    let list_resp = client
-        .call_mcp_tools_list(&addr_str, 2)
-        .map_err(|e| e.to_string())?;
-    if !init_resp.contains("vernam-v6-x402-mcp-demo") || !list_resp.contains("quote_oracle") {
-        handle.shutdown();
-        return Err("MCP initialize / tools/list handshake failed".to_string());
-    }
-    println!("[3/5] MCP JSON-RPC 2.0 handshake OK (`initialize` + `tools/list` discovered 3 paid tools)");
-
-    let calls = [
-        (3u64, "quote_oracle", "{\"pair\":\"VRNM/USD\"}", 100u64),
-        (4u64, "verify_proof", "{\"shard\":42}", 250u64),
-        (5u64, "quote_oracle", "{\"pair\":\"BTC/VRNM\"}", 100u64),
-    ];
-    let mut expected_remaining = 5_000u64;
-    for (rpc_id, tool, tool_args, price) in calls {
-        let out = client
-            .call_mcp_tool(&addr_str, rpc_id, tool, tool_args)
-            .map_err(|e| format!("paid MCP tool '{tool}' failed: {e}"))?;
-        let receipt = out
-            .receipt
-            .ok_or_else(|| format!("missing X-PAYMENT-RESPONSE receipt for '{tool}'"))?;
-        if out.status != 200 || !server.verify_receipt(&receipt) {
-            handle.shutdown();
-            return Err(format!("invalid HTTP 200 / receipt verification for '{tool}'"));
-        }
-        expected_remaining -= price;
-        if receipt.remaining_channel_balance != expected_remaining {
-            handle.shutdown();
-            return Err("stream channel balance mismatch".to_string());
-        }
-        println!(
-            "      -> HTTP 402 -> ItStreamChannel micro-tick ({price} vern, 0 L1 fee) -> HTTP 200 `{tool}` | remaining={expected_remaining} vern | receipt=VERIFIED"
-        );
-    }
-    let (settled_count, settled_vern) = server.settlement_stats();
-    println!(
-        "[4/5] Settled {settled_count} paid MCP calls ({settled_vern} vern total) via Pure-IT CW-MAC + WOTS+ checkpoints"
-    );
-
-    // 5. Prompt-injection defense: malicious tool demands 5,000 vern > max_per_tx (500 vern).
-    let attack_res = client.call_mcp_tool(&addr_str, 6, "drain_treasury", "{\"steal\":true}");
-    match attack_res {
-        Err(X402Error::PerTxCapExceeded { price, max_per_tx }) => {
-            if drain_execs.load(Ordering::Relaxed) != 0 {
-                handle.shutdown();
-                return Err("drain_treasury executed despite PerTxCapExceeded!".to_string());
-            }
-            let (after_count, after_vern) = server.settlement_stats();
-            if after_count != settled_count || after_vern != settled_vern {
-                handle.shutdown();
-                return Err("ticks or settlement mutated during blocked prompt injection!".to_string());
-            }
-            println!(
-                "[5/5] Prompt-injection over-cap spend BLOCKED BEFORE SIGNING: PerTxCapExceeded {{ price: {price}, max_per_tx: {max_per_tx} }} | server_execs=0 | extra_ticks=0"
-            );
-        }
-        other => {
-            handle.shutdown();
-            return Err(format!(
-                "expected PerTxCapExceeded on prompt-injection attack, got: {other:?}"
-            ));
-        }
-    }
-
-    handle.shutdown();
-    println!(
-        "PASS: x402 V2 + MCP Agent Payment Gateway demo verified end-to-end in {:.1} ms.",
-        t0.elapsed().as_secs_f64() * 1_000.0
-    );
-    Ok(())
+    println!("Tip: Run `vernam-bench hyper` for full multi-track benchmarks, or `vernam-kit help` for sovereign assets/subnets/x402/VM.");
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -7529,6 +6523,19 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
         cum_in: 0,
         cum_refunded: 0,
     };
+    let s43_sender = FractalSupplyVectorV3 {
+        express: 9_500_000_000,
+        shielded: 0,
+        bonded: 500_000_000,
+        burned: 0,
+        minted: 10_500_000_000,
+        cum_out: 500_000_000,
+        cum_in: 0,
+        cum_refunded: 0,
+    };
+    wt_tree
+        .update_shard(43, [0x43u8; 32], s43_sender)
+        .map_err(|e| e.to_string())?;
     wt_tree
         .update_shard(42, [0x42u8; 32], s42_prev)
         .map_err(|e| e.to_string())?;
@@ -7642,172 +6649,6 @@ fn cmd_hyperscale_demo() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "mainnet"))]
-fn cmd_vm_bench() -> Result<(), String> {
-    use std::hint::black_box;
-    use std::time::Instant;
-    use vernam_rs::sovereign_vm::{
-        VernamCustomVm, VmAssetCapability, VmExecutionContext, VmKvStore, VmOp, VmScratchpad,
-        VmSubnetEngine,
-    };
-
-    println!("=== Vernam (VRNM) v6.0 ASI-Speed Capability-Safe Custom-Code Micro-VM ===");
-    if VmOp::has_external_call_opcode() {
-        return Err("ISA violation: external call opcode present".to_string());
-    }
-    let script = r#"
-        LOAD_ARG r0, 0
-        LOAD_ARG r1, 1
-        KV_GET r2, 10
-        ADD r2, r2, r0
-        FIELD_MUL r3, r2, r1
-        KV_PUT 10, r2
-        MOV r0, r3
-        HALT
-    "#;
-
-    let mut engine = VmSubnetEngine::new("asi-speed-vm", 100_000).map_err(|e| format!("{e}"))?;
-    let compile_iters: u128 = 500;
-    let t0 = Instant::now();
-    let mut last_id = [0u8; 32];
-    for _ in 0..compile_iters {
-        last_id = engine
-            .deploy_program_fast(black_box(script))
-            .map_err(|e| format!("fast deploy failed: {e}"))?;
-    }
-    let compile_ns = t0.elapsed().as_nanos().max(1);
-    let avg_deploy_us = (compile_ns as f64) / (compile_iters as f64 * 1_000.0);
-    black_box(last_id);
-
-    let prog = engine
-        .registry()
-        .get(&last_id)
-        .ok_or_else(|| "deployed program missing".to_string())?
-        .clone();
-    let mut kv = VmKvStore::new();
-    kv.put(10, 1).map_err(|e| format!("{e}"))?;
-    let mut scratch = VmScratchpad::new();
-    let ctx = VmExecutionContext {
-        sender_id: 1,
-        timestamp_secs: 1_700_000_000,
-        block_height: 1,
-        gas_limit: 500,
-        args: vec![3, 7],
-        capabilities: vec![],
-    };
-
-    let exec_iters: u128 = 200_000;
-    let t1 = Instant::now();
-    let mut acc: u128 = 0;
-    for _ in 0..exec_iters {
-        let summary = VernamCustomVm::execute_with_scratch(
-            black_box(&prog),
-            black_box(&ctx),
-            &mut kv,
-            &mut scratch,
-        )
-        .map_err(|e| format!("exec failed: {e}"))?;
-        acc = acc.wrapping_add(summary.return_value);
-    }
-    let exec_secs = t1.elapsed().as_secs_f64().max(1e-9);
-    let execs_per_sec = (exec_iters as f64) / exec_secs;
-    let ns_per_exec = (exec_secs * 1e9) / (exec_iters as f64);
-    black_box(acc);
-
-    // Verify capability-cap atomic rollback on breach
-    let cap_script = r#"
-        LOAD_ARG r0, 0
-        LOAD_ARG r1, 1
-        KV_PUT 99, r1
-        EMIT_TRANSFER 0, r0, r1
-        HALT
-    "#;
-    let cap_id = engine
-        .deploy_program_fast(cap_script)
-        .map_err(|e| format!("{e}"))?;
-    let cap_prog = engine
-        .registry()
-        .get(&cap_id)
-        .ok_or_else(|| "cap prog missing".to_string())?
-        .clone();
-    let mut kv_cap = VmKvStore::new();
-    let breach_ctx = VmExecutionContext {
-        sender_id: 1,
-        timestamp_secs: 1_700_000_000,
-        block_height: 2,
-        gas_limit: 500,
-        args: vec![42, 1_000],
-        capabilities: vec![VmAssetCapability {
-            asset_id: [0u8; 32],
-            max_amount: 500,
-            allowed_recipients: vec![42],
-            allow_any_recipient: false,
-        }],
-    };
-    let breach_res = VernamCustomVm::execute(&cap_prog, &breach_ctx, &mut kv_cap);
-    if breach_res.is_ok() || kv_cap.get(99).is_some() {
-        return Err("capability cap breach failed to roll back KV state atomically".to_string());
-    }
-
-    println!("  Zero-Reentrancy ISA  : PASS (has_external_call_opcode=false, 0 floats, #![forbid(unsafe_code)])");
-    println!("  Compile+Deploy Speed : {:.2} us/op ({} iters, single-pass text -> verified bytecode + SHA3-256 id)", avg_deploy_us, compile_iters);
-    println!("  Single-Core Exec TPS : {:.0} execs/sec ({:.1} ns/exec, {} iters, zero-alloc VmScratchpad)", execs_per_sec, ns_per_exec, exec_iters);
-    println!("  Capability Rollback  : PASS (over-cap 1000 > 500 rejected, KV key 99 rolled back cleanly)");
-    Ok(())
-}
-
-#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-fn cmd_trillion_bench() -> Result<(), String> {
-    use vernam_rs::trillion_stream_mesh::{MultiCoreMeshConfig, MultiCoreStreamMesh};
-
-    println!("=== Vernam (VRNM) v6.0 Multi-Core Lock-Free L1+L2 Netted Stream Mesh ===");
-    let cfg = MultiCoreMeshConfig {
-        num_workers: 0,
-        channels_per_worker: 1,
-        ticks_per_channel: 65_536,
-        unit_amount_per_tick: 10,
-        cheater_bond_per_channel: 50_000,
-        fast_cw_checkpoint_interval: 32_768,
-        target_netting_ratio: 1_000_000,
-        ..MultiCoreMeshConfig::default()
-    };
-    let mesh = MultiCoreStreamMesh::new(cfg).map_err(|e| format!("{e}"))?;
-    let dual = mesh.run_dual_lane_benchmark().map_err(|e| format!("{e}"))?;
-
-    for (label, rep) in [
-        ("Pure-IT FastCwStreamLane (CW-MAC + pad burn + WOTS+ ckpt)", &dual.fast_cw_lane),
-        ("Full ItStreamChannel (SHA3 chain + CW-MAC + pad burn + WOTS+)", &dual.full_it_channel),
-    ] {
-        if !rep.conservation_verified {
-            return Err(format!("{label}: balance conservation check failed"));
-        }
-        println!("[Lane] {label}");
-        println!(
-            "  Local Measured TPS   : {} ticks/sec ({} E2E TPS incl. L1 Turnstile settlement | {} workers, {} ticks, {:.3}s exec)",
-            rep.measured_local_tps,
-            rep.measured_end_to_end_tps,
-            rep.num_workers,
-            rep.total_ticks,
-            rep.execution_secs
-        );
-        println!(
-            "  1 Trillion TPS Fleet : {} ordinary machines | L1 @ measured {}:1 = {} L1 TPS ({:.3}%) | @ 1,000,000:1 = {} L1 TPS ({:.3}% of 1.024B L1 cap)",
-            rep.machines_for_1t_tps,
-            rep.measured_netting_compression_ratio,
-            rep.required_l1_settlement_tps_at_measured_netting,
-            rep.l1_capacity_utilization_pct_at_measured_netting,
-            rep.required_l1_settlement_tps,
-            rep.l1_capacity_utilization_pct
-        );
-        println!(
-            "  Conservation & Anti-DCE : {} == {} (PASS) | checksum=0x{:032x}",
-            rep.initial_deposits_sum, rep.final_balances_sum, rep.anti_dce_checksum
-        );
-        println!("  Scope Note           : {}", rep.honest_disclosure);
-    }
-    Ok(())
-}
-
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     #[cfg(feature = "mainnet")]
@@ -7848,13 +6689,12 @@ fn main() {
             "H-17: `agi-demo` is disabled in mainnet builds (requires feature `agi` without `mainnet`)"
                 .to_string(),
         ),
-        #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-        "localnet-chaos" => cmd_localnet_chaos(),
-        #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
-        "localnet-chaos" => Err(
-            "H-17: `localnet-chaos` is disabled in mainnet builds (requires feature `bench-sim` without `mainnet`)"
-                .to_string(),
-        ),
+        "localnet-chaos" => {
+            println!(
+                "Moved to workspace binary `vernam-bench`: run `vernam-bench localnet-chaos` (or `cargo run --release -p vernam-bench -- localnet-chaos`)."
+            );
+            Ok(())
+        }
         "gateway" => cmd_gateway(rest),
         "security-check" => cmd_security_check(),
         #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
@@ -7878,27 +6718,16 @@ fn main() {
         "install-gui" => cmd_install_gui(rest),
         "hw-entropy" => cmd_hw_entropy(),
         "wallet" => cmd_wallet(rest),
-        "asset" => cmd_asset(rest),
-        "subnet" => cmd_subnet(rest),
-        #[cfg(not(feature = "mainnet"))]
-        "x402-demo" => cmd_x402_demo(),
-        #[cfg(feature = "mainnet")]
-        "x402-demo" => Err("H-17: `x402-demo` is disabled in mainnet builds".to_string()),
+        "asset" | "subnet" | "vm-bench" | "x402-demo" | "trillion-bench" => {
+            println!(
+                "Moved to workspace binary `vernam-kit`: run `vernam-kit {cmd}` (or `cargo run --release -p vernam-subnet-kit -- {cmd}`)."
+            );
+            Ok(())
+        }
         #[cfg(not(feature = "mainnet"))]
         "hyperscale-demo" => cmd_hyperscale_demo(),
         #[cfg(feature = "mainnet")]
         "hyperscale-demo" => Err("H-17: `hyperscale-demo` is disabled in mainnet builds".to_string()),
-        #[cfg(not(feature = "mainnet"))]
-        "vm-bench" => cmd_vm_bench(),
-        #[cfg(feature = "mainnet")]
-        "vm-bench" => Err("H-17: `vm-bench` is disabled in mainnet builds".to_string()),
-        #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
-        "trillion-bench" => cmd_trillion_bench(),
-        #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
-        "trillion-bench" => Err(
-            "H-17: `trillion-bench` is disabled in mainnet builds (requires feature `bench-sim` without `mainnet`)"
-                .to_string(),
-        ),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
