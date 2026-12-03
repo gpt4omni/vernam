@@ -26,7 +26,7 @@ use vernam_primitives::crypto_suite::{
 };
 use vernam_primitives::domains::DomainTag;
 use vernam_primitives::multi_asset_turnstile::{
-    AssetId as PrimitiveAssetId, MultiAssetTurnstileError, SubnetAssetTurnstile, TeleportNullifier,
+    AssetId as PrimitiveAssetId, MultiAssetTurnstileError, TeleportNullifier,
 };
 
 use crate::address::VernamAddress;
@@ -42,12 +42,21 @@ use crate::sovereign_vm::{
     MAX_VM_ARGS, MAX_VM_GAS_LIMIT, VernamCustomVm, VmError, VmExecutionContext, VmKvStore,
     VmProgram,
 };
+use crate::uss_it::{UssMessageLimbs, UssSignature, UssVerifierShare};
+
+/// Strict upper bound on routable subnet IDs matching L1 `GlobalCheckpointRoot` freeze bitmap
+/// (`CRIT-14`).
+pub const MAX_SUBNETS: u32 = HYPERSCALE_SHARDS as u32;
 
 /// Maximum message payload attached to a [`CrossSubnetPacket`] (`4 KiB`).
 pub const MAX_PACKET_PAYLOAD_BYTES: usize = 4_096;
 
-/// Maximum delivery payload size accepted by [`AtomicDeliveryEscrow`] (`64 KiB`).
+/// Maximum delivery payload size accepted by [`AtomicDeliveryEscrow`] `HashLock` (`64 KiB`).
 pub const MAX_ESCROW_DELIVERY_BYTES: usize = 65_536;
+
+/// Maximum delivery payload size accepted by `DeliveryCondition::DeterministicVmCheck` (`464 B`,
+/// matching the exact 29 16-byte chunks packed into `args[3..MAX_VM_ARGS]`, `HIGH-09`).
+pub const MAX_VM_ESCROW_DELIVERY_BYTES: usize = (MAX_VM_ARGS - 3) * 16;
 
 /// Domain tag for deterministic [`CrossSubnetPacket::packet_id`] derivation.
 const CROSS_SUBNET_PACKET_DOMAIN: &[u8] = b"VRNM-XSUBNET-PKT-V1";
@@ -57,6 +66,12 @@ const SUITE_ROTATE_DOMAIN: &[u8] = b"VRNM-SUITE-ROTATE-V1";
 
 /// Domain tag for deterministic [`AtomicDeliveryEscrow`] ID derivation.
 const ATOMIC_ESCROW_ID_DOMAIN: &[u8] = b"VRNM-X402-ESCROW-V1";
+
+/// Domain tag for WOTS+-signed buyer escrow creation authorization (`HIGH-09`).
+const ATOMIC_ESCROW_CREATE_DOMAIN: &[u8] = b"VRNM-X402-ESCROW-CREATE-V1";
+
+/// Domain tag for [`DeliveryCondition`] commitment digest (`HIGH-09`).
+const ATOMIC_ESCROW_COND_DOMAIN: &[u8] = b"VRNM-X402-ESCROW-COND-V1";
 
 // ============================================================================
 // Errors
@@ -304,14 +319,215 @@ pub struct RoutedPacketReceipt {
     pub routed_at_secs: u64,
 }
 
+/// Scalable heap-backed per-`(subnet_id, asset_id)` L1 turnstile preserving all 6 hard
+/// containment invariants without the fixed 32/128 no_std array bricking ceiling (`CRIT-13`).
+#[derive(Debug, Clone)]
+struct ScalableTurnstile {
+    subnet_id: u32,
+    #[allow(dead_code)]
+    asset_id: PrimitiveAssetId,
+    gross_deposited: u64,
+    gross_withdrawn: u64,
+    escrowed_balance: u64,
+    maturity_secs: u64,
+    frozen: bool,
+    pending_reserved: u64,
+    pending_exits: BTreeMap<[u8; 32], (u64, u64)>, // nullifier -> (amount, initiated_secs)
+    spent_nullifiers: BTreeSet<[u8; 32]>,
+}
+
+impl ScalableTurnstile {
+    fn new(subnet_id: u32, asset_id: PrimitiveAssetId, maturity_secs: u64, frozen: bool) -> Self {
+        Self {
+            subnet_id,
+            asset_id,
+            gross_deposited: 0,
+            gross_withdrawn: 0,
+            escrowed_balance: 0,
+            maturity_secs,
+            frozen,
+            pending_reserved: 0,
+            pending_exits: BTreeMap::new(),
+            spent_nullifiers: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    const fn escrowed_balance(&self) -> u64 {
+        self.escrowed_balance
+    }
+
+    #[inline]
+    const fn gross_deposited(&self) -> u64 {
+        self.gross_deposited
+    }
+
+    #[inline]
+    const fn maturity_secs(&self) -> u64 {
+        self.maturity_secs
+    }
+
+    #[inline]
+    const fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    #[inline]
+    fn freeze_subnet(&mut self) {
+        self.frozen = true;
+    }
+
+    #[inline]
+    fn check_invariants(&self) -> bool {
+        self.gross_withdrawn <= self.gross_deposited
+            && self.escrowed_balance == self.gross_deposited - self.gross_withdrawn
+            && self.pending_reserved <= self.escrowed_balance
+    }
+
+    fn deposit(&mut self, amount: u64) -> Result<u64, MultiAssetTurnstileError> {
+        if self.frozen {
+            return Err(MultiAssetTurnstileError::SubnetFrozen(self.subnet_id));
+        }
+        if amount == 0 {
+            return Err(MultiAssetTurnstileError::ZeroAmount);
+        }
+        let new_gross = self
+            .gross_deposited
+            .checked_add(amount)
+            .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
+        let new_esc = self
+            .escrowed_balance
+            .checked_add(amount)
+            .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
+        if new_esc != new_gross - self.gross_withdrawn {
+            return Err(MultiAssetTurnstileError::InvariantViolation);
+        }
+        self.gross_deposited = new_gross;
+        self.escrowed_balance = new_esc;
+        Ok(self.escrowed_balance)
+    }
+
+    fn initiate_exit(
+        &mut self,
+        nullifier: TeleportNullifier,
+        amount: u64,
+        initiated_secs: u64,
+    ) -> Result<(), MultiAssetTurnstileError> {
+        if self.frozen {
+            return Err(MultiAssetTurnstileError::SubnetFrozen(self.subnet_id));
+        }
+        if amount == 0 {
+            return Err(MultiAssetTurnstileError::ZeroAmount);
+        }
+        if initiated_secs.checked_add(self.maturity_secs).is_none() {
+            return Err(MultiAssetTurnstileError::ArithmeticOverflow);
+        }
+        let key = *nullifier.as_bytes();
+        if self.spent_nullifiers.contains(&key) || self.pending_exits.contains_key(&key) {
+            return Err(MultiAssetTurnstileError::DuplicateNullifier);
+        }
+        let new_pending = self
+            .pending_reserved
+            .checked_add(amount)
+            .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
+        if new_pending > self.escrowed_balance {
+            return Err(MultiAssetTurnstileError::TurnstileOverdraw);
+        }
+        self.pending_exits.insert(key, (amount, initiated_secs));
+        self.pending_reserved = new_pending;
+        Ok(())
+    }
+
+    fn finalize_exit(
+        &mut self,
+        nullifier: TeleportNullifier,
+        now_secs: u64,
+    ) -> Result<u64, MultiAssetTurnstileError> {
+        if self.frozen {
+            return Err(MultiAssetTurnstileError::SubnetFrozen(self.subnet_id));
+        }
+        let key = *nullifier.as_bytes();
+        if self.spent_nullifiers.contains(&key) {
+            return Err(MultiAssetTurnstileError::DuplicateNullifier);
+        }
+        let &(amount, initiated_secs) = self
+            .pending_exits
+            .get(&key)
+            .ok_or(MultiAssetTurnstileError::PendingExitNotFound)?;
+        let ready_at = initiated_secs
+            .checked_add(self.maturity_secs)
+            .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
+        if now_secs < ready_at {
+            return Err(MultiAssetTurnstileError::ExitNotMature {
+                now_secs,
+                ready_at_secs: ready_at,
+            });
+        }
+        let new_gross_withdrawn = self
+            .gross_withdrawn
+            .checked_add(amount)
+            .ok_or(MultiAssetTurnstileError::ArithmeticOverflow)?;
+        if new_gross_withdrawn > self.gross_deposited {
+            return Err(MultiAssetTurnstileError::TurnstileOverdraw);
+        }
+        let new_esc = self
+            .escrowed_balance
+            .checked_sub(amount)
+            .ok_or(MultiAssetTurnstileError::TurnstileOverdraw)?;
+        let new_pending = self
+            .pending_reserved
+            .checked_sub(amount)
+            .ok_or(MultiAssetTurnstileError::InvariantViolation)?;
+        if new_esc != self.gross_deposited - new_gross_withdrawn || new_pending > new_esc {
+            return Err(MultiAssetTurnstileError::InvariantViolation);
+        }
+        self.pending_exits.remove(&key);
+        self.pending_reserved = new_pending;
+        self.spent_nullifiers.insert(key);
+        self.gross_withdrawn = new_gross_withdrawn;
+        self.escrowed_balance = new_esc;
+        Ok(amount)
+    }
+
+    fn cancel_pending_exit(
+        &mut self,
+        nullifier: TeleportNullifier,
+        burn_nullifier: bool,
+    ) -> Result<u64, MultiAssetTurnstileError> {
+        let key = *nullifier.as_bytes();
+        let &(amount, _) = self
+            .pending_exits
+            .get(&key)
+            .ok_or(MultiAssetTurnstileError::PendingExitNotFound)?;
+        if burn_nullifier && self.spent_nullifiers.contains(&key) {
+            return Err(MultiAssetTurnstileError::DuplicateNullifier);
+        }
+        let new_pending = self
+            .pending_reserved
+            .checked_sub(amount)
+            .ok_or(MultiAssetTurnstileError::InvariantViolation)?;
+        self.pending_exits.remove(&key);
+        self.pending_reserved = new_pending;
+        if burn_nullifier {
+            self.spent_nullifiers.insert(key);
+        }
+        Ok(amount)
+    }
+}
+
 /// Cross-subnet atomic packet bus bridging `source_subnet` -> L1 [`GlobalCheckpointRoot`] +
-/// [`SubnetAssetTurnstile`] + [`TeleportNullifierBitmap`] -> `dest_subnet`.
+/// scalable L1 turnstile containment + asset-scoped [`TeleportNullifierBitmap`] -> `dest_subnet`.
 #[derive(Debug, Clone)]
 pub struct SubnetPacketRouter {
     chain_id: u64,
     latest_checkpoint: GlobalCheckpointRoot,
-    turnstiles: BTreeMap<(u32, PrimitiveAssetId), SubnetAssetTurnstile>,
-    nullifier_bitmaps: BTreeMap<u32, TeleportNullifierBitmap>,
+    last_l1_time_secs: u64,
+    frozen_subnets: BTreeSet<u32>,
+    turnstiles: BTreeMap<(u32, PrimitiveAssetId), ScalableTurnstile>,
+    /// Asset-scoped anti-replay bitmaps keyed by `(source_subnet, asset_id)` (`CRIT-13`).
+    nullifier_bitmaps: BTreeMap<(u32, PrimitiveAssetId), TeleportNullifierBitmap>,
+    /// Reserved in-flight `(source_subnet, asset_id, packet_seq)` preventing concurrent seq collision (`CRIT-13`).
+    pending_packet_seqs: BTreeSet<(u32, PrimitiveAssetId, u64)>,
     pending_packets: BTreeMap<[u8; 32], CrossSubnetPacket>,
     delivered_ids: BTreeSet<[u8; 32]>,
     dest_inboxes: BTreeMap<u32, Vec<CrossSubnetPacket>>,
@@ -320,11 +536,23 @@ pub struct SubnetPacketRouter {
 impl SubnetPacketRouter {
     /// Construct a router anchored to an initial L1 [`GlobalCheckpointRoot`].
     pub fn new(chain_id: u64, initial_checkpoint: GlobalCheckpointRoot) -> Self {
+        let mut frozen_subnets = BTreeSet::new();
+        for sid in 0..MAX_SUBNETS {
+            if initial_checkpoint
+                .is_shard_frozen(sid as u16)
+                .unwrap_or(false)
+            {
+                frozen_subnets.insert(sid);
+            }
+        }
         Self {
             chain_id,
+            last_l1_time_secs: initial_checkpoint.timestamp_secs,
             latest_checkpoint: initial_checkpoint,
+            frozen_subnets,
             turnstiles: BTreeMap::new(),
             nullifier_bitmaps: BTreeMap::new(),
+            pending_packet_seqs: BTreeSet::new(),
             pending_packets: BTreeMap::new(),
             delivered_ids: BTreeSet::new(),
             dest_inboxes: BTreeMap::new(),
@@ -336,23 +564,51 @@ impl SubnetPacketRouter {
         &self.latest_checkpoint
     }
 
-    /// Advance the anchored L1 [`GlobalCheckpointRoot`] monotonically.
+    /// Strictly advance the anchored L1 [`GlobalCheckpointRoot`]:
+    /// - Enforces strictly increasing `checkpoint_seq` (blocks same-seq overwrite unfreeze, `CRIT-14`).
+    /// - Enforces monotonic `timestamp_secs`.
+    /// - Rejects any attempt to clear an already-frozen subnet bit and syncs newly frozen bits.
     pub fn update_checkpoint(
         &mut self,
         checkpoint: GlobalCheckpointRoot,
     ) -> Result<(), SubnetRouterError> {
-        if checkpoint.checkpoint_seq.0 < self.latest_checkpoint.checkpoint_seq.0 {
+        if checkpoint.checkpoint_seq.0 <= self.latest_checkpoint.checkpoint_seq.0 {
             return Err(SubnetRouterError::CheckpointRegression {
                 current_seq: self.latest_checkpoint.checkpoint_seq.0,
                 offered_seq: checkpoint.checkpoint_seq.0,
             });
+        }
+        if checkpoint.timestamp_secs < self.latest_checkpoint.timestamp_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "checkpoint timestamp regression: {} < {}",
+                checkpoint.timestamp_secs, self.latest_checkpoint.timestamp_secs
+            )));
+        }
+        // Fail closed if the offered checkpoint attempts to unfreeze any already-frozen subnet.
+        for &frozen_sid in &self.frozen_subnets {
+            if !checkpoint.is_shard_frozen(frozen_sid as u16)? {
+                return Err(SubnetRouterError::SubnetFrozenInCheckpoint(frozen_sid));
+            }
+        }
+        // Propagate any newly frozen shards from the new checkpoint into local freeze state.
+        for sid in 0..MAX_SUBNETS {
+            if checkpoint.is_shard_frozen(sid as u16)? && self.frozen_subnets.insert(sid) {
+                for (&(ts_sid, _), ts) in &mut self.turnstiles {
+                    if ts_sid == sid {
+                        ts.freeze_subnet();
+                    }
+                }
+            }
+        }
+        if checkpoint.timestamp_secs > self.last_l1_time_secs {
+            self.last_l1_time_secs = checkpoint.timestamp_secs;
         }
         self.latest_checkpoint = checkpoint;
         Ok(())
     }
 
     /// Register a `(subnet_id, asset_id)` turnstile with maturity window `maturity_secs` and
-    /// bounded anti-replay [`TeleportNullifierBitmap`] for `subnet_id`.
+    /// asset-scoped bounded anti-replay [`TeleportNullifierBitmap`] (`CRIT-13`, `CRIT-14`).
     pub fn register_subnet_turnstile(
         &mut self,
         subnet_id: u32,
@@ -360,6 +616,10 @@ impl SubnetPacketRouter {
         maturity_secs: u64,
         bitmap_capacity_bits: usize,
     ) -> Result<(), SubnetRouterError> {
+        Self::validate_subnet_id(subnet_id)?;
+        if self.is_subnet_frozen(subnet_id, &self.latest_checkpoint)? {
+            return Err(SubnetRouterError::SubnetFrozenInCheckpoint(subnet_id));
+        }
         let key = (subnet_id, asset_id);
         if self.turnstiles.contains_key(&key) {
             return Err(SubnetRouterError::TurnstileAlreadyRegistered {
@@ -367,13 +627,11 @@ impl SubnetPacketRouter {
                 asset_id,
             });
         }
-        if !self.nullifier_bitmaps.contains_key(&subnet_id) {
-            let bitmap = TeleportNullifierBitmap::new(bitmap_capacity_bits)?;
-            self.nullifier_bitmaps.insert(subnet_id, bitmap);
-        }
+        let bitmap = TeleportNullifierBitmap::new(bitmap_capacity_bits)?;
+        self.nullifier_bitmaps.insert(key, bitmap);
         self.turnstiles.insert(
             key,
-            SubnetAssetTurnstile::new(subnet_id, asset_id, maturity_secs),
+            ScalableTurnstile::new(subnet_id, asset_id, maturity_secs, false),
         );
         Ok(())
     }
@@ -385,6 +643,7 @@ impl SubnetPacketRouter {
         asset_id: PrimitiveAssetId,
         amount: u64,
     ) -> Result<u64, SubnetRouterError> {
+        Self::validate_subnet_id(subnet_id)?;
         self.ensure_subnet_not_frozen_in_ckpt(subnet_id, &self.latest_checkpoint)?;
         let ts = self
             .turnstiles
@@ -396,24 +655,26 @@ impl SubnetPacketRouter {
         Ok(ts.deposit(amount)?)
     }
 
-    /// Freeze ONLY `subnet_id` across its turnstiles and the anchored [`GlobalCheckpointRoot`].
+    /// Freeze ONLY `subnet_id` across its turnstiles, the explicit freeze set, and the anchored
+    /// [`GlobalCheckpointRoot`] (`CRIT-14`).
     ///
     /// Isolated by construction: healthy subnets remain 100% operational.
     pub fn freeze_subnet(&mut self, subnet_id: u32) -> Result<(), SubnetRouterError> {
+        Self::validate_subnet_id(subnet_id)?;
+        self.frozen_subnets.insert(subnet_id);
         for (&(sid, _), ts) in &mut self.turnstiles {
             if sid == subnet_id {
                 ts.freeze_subnet();
             }
         }
-        if (subnet_id as usize) < HYPERSCALE_SHARDS {
-            self.latest_checkpoint
-                .mark_shard_frozen(subnet_id as u16)?;
-        }
+        self.latest_checkpoint
+            .mark_shard_frozen(subnet_id as u16)?;
         Ok(())
     }
 
     /// Stage a cross-subnet packet out of `source_subnet`, reserving `amount` inside
-    /// `source_subnet`'s gross `Delta_out` [`SubnetAssetTurnstile`] for `T_maturity`.
+    /// `source_subnet`'s gross `Delta_out` turnstile for `T_maturity` using server-observed
+    /// monotonic L1 time `now_secs` (`CRIT-13`, `CRIT-14`).
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_packet(
         &mut self,
@@ -424,12 +685,20 @@ impl SubnetPacketRouter {
         recipient: VernamAddress,
         packet_seq: u64,
         payload: Vec<u8>,
-        initiated_secs: u64,
+        now_secs: u64,
     ) -> Result<CrossSubnetPacket, SubnetRouterError> {
+        Self::validate_subnet_id(source_subnet)?;
+        Self::validate_subnet_id(dest_subnet)?;
         if source_subnet == dest_subnet {
             return Err(SubnetRouterError::InvalidArgument(
                 "source_subnet and dest_subnet must differ".into(),
             ));
+        }
+        if now_secs < self.last_l1_time_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "L1 clock regression on initiate_packet: now_secs {now_secs} < {}",
+                self.last_l1_time_secs
+            )));
         }
         if payload.len() > MAX_PACKET_PAYLOAD_BYTES {
             return Err(SubnetRouterError::InvalidArgument(format!(
@@ -451,15 +720,21 @@ impl SubnetPacketRouter {
             ));
         }
 
-        // Check anti-replay bitmap BEFORE reserving turnstile escrow.
+        // CRIT-13: Check asset-scoped anti-replay bitmap AND reserve in-flight packet_seq
+        // BEFORE reserving turnstile escrow.
+        let src_key = (source_subnet, asset_id);
         let bitmap = self
             .nullifier_bitmaps
-            .get(&source_subnet)
+            .get(&src_key)
             .ok_or(SubnetRouterError::TurnstileNotRegistered {
                 subnet_id: source_subnet,
                 asset_id,
             })?;
         if bitmap.is_set(packet_seq)? {
+            return Err(SubnetRouterError::NullifierReplayed(packet_seq));
+        }
+        let seq_key = (source_subnet, asset_id, packet_seq);
+        if self.pending_packet_seqs.contains(&seq_key) {
             return Err(SubnetRouterError::NullifierReplayed(packet_seq));
         }
 
@@ -472,7 +747,7 @@ impl SubnetPacketRouter {
             recipient,
             packet_seq,
             &payload,
-            initiated_secs,
+            now_secs,
         );
         if self.pending_packets.contains_key(&packet_id) {
             return Err(SubnetRouterError::PacketAlreadyPending(packet_id));
@@ -492,12 +767,12 @@ impl SubnetPacketRouter {
 
         let src_ts = self
             .turnstiles
-            .get_mut(&(source_subnet, asset_id))
+            .get_mut(&src_key)
             .ok_or(SubnetRouterError::TurnstileNotRegistered {
                 subnet_id: source_subnet,
                 asset_id,
             })?;
-        src_ts.initiate_exit(nullifier, amount, initiated_secs)?;
+        src_ts.initiate_exit(nullifier, amount, now_secs)?;
 
         let packet = CrossSubnetPacket {
             packet_id,
@@ -509,18 +784,60 @@ impl SubnetPacketRouter {
             recipient,
             packet_seq,
             payload,
-            initiated_secs,
+            initiated_secs: now_secs,
             nullifier,
         };
+        self.pending_packet_seqs.insert(seq_key);
         self.pending_packets.insert(packet_id, packet.clone());
+        self.last_l1_time_secs = now_secs;
+        Ok(packet)
+    }
+
+    /// Cancel an unsettled pending packet, releasing its turnstile escrow reservation and
+    /// in-flight `packet_seq` reservation (`CRIT-13`). If `burn_nullifier` is true, permanently
+    /// burns the nullifier slot in both the asset-scoped bitmap and turnstile.
+    pub fn cancel_pending_packet(
+        &mut self,
+        packet_id: [u8; 32],
+        burn_nullifier: bool,
+    ) -> Result<CrossSubnetPacket, SubnetRouterError> {
+        let packet = self
+            .pending_packets
+            .get(&packet_id)
+            .ok_or(SubnetRouterError::PacketNotFound(packet_id))?
+            .clone();
+        let src_key = (packet.source_subnet, packet.asset_id);
+        let src_ts = self
+            .turnstiles
+            .get_mut(&src_key)
+            .ok_or(SubnetRouterError::TurnstileNotRegistered {
+                subnet_id: packet.source_subnet,
+                asset_id: packet.asset_id,
+            })?;
+        src_ts.cancel_pending_exit(packet.nullifier, burn_nullifier)?;
+        if burn_nullifier {
+            let bitmap = self
+                .nullifier_bitmaps
+                .get_mut(&src_key)
+                .ok_or(SubnetRouterError::TurnstileNotRegistered {
+                    subnet_id: packet.source_subnet,
+                    asset_id: packet.asset_id,
+                })?;
+            bitmap.mark_spent(packet.packet_seq)?;
+        }
+        self.pending_packet_seqs
+            .remove(&(packet.source_subnet, packet.asset_id, packet.packet_seq));
+        self.pending_packets.remove(&packet_id);
         Ok(packet)
     }
 
     /// Atomically finalize a matured cross-subnet packet across L1:
-    /// 1. Verifies neither `source_subnet` nor `dest_subnet` is frozen in `anchored_ckpt` or turnstile.
-    /// 2. Verifies anti-replay nullifier in BOTH [`TeleportNullifierBitmap`] and [`SubnetAssetTurnstile`].
-    /// 3. Finalizes the source turnstile exit (enforcing `T_maturity` and gross `Delta_out` containment).
-    /// 4. Atomically credits `dest_subnet`'s turnstile and delivers the packet to `dest_subnet`'s inbox.
+    /// 1. Enforces monotonic L1 `now_secs`, checkpoint freshness (`anchored_ckpt.checkpoint_seq >= latest_checkpoint.checkpoint_seq`),
+    ///    and post-maturity checkpoint timestamp (`anchored_ckpt.timestamp_secs >= initiated_secs + maturity_secs`) (`CRIT-14`).
+    /// 2. Verifies neither `source_subnet` nor `dest_subnet` is frozen in `frozen_subnets`,
+    ///    `latest_checkpoint`, `anchored_ckpt`, or turnstiles.
+    /// 3. Verifies anti-replay nullifier in BOTH asset-scoped [`TeleportNullifierBitmap`] and turnstile.
+    /// 4. Finalizes source turnstile exit and atomically credits `dest_subnet`'s turnstile & inbox.
     pub fn finalize_and_route_packet(
         &mut self,
         packet_id: [u8; 32],
@@ -530,17 +847,61 @@ impl SubnetPacketRouter {
         if self.delivered_ids.contains(&packet_id) {
             return Err(SubnetRouterError::PacketAlreadyDelivered(packet_id));
         }
+        if now_secs < self.last_l1_time_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "L1 clock regression on finalize_and_route_packet: now_secs {now_secs} < {}",
+                self.last_l1_time_secs
+            )));
+        }
+        if anchored_ckpt.checkpoint_seq.0 < self.latest_checkpoint.checkpoint_seq.0 {
+            return Err(SubnetRouterError::CheckpointRegression {
+                current_seq: self.latest_checkpoint.checkpoint_seq.0,
+                offered_seq: anchored_ckpt.checkpoint_seq.0,
+            });
+        }
         let packet = self
             .pending_packets
             .get(&packet_id)
             .ok_or(SubnetRouterError::PacketNotFound(packet_id))?
             .clone();
 
-        // Enforce isolated subnet freeze checks against BOTH router checkpoint and supplied checkpoint.
+        // Enforce isolated subnet freeze checks against explicit freeze set, router checkpoint,
+        // and supplied anchored checkpoint.
         self.ensure_subnet_not_frozen_in_ckpt(packet.source_subnet, &self.latest_checkpoint)?;
         self.ensure_subnet_not_frozen_in_ckpt(packet.dest_subnet, &self.latest_checkpoint)?;
         self.ensure_subnet_not_frozen_in_ckpt(packet.source_subnet, anchored_ckpt)?;
         self.ensure_subnet_not_frozen_in_ckpt(packet.dest_subnet, anchored_ckpt)?;
+
+        // CRIT-14: Enforce maturity against BOTH server-observed `now_secs` AND `anchored_ckpt.timestamp_secs`.
+        let src_key = (packet.source_subnet, packet.asset_id);
+        let maturity_secs = self
+            .turnstiles
+            .get(&src_key)
+            .ok_or(SubnetRouterError::TurnstileNotRegistered {
+                subnet_id: packet.source_subnet,
+                asset_id: packet.asset_id,
+            })?
+            .maturity_secs();
+        let ready_at_secs = packet
+            .initiated_secs
+            .checked_add(maturity_secs)
+            .ok_or(SubnetRouterError::ArithmeticOverflow("packet_maturity"))?;
+        if now_secs < ready_at_secs {
+            return Err(SubnetRouterError::Turnstile(
+                MultiAssetTurnstileError::ExitNotMature {
+                    now_secs,
+                    ready_at_secs,
+                },
+            ));
+        }
+        if anchored_ckpt.timestamp_secs < ready_at_secs {
+            return Err(SubnetRouterError::Turnstile(
+                MultiAssetTurnstileError::ExitNotMature {
+                    now_secs: anchored_ckpt.timestamp_secs,
+                    ready_at_secs,
+                },
+            ));
+        }
 
         // Pre-flight destination turnstile checks BEFORE mutating source turnstile (atomicity!).
         {
@@ -563,11 +924,11 @@ impl SubnetPacketRouter {
             }
         }
 
-        // Pre-flight bitmap anti-replay check BEFORE mutating source turnstile.
+        // Pre-flight asset-scoped bitmap anti-replay check BEFORE mutating source turnstile.
         {
             let bitmap = self
                 .nullifier_bitmaps
-                .get(&packet.source_subnet)
+                .get(&src_key)
                 .ok_or(SubnetRouterError::TurnstileNotRegistered {
                     subnet_id: packet.source_subnet,
                     asset_id: packet.asset_id,
@@ -581,7 +942,7 @@ impl SubnetPacketRouter {
         let source_escrow_after = {
             let src_ts = self
                 .turnstiles
-                .get_mut(&(packet.source_subnet, packet.asset_id))
+                .get_mut(&src_key)
                 .ok_or(SubnetRouterError::TurnstileNotRegistered {
                     subnet_id: packet.source_subnet,
                     asset_id: packet.asset_id,
@@ -595,10 +956,10 @@ impl SubnetPacketRouter {
             src_ts.escrowed_balance()
         };
 
-        // Step 2: Mark nullifier slot permanently spent in TeleportNullifierBitmap.
+        // Step 2: Mark nullifier slot permanently spent in asset-scoped TeleportNullifierBitmap.
         let bitmap = self
             .nullifier_bitmaps
-            .get_mut(&packet.source_subnet)
+            .get_mut(&src_key)
             .ok_or(SubnetRouterError::TurnstileNotRegistered {
                 subnet_id: packet.source_subnet,
                 asset_id: packet.asset_id,
@@ -617,12 +978,15 @@ impl SubnetPacketRouter {
             dst_ts.deposit(packet.amount)?
         };
 
+        self.pending_packet_seqs
+            .remove(&(packet.source_subnet, packet.asset_id, packet.packet_seq));
         self.pending_packets.remove(&packet_id);
         self.delivered_ids.insert(packet_id);
         self.dest_inboxes
             .entry(packet.dest_subnet)
             .or_default()
             .push(packet.clone());
+        self.last_l1_time_secs = now_secs;
 
         Ok(RoutedPacketReceipt {
             packet_id,
@@ -640,7 +1004,7 @@ impl SubnetPacketRouter {
     pub fn escrowed_balance(&self, subnet_id: u32, asset_id: PrimitiveAssetId) -> Option<u64> {
         self.turnstiles
             .get(&(subnet_id, asset_id))
-            .map(SubnetAssetTurnstile::escrowed_balance)
+            .map(ScalableTurnstile::escrowed_balance)
     }
 
     /// Return all packets atomically delivered to `dest_subnet`.
@@ -653,7 +1017,30 @@ impl SubnetPacketRouter {
 
     /// Verify hard L1 containment invariants across every registered turnstile.
     pub fn verify_all_turnstile_invariants(&self) -> bool {
-        self.turnstiles.values().all(SubnetAssetTurnstile::check_invariants)
+        self.turnstiles
+            .values()
+            .all(ScalableTurnstile::check_invariants)
+    }
+
+    fn validate_subnet_id(subnet_id: u32) -> Result<(), SubnetRouterError> {
+        if subnet_id >= MAX_SUBNETS {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "subnet_id {subnet_id} exceeds MAX_SUBNETS ({MAX_SUBNETS})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_subnet_frozen(
+        &self,
+        subnet_id: u32,
+        ckpt: &GlobalCheckpointRoot,
+    ) -> Result<bool, SubnetRouterError> {
+        Self::validate_subnet_id(subnet_id)?;
+        if self.frozen_subnets.contains(&subnet_id) {
+            return Ok(true);
+        }
+        Ok(ckpt.is_shard_frozen(subnet_id as u16)?)
     }
 
     fn ensure_subnet_not_frozen_in_ckpt(
@@ -661,7 +1048,7 @@ impl SubnetPacketRouter {
         subnet_id: u32,
         ckpt: &GlobalCheckpointRoot,
     ) -> Result<(), SubnetRouterError> {
-        if (subnet_id as usize) < HYPERSCALE_SHARDS && ckpt.is_shard_frozen(subnet_id as u16)? {
+        if self.is_subnet_frozen(subnet_id, ckpt)? {
             return Err(SubnetRouterError::SubnetFrozenInCheckpoint(subnet_id));
         }
         Ok(())
@@ -681,7 +1068,8 @@ pub struct SuiteDescriptor {
     pub enabled: bool,
 }
 
-/// WOTS+-authenticated live account suite rotation transaction.
+/// WOTS+ (and optional IT-USS for `HybridWotsUss`) authenticated live account suite rotation
+/// transaction (`HIGH-08`, `MED-03`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotateSuiteTx {
     pub chain_id: u64,
@@ -692,10 +1080,12 @@ pub struct RotateSuiteTx {
     pub nonce: u64,
     pub signer_pubkey: OtsPublicKey,
     pub signature: OtsSignature,
+    /// Mandatory single-use IT-USS signature whenever rotating from `CryptoSuiteId::HybridWotsUss`.
+    pub uss_signature: Option<UssSignature>,
 }
 
 impl RotateSuiteTx {
-    /// Canonical suite-domain-separated digest signed by the account's WOTS+ tree.
+    /// Canonical suite-domain-separated digest signed by the account's active WOTS+ (and USS) key.
     pub fn canonical_signing_digest(
         chain_id: u64,
         account: VernamAddress,
@@ -715,19 +1105,66 @@ impl RotateSuiteTx {
         suite_domain_digest(new_suite, DomainTag::AgiIntentAuth, &body)
     }
 
-    /// Construct and WOTS+-sign a live [`RotateSuiteTx`].
+    /// Production constructor signing a live [`RotateSuiteTx`] with a durably WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] and explicit `account` address (works post-rotation,
+    /// `HIGH-08`, `MED-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        signer_tree: &OtsMerkleTree,
+        signer_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        account: VernamAddress,
+        old_suite: CryptoSuiteId,
+        new_suite: CryptoSuiteId,
+        new_pubkey: OtsPublicKey,
+        nonce: u64,
+        uss_signature: Option<UssSignature>,
+    ) -> Result<Self, SubnetRouterError> {
+        let digest = Self::canonical_signing_digest(
+            chain_id,
+            account,
+            old_suite,
+            new_suite,
+            &new_pubkey,
+            nonce,
+        );
+        let signature = signer_tree.sign_with_verified_leaf(
+            signer_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            account,
+            old_suite,
+            new_suite,
+            new_pubkey,
+            nonce,
+            signer_pubkey: signer_tree.public_key(),
+            signature,
+            uss_signature,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor accepting explicit `account` address
+    /// (gated off on mainnet builds, `HIGH-08`, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer_tree: &OtsMerkleTree,
         signer_seed: &OtsSecretSeed,
         leaf_index: u32,
         chain_id: u64,
+        account: VernamAddress,
         old_suite: CryptoSuiteId,
         new_suite: CryptoSuiteId,
         new_pubkey: OtsPublicKey,
         nonce: u64,
+        uss_signature: Option<UssSignature>,
     ) -> Result<Self, SubnetRouterError> {
-        let account = signer_tree.address();
         let digest = Self::canonical_signing_digest(
             chain_id,
             account,
@@ -752,6 +1189,7 @@ impl RotateSuiteTx {
             nonce,
             signer_pubkey: signer_tree.public_key(),
             signature,
+            uss_signature,
         })
     }
 }
@@ -765,7 +1203,9 @@ struct AccountSuiteState {
 
 /// Live pluggable registry of cryptographic suites built on
 /// [`vernam_primitives::crypto_suite::CryptoSuiteId`], enforcing strict monotonic security-rank
-/// upgrades (`new_suite.security_rank() >= old_suite.security_rank()`) with zero silent downgrade.
+/// upgrades (`new_suite.security_rank() >= old_suite.security_rank()`), dual WOTS+ + IT-USS
+/// verification on `HybridWotsUss` rotations (`HIGH-08`), and non-overwritable registration
+/// (`CRIT-15`).
 #[derive(Debug, Clone)]
 pub struct CryptoSuiteRegistry {
     chain_id: u64,
@@ -773,6 +1213,8 @@ pub struct CryptoSuiteRegistry {
     suites: BTreeMap<CryptoSuiteId, SuiteDescriptor>,
     accounts: BTreeMap<VernamAddress, AccountSuiteState>,
     spent_leaves: SpentLeafRegistry,
+    uss_verifier_shares: BTreeMap<(VernamAddress, u64), UssVerifierShare>,
+    burned_uss_slots: BTreeSet<(VernamAddress, u64)>,
 }
 
 impl CryptoSuiteRegistry {
@@ -803,6 +1245,8 @@ impl CryptoSuiteRegistry {
             suites,
             accounts: BTreeMap::new(),
             spent_leaves: SpentLeafRegistry::default(),
+            uss_verifier_shares: BTreeMap::new(),
+            burned_uss_slots: BTreeSet::new(),
         }
     }
 
@@ -835,19 +1279,45 @@ impl CryptoSuiteRegistry {
         Ok(())
     }
 
-    /// Explicitly register an account's initial active suite and public key.
+    /// Register a single-use IT-USS verifier share for `account` (`HIGH-08`).
+    pub fn register_uss_verifier_share(
+        &mut self,
+        account: VernamAddress,
+        share: UssVerifierShare,
+    ) -> Result<(), SubnetRouterError> {
+        let key = (account, share.slot_id);
+        if self.burned_uss_slots.contains(&key) || self.uss_verifier_shares.contains_key(&key) {
+            return Err(SubnetRouterError::ReplayDetected(format!(
+                "USS slot {} already registered or burned for account",
+                share.slot_id
+            )));
+        }
+        self.uss_verifier_shares.insert(key, share);
+        Ok(())
+    }
+
+    /// Explicitly register a NEW account's initial active suite and validated public key.
+    /// Rejects overwriting any already-registered account (`CRIT-15`) and validates `pubkey`
+    /// parameters via canonical decoding (`HIGH-08`).
     pub fn register_account(
         &mut self,
         pubkey: OtsPublicKey,
         initial_suite: CryptoSuiteId,
     ) -> Result<(), SubnetRouterError> {
+        let validated_pk = OtsPublicKey::from_bytes(&pubkey.to_bytes())?;
         self.validate_suite_active(initial_suite)?;
-        let addr = pubkey.address();
+        let addr = validated_pk.address();
+        if self.accounts.contains_key(&addr) {
+            return Err(SubnetRouterError::InvalidArgument(
+                "account already registered; use apply_rotate_suite to rotate keys or upgrade suite"
+                    .into(),
+            ));
+        }
         self.accounts.insert(
             addr,
             AccountSuiteState {
                 active_suite: initial_suite,
-                active_pubkey: pubkey,
+                active_pubkey: validated_pk,
                 rotation_nonce: 0,
             },
         );
@@ -870,22 +1340,21 @@ impl CryptoSuiteRegistry {
             .unwrap_or(0)
     }
 
-    /// Apply a WOTS+-authenticated [`RotateSuiteTx`] live with zero fork.
-    ///
-    /// Strictly enforces:
-    /// 1. `tx.chain_id == self.chain_id`
-    /// 2. `tx.old_suite == current_active_suite`
-    /// 3. `tx.new_suite` is registered, enabled, and accepted by `self.policy`
-    /// 4. `tx.new_suite.security_rank() >= tx.old_suite.security_rank()` (ZERO silent downgrade!)
-    /// 5. Monotonic `tx.nonce == current_nonce + 1`
-    /// 6. Valid WOTS+ signature by the account's currently authorized key + `SpentLeafRegistry` anti-replay.
-    pub fn apply_rotate_suite(&mut self, tx: &RotateSuiteTx) -> Result<CryptoSuiteId, SubnetRouterError> {
+    /// Apply a WOTS+ (and dual IT-USS for `HybridWotsUss`) authenticated [`RotateSuiteTx`] live
+    /// with zero fork (`HIGH-08`).
+    pub fn apply_rotate_suite(
+        &mut self,
+        tx: &RotateSuiteTx,
+    ) -> Result<CryptoSuiteId, SubnetRouterError> {
         if tx.chain_id != self.chain_id {
             return Err(SubnetRouterError::InvalidArgument(format!(
                 "RotateSuiteTx chain_id mismatch: expected {}, got {}",
                 self.chain_id, tx.chain_id
             )));
         }
+
+        // HIGH-08: Validate `new_pubkey` format version and tree_height before accepting rotation.
+        let validated_new_pk = OtsPublicKey::from_bytes(&tx.new_pubkey.to_bytes())?;
 
         let current_suite = self.active_suite(tx.account);
         if tx.old_suite != current_suite {
@@ -933,7 +1402,7 @@ impl CryptoSuiteRegistry {
             tx.account,
             tx.old_suite,
             tx.new_suite,
-            &tx.new_pubkey,
+            &validated_new_pk,
             tx.nonce,
         );
         verify_ots_signature(
@@ -947,15 +1416,52 @@ impl CryptoSuiteRegistry {
         self.spent_leaves
             .check_unspent(signer_addr, tx.signature.leaf_index, digest)
             .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+
+        // HIGH-08: Enforce dual IT-USS verification whenever current_suite == HybridWotsUss.
+        let mut uss_slot_to_burn: Option<u64> = None;
+        if current_suite == CryptoSuiteId::HybridWotsUss {
+            let uss_sig = tx.uss_signature.as_ref().ok_or_else(|| {
+                SubnetRouterError::InvalidSignature(
+                    "HybridWotsUss suite rotation requires a valid single-use UssSignature".into(),
+                )
+            })?;
+            let key = (tx.account, uss_sig.slot_id);
+            if self.burned_uss_slots.contains(&key) {
+                return Err(SubnetRouterError::ReplayDetected(format!(
+                    "USS slot {} already burned",
+                    uss_sig.slot_id
+                )));
+            }
+            let share = self.uss_verifier_shares.get(&key).ok_or_else(|| {
+                SubnetRouterError::InvalidSignature(format!(
+                    "no registered UssVerifierShare for slot {}",
+                    uss_sig.slot_id
+                ))
+            })?;
+            let msg_limbs = UssMessageLimbs::pack_bytes_injective(&digest).map_err(|e| {
+                SubnetRouterError::InvalidSignature(format!("USS message pack failed: {e}"))
+            })?;
+            share.verify(&msg_limbs, uss_sig).map_err(|e| {
+                SubnetRouterError::InvalidSignature(format!("USS verification failed: {e}"))
+            })?;
+            uss_slot_to_burn = Some(uss_sig.slot_id);
+        }
+
+        // All cryptographic checks passed: burn OTS leaf and single-use USS verifier share.
         self.spent_leaves
             .mark_spent(signer_addr, tx.signature.leaf_index, digest)
             .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
+        if let Some(slot_id) = uss_slot_to_burn {
+            let key = (tx.account, slot_id);
+            let _ = self.uss_verifier_shares.remove(&key);
+            self.burned_uss_slots.insert(key);
+        }
 
         self.accounts.insert(
             tx.account,
             AccountSuiteState {
                 active_suite: tx.new_suite,
-                active_pubkey: tx.new_pubkey.clone(),
+                active_pubkey: validated_new_pk,
                 rotation_nonce: expected_nonce,
             },
         );
@@ -994,6 +1500,204 @@ pub enum DeliveryCondition {
         expected_reg0: u128,
         gas_limit: u64,
     },
+}
+
+impl DeliveryCondition {
+    /// Deterministic domain-separated commitment to this delivery condition (`HIGH-09`).
+    pub fn commitment_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ATOMIC_ESCROW_COND_DOMAIN);
+        match self {
+            Self::HashLock(expected_hash) => {
+                h.update(&[1]);
+                h.update(expected_hash);
+            }
+            Self::DeterministicVmCheck {
+                program,
+                expected_reg0,
+                gas_limit,
+            } => {
+                h.update(&[2]);
+                h.update(&program.program_id());
+                h.update(&expected_reg0.to_le_bytes());
+                h.update(&gas_limit.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+}
+
+/// Buyer WOTS+-signed authorization required to lock funds into [`AtomicDeliveryEscrow`]
+/// (`HIGH-09`, `MED-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedCreateEscrowAuth {
+    pub chain_id: u64,
+    pub buyer_pubkey: OtsPublicKey,
+    pub seller: VernamAddress,
+    pub asset_id: PrimitiveAssetId,
+    pub amount: u64,
+    pub deadline_unix: u64,
+    pub condition_digest: [u8; 32],
+    pub nonce: u64,
+    pub buyer_sig: OtsSignature,
+}
+
+impl SignedCreateEscrowAuth {
+    /// Canonical domain-separated SHA3-256 signing digest binding all escrow creation terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        buyer_pubkey: &OtsPublicKey,
+        seller: VernamAddress,
+        asset_id: &PrimitiveAssetId,
+        amount: u64,
+        deadline_unix: u64,
+        condition_digest: &[u8; 32],
+        nonce: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ATOMIC_ESCROW_CREATE_DOMAIN);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&buyer_pubkey.to_bytes());
+        h.update(seller.as_bytes());
+        h.update(asset_id);
+        h.update(&amount.to_le_bytes());
+        h.update(&deadline_unix.to_le_bytes());
+        h.update(condition_digest);
+        h.update(&nonce.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a WAL-burned [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        buyer_tree: &OtsMerkleTree,
+        buyer_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        seller: VernamAddress,
+        asset_id: PrimitiveAssetId,
+        amount: u64,
+        deadline_unix: u64,
+        condition: &DeliveryCondition,
+        nonce: u64,
+    ) -> Result<Self, SubnetRouterError> {
+        let buyer_pubkey = buyer_tree.public_key();
+        let condition_digest = condition.commitment_digest();
+        let digest = Self::canonical_digest(
+            chain_id,
+            &buyer_pubkey,
+            seller,
+            &asset_id,
+            amount,
+            deadline_unix,
+            &condition_digest,
+            nonce,
+        );
+        let buyer_sig = buyer_tree.sign_with_verified_leaf(
+            buyer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            buyer_pubkey,
+            seller,
+            asset_id,
+            amount,
+            deadline_unix,
+            condition_digest,
+            nonce,
+            buyer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        buyer_tree: &OtsMerkleTree,
+        buyer_seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        seller: VernamAddress,
+        asset_id: PrimitiveAssetId,
+        amount: u64,
+        deadline_unix: u64,
+        condition: &DeliveryCondition,
+        nonce: u64,
+    ) -> Result<Self, SubnetRouterError> {
+        let buyer_pubkey = buyer_tree.public_key();
+        let condition_digest = condition.commitment_digest();
+        let digest = Self::canonical_digest(
+            chain_id,
+            &buyer_pubkey,
+            seller,
+            &asset_id,
+            amount,
+            deadline_unix,
+            &condition_digest,
+            nonce,
+        );
+        let buyer_sig = buyer_tree.sign_leaf_raw(
+            buyer_seed,
+            leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            buyer_pubkey,
+            seller,
+            asset_id,
+            amount,
+            deadline_unix,
+            condition_digest,
+            nonce,
+            buyer_sig,
+        })
+    }
+
+    /// Verify chain_id, condition commitment, and buyer WOTS+ signature.
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+        condition: &DeliveryCondition,
+    ) -> Result<(VernamAddress, [u8; 32]), SubnetRouterError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "escrow auth chain_id mismatch: expected {expected_chain_id}, got {}",
+                self.chain_id
+            )));
+        }
+        let expected_cond_digest = condition.commitment_digest();
+        if !ct_eq_32(&self.condition_digest, &expected_cond_digest) {
+            return Err(SubnetRouterError::InvalidSignature(
+                "escrow DeliveryCondition does not match buyer-signed condition_digest".into(),
+            ));
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            &self.buyer_pubkey,
+            self.seller,
+            &self.asset_id,
+            self.amount,
+            self.deadline_unix,
+            &self.condition_digest,
+            self.nonce,
+        );
+        verify_ots_signature(
+            &self.buyer_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.buyer_sig,
+        )?;
+        Ok((self.buyer_pubkey.address(), digest))
+    }
 }
 
 /// Lifecycle state of a single `x402` micro-escrow.
@@ -1040,18 +1744,36 @@ pub struct EscrowRefundReceipt {
     pub refunded_at_unix: u64,
 }
 
-/// Trustless agent-to-agent `x402` payment escrow ledger with exact supply conservation.
-#[derive(Debug, Clone, Default)]
+/// Trustless agent-to-agent `x402` payment escrow ledger with WOTS+ buyer auth, monotonic L1
+/// clock, zero-truncation VM delivery checks, and exact supply conservation (`HIGH-09`).
+#[derive(Debug, Clone)]
 pub struct AtomicDeliveryEscrow {
+    chain_id: u64,
     balances: BTreeMap<(VernamAddress, PrimitiveAssetId), u64>,
     total_deposited_by_asset: BTreeMap<PrimitiveAssetId, u64>,
     escrows: BTreeMap<[u8; 32], DeliveryEscrowRecord>,
+    spent_leaves: SpentLeafRegistry,
+    last_l1_time_secs: u64,
     next_seq: u64,
 }
 
+impl Default for AtomicDeliveryEscrow {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 impl AtomicDeliveryEscrow {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(chain_id: u64) -> Self {
+        Self {
+            chain_id,
+            balances: BTreeMap::new(),
+            total_deposited_by_asset: BTreeMap::new(),
+            escrows: BTreeMap::new(),
+            spent_leaves: SpentLeafRegistry::default(),
+            last_l1_time_secs: 0,
+            next_seq: 0,
+        }
     }
 
     /// Credit `amount` of `asset_id` into `account`'s escrow-ledger balance.
@@ -1092,27 +1814,35 @@ impl AtomicDeliveryEscrow {
         self.escrows.get(escrow_id)
     }
 
-    /// Lock `amount` of `asset_id` from `buyer` into an atomic `x402` escrow payable to `seller`
-    /// upon verified delivery before `deadline_unix`, or auto-refundable to `buyer` afterward.
-    #[allow(clippy::too_many_arguments)]
+    /// Lock `amount` of `asset_id` from the WOTS+-authenticated `buyer` into an atomic `x402`
+    /// escrow payable to `seller` upon verified delivery before `deadline_unix`, or
+    /// auto-refundable to `buyer` afterward (`HIGH-09`).
     pub fn create_escrow(
         &mut self,
-        buyer: VernamAddress,
-        seller: VernamAddress,
-        asset_id: PrimitiveAssetId,
-        amount: u64,
-        created_unix: u64,
-        deadline_unix: u64,
+        auth: &SignedCreateEscrowAuth,
         condition: DeliveryCondition,
+        now_secs: u64,
     ) -> Result<[u8; 32], SubnetRouterError> {
+        if now_secs < self.last_l1_time_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "L1 clock regression on create_escrow: now_secs {now_secs} < {}",
+                self.last_l1_time_secs
+            )));
+        }
+        let (buyer, auth_digest) = auth.verify(self.chain_id, &condition)?;
+        let seller = auth.seller;
+        let asset_id = auth.asset_id;
+        let amount = auth.amount;
+        let deadline_unix = auth.deadline_unix;
+
         if amount == 0 {
             return Err(SubnetRouterError::InvalidArgument(
                 "escrow amount must be > 0".into(),
             ));
         }
-        if deadline_unix <= created_unix {
+        if deadline_unix <= now_secs {
             return Err(SubnetRouterError::InvalidArgument(
-                "escrow deadline_unix must be strictly greater than created_unix".into(),
+                "escrow deadline_unix must be strictly greater than now_secs".into(),
             ));
         }
         if let DeliveryCondition::DeterministicVmCheck { gas_limit, .. } = &condition
@@ -1122,6 +1852,10 @@ impl AtomicDeliveryEscrow {
                 "escrow VM gas_limit must be in 1..={MAX_VM_GAS_LIMIT}"
             )));
         }
+
+        self.spent_leaves
+            .check_unspent(buyer, auth.buyer_sig.leaf_index, auth_digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
 
         let avail = self.balance_of(buyer, asset_id);
         if avail < amount {
@@ -1146,9 +1880,13 @@ impl AtomicDeliveryEscrow {
         h.update(&deadline_unix.to_le_bytes());
         let escrow_id = h.finalize();
 
-        // Debit buyer atomically into escrow.
+        // Burn buyer's OTS leaf and debit buyer atomically into escrow.
+        self.spent_leaves
+            .mark_spent(buyer, auth.buyer_sig.leaf_index, auth_digest)
+            .map_err(|e| SubnetRouterError::ReplayDetected(e.to_string()))?;
         self.balances.insert((buyer, asset_id), avail - amount);
         self.next_seq = next_seq;
+        self.last_l1_time_secs = now_secs;
         self.escrows.insert(
             escrow_id,
             DeliveryEscrowRecord {
@@ -1157,7 +1895,7 @@ impl AtomicDeliveryEscrow {
                 seller,
                 asset_id,
                 amount,
-                created_unix,
+                created_unix: now_secs,
                 deadline_unix,
                 condition,
                 status: EscrowStatus::Locked,
@@ -1168,13 +1906,19 @@ impl AtomicDeliveryEscrow {
     }
 
     /// Verify `delivered_output` against the escrow's [`DeliveryCondition`] and atomically
-    /// release locked funds to `seller` if valid and `now_secs <= deadline_unix`.
+    /// release locked funds to `seller` if valid and `now_secs <= deadline_unix` (`HIGH-09`).
     pub fn deliver_and_release(
         &mut self,
         escrow_id: [u8; 32],
         delivered_output: &[u8],
         now_secs: u64,
     ) -> Result<EscrowReleaseReceipt, SubnetRouterError> {
+        if now_secs < self.last_l1_time_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "L1 clock regression on deliver_and_release: now_secs {now_secs} < {}",
+                self.last_l1_time_secs
+            )));
+        }
         if delivered_output.len() > MAX_ESCROW_DELIVERY_BYTES {
             return Err(SubnetRouterError::InvalidArgument(format!(
                 "delivered output {} bytes exceeds max {MAX_ESCROW_DELIVERY_BYTES}",
@@ -1207,6 +1951,13 @@ impl AtomicDeliveryEscrow {
                 expected_reg0,
                 gas_limit,
             } => {
+                // HIGH-09: Reject payloads > 464 bytes to prevent silent truncation in VM args.
+                if delivered_output.len() > MAX_VM_ESCROW_DELIVERY_BYTES {
+                    return Err(SubnetRouterError::InvalidArgument(format!(
+                        "DeterministicVmCheck payload {} bytes exceeds strict non-truncating limit {MAX_VM_ESCROW_DELIVERY_BYTES}",
+                        delivered_output.len()
+                    )));
+                }
                 let args = pack_delivery_vm_args(delivered_output, &delivery_digest);
                 let mut sender_bytes = [0u8; 16];
                 sender_bytes.copy_from_slice(&rec.seller.as_bytes()[0..16]);
@@ -1243,6 +1994,7 @@ impl AtomicDeliveryEscrow {
             mut_rec.delivery_digest = Some(delivery_digest);
         }
         self.balances.insert((seller, asset_id), seller_new);
+        self.last_l1_time_secs = now_secs;
 
         Ok(EscrowReleaseReceipt {
             escrow_id,
@@ -1254,12 +2006,18 @@ impl AtomicDeliveryEscrow {
         })
     }
 
-    /// Auto-refund an undelivered escrow back to `buyer` strictly after `deadline_unix`.
+    /// Auto-refund an undelivered escrow back to `buyer` strictly after `deadline_unix` (`HIGH-09`).
     pub fn refund_expired(
         &mut self,
         escrow_id: [u8; 32],
         now_secs: u64,
     ) -> Result<EscrowRefundReceipt, SubnetRouterError> {
+        if now_secs < self.last_l1_time_secs {
+            return Err(SubnetRouterError::InvalidArgument(format!(
+                "L1 clock regression on refund_expired: now_secs {now_secs} < {}",
+                self.last_l1_time_secs
+            )));
+        }
         let rec = self
             .escrows
             .get(&escrow_id)
@@ -1286,6 +2044,7 @@ impl AtomicDeliveryEscrow {
             mut_rec.status = EscrowStatus::Refunded;
         }
         self.balances.insert((buyer, asset_id), buyer_new);
+        self.last_l1_time_secs = now_secs;
 
         Ok(EscrowRefundReceipt {
             escrow_id,
@@ -1363,6 +2122,7 @@ mod tests {
     };
     use crate::ots_sig::MIN_TREE_HEIGHT;
     use crate::sovereign_vm::compile_vernam_script;
+    use crate::uss_it::{UssParams, UssSigningSlot};
     use vernam_primitives::multi_asset_turnstile::NATIVE_VRNM_ASSET_ID;
 
     fn make_keypair(seed_byte: u8) -> (OtsSecretSeed, OtsMerkleTree, VernamAddress) {
@@ -1437,8 +2197,9 @@ mod tests {
             .expect("initiate packet");
 
         // Premature finalization at t=1_063 (< 1_064) MUST fail.
+        let premature_ckpt = make_checkpoint(2, 1_063);
         assert!(matches!(
-            router.finalize_and_route_packet(pkt.packet_id, 1_063, &ckpt),
+            router.finalize_and_route_packet(pkt.packet_id, 1_063, &premature_ckpt),
             Err(SubnetRouterError::Turnstile(
                 MultiAssetTurnstileError::ExitNotMature {
                     now_secs: 1_063,
@@ -1447,9 +2208,10 @@ mod tests {
             ))
         ));
 
-        // Mature finalization at t=1_064 atomically debits subnet 1 and credits subnet 2!
+        // Mature finalization at t=1_064 with post-maturity checkpoint atomically debits subnet 1 and credits subnet 2!
+        let mature_ckpt = make_checkpoint(2, 1_064);
         let rcpt = router
-            .finalize_and_route_packet(pkt.packet_id, 1_064, &ckpt)
+            .finalize_and_route_packet(pkt.packet_id, 1_064, &mature_ckpt)
             .expect("atomic route succeeds");
         assert_eq!(rcpt.source_escrow_after, 6_500);
         assert_eq!(rcpt.dest_escrow_after, 5_500);
@@ -1460,7 +2222,7 @@ mod tests {
 
         // Replay of the exact same packet_id MUST fail.
         assert!(matches!(
-            router.finalize_and_route_packet(pkt.packet_id, 1_070, &ckpt),
+            router.finalize_and_route_packet(pkt.packet_id, 1_070, &mature_ckpt),
             Err(SubnetRouterError::PacketAlreadyDelivered(_))
         ));
 
@@ -1511,11 +2273,13 @@ mod tests {
 
         // Freeze subnet 1 ONLY (isolated blast-radius containment).
         router.freeze_subnet(1).unwrap();
-        let frozen_ckpt = *router.latest_checkpoint();
+        let mut frozen_ckpt = make_checkpoint(2, 2_060);
+        frozen_ckpt.mark_shard_frozen(1).unwrap();
+        router.update_checkpoint(frozen_ckpt).unwrap();
 
         // Pending packet from frozen subnet 1 CANNOT be injected into healthy subnet 2!
         assert!(matches!(
-            router.finalize_and_route_packet(bad_pkt.packet_id, 2_050, &frozen_ckpt),
+            router.finalize_and_route_packet(bad_pkt.packet_id, 2_060, &frozen_ckpt),
             Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
         ));
 
@@ -1529,7 +2293,7 @@ mod tests {
                 recipient,
                 2,
                 b"blocked".to_vec(),
-                2_050,
+                2_060,
             ),
             Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
         ));
@@ -1544,11 +2308,13 @@ mod tests {
                 recipient,
                 1,
                 b"healthy-flow".to_vec(),
-                2_050,
+                2_060,
             )
             .expect("healthy subnet 2 unaffected");
+        let mut ckpt3 = make_checkpoint(3, 2_070);
+        ckpt3.mark_shard_frozen(1).unwrap();
         let rcpt = router
-            .finalize_and_route_packet(good_pkt.packet_id, 2_060, &frozen_ckpt)
+            .finalize_and_route_packet(good_pkt.packet_id, 2_070, &ckpt3)
             .expect("healthy route 2 -> 3 succeeds");
         assert_eq!(rcpt.source_escrow_after, 3_750);
         assert_eq!(rcpt.dest_escrow_after, 6_250);
@@ -1574,10 +2340,12 @@ mod tests {
             &seed_v1,
             0,
             chain_id,
+            addr_v1,
             CryptoSuiteId::WotsSha3_256,
             CryptoSuiteId::HybridWotsUss,
             tree_v2.public_key(),
             1,
+            None,
         )
         .expect("sign upgrade");
         let active = reg.apply_rotate_suite(&upgrade_tx).expect("upgrade succeeds");
@@ -1589,18 +2357,19 @@ mod tests {
         assert!(reg.apply_rotate_suite(&upgrade_tx).is_err());
 
         // Attempt silent downgrade HybridWotsUss (rank 2) -> WotsSha3_256 (rank 1) MUST FAIL!
-        let mut downgrade_tx = RotateSuiteTx::sign(
+        let downgrade_tx = RotateSuiteTx::sign(
             &tree_v2,
             &seed_v2,
             0,
             chain_id,
+            addr_v1,
             CryptoSuiteId::HybridWotsUss,
             CryptoSuiteId::WotsSha3_256,
             tree_v1.public_key(),
             2,
+            None,
         )
         .expect("sign downgrade attempt");
-        downgrade_tx.account = addr_v1;
         assert!(matches!(
             reg.apply_rotate_suite(&downgrade_tx),
             Err(SubnetRouterError::CryptoSuite(
@@ -1612,8 +2381,15 @@ mod tests {
         ));
         assert_eq!(reg.active_suite(addr_v1), CryptoSuiteId::HybridWotsUss);
 
-        // Same-rank key rotation under HybridWotsUss (rank 2 -> rank 2) MUST succeed!
+        // Same-rank key rotation under HybridWotsUss (rank 2 -> rank 2) MUST require valid USS
+        // signature AND succeed when both WOTS+ and USS verify (HIGH-08)!
         let (_, tree_v3, _) = make_keypair(0x63);
+        let uss_params = UssParams::new(4, 1).unwrap();
+        let uss_slot = UssSigningSlot::generate(1, uss_params).unwrap();
+        let verifier_share = uss_slot.derive_verifier_share(0).unwrap();
+        reg.register_uss_verifier_share(addr_v1, verifier_share)
+            .unwrap();
+
         let digest_same = RotateSuiteTx::canonical_signing_digest(
             chain_id,
             addr_v1,
@@ -1622,21 +2398,44 @@ mod tests {
             &tree_v3.public_key(),
             2,
         );
-        let sig_same = tree_v2
-            .sign_leaf_raw(&seed_v2, 1, TxDomain::KeyRotate, chain_id, &digest_same)
-            .unwrap();
-        let same_rank_tx = RotateSuiteTx {
+        // Without USS signature -> MUST FAIL!
+        let no_uss_tx = RotateSuiteTx::sign(
+            &tree_v2,
+            &seed_v2,
+            1,
             chain_id,
-            account: addr_v1,
-            old_suite: CryptoSuiteId::HybridWotsUss,
-            new_suite: CryptoSuiteId::HybridWotsUss,
-            new_pubkey: tree_v3.public_key(),
-            nonce: 2,
-            signer_pubkey: tree_v2.public_key(),
-            signature: sig_same,
-        };
+            addr_v1,
+            CryptoSuiteId::HybridWotsUss,
+            CryptoSuiteId::HybridWotsUss,
+            tree_v3.public_key(),
+            2,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.apply_rotate_suite(&no_uss_tx),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+
+        // With valid USS signature + explicit account in RotateSuiteTx::sign -> SUCCEEDS!
+        let uss_limbs = UssMessageLimbs::pack_bytes_injective(&digest_same).unwrap();
+        let uss_sig = uss_slot.sign_and_consume(&uss_limbs);
+        let same_rank_tx = RotateSuiteTx::sign(
+            &tree_v2,
+            &seed_v2,
+            1,
+            chain_id,
+            addr_v1,
+            CryptoSuiteId::HybridWotsUss,
+            CryptoSuiteId::HybridWotsUss,
+            tree_v3.public_key(),
+            2,
+            Some(uss_sig),
+        )
+        .unwrap();
         assert_eq!(
-            reg.apply_rotate_suite(&same_rank_tx).expect("same-rank rotate"),
+            reg.apply_rotate_suite(&same_rank_tx)
+                .expect("same-rank hybrid dual rotate"),
             CryptoSuiteId::HybridWotsUss
         );
         assert_eq!(reg.rotation_nonce(addr_v1), 2);
@@ -1644,8 +2443,8 @@ mod tests {
 
     #[test]
     fn test_atomic_delivery_escrow_hash_lock_release_and_timeout_refund() {
-        let mut ledger = AtomicDeliveryEscrow::new();
-        let (_, _, buyer) = make_keypair(0x71);
+        let mut ledger = AtomicDeliveryEscrow::new(1);
+        let (buyer_seed, buyer_tree, buyer) = make_keypair(0x71);
         let (_, _, seller) = make_keypair(0x72);
         let asset = NATIVE_VRNM_ASSET_ID;
 
@@ -1654,18 +2453,22 @@ mod tests {
         let expected_output = b"verified-inference-artifact-payload-v1";
         let expected_hash = sha3_256(expected_output);
 
-        // Escrow 1: HashLock happy path.
-        let esc1 = ledger
-            .create_escrow(
-                buyer,
-                seller,
-                asset,
-                4_000,
-                1_000,
-                1_500,
-                DeliveryCondition::HashLock(expected_hash),
-            )
-            .unwrap();
+        // Escrow 1: HashLock happy path with buyer WOTS+ auth.
+        let cond1 = DeliveryCondition::HashLock(expected_hash);
+        let auth1 = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            0,
+            1,
+            seller,
+            asset,
+            4_000,
+            1_500,
+            &cond1,
+            1,
+        )
+        .unwrap();
+        let esc1 = ledger.create_escrow(&auth1, cond1, 1_000).unwrap();
         assert_eq!(ledger.balance_of(buyer, asset), 6_000);
         ledger.verify_conservation(asset).unwrap();
 
@@ -1702,17 +2505,21 @@ mod tests {
         ));
 
         // Escrow 2: Timeout auto-refund when seller fails to deliver before deadline.
-        let esc2 = ledger
-            .create_escrow(
-                buyer,
-                seller,
-                asset,
-                2_500,
-                2_000,
-                2_300,
-                DeliveryCondition::HashLock([0xBBu8; 32]),
-            )
-            .unwrap();
+        let cond2 = DeliveryCondition::HashLock([0xBBu8; 32]);
+        let auth2 = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            1,
+            1,
+            seller,
+            asset,
+            2_500,
+            2_300,
+            &cond2,
+            2,
+        )
+        .unwrap();
+        let esc2 = ledger.create_escrow(&auth2, cond2, 2_000).unwrap();
         assert_eq!(ledger.balance_of(buyer, asset), 3_500);
 
         // Late delivery at t=2_301 MUST be rejected.
@@ -1730,19 +2537,13 @@ mod tests {
 
     #[test]
     fn test_atomic_delivery_escrow_deterministic_vm_check_predicate() {
-        let mut ledger = AtomicDeliveryEscrow::new();
-        let (_, _, buyer) = make_keypair(0x81);
+        let mut ledger = AtomicDeliveryEscrow::new(1);
+        let (buyer_seed, buyer_tree, buyer) = make_keypair(0x81);
         let (_, _, seller) = make_keypair(0x82);
         let asset = [0x33u8; 32];
 
         ledger.deposit(buyer, asset, 5_000).unwrap();
 
-        // Buyer's deterministic VM verifier checks delivered output contains two u128 numbers
-        // (arg3 = quality_score, arg4 = proof_factor) such that:
-        //   arg0 == 32 (exact 32-byte payload),
-        //   arg3 >= 95 (quality >= 95),
-        //   FIELD_MUL(arg3, arg4) == 9_600 (exact algebraic verification).
-        // Returns r0 = 1 on pass.
         let verifier = compile_vernam_script(
             r#"
             LOAD_ARG r1, 0           // payload byte length
@@ -1767,21 +2568,25 @@ mod tests {
         )
         .expect("compile verifier");
 
-        let esc = ledger
-            .create_escrow(
-                buyer,
-                seller,
-                asset,
-                3_000,
-                5_000,
-                5_600,
-                DeliveryCondition::DeterministicVmCheck {
-                    program: verifier,
-                    expected_reg0: 1,
-                    gas_limit: 500,
-                },
-            )
-            .unwrap();
+        let cond = DeliveryCondition::DeterministicVmCheck {
+            program: verifier,
+            expected_reg0: 1,
+            gas_limit: 500,
+        };
+        let auth = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            0,
+            1,
+            seller,
+            asset,
+            3_000,
+            5_600,
+            &cond,
+            1,
+        )
+        .unwrap();
+        let esc = ledger.create_escrow(&auth, cond, 5_000).unwrap();
 
         // Bad delivery (quality_score = 90 < 95) MUST fail VM assertion and NOT release funds.
         let mut bad_payload = Vec::with_capacity(32);
@@ -1823,10 +2628,12 @@ mod tests {
             &seed_a,
             0,
             chain_id,
+            addr_a,
             CryptoSuiteId::WotsSha3_256,
             CryptoSuiteId::HybridWotsUss,
             tree_new.public_key(),
             2,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -1838,18 +2645,19 @@ mod tests {
         ));
 
         // Attacker signing a rotation claiming account = addr_a MUST be rejected.
-        let mut forged = RotateSuiteTx::sign(
+        let forged = RotateSuiteTx::sign(
             &tree_attacker,
             &seed_attacker,
             0,
             chain_id,
+            addr_a,
             CryptoSuiteId::WotsSha3_256,
             CryptoSuiteId::HybridWotsUss,
             tree_new.public_key(),
             1,
+            None,
         )
         .unwrap();
-        forged.account = addr_a;
         assert!(matches!(
             reg.apply_rotate_suite(&forged),
             Err(SubnetRouterError::InvalidSignature(_))
@@ -1863,10 +2671,12 @@ mod tests {
             &seed_a,
             1,
             chain_id,
+            addr_a,
             CryptoSuiteId::WotsSha3_256,
             CryptoSuiteId::HybridWotsUss,
             tree_new.public_key(),
             1,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -1888,24 +2698,30 @@ mod tests {
 
     #[test]
     fn test_atomic_delivery_escrow_vm_wrong_return_gas_exhaustion_and_insufficient_balance() {
-        let mut ledger = AtomicDeliveryEscrow::new();
-        let (_, _, buyer) = make_keypair(0x9A);
+        let mut ledger = AtomicDeliveryEscrow::new(1);
+        let (buyer_seed, buyer_tree, buyer) = make_keypair(0x9A);
         let (_, _, seller) = make_keypair(0x9B);
         let asset = NATIVE_VRNM_ASSET_ID;
 
         ledger.deposit(buyer, asset, 1_000).unwrap();
 
         // Insufficient buyer balance MUST fail cleanly.
+        let cond_over = DeliveryCondition::HashLock([1u8; 32]);
+        let auth_over = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            0,
+            1,
+            seller,
+            asset,
+            1_001,
+            200,
+            &cond_over,
+            1,
+        )
+        .unwrap();
         assert!(matches!(
-            ledger.create_escrow(
-                buyer,
-                seller,
-                asset,
-                1_001,
-                100,
-                200,
-                DeliveryCondition::HashLock([1u8; 32]),
-            ),
+            ledger.create_escrow(&auth_over, cond_over, 100),
             Err(SubnetRouterError::InsufficientBalance {
                 available: 1_000,
                 requested: 1_001
@@ -1914,21 +2730,25 @@ mod tests {
 
         // Verifier returning r0 = 0 instead of expected_reg0 = 42 MUST reject release.
         let wrong_ret_prog = compile_vernam_script("LOAD_CONST r0, 0\nHALT").unwrap();
-        let esc1 = ledger
-            .create_escrow(
-                buyer,
-                seller,
-                asset,
-                400,
-                100,
-                500,
-                DeliveryCondition::DeterministicVmCheck {
-                    program: wrong_ret_prog,
-                    expected_reg0: 42,
-                    gas_limit: 100,
-                },
-            )
-            .unwrap();
+        let cond1 = DeliveryCondition::DeterministicVmCheck {
+            program: wrong_ret_prog,
+            expected_reg0: 42,
+            gas_limit: 100,
+        };
+        let auth1 = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            1,
+            1,
+            seller,
+            asset,
+            400,
+            500,
+            &cond1,
+            2,
+        )
+        .unwrap();
+        let esc1 = ledger.create_escrow(&auth1, cond1, 100).unwrap();
         assert_eq!(
             ledger.deliver_and_release(esc1, b"any", 200),
             Err(SubnetRouterError::DeliveryVmPredicateFailed {
@@ -1939,21 +2759,25 @@ mod tests {
 
         // Infinite-loop verifier MUST hit GasExhausted safely and allow buyer refund after deadline.
         let spin_prog = compile_vernam_script("spin:\nJUMP spin\nHALT").unwrap();
-        let esc2 = ledger
-            .create_escrow(
-                buyer,
-                seller,
-                asset,
-                600,
-                100,
-                500,
-                DeliveryCondition::DeterministicVmCheck {
-                    program: spin_prog,
-                    expected_reg0: 1,
-                    gas_limit: 40,
-                },
-            )
-            .unwrap();
+        let cond2 = DeliveryCondition::DeterministicVmCheck {
+            program: spin_prog,
+            expected_reg0: 1,
+            gas_limit: 40,
+        };
+        let auth2 = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            2,
+            1,
+            seller,
+            asset,
+            600,
+            500,
+            &cond2,
+            3,
+        )
+        .unwrap();
+        let esc2 = ledger.create_escrow(&auth2, cond2, 200).unwrap();
         assert!(matches!(
             ledger.deliver_and_release(esc2, b"any", 200),
             Err(SubnetRouterError::VmExecution(VmError::GasExhausted { .. }))
@@ -1962,6 +2786,277 @@ mod tests {
         ledger.refund_expired(esc2, 501).unwrap();
         assert_eq!(ledger.balance_of(buyer, asset), 1_000);
         assert_eq!(ledger.balance_of(seller, asset), 0);
+        ledger.verify_conservation(asset).unwrap();
+    }
+
+    #[test]
+    fn test_crit13_asset_scoped_reserved_nullifiers_cancel_and_high_volume_throughput() {
+        let ckpt = make_checkpoint(1, 1_000);
+        let mut router = SubnetPacketRouter::new(1, ckpt);
+        let (_, _, recip) = make_keypair(0xA1);
+        let asset_a = NATIVE_VRNM_ASSET_ID;
+        let asset_b = [0xBBu8; 32];
+
+        for &asset in &[asset_a, asset_b] {
+            router.register_subnet_turnstile(1, asset, 10, 512).unwrap();
+            router.register_subnet_turnstile(2, asset, 10, 512).unwrap();
+            router.deposit_to_subnet(1, asset, 100_000).unwrap();
+        }
+
+        // Same packet_seq=0 on TWO DIFFERENT ASSETS from subnet 1 MUST BOTH succeed (asset-scoped!).
+        let pkt_a = router
+            .initiate_packet(1, 2, asset_a, 100, recip, 0, b"a".to_vec(), 1_000)
+            .unwrap();
+        let pkt_b = router
+            .initiate_packet(1, 2, asset_b, 200, recip, 0, b"b".to_vec(), 1_000)
+            .unwrap();
+
+        // Duplicate concurrent packet_seq=0 on the SAME (subnet 1, asset_a) MUST be rejected immediately!
+        assert!(matches!(
+            router.initiate_packet(1, 2, asset_a, 50, recip, 0, b"dup".to_vec(), 1_000),
+            Err(SubnetRouterError::NullifierReplayed(0))
+        ));
+
+        let mature = make_checkpoint(2, 1_010);
+        router
+            .finalize_and_route_packet(pkt_a.packet_id, 1_010, &mature)
+            .unwrap();
+        router
+            .finalize_and_route_packet(pkt_b.packet_id, 1_010, &mature)
+            .unwrap();
+
+        // Cancel pending packet releases reservation cleanly.
+        let pkt_cancel = router
+            .initiate_packet(1, 2, asset_a, 500, recip, 1, b"cancel-me".to_vec(), 1_010)
+            .unwrap();
+        router
+            .cancel_pending_packet(pkt_cancel.packet_id, false)
+            .unwrap();
+        // Re-using seq 1 after non-burning cancel works cleanly.
+        let pkt_re = router
+            .initiate_packet(1, 2, asset_a, 500, recip, 1, b"retry".to_vec(), 1_010)
+            .unwrap();
+        let mature2 = make_checkpoint(3, 1_020);
+        router
+            .finalize_and_route_packet(pkt_re.packet_id, 1_020, &mature2)
+            .unwrap();
+
+        // Prove > 150 lifetime packets succeed with ZERO 128-entry NullifierTableFull brick!
+        for i in 2u64..160 {
+            let t_init = 1_020 + i * 20;
+            let p = router
+                .initiate_packet(1, 2, asset_a, 10, recip, i, vec![], t_init)
+                .unwrap();
+            let ck = make_checkpoint(3 + i, t_init + 10);
+            router
+                .finalize_and_route_packet(p.packet_id, t_init + 10, &ck)
+                .unwrap();
+        }
+        assert!(router.verify_all_turnstile_invariants());
+    }
+
+    #[test]
+    fn test_crit14_subnet_id_bounds_monotonic_ckpt_freeze_and_maturity_enforcement() {
+        let ckpt = make_checkpoint(5, 2_000);
+        let mut router = SubnetPacketRouter::new(1, ckpt);
+        let (_, _, recip) = make_keypair(0xA2);
+
+        // subnet_id >= MAX_SUBNETS (4096) MUST be rejected everywhere!
+        assert!(router
+            .register_subnet_turnstile(MAX_SUBNETS, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .is_err());
+        assert!(router.freeze_subnet(MAX_SUBNETS).is_err());
+
+        router
+            .register_subnet_turnstile(1, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .unwrap();
+        router
+            .register_subnet_turnstile(2, NATIVE_VRNM_ASSET_ID, 64, 128)
+            .unwrap();
+        router
+            .deposit_to_subnet(1, NATIVE_VRNM_ASSET_ID, 5_000)
+            .unwrap();
+
+        // Backdated now_secs=0 (< 2_000) on initiate_packet MUST be rejected!
+        assert!(router
+            .initiate_packet(1, 2, NATIVE_VRNM_ASSET_ID, 100, recip, 0, vec![], 0)
+            .is_err());
+
+        let pkt = router
+            .initiate_packet(1, 2, NATIVE_VRNM_ASSET_ID, 100, recip, 0, vec![], 2_000)
+            .unwrap();
+
+        // Stale pre-maturity checkpoint (ts=2_000 < 2_064) MUST fail even when now_secs=2_064!
+        let stale_ts_ckpt = make_checkpoint(5, 2_000);
+        assert!(matches!(
+            router.finalize_and_route_packet(pkt.packet_id, 2_064, &stale_ts_ckpt),
+            Err(SubnetRouterError::Turnstile(
+                MultiAssetTurnstileError::ExitNotMature { .. }
+            ))
+        ));
+
+        // Freeze subnet 1 -> same-seq update_checkpoint attempting unfreeze MUST FAIL!
+        router.freeze_subnet(1).unwrap();
+        let same_seq_unfreeze = make_checkpoint(5, 2_100);
+        assert!(matches!(
+            router.update_checkpoint(same_seq_unfreeze),
+            Err(SubnetRouterError::CheckpointRegression { .. })
+        ));
+        // Higher-seq checkpoint clearing frozen bit MUST ALSO FAIL!
+        let higher_seq_unfreeze = make_checkpoint(6, 2_100);
+        assert!(matches!(
+            router.update_checkpoint(higher_seq_unfreeze),
+            Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
+        ));
+        // Registering a new asset on frozen subnet 1 MUST FAIL!
+        assert!(matches!(
+            router.register_subnet_turnstile(1, [0xCC; 32], 64, 128),
+            Err(SubnetRouterError::SubnetFrozenInCheckpoint(1))
+        ));
+    }
+
+    #[test]
+    fn test_crit15_high08_account_overwrite_blocked_and_new_pubkey_validated() {
+        let chain_id = 1u64;
+        let mut reg = CryptoSuiteRegistry::new(chain_id);
+        let (seed_v1, tree_v1, addr_v1) = make_keypair(0xB1);
+        let (_seed_v2, tree_v2, _) = make_keypair(0xB2);
+
+        reg.register_account(tree_v1.public_key(), CryptoSuiteId::WotsSha3_256)
+            .unwrap();
+        let upg = RotateSuiteTx::sign(
+            &tree_v1,
+            &seed_v1,
+            0,
+            chain_id,
+            addr_v1,
+            CryptoSuiteId::WotsSha3_256,
+            CryptoSuiteId::HybridWotsUss,
+            tree_v2.public_key(),
+            1,
+            None,
+        )
+        .unwrap();
+        reg.apply_rotate_suite(&upg).unwrap();
+
+        // CRIT-15: Re-calling register_account with old key MUST NOT overwrite suite, key, or nonce!
+        assert!(reg
+            .register_account(tree_v1.public_key(), CryptoSuiteId::WotsSha3_256)
+            .is_err());
+        assert_eq!(reg.active_suite(addr_v1), CryptoSuiteId::HybridWotsUss);
+        assert_eq!(reg.rotation_nonce(addr_v1), 1);
+
+        // HIGH-08: Corrupted new_pubkey (bad tree_height=99) MUST be rejected before bricking account!
+        let (seed_c, tree_c, addr_c) = make_keypair(0xB3);
+        reg.register_account(tree_c.public_key(), CryptoSuiteId::WotsSha3_256)
+            .unwrap();
+        let mut corrupt_pk = tree_v2.public_key();
+        corrupt_pk.tree_height = 99;
+        let bad_pk_tx = RotateSuiteTx::sign(
+            &tree_c,
+            &seed_c,
+            0,
+            chain_id,
+            addr_c,
+            CryptoSuiteId::WotsSha3_256,
+            CryptoSuiteId::HybridWotsUss,
+            corrupt_pk,
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.apply_rotate_suite(&bad_pk_tx),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn test_high09_escrow_vm_truncation_blocked_buyer_auth_and_monotonic_clock() {
+        let mut ledger = AtomicDeliveryEscrow::new(1);
+        let (buyer_seed, buyer_tree, buyer) = make_keypair(0xC1);
+        let (atk_seed, atk_tree, _atk) = make_keypair(0xC2);
+        let (_, _, seller) = make_keypair(0xC3);
+        let asset = NATIVE_VRNM_ASSET_ID;
+        ledger.deposit(buyer, asset, 10_000).unwrap();
+
+        let trivial_prog = compile_vernam_script("LOAD_CONST r0, 1\nHALT").unwrap();
+        let cond = DeliveryCondition::DeterministicVmCheck {
+            program: trivial_prog,
+            expected_reg0: 1,
+            gas_limit: 500,
+        };
+
+        // 1. Attacker signing create_escrow cannot debit buyer (attacker has 0 balance)
+        let atk_auth = SignedCreateEscrowAuth::sign(
+            &atk_tree,
+            &atk_seed,
+            0,
+            1,
+            seller,
+            asset,
+            1_000,
+            2_000,
+            &cond,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.create_escrow(&atk_auth, cond.clone(), 1_000),
+            Err(SubnetRouterError::InsufficientBalance { .. })
+        ));
+
+        // 2. Buyer signs valid escrow; tampering condition MUST fail auth
+        let auth = SignedCreateEscrowAuth::sign(
+            &buyer_tree,
+            &buyer_seed,
+            0,
+            1,
+            seller,
+            asset,
+            1_000,
+            2_000,
+            &cond,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.create_escrow(&auth, DeliveryCondition::HashLock([0u8; 32]), 1_000),
+            Err(SubnetRouterError::InvalidSignature(_))
+        ));
+        let esc = ledger.create_escrow(&auth, cond, 1_000).unwrap();
+
+        // 3. Replaying same buyer auth MUST fail
+        assert!(matches!(
+            ledger.create_escrow(
+                &auth,
+                DeliveryCondition::DeterministicVmCheck {
+                    program: compile_vernam_script("LOAD_CONST r0, 1\nHALT").unwrap(),
+                    expected_reg0: 1,
+                    gas_limit: 500,
+                },
+                1_000
+            ),
+            Err(SubnetRouterError::ReplayDetected(_))
+        ));
+
+        // 4. Silent truncation attack: 465 bytes (> MAX_VM_ESCROW_DELIVERY_BYTES=464) MUST BE REJECTED!
+        let oversized_vm_payload = vec![0x42u8; MAX_VM_ESCROW_DELIVERY_BYTES + 1];
+        assert!(matches!(
+            ledger.deliver_and_release(esc, &oversized_vm_payload, 1_100),
+            Err(SubnetRouterError::InvalidArgument(_))
+        ));
+
+        // 5. Monotonic clock regression (now_secs=999 < 1_000) MUST BE REJECTED!
+        assert!(matches!(
+            ledger.deliver_and_release(esc, b"ok", 999),
+            Err(SubnetRouterError::InvalidArgument(_))
+        ));
+
+        // 6. Exact 464-byte payload succeeds cleanly!
+        let max_valid = vec![0x42u8; MAX_VM_ESCROW_DELIVERY_BYTES];
+        ledger.deliver_and_release(esc, &max_valid, 1_100).unwrap();
+        assert_eq!(ledger.balance_of(seller, asset), 1_000);
         ledger.verify_conservation(asset).unwrap();
     }
 }

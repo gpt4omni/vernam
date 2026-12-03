@@ -23,7 +23,7 @@ use crate::agent_capability::{
     AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader,
 };
 use crate::ct_hardening::ct_eq_bytes;
-use crate::it_stream_channel::{ChannelSettlement, CooperativeCloseAuth};
+use crate::it_stream_channel::ChannelSettlement;
 use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SpentLeafRegistry,
@@ -65,6 +65,15 @@ const ASSET_OP_SIGN_DOMAIN_V1: &[u8] = b"VRNM-ASSET-OP-V1";
 
 /// Domain tag for deterministic [`AssetAgentCap`] ID derivation.
 const ASSET_CAP_ID_DOMAIN_V1: &[u8] = b"VRNM-ASSET-CAP-V1";
+
+/// Domain tag for WOTS+ owner signature binding an [`AgentCapabilityCert`] to a single [`AssetId`].
+const ASSET_CERT_BIND_DOMAIN_V1: &[u8] = b"VRNM-ASSET-CERT-BIND-V1";
+
+/// Domain tag for WOTS+ payer signature authorizing multi-asset stream channel escrow open.
+const ASSET_STREAM_OPEN_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-OPEN-V1";
+
+/// Domain tag for dual WOTS+ payer+payee signature authorizing multi-asset stream settlement.
+const ASSET_STREAM_CLOSE_DOMAIN_V1: &[u8] = b"VRNM-ASSET-STREAM-CLOSE-V1";
 
 /// Magic prefix for canonical binary [`AssetManifest`] encoding.
 const ASSET_MANIFEST_MAGIC: &[u8; 4] = b"VAST";
@@ -1175,6 +1184,13 @@ impl AssetManifest {
         }
         self.supply_policy.validate()?;
         self.controls.validate()?;
+        if matches!(self.supply_policy, AssetSupplyPolicy::BackedTurnstile { .. })
+            && self.controls.burn_bps > 0
+        {
+            return Err(SovereignAssetError::InvalidManifest(
+                "BackedTurnstile assets must have burn_bps == 0 to avoid stranding backing collateral".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1446,6 +1462,115 @@ pub struct AssetAgentCap {
     pub revoked: bool,
 }
 
+/// Owner-signed cryptographic binding that locks an [`AgentCapabilityCert`] to exactly one
+/// [`AssetId`] on a specific `chain_id`, preventing cross-asset capability hijacking and
+/// budget multiplication (`CRIT-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCertBinding {
+    pub chain_id: u64,
+    pub cert_id: [u8; 32],
+    pub asset_id: AssetId,
+    pub owner_pubkey: OtsPublicKey,
+    pub owner_binding_sig: OtsSignature,
+}
+
+impl AssetCertBinding {
+    /// Canonical domain-separated SHA3-256 digest binding `(chain_id, cert_id, asset_id, owner_pubkey)`.
+    pub fn canonical_digest(
+        chain_id: u64,
+        cert_id: &[u8; 32],
+        asset_id: AssetId,
+        owner_pubkey: &OtsPublicKey,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ASSET_CERT_BIND_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(cert_id);
+        h.update(asset_id.as_bytes());
+        h.update(&owner_pubkey.to_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    pub fn sign_with_verified_leaf(
+        owner_tree: &OtsMerkleTree,
+        owner_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        cert_id: [u8; 32],
+        asset_id: AssetId,
+    ) -> Result<Self, SovereignAssetError> {
+        let owner_pubkey = owner_tree.public_key();
+        let digest = Self::canonical_digest(chain_id, &cert_id, asset_id, &owner_pubkey);
+        let owner_binding_sig = owner_tree.sign_with_verified_leaf(
+            owner_seed,
+            leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            cert_id,
+            asset_id,
+            owner_pubkey,
+            owner_binding_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    pub fn sign(
+        owner_tree: &OtsMerkleTree,
+        owner_seed: &OtsSecretSeed,
+        owner_leaf_index: u32,
+        chain_id: u64,
+        cert_id: [u8; 32],
+        asset_id: AssetId,
+    ) -> Result<Self, SovereignAssetError> {
+        let owner_pubkey = owner_tree.public_key();
+        let digest = Self::canonical_digest(chain_id, &cert_id, asset_id, &owner_pubkey);
+        let owner_binding_sig = owner_tree.sign_leaf_raw(
+            owner_seed,
+            owner_leaf_index,
+            TxDomain::KeyRotate,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            cert_id,
+            asset_id,
+            owner_pubkey,
+            owner_binding_sig,
+        })
+    }
+
+    /// Verify chain binding and WOTS+ owner signature, returning the canonical binding digest.
+    pub fn verify(&self, expected_chain_id: u64) -> Result<[u8; 32], SovereignAssetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignAssetError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: self.chain_id,
+            });
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            &self.cert_id,
+            self.asset_id,
+            &self.owner_pubkey,
+        );
+        verify_ots_signature(
+            &self.owner_pubkey,
+            TxDomain::KeyRotate,
+            expected_chain_id,
+            &digest,
+            &self.owner_binding_sig,
+        )?;
+        Ok(digest)
+    }
+}
+
 impl AssetAgentCap {
     /// Deterministically derive a unique capability identifier binding owner, agent, asset,
     /// delegation header, and per-tx/per-epoch caps.
@@ -1472,19 +1597,38 @@ impl AssetAgentCap {
     }
 
     /// Construct a verified [`AssetAgentCap`] directly from a root-signed
-    /// [`crate::agent_capability::AgentCapabilityCert`].
+    /// [`crate::agent_capability::AgentCapabilityCert`] paired with an owner-signed
+    /// [`AssetCertBinding`] that cryptographically binds `cert.cert_id` to `binding.asset_id`
+    /// (`CRIT-07`).
     pub fn from_agent_capability_cert(
         cert: &AgentCapabilityCert,
-        asset_id: AssetId,
+        binding: &AssetCertBinding,
         expected_chain_id: u64,
     ) -> Result<Self, SovereignAssetError> {
         cert.verify_structure_and_signature(expected_chain_id)?;
+        binding.verify(expected_chain_id)?;
+        if (cert.header.allowed_lane & CAP_DOMAIN_EXPRESS) == 0 {
+            return Err(SovereignAssetError::CapViolation(
+                "AgentCapabilityCert does not authorize CAP_DOMAIN_EXPRESS".into(),
+            ));
+        }
+        if !ct_eq_32(&binding.cert_id, &cert.cert_id) {
+            return Err(SovereignAssetError::CapViolation(
+                "AssetCertBinding cert_id does not match AgentCapabilityCert".into(),
+            ));
+        }
+        if binding.owner_pubkey != cert.owner_pubkey {
+            return Err(SovereignAssetError::Unauthorized(
+                "AssetCertBinding owner_pubkey does not match AgentCapabilityCert owner".into(),
+            ));
+        }
         if cert.allowed_recipients.len() > MAX_CAP_ALLOWED_RECIPIENTS {
             return Err(SovereignAssetError::SizeLimitExceeded {
                 actual: cert.allowed_recipients.len(),
                 max: MAX_CAP_ALLOWED_RECIPIENTS,
             });
         }
+        let asset_id = binding.asset_id;
         let owner = cert.owner_pubkey.address();
         let agent = cert.agent_pubkey.address();
         let cap_id = Self::derive_cap_id(
@@ -1794,7 +1938,32 @@ impl SignedAssetOp {
         Ok(h.finalize())
     }
 
-    /// Sign an [`AssetOpPayload`] with a WOTS+ Merkle tree leaf.
+    /// Production constructor signing an [`AssetOpPayload`] with a durably WAL-burned
+    /// [`vernam_persist::OneTimeOtsLeaf`] (`MED-03`).
+    pub fn sign_with_verified_leaf(
+        tree: &OtsMerkleTree,
+        seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        nonce: u64,
+        payload: AssetOpPayload,
+    ) -> Result<Self, SovereignAssetError> {
+        let signer_pubkey = tree.public_key();
+        let digest = Self::canonical_signing_digest(chain_id, nonce, &signer_pubkey, &payload)?;
+        let signature =
+            tree.sign_with_verified_leaf(seed, leaf, TxDomain::Express, chain_id, &digest)?;
+        Ok(Self {
+            chain_id,
+            nonce,
+            signer_pubkey,
+            payload,
+            signature,
+        })
+    }
+
+    /// Sign an [`AssetOpPayload`] with a raw WOTS+ Merkle tree leaf index
+    /// (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub fn sign(
         tree: &OtsMerkleTree,
         seed: &OtsSecretSeed,
@@ -1911,6 +2080,351 @@ pub struct MultiAssetStreamEscrow {
     pub settled: bool,
 }
 
+/// Payer WOTS+-signed authorization to open a multi-asset streaming channel escrow (`CRIT-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedStreamOpenAuth {
+    pub chain_id: u64,
+    pub channel_id: u64,
+    pub asset_id: AssetId,
+    pub payer_pubkey: OtsPublicKey,
+    pub payee: VernamAddress,
+    pub deposit: u64,
+    pub cheater_bond: u64,
+    pub payer_sig: OtsSignature,
+}
+
+impl SignedStreamOpenAuth {
+    /// Canonical domain-separated SHA3-256 signing digest binding all stream-open parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer_pubkey: &OtsPublicKey,
+        payee: VernamAddress,
+        deposit: u64,
+        cheater_bond: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ASSET_STREAM_OPEN_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(asset_id.as_bytes());
+        h.update(&payer_pubkey.to_bytes());
+        h.update(payee.as_bytes());
+        h.update(&deposit.to_le_bytes());
+        h.update(&cheater_bond.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Production constructor consuming a durably WAL-burned [`vernam_persist::OneTimeOtsLeaf`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_verified_leaf(
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payee: VernamAddress,
+        deposit: u64,
+        cheater_bond: u64,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            payee,
+            deposit,
+            cheater_bond,
+        );
+        let payer_sig = payer_tree.sign_with_verified_leaf(
+            payer_seed,
+            leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer_pubkey,
+            payee,
+            deposit,
+            cheater_bond,
+            payer_sig,
+        })
+    }
+
+    /// Test/bench-sim raw leaf signing constructor (gated off on mainnet builds, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf_index: u32,
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payee: VernamAddress,
+        deposit: u64,
+        cheater_bond: u64,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            payee,
+            deposit,
+            cheater_bond,
+        );
+        let payer_sig = payer_tree.sign_leaf_raw(
+            payer_seed,
+            payer_leaf_index,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            payer_pubkey,
+            payee,
+            deposit,
+            cheater_bond,
+            payer_sig,
+        })
+    }
+
+    /// Verify chain binding and payer WOTS+ signature, returning `(payer_addr, digest)`.
+    pub fn verify(
+        &self,
+        expected_chain_id: u64,
+    ) -> Result<(VernamAddress, [u8; 32]), SovereignAssetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignAssetError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: self.chain_id,
+            });
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            self.channel_id,
+            self.asset_id,
+            &self.payer_pubkey,
+            self.payee,
+            self.deposit,
+            self.cheater_bond,
+        );
+        verify_ots_signature(
+            &self.payer_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.payer_sig,
+        )?;
+        Ok((self.payer_pubkey.address(), digest))
+    }
+}
+
+/// Dual WOTS+-signed cooperative settlement authorization cryptographically bound to
+/// `(chain_id, channel_id, asset_id, payer_pubkey, payee_pubkey, final_seq, payee_payout, payer_refund)`
+/// (`CRIT-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiAssetStreamCloseAuth {
+    pub chain_id: u64,
+    pub channel_id: u64,
+    pub asset_id: AssetId,
+    pub final_seq: u64,
+    pub payee_payout: u64,
+    pub payer_refund: u64,
+    pub payer_pubkey: OtsPublicKey,
+    pub payer_sig: OtsSignature,
+    pub payee_pubkey: OtsPublicKey,
+    pub payee_sig: OtsSignature,
+}
+
+impl MultiAssetStreamCloseAuth {
+    /// Canonical domain-separated SHA3-256 digest binding `asset_id` and both payout terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_digest(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer_pubkey: &OtsPublicKey,
+        payee_pubkey: &OtsPublicKey,
+        final_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(ASSET_STREAM_CLOSE_DOMAIN_V1);
+        h.update(&chain_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(asset_id.as_bytes());
+        h.update(&payer_pubkey.to_bytes());
+        h.update(&payee_pubkey.to_bytes());
+        h.update(&final_seq.to_le_bytes());
+        h.update(&payee_payout.to_le_bytes());
+        h.update(&payer_refund.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Production dual-signing constructor consuming durably WAL-burned leaves for payer & payee.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_both_with_verified_leaves(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        final_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf: vernam_persist::OneTimeOtsLeaf,
+        payee_tree: &OtsMerkleTree,
+        payee_seed: &OtsSecretSeed,
+        payee_leaf: vernam_persist::OneTimeOtsLeaf,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let payee_pubkey = payee_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            &payee_pubkey,
+            final_seq,
+            payee_payout,
+            payer_refund,
+        );
+        let payer_sig = payer_tree.sign_with_verified_leaf(
+            payer_seed,
+            payer_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        let payee_sig = payee_tree.sign_with_verified_leaf(
+            payee_seed,
+            payee_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            final_seq,
+            payee_payout,
+            payer_refund,
+            payer_pubkey,
+            payer_sig,
+            payee_pubkey,
+            payee_sig,
+        })
+    }
+
+    /// Test/bench-sim dual-signing constructor using raw leaf indices (gated off on mainnet, `MED-03`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_both(
+        chain_id: u64,
+        channel_id: u64,
+        asset_id: AssetId,
+        final_seq: u64,
+        payee_payout: u64,
+        payer_refund: u64,
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf: u32,
+        payee_tree: &OtsMerkleTree,
+        payee_seed: &OtsSecretSeed,
+        payee_leaf: u32,
+    ) -> Result<Self, SovereignAssetError> {
+        let payer_pubkey = payer_tree.public_key();
+        let payee_pubkey = payee_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            asset_id,
+            &payer_pubkey,
+            &payee_pubkey,
+            final_seq,
+            payee_payout,
+            payer_refund,
+        );
+        let payer_sig = payer_tree.sign_leaf_raw(
+            payer_seed,
+            payer_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        let payee_sig = payee_tree.sign_leaf_raw(
+            payee_seed,
+            payee_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            chain_id,
+            channel_id,
+            asset_id,
+            final_seq,
+            payee_payout,
+            payer_refund,
+            payer_pubkey,
+            payer_sig,
+            payee_pubkey,
+            payee_sig,
+        })
+    }
+
+    /// Verify chain binding and both payer and payee WOTS+ signatures, returning the close digest.
+    pub fn verify(&self, expected_chain_id: u64) -> Result<[u8; 32], SovereignAssetError> {
+        if self.chain_id != expected_chain_id {
+            return Err(SovereignAssetError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: self.chain_id,
+            });
+        }
+        let digest = Self::canonical_digest(
+            self.chain_id,
+            self.channel_id,
+            self.asset_id,
+            &self.payer_pubkey,
+            &self.payee_pubkey,
+            self.final_seq,
+            self.payee_payout,
+            self.payer_refund,
+        );
+        verify_ots_signature(
+            &self.payer_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.payer_sig,
+        )?;
+        verify_ots_signature(
+            &self.payee_pubkey,
+            TxDomain::Express,
+            expected_chain_id,
+            &digest,
+            &self.payee_sig,
+        )?;
+        Ok(digest)
+    }
+}
+
 /// Per-asset supply conservation audit report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetConservationReport {
@@ -1937,7 +2451,9 @@ pub struct MultiAssetLedger {
     nonces: BTreeMap<VernamAddress, u64>,
     spent_leaves: SpentLeafRegistry,
     agent_caps: BTreeMap<[u8; 32], AssetAgentCap>,
+    registered_cert_ids: BTreeSet<[u8; 32]>,
     stream_escrows: BTreeMap<u64, MultiAssetStreamEscrow>,
+    last_observed_epoch: u64,
 }
 
 impl MultiAssetLedger {
@@ -1980,7 +2496,9 @@ impl MultiAssetLedger {
             nonces: BTreeMap::new(),
             spent_leaves: SpentLeafRegistry::default(),
             agent_caps: BTreeMap::new(),
+            registered_cert_ids: BTreeSet::new(),
             stream_escrows: BTreeMap::new(),
+            last_observed_epoch: 0,
         }
     }
 
@@ -2042,31 +2560,78 @@ impl MultiAssetLedger {
         self.stream_escrows.get(&channel_id)
     }
 
-    /// Register an existing root-signed [`AgentCapabilityCert`] scoped strictly to `asset_id`.
+    /// Register an existing root-signed [`AgentCapabilityCert`] paired with an owner-signed
+    /// [`AssetCertBinding`] that cryptographically binds `cert.cert_id` to a single `asset_id`
+    /// (`CRIT-07`). Enforces `CAP_DOMAIN_EXPRESS`, tracks both owner OTS leaves in `spent_leaves`,
+    /// and prevents registering the same `cert_id` more than once across assets.
     pub fn register_agent_capability_cert(
         &mut self,
         cert: &AgentCapabilityCert,
-        asset_id: AssetId,
+        binding: &AssetCertBinding,
     ) -> Result<[u8; 32], SovereignAssetError> {
+        let asset_id = binding.asset_id;
         if !self.assets.contains_key(&asset_id) {
             return Err(SovereignAssetError::AssetNotFound(asset_id));
         }
-        let cap = AssetAgentCap::from_agent_capability_cert(cert, asset_id, self.chain_id)?;
+        if self.registered_cert_ids.contains(&cert.cert_id) {
+            return Err(SovereignAssetError::ReplayDetected(
+                "AgentCapabilityCert has already been registered for an asset".into(),
+            ));
+        }
+        let binding_digest = binding.verify(self.chain_id)?;
+        let cap = AssetAgentCap::from_agent_capability_cert(cert, binding, self.chain_id)?;
         let cap_id = cap.cap_id;
         if self.agent_caps.contains_key(&cap_id) {
             return Err(SovereignAssetError::ReplayDetected(
                 "AssetAgentCap already registered".into(),
             ));
         }
+        if cert.owner_sig.leaf_index == binding.owner_binding_sig.leaf_index {
+            return Err(SovereignAssetError::ReplayDetected(
+                "AgentCapabilityCert and AssetCertBinding must use distinct owner OTS leaves"
+                    .into(),
+            ));
+        }
+        self.spent_leaves
+            .check_unspent(cap.owner, cert.owner_sig.leaf_index, cert.cert_id)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .check_unspent(
+                cap.owner,
+                binding.owner_binding_sig.leaf_index,
+                binding_digest,
+            )
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+
+        // All checks passed: burn both owner OTS leaves and register the bound capability.
+        self.spent_leaves
+            .mark_spent(cap.owner, cert.owner_sig.leaf_index, cert.cert_id)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .mark_spent(
+                cap.owner,
+                binding.owner_binding_sig.leaf_index,
+                binding_digest,
+            )
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.registered_cert_ids.insert(cert.cert_id);
         self.agent_caps.insert(cap_id, cap);
         Ok(cap_id)
     }
 
-    /// Execute a WOTS+/OTS-authenticated [`SignedAssetOp`] atomically.
+    /// Execute a WOTS+/OTS-authenticated [`SignedAssetOp`] atomically against consensus
+    /// `current_epoch` (`HIGH-03`).
     pub fn apply_signed_op(
         &mut self,
         op: &SignedAssetOp,
+        current_epoch: u64,
     ) -> Result<AssetOpReceipt, SovereignAssetError> {
+        if current_epoch < self.last_observed_epoch {
+            return Err(SovereignAssetError::PolicyViolation(format!(
+                "consensus epoch regression: {current_epoch} < {}",
+                self.last_observed_epoch
+            )));
+        }
         let (signer, op_digest) = op.verify(self.chain_id)?;
 
         // Anti-replay: verify OTS leaf has not been spent AND monotonic account nonce matches.
@@ -2101,7 +2666,7 @@ impl MultiAssetLedger {
                 to,
                 amount,
                 epoch,
-            } => self.exec_mint(signer, *asset_id, *to, *amount, *epoch)?,
+            } => self.exec_mint(signer, *asset_id, *to, *amount, *epoch, current_epoch)?,
             AssetOpPayload::Burn { asset_id, amount } => {
                 self.exec_burn(signer, *asset_id, *amount)?
             }
@@ -2136,7 +2701,15 @@ impl MultiAssetLedger {
                 amount,
                 epoch,
                 ..
-            } => self.exec_agent_transfer(signer, *cap_id, *asset_id, *to, *amount, *epoch)?,
+            } => self.exec_agent_transfer(
+                signer,
+                *cap_id,
+                *asset_id,
+                *to,
+                *amount,
+                *epoch,
+                current_epoch,
+            )?,
             AssetOpPayload::SetPaused { asset_id, paused } => {
                 self.exec_set_paused(signer, *asset_id, *paused)?
             }
@@ -2150,11 +2723,12 @@ impl MultiAssetLedger {
             }
         };
 
-        // Mark OTS leaf permanently spent and advance account nonce only after execution succeeds.
+        // Mark OTS leaf permanently spent and advance account nonce + consensus epoch only after execution succeeds.
         self.spent_leaves
             .mark_spent(signer, op.signature.leaf_index, op_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
         self.nonces.insert(signer, next_nonce);
+        self.last_observed_epoch = current_epoch;
         Ok(receipt)
     }
 
@@ -2221,10 +2795,14 @@ impl MultiAssetLedger {
         burn_bps: u16,
         amount: u64,
     ) -> Result<(u64, u64), SovereignAssetError> {
-        let burned_u128 = (u128::from(amount))
+        if burn_bps == 0 || amount == 0 {
+            return Ok((amount, 0));
+        }
+        // MED-02: Ceiling division whenever burn_bps > 0 eliminates dust-splitting fee evasion.
+        let prod = (u128::from(amount))
             .checked_mul(u128::from(burn_bps))
-            .ok_or(SovereignAssetError::ArithmeticOverflow("burn_bps_mul"))?
-            / u128::from(MAX_BURN_BPS);
+            .ok_or(SovereignAssetError::ArithmeticOverflow("burn_bps_mul"))?;
+        let burned_u128 = prod.div_ceil(u128::from(MAX_BURN_BPS));
         let burned = u64::try_from(burned_u128)
             .map_err(|_| SovereignAssetError::ArithmeticOverflow("burn_bps_cast"))?;
         let net_received = amount
@@ -2233,29 +2811,50 @@ impl MultiAssetLedger {
         Ok((net_received, burned))
     }
 
-    fn check_transfer_controls(
+    fn check_asset_participants(
         asset: &VernamAsset,
-        from: VernamAddress,
-        to: VernamAddress,
+        participants: &[VernamAddress],
     ) -> Result<(), SovereignAssetError> {
         if asset.paused {
             return Err(SovereignAssetError::AssetPaused(asset.asset_id));
         }
         if asset.manifest.controls.allowlist_only {
-            if !asset.allowlist.contains(&from) {
-                return Err(SovereignAssetError::NotAllowlisted {
-                    asset_id: asset.asset_id,
-                    account: from,
-                });
-            }
-            if !asset.allowlist.contains(&to) {
-                return Err(SovereignAssetError::NotAllowlisted {
-                    asset_id: asset.asset_id,
-                    account: to,
-                });
+            for &acct in participants {
+                if !asset.allowlist.contains(&acct) {
+                    return Err(SovereignAssetError::NotAllowlisted {
+                        asset_id: asset.asset_id,
+                        account: acct,
+                    });
+                }
             }
         }
         Ok(())
+    }
+
+    /// Walk `asset_id` and every ancestor `BackedTurnstile` `backing_asset` to enforce `paused`
+    /// and `allowlist_only` transitively (`CRIT-09`).
+    fn check_backing_chain_controls(
+        &self,
+        asset_id: AssetId,
+        participants: &[VernamAddress],
+    ) -> Result<(), SovereignAssetError> {
+        let mut cur_id = asset_id;
+        for _ in 0..64 {
+            let asset = self
+                .assets
+                .get(&cur_id)
+                .ok_or(SovereignAssetError::AssetNotFound(cur_id))?;
+            Self::check_asset_participants(asset, participants)?;
+            match asset.manifest.supply_policy {
+                AssetSupplyPolicy::BackedTurnstile { backing_asset, .. } => {
+                    cur_id = backing_asset;
+                }
+                _ => return Ok(()),
+            }
+        }
+        Err(SovereignAssetError::PolicyViolation(
+            "BackedTurnstile nesting depth exceeds safe limit".into(),
+        ))
     }
 
     fn exec_transfer_core(
@@ -2270,11 +2869,11 @@ impl MultiAssetLedger {
                 "transfer amount must be > 0",
             ));
         }
+        self.check_backing_chain_controls(asset_id, &[from, to])?;
         let asset = self
             .assets
             .get(&asset_id)
             .ok_or(SovereignAssetError::AssetNotFound(asset_id))?;
-        Self::check_transfer_controls(asset, from, to)?;
         let burn_bps = asset.manifest.controls.burn_bps;
         let (net_received, burned_fee) = Self::compute_transfer_split(burn_bps, amount)?;
 
@@ -2364,11 +2963,18 @@ impl MultiAssetLedger {
         to: VernamAddress,
         amount: u64,
         epoch: u64,
+        current_epoch: u64,
     ) -> Result<AssetOpReceipt, SovereignAssetError> {
         if amount == 0 {
             return Err(SovereignAssetError::InvalidAmount(
                 "mint amount must be > 0",
             ));
+        }
+        // HIGH-03: Enforce caller-supplied payload epoch matches consensus current_epoch.
+        if epoch != current_epoch {
+            return Err(SovereignAssetError::PolicyViolation(format!(
+                "Mint payload epoch {epoch} does not match consensus current_epoch {current_epoch}"
+            )));
         }
         if asset_id.is_vrnm() {
             return Err(SovereignAssetError::PolicyViolation(
@@ -2390,7 +2996,7 @@ impl MultiAssetLedger {
             });
         }
 
-        let mut backing_to_lock: Option<(AssetId, u64)> = None;
+        let mut backing_to_lock: Option<(AssetId, u64, u64)> = None;
         let mut update_tail_epoch: Option<u64> = None;
 
         match asset.manifest.supply_policy {
@@ -2441,7 +3047,7 @@ impl MultiAssetLedger {
                     }
                 } else {
                     if let Some(prev_ep) = asset.last_tail_epoch
-                        && epoch <= prev_ep
+                        && current_epoch <= prev_ep
                     {
                         return Err(SovereignAssetError::PolicyViolation(format!(
                             "TailEmission already claimed for epoch <= {prev_ep}"
@@ -2454,7 +3060,7 @@ impl MultiAssetLedger {
                             cap: epoch_tail,
                         });
                     }
-                    update_tail_epoch = Some(epoch);
+                    update_tail_epoch = Some(current_epoch);
                 }
             }
             AssetSupplyPolicy::BackedTurnstile {
@@ -2462,17 +3068,29 @@ impl MultiAssetLedger {
                 ratio_num,
                 ratio_den,
             } => {
+                // CRIT-09: Enforce backing_asset (and any transitive backing chain) paused,
+                // allowlist_only (for both depositor signer and minted recipient), and burn_bps.
+                self.check_backing_chain_controls(backing_asset, &[signer, to])?;
+                let backing = self
+                    .assets
+                    .get(&backing_asset)
+                    .ok_or(SovereignAssetError::AssetNotFound(backing_asset))?;
                 let backing_req =
                     Self::compute_exact_backing_amount(amount, ratio_num, ratio_den)?;
+                let (_, backing_burn_fee) =
+                    Self::compute_transfer_split(backing.manifest.controls.burn_bps, backing_req)?;
+                let total_backing_debit = backing_req
+                    .checked_add(backing_burn_fee)
+                    .ok_or(SovereignAssetError::ArithmeticOverflow("backing_total_debit"))?;
                 let have_backing = self.balance_of(backing_asset, signer);
-                if have_backing < backing_req {
+                if have_backing < total_backing_debit {
                     return Err(SovereignAssetError::InsufficientBalance {
                         asset_id: backing_asset,
                         have: have_backing,
-                        need: backing_req,
+                        need: total_backing_debit,
                     });
                 }
-                backing_to_lock = Some((backing_asset, backing_req));
+                backing_to_lock = Some((backing_asset, backing_req, backing_burn_fee));
             }
         }
 
@@ -2486,20 +3104,33 @@ impl MultiAssetLedger {
             .ok_or(SovereignAssetError::ArithmeticOverflow("mint_recipient_bal"))?;
 
         let mut locked_now = 0u64;
-        if let Some((backing_asset, backing_req)) = backing_to_lock {
+        if let Some((backing_asset, backing_req, backing_burn_fee)) = backing_to_lock {
+            let total_backing_debit = backing_req
+                .checked_add(backing_burn_fee)
+                .ok_or(SovereignAssetError::ArithmeticOverflow("backing_total_debit"))?;
             let next_backing_locked = asset
                 .backing_locked
                 .checked_add(backing_req)
                 .ok_or(SovereignAssetError::ArithmeticOverflow("backing_locked"))?;
+            let next_backing_burned = self
+                .assets
+                .get(&backing_asset)
+                .ok_or(SovereignAssetError::AssetNotFound(backing_asset))?
+                .total_burned
+                .checked_add(backing_burn_fee)
+                .ok_or(SovereignAssetError::ArithmeticOverflow("backing_total_burned"))?;
             let next_signer_backing = self
                 .balance_of(backing_asset, signer)
-                .checked_sub(backing_req)
+                .checked_sub(total_backing_debit)
                 .ok_or(SovereignAssetError::ArithmeticOverflow("signer_backing"))?;
             if next_signer_backing == 0 {
                 self.balances.remove(&(backing_asset, signer));
             } else {
                 self.balances
                     .insert((backing_asset, signer), next_signer_backing);
+            }
+            if let Some(b) = self.assets.get_mut(&backing_asset) {
+                b.total_burned = next_backing_burned;
             }
             if let Some(a) = self.assets.get_mut(&asset_id) {
                 a.backing_locked = next_backing_locked;
@@ -2534,14 +3165,13 @@ impl MultiAssetLedger {
                 "burn amount must be > 0",
             ));
         }
+        // CRIT-09: Enforce paused and allowlist_only on the asset AND its backing chain.
+        self.check_backing_chain_controls(asset_id, &[signer])?;
         let asset = self
             .assets
             .get(&asset_id)
             .ok_or(SovereignAssetError::AssetNotFound(asset_id))?
             .clone();
-        if asset.paused {
-            return Err(SovereignAssetError::AssetPaused(asset_id));
-        }
         let from_bal = self.balance_of(asset_id, signer);
         let next_from_bal = from_bal.checked_sub(amount).ok_or(
             SovereignAssetError::InsufficientBalance {
@@ -2568,18 +3198,39 @@ impl MultiAssetLedger {
                     "BackedTurnstile backing_locked underflow on burn".into(),
                 ),
             )?;
+            let backing_burn_bps = self
+                .assets
+                .get(&backing_asset)
+                .ok_or(SovereignAssetError::AssetNotFound(backing_asset))?
+                .manifest
+                .controls
+                .burn_bps;
+            let (net_backing_out, backing_burn_fee) =
+                Self::compute_transfer_split(backing_burn_bps, backing_out)?;
+            let next_backing_burned = self
+                .assets
+                .get(&backing_asset)
+                .ok_or(SovereignAssetError::AssetNotFound(backing_asset))?
+                .total_burned
+                .checked_add(backing_burn_fee)
+                .ok_or(SovereignAssetError::ArithmeticOverflow("backing_total_burned"))?;
             let next_signer_backing = self
                 .balance_of(backing_asset, signer)
-                .checked_add(backing_out)
+                .checked_add(net_backing_out)
                 .ok_or(SovereignAssetError::ArithmeticOverflow(
                     "backing_release_bal",
                 ))?;
             if let Some(a) = self.assets.get_mut(&asset_id) {
                 a.backing_locked = next_locked;
             }
-            self.balances
-                .insert((backing_asset, signer), next_signer_backing);
-            released_backing = backing_out;
+            if let Some(b) = self.assets.get_mut(&backing_asset) {
+                b.total_burned = next_backing_burned;
+            }
+            if next_signer_backing > 0 {
+                self.balances
+                    .insert((backing_asset, signer), next_signer_backing);
+            }
+            released_backing = net_backing_out;
         }
 
         if next_from_bal == 0 {
@@ -2682,6 +3333,7 @@ impl MultiAssetLedger {
         Ok(AssetOpReceipt::AgentCapApproved { cap_id, asset_id })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_agent_transfer(
         &mut self,
         agent_caller: VernamAddress,
@@ -2690,17 +3342,25 @@ impl MultiAssetLedger {
         to: VernamAddress,
         amount: u64,
         epoch: u64,
+        current_epoch: u64,
     ) -> Result<AssetOpReceipt, SovereignAssetError> {
+        // HIGH-03: Enforce payload epoch matches consensus current_epoch.
+        if epoch != current_epoch {
+            return Err(SovereignAssetError::CapViolation(format!(
+                "AgentTransfer payload epoch {epoch} does not match consensus current_epoch {current_epoch}"
+            )));
+        }
         let cap = self
             .agent_caps
             .get(&cap_id)
             .ok_or(SovereignAssetError::CapNotFound(cap_id))?;
         let owner = cap.owner;
-        let (next_total, next_epoch) = cap.check_spend(agent_caller, asset_id, to, amount, epoch)?;
+        let (next_total, next_epoch) =
+            cap.check_spend(agent_caller, asset_id, to, amount, current_epoch)?;
         let (net_received, burned_fee) = self.exec_transfer_core(asset_id, owner, to, amount)?;
         if let Some(c) = self.agent_caps.get_mut(&cap_id) {
             c.spent_total = next_total;
-            c.spent_by_epoch.insert(epoch, next_epoch);
+            c.spent_by_epoch.insert(current_epoch, next_epoch);
         }
         Ok(AssetOpReceipt::AgentTransferred {
             cap_id,
@@ -2801,16 +3461,20 @@ impl MultiAssetLedger {
     // Native Multi-Asset ItStreamChannel Settlement Hooks
     // ------------------------------------------------------------------------
 
-    /// Lock `deposit + cheater_bond` of ANY [`AssetId`] into an on-chain streaming channel escrow.
+    /// Lock `deposit + cheater_bond` of ANY [`AssetId`] into an on-chain streaming channel escrow,
+    /// requiring a valid payer WOTS+ signature ([`SignedStreamOpenAuth`]) tracked in `spent_leaves`
+    /// (`CRIT-08`).
     pub fn open_stream_channel(
         &mut self,
-        channel_id: u64,
-        asset_id: AssetId,
-        payer: VernamAddress,
-        payee: VernamAddress,
-        deposit: u64,
-        cheater_bond: u64,
+        open_auth: &SignedStreamOpenAuth,
     ) -> Result<(), SovereignAssetError> {
+        let (payer, open_digest) = open_auth.verify(self.chain_id)?;
+        let channel_id = open_auth.channel_id;
+        let asset_id = open_auth.asset_id;
+        let payee = open_auth.payee;
+        let deposit = open_auth.deposit;
+        let cheater_bond = open_auth.cheater_bond;
+
         if deposit == 0 {
             return Err(SovereignAssetError::StreamEscrowError(
                 "channel deposit must be > 0".into(),
@@ -2821,11 +3485,11 @@ impl MultiAssetLedger {
                 "stream channel {channel_id} already exists"
             )));
         }
-        let asset = self
-            .assets
-            .get(&asset_id)
-            .ok_or(SovereignAssetError::AssetNotFound(asset_id))?;
-        Self::check_transfer_controls(asset, payer, payee)?;
+        self.spent_leaves
+            .check_unspent(payer, open_auth.payer_sig.leaf_index, open_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+
+        self.check_backing_chain_controls(asset_id, &[payer, payee])?;
 
         let total_lock = deposit
             .checked_add(cheater_bond)
@@ -2838,6 +3502,10 @@ impl MultiAssetLedger {
                 need: total_lock,
             },
         )?;
+
+        self.spent_leaves
+            .mark_spent(payer, open_auth.payer_sig.leaf_index, open_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
         if next_payer_bal == 0 {
             self.balances.remove(&(asset_id, payer));
         } else {
@@ -2859,19 +3527,28 @@ impl MultiAssetLedger {
     }
 
     /// Settle a multi-asset [`crate::it_stream_channel::ItStreamChannel`] using its final
-    /// [`ChannelSettlement`] (and optional dual WOTS+-signed [`CooperativeCloseAuth`]).
+    /// [`ChannelSettlement`] and mandatory dual WOTS+-signed [`MultiAssetStreamCloseAuth`] bound
+    /// cryptographically to `escrow.asset_id` (`CRIT-08`).
     ///
-    /// Enforces exact conservation (`payee_payout + payer_refund == locked_escrow`) and
-    /// prevents double-settlement.
+    /// Enforces:
+    /// - Dual payer + payee WOTS+ signatures over `(chain_id, channel_id, asset_id, ...)` with
+    ///   both leaves recorded in `spent_leaves` (no unauthenticated `None` theft path).
+    /// - Asset `paused` and `allowlist_only` controls (and transitive backing controls).
+    /// - Immutable `burn_bps` transfer fee on `payee_payout` with exact conservation.
     pub fn settle_stream_channel(
         &mut self,
         channel_id: u64,
         settlement: &ChannelSettlement,
-        coop_auth: Option<&CooperativeCloseAuth>,
+        coop_auth: &MultiAssetStreamCloseAuth,
     ) -> Result<(), SovereignAssetError> {
         if settlement.channel_id != channel_id {
             return Err(SovereignAssetError::StreamEscrowError(
                 "settlement channel_id mismatch".into(),
+            ));
+        }
+        if settlement.slashed_cheater {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "cooperative stream settlement cannot set slashed_cheater = true".into(),
             ));
         }
         let escrow = self
@@ -2889,87 +3566,95 @@ impl MultiAssetLedger {
             )));
         }
 
-        // If cooperative close auth is supplied, cryptographically verify BOTH payer & payee
-        // WOTS+ signatures against `CooperativeCloseAuth::canonical_digest`.
-        if let Some(auth) = coop_auth {
-            let auth_payer = auth.payer_pubkey.address();
-            let auth_payee = auth.payee_pubkey.address();
-            if !ct_eq_32(auth_payer.as_bytes(), escrow.payer.as_bytes())
-                || !ct_eq_32(auth_payee.as_bytes(), escrow.payee.as_bytes())
-            {
-                return Err(SovereignAssetError::Unauthorized(
-                    "CooperativeCloseAuth signer addresses do not match channel participants".into(),
-                ));
-            }
-            if auth.final_seq != settlement.final_seq
-                || auth.final_cumulative != settlement.payee_payout
-            {
-                return Err(SovereignAssetError::StreamEscrowError(
-                    "CooperativeCloseAuth state does not match ChannelSettlement".into(),
-                ));
-            }
-            let digest = CooperativeCloseAuth::canonical_digest(
-                self.chain_id,
-                channel_id,
-                &auth.payer_pubkey.root,
-                &auth.payee_pubkey.root,
-                auth.final_seq,
-                auth.final_cumulative,
-            );
-            verify_ots_signature(
-                &auth.payer_pubkey,
-                TxDomain::Express,
-                self.chain_id,
-                &digest,
-                &auth.payer_sig,
-            )?;
-            verify_ots_signature(
-                &auth.payee_pubkey,
-                TxDomain::Express,
-                self.chain_id,
-                &digest,
-                &auth.payee_sig,
-            )?;
+        // Verify mandatory dual WOTS+ close auth bound to `(chain_id, channel_id, asset_id)`.
+        if coop_auth.channel_id != channel_id {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "MultiAssetStreamCloseAuth channel_id mismatch".into(),
+            ));
         }
+        if !coop_auth.asset_id.ct_eq(&escrow.asset_id) {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "MultiAssetStreamCloseAuth asset_id does not match escrowed asset".into(),
+            ));
+        }
+        let auth_payer = coop_auth.payer_pubkey.address();
+        let auth_payee = coop_auth.payee_pubkey.address();
+        if !ct_eq_32(auth_payer.as_bytes(), escrow.payer.as_bytes())
+            || !ct_eq_32(auth_payee.as_bytes(), escrow.payee.as_bytes())
+        {
+            return Err(SovereignAssetError::Unauthorized(
+                "MultiAssetStreamCloseAuth signer addresses do not match channel participants"
+                    .into(),
+            ));
+        }
+        if coop_auth.final_seq != settlement.final_seq
+            || coop_auth.payee_payout != settlement.payee_payout
+            || coop_auth.payer_refund != settlement.payer_refund
+        {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "MultiAssetStreamCloseAuth state does not match ChannelSettlement".into(),
+            ));
+        }
+        let close_digest = coop_auth.verify(self.chain_id)?;
+
+        let same_party = ct_eq_32(escrow.payer.as_bytes(), escrow.payee.as_bytes());
+        if same_party && coop_auth.payer_sig.leaf_index == coop_auth.payee_sig.leaf_index {
+            return Err(SovereignAssetError::ReplayDetected(
+                "self-channel close must use distinct WOTS+ leaves for payer and payee".into(),
+            ));
+        }
+        self.spent_leaves
+            .check_unspent(escrow.payer, coop_auth.payer_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .check_unspent(escrow.payee, coop_auth.payee_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+
+        // Enforce paused & allowlist_only on escrowed asset (and any backing chain).
+        self.check_backing_chain_controls(escrow.asset_id, &[escrow.payer, escrow.payee])?;
 
         let total_locked = escrow
             .deposit
             .checked_add(escrow.cheater_bond)
             .ok_or(SovereignAssetError::ArithmeticOverflow("escrow_total_locked"))?;
+        let dep_sum = settlement
+            .payee_payout
+            .checked_add(settlement.payer_refund)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("coop_sum"))?;
+        if dep_sum != escrow.deposit {
+            return Err(SovereignAssetError::StreamEscrowError(format!(
+                "settlement payout+refund {dep_sum} != deposit {}",
+                escrow.deposit
+            )));
+        }
+        let payer_credit = settlement
+            .payer_refund
+            .checked_add(escrow.cheater_bond)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("payer_bond_return"))?;
 
-        let (payee_credit, payer_credit) = if settlement.slashed_cheater {
-            // Slashed cheater forfeits entire deposit + cheater_bond to payee (or split summing to total_locked).
-            let sum = settlement
-                .payee_payout
-                .checked_add(settlement.payer_refund)
-                .ok_or(SovereignAssetError::ArithmeticOverflow("slashed_sum"))?;
-            if sum != total_locked {
-                return Err(SovereignAssetError::StreamEscrowError(format!(
-                    "slashed settlement sum {sum} != total locked {total_locked}"
-                )));
-            }
-            (settlement.payee_payout, settlement.payer_refund)
-        } else {
-            let dep_sum = settlement
-                .payee_payout
-                .checked_add(settlement.payer_refund)
-                .ok_or(SovereignAssetError::ArithmeticOverflow("coop_sum"))?;
-            if dep_sum != escrow.deposit {
-                return Err(SovereignAssetError::StreamEscrowError(format!(
-                    "settlement payout+refund {dep_sum} != deposit {}",
-                    escrow.deposit
-                )));
-            }
-            let payer_total = settlement
-                .payer_refund
-                .checked_add(escrow.cheater_bond)
-                .ok_or(SovereignAssetError::ArithmeticOverflow("payer_bond_return"))?;
-            (settlement.payee_payout, payer_total)
-        };
+        // Enforce asset burn_bps on transferred payee_payout.
+        let burn_bps = self
+            .assets
+            .get(&escrow.asset_id)
+            .ok_or(SovereignAssetError::AssetNotFound(escrow.asset_id))?
+            .manifest
+            .controls
+            .burn_bps;
+        let (net_payee_payout, burned_fee) =
+            Self::compute_transfer_split(burn_bps, settlement.payee_payout)?;
+        let next_burned = self
+            .assets
+            .get(&escrow.asset_id)
+            .ok_or(SovereignAssetError::AssetNotFound(escrow.asset_id))?
+            .total_burned
+            .checked_add(burned_fee)
+            .ok_or(SovereignAssetError::ArithmeticOverflow("stream_total_burned"))?;
 
-        // Sanity check exact conservation before mutating balances.
-        let total_out = payee_credit
+        // Sanity check exact conservation before mutating balances:
+        // net_payee_payout + payer_credit + burned_fee == total_locked.
+        let total_out = net_payee_payout
             .checked_add(payer_credit)
+            .and_then(|v| v.checked_add(burned_fee))
             .ok_or(SovereignAssetError::ArithmeticOverflow("settlement_total_out"))?;
         if total_out != total_locked {
             return Err(SovereignAssetError::ConservationViolation(
@@ -2977,11 +3662,13 @@ impl MultiAssetLedger {
             ));
         }
 
-        let same_party = ct_eq_32(escrow.payer.as_bytes(), escrow.payee.as_bytes());
         if same_party {
             let cur = self.balance_of(escrow.asset_id, escrow.payee);
+            let credited = net_payee_payout
+                .checked_add(payer_credit)
+                .ok_or(SovereignAssetError::ArithmeticOverflow("self_settle_credit"))?;
             let next = cur
-                .checked_add(total_out)
+                .checked_add(credited)
                 .ok_or(SovereignAssetError::ArithmeticOverflow("self_settle_bal"))?;
             if next > 0 {
                 self.balances.insert((escrow.asset_id, escrow.payee), next);
@@ -2989,7 +3676,7 @@ impl MultiAssetLedger {
         } else {
             let next_payee = self
                 .balance_of(escrow.asset_id, escrow.payee)
-                .checked_add(payee_credit)
+                .checked_add(net_payee_payout)
                 .ok_or(SovereignAssetError::ArithmeticOverflow("payee_settle_bal"))?;
             let next_payer = self
                 .balance_of(escrow.asset_id, escrow.payer)
@@ -3005,6 +3692,15 @@ impl MultiAssetLedger {
             }
         }
 
+        if let Some(a) = self.assets.get_mut(&escrow.asset_id) {
+            a.total_burned = next_burned;
+        }
+        self.spent_leaves
+            .mark_spent(escrow.payer, coop_auth.payer_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        self.spent_leaves
+            .mark_spent(escrow.payee, coop_auth.payee_sig.leaf_index, close_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
         if let Some(e) = self.stream_escrows.get_mut(&channel_id) {
             e.settled = true;
         }
@@ -3185,7 +3881,7 @@ mod tests {
             },
         )
         .expect("sign create");
-        let receipt = ledger.apply_signed_op(&create_op).expect("apply create");
+        let receipt = ledger.apply_signed_op(&create_op, 1).expect("apply create");
         assert_eq!(
             receipt,
             AssetOpReceipt::AssetCreated {
@@ -3232,7 +3928,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&op0).unwrap();
+        ledger.apply_signed_op(&op0, 1).unwrap();
 
         // Transfer 2_000 -> 100 burned, 1_900 received
         let op1 = SignedAssetOp::sign(
@@ -3249,7 +3945,7 @@ mod tests {
             },
         )
         .unwrap();
-        let rec1 = ledger.apply_signed_op(&op1).unwrap();
+        let rec1 = ledger.apply_signed_op(&op1, 1).unwrap();
         assert_eq!(
             rec1,
             AssetOpReceipt::Transferred {
@@ -3297,7 +3993,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&op2).unwrap();
+        ledger.apply_signed_op(&op2, 1).unwrap();
 
         // Mint 5_000 WVRNM10 -> locks exactly 500 VRNM
         let op3 = SignedAssetOp::sign(
@@ -3314,7 +4010,7 @@ mod tests {
             },
         )
         .unwrap();
-        let rec3 = ledger.apply_signed_op(&op3).unwrap();
+        let rec3 = ledger.apply_signed_op(&op3, 1).unwrap();
         assert_eq!(
             rec3,
             AssetOpReceipt::Minted {
@@ -3341,7 +4037,7 @@ mod tests {
             },
         )
         .unwrap();
-        let rec4 = ledger.apply_signed_op(&op4).unwrap();
+        let rec4 = ledger.apply_signed_op(&op4, 1).unwrap();
         assert_eq!(
             rec4,
             AssetOpReceipt::Burned {
@@ -3381,11 +4077,11 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&create_fixed).unwrap();
+        ledger.apply_signed_op(&create_fixed, 1).unwrap();
 
         // Replay of the exact same op MUST be rejected (spent OTS leaf + nonce)
         assert!(matches!(
-            ledger.apply_signed_op(&create_fixed),
+            ledger.apply_signed_op(&create_fixed, 1),
             Err(SovereignAssetError::ReplayDetected(_))
         ));
 
@@ -3405,7 +4101,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&bad_mint),
+            ledger.apply_signed_op(&bad_mint, 1),
             Err(SovereignAssetError::PolicyViolation(_))
         ));
 
@@ -3423,7 +4119,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&bad_pause),
+            ledger.apply_signed_op(&bad_pause, 1),
             Err(SovereignAssetError::PolicyViolation(_))
         ));
 
@@ -3462,7 +4158,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&create_stable).unwrap();
+        ledger.apply_signed_op(&create_stable, 1).unwrap();
 
         // Attacker cannot mint
         let atk_mint = SignedAssetOp::sign(
@@ -3480,7 +4176,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&atk_mint),
+            ledger.apply_signed_op(&atk_mint, 1),
             Err(SovereignAssetError::NotAllowlisted { .. })
         ));
 
@@ -3500,7 +4196,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&over_cap),
+            ledger.apply_signed_op(&over_cap, 1),
             Err(SovereignAssetError::SupplyCapExceeded { .. })
         ));
 
@@ -3519,7 +4215,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&ok_mint).unwrap();
+        ledger.apply_signed_op(&ok_mint, 1).unwrap();
 
         let pause_op = SignedAssetOp::sign(
             &creator_tree,
@@ -3533,7 +4229,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&pause_op).unwrap();
+        ledger.apply_signed_op(&pause_op, 1).unwrap();
 
         let blocked_tx = SignedAssetOp::sign(
             &creator_tree,
@@ -3550,7 +4246,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&blocked_tx),
+            ledger.apply_signed_op(&blocked_tx, 1),
             Err(SovereignAssetError::AssetPaused(id)) if id == stable_id
         ));
         ledger.verify_all_conservation().unwrap();
@@ -3589,7 +4285,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&c1).unwrap();
+        ledger.apply_signed_op(&c1, 1).unwrap();
 
         let c2 = SignedAssetOp::sign(
             &owner_tree,
@@ -3603,7 +4299,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&c2).unwrap();
+        ledger.apply_signed_op(&c2, 1).unwrap();
 
         // Approve agent capability strictly scoped to `asset_alpha` and `vendor`
         let approve = SignedAssetOp::sign(
@@ -3625,7 +4321,7 @@ mod tests {
             },
         )
         .unwrap();
-        let cap_id = match ledger.apply_signed_op(&approve).unwrap() {
+        let cap_id = match ledger.apply_signed_op(&approve, 10).unwrap() {
             AssetOpReceipt::AgentCapApproved { cap_id, .. } => cap_id,
             _ => panic!("expected AgentCapApproved"),
         };
@@ -3648,7 +4344,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&cross_asset),
+            ledger.apply_signed_op(&cross_asset, 12),
             Err(SovereignAssetError::CapViolation(_))
         ));
 
@@ -3670,7 +4366,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&cross_vrnm),
+            ledger.apply_signed_op(&cross_vrnm, 12),
             Err(SovereignAssetError::CapViolation(_))
         ));
 
@@ -3692,7 +4388,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&bad_recip),
+            ledger.apply_signed_op(&bad_recip, 12),
             Err(SovereignAssetError::CapViolation(_))
         ));
 
@@ -3713,7 +4409,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&ok_spend).unwrap();
+        ledger.apply_signed_op(&ok_spend, 12).unwrap();
         assert_eq!(ledger.balance_of(asset_beta, owner), 1_000_000);
         assert_eq!(ledger.balance_of(AssetId::VRNM, owner), 100_000);
         assert_eq!(ledger.balance_of(asset_alpha, vendor), 1_950); // 2.5% burn = 50
@@ -3744,9 +4440,9 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&create).unwrap();
+        ledger.apply_signed_op(&create, 1).unwrap();
 
-        // Direct interop with `AgentCapabilityCert` from `crate::agent_capability`
+        // Direct interop with `AgentCapabilityCert` + owner-signed `AssetCertBinding` (CRIT-07)
         let root_cert = AgentCapabilityCert::issue_signed(
             &payer_tree,
             &payer_seed,
@@ -3764,30 +4460,53 @@ mod tests {
             42,
         )
         .expect("issue AgentCapabilityCert");
+        let cert_binding = AssetCertBinding::sign(
+            &payer_tree,
+            &payer_seed,
+            2,
+            1,
+            root_cert.cert_id,
+            custom_asset,
+        )
+        .expect("sign asset binding");
         let cap_id = ledger
-            .register_agent_capability_cert(&root_cert, custom_asset)
+            .register_agent_capability_cert(&root_cert, &cert_binding)
             .expect("register cert");
         assert_eq!(
             ledger.agent_cap(&cap_id).unwrap().linked_cert_id,
             Some(root_cert.cert_id)
         );
 
-        // Native multi-asset ItStreamChannel escrow + dual-WOTS+ cooperative settlement
+        // Native multi-asset ItStreamChannel escrow + dual-WOTS+ cooperative settlement (CRIT-08)
         let channel_id = 777u64;
+        let open_auth = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            3,
+            1,
+            channel_id,
+            custom_asset,
+            payee,
+            10_000,
+            1_000,
+        )
+        .expect("sign open stream");
         ledger
-            .open_stream_channel(channel_id, custom_asset, payer, payee, 10_000, 1_000)
+            .open_stream_channel(&open_auth)
             .expect("open stream channel");
         assert_eq!(ledger.balance_of(custom_asset, payer), 989_000);
         ledger.verify_all_conservation().unwrap();
 
-        let coop_auth = CooperativeCloseAuth::sign_both(
+        let coop_auth = MultiAssetStreamCloseAuth::sign_both(
             1,
             channel_id,
+            custom_asset,
             42,
             6_500,
+            3_500,
             &payer_tree,
             &payer_seed,
-            2,
+            4,
             &payee_tree,
             &payee_seed,
             0,
@@ -3802,14 +4521,14 @@ mod tests {
             slashed_cheater: false,
         };
         ledger
-            .settle_stream_channel(channel_id, &settlement, Some(&coop_auth))
+            .settle_stream_channel(channel_id, &settlement, &coop_auth)
             .expect("settle stream");
         assert_eq!(ledger.balance_of(custom_asset, payee), 6_500);
         assert_eq!(ledger.balance_of(custom_asset, payer), 993_500);
 
         // Double-settlement MUST be rejected!
         assert!(matches!(
-            ledger.settle_stream_channel(channel_id, &settlement, Some(&coop_auth)),
+            ledger.settle_stream_channel(channel_id, &settlement, &coop_auth),
             Err(SovereignAssetError::StreamEscrowError(_))
         ));
         ledger.verify_all_conservation().unwrap();
@@ -3858,7 +4577,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&create).unwrap();
+        ledger.apply_signed_op(&create, 1).unwrap();
 
         // Pre-tail mint up to 1_000 succeeds
         let pre_mint = SignedAssetOp::sign(
@@ -3875,7 +4594,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&pre_mint).unwrap();
+        ledger.apply_signed_op(&pre_mint, 1).unwrap();
 
         // Tail mint > epoch_tail (51 > 50) fails
         let over_tail = SignedAssetOp::sign(
@@ -3893,7 +4612,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&over_tail),
+            ledger.apply_signed_op(&over_tail, 2),
             Err(SovereignAssetError::SupplyCapExceeded { .. })
         ));
 
@@ -3912,7 +4631,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&ok_tail).unwrap();
+        ledger.apply_signed_op(&ok_tail, 2).unwrap();
 
         let dup_epoch_tail = SignedAssetOp::sign(
             &creator_tree,
@@ -3929,7 +4648,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&dup_epoch_tail),
+            ledger.apply_signed_op(&dup_epoch_tail, 2),
             Err(SovereignAssetError::PolicyViolation(_))
         ));
 
@@ -3947,7 +4666,7 @@ mod tests {
             },
         )
         .unwrap();
-        ledger.apply_signed_op(&allow_bob).unwrap();
+        ledger.apply_signed_op(&allow_bob, 2).unwrap();
 
         let approve = SignedAssetOp::sign(
             &creator_tree,
@@ -3968,7 +4687,7 @@ mod tests {
             },
         )
         .unwrap();
-        let cap_id = match ledger.apply_signed_op(&approve).unwrap() {
+        let cap_id = match ledger.apply_signed_op(&approve, 2).unwrap() {
             AssetOpReceipt::AgentCapApproved { cap_id, .. } => cap_id,
             _ => panic!("expected AgentCapApproved"),
         };
@@ -3982,7 +4701,7 @@ mod tests {
             AssetOpPayload::RevokeAgentCap { cap_id },
         )
         .unwrap();
-        ledger.apply_signed_op(&revoke).unwrap();
+        ledger.apply_signed_op(&revoke, 2).unwrap();
 
         let after_revoke = SignedAssetOp::sign(
             &agent_tree,
@@ -4001,7 +4720,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&after_revoke),
+            ledger.apply_signed_op(&after_revoke, 3),
             Err(SovereignAssetError::CapViolation(_))
         ));
         ledger.verify_all_conservation().unwrap();
@@ -4056,7 +4775,7 @@ mod tests {
             *amount = 999;
         }
         assert!(matches!(
-            ledger.apply_signed_op(&op),
+            ledger.apply_signed_op(&op, 1),
             Err(SovereignAssetError::InvalidSignature(_))
         ));
 
@@ -4076,13 +4795,691 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            ledger.apply_signed_op(&wrong_chain),
+            ledger.apply_signed_op(&wrong_chain, 1),
             Err(SovereignAssetError::ChainIdMismatch {
                 expected: 1,
                 got: 999
             })
         ));
         assert_eq!(ledger.balance_of(AssetId::VRNM, alice), 1_000);
+        ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_crit07_cross_asset_cert_hijack_and_budget_multiplication_blocked() {
+        let (owner_seed, owner_tree, owner) = make_keypair(20);
+        let (agent_seed, agent_tree, _agent) = make_keypair(21);
+        let (_vendor_seed, _vendor_tree, vendor) = make_keypair(22);
+
+        let mut ledger = MultiAssetLedger::new(1);
+        ledger.genesis_mint_vrnm(owner, 50_000).unwrap();
+
+        let m_low = AssetManifest {
+            controls: AssetControls::trustless_immutable(0),
+            ..sample_fixed_manifest(owner, 1)
+        };
+        let low_asset = m_low.derive_asset_id().unwrap();
+        let create_low = SignedAssetOp::sign(
+            &owner_tree,
+            &owner_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest: m_low,
+                initial_recipient: owner,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create_low, 1).unwrap();
+
+        // Cert without CAP_DOMAIN_EXPRESS must be rejected
+        let bad_lane_cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            1,
+            agent_tree.public_key(),
+            1,
+            0,
+            1,
+            50,
+            10_000,
+            5_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            vec![*vendor.as_bytes()],
+            1,
+        )
+        .unwrap();
+        let bad_lane_bind =
+            AssetCertBinding::sign(&owner_tree, &owner_seed, 2, 1, bad_lane_cert.cert_id, low_asset)
+                .unwrap();
+        assert!(matches!(
+            ledger.register_agent_capability_cert(&bad_lane_cert, &bad_lane_bind),
+            Err(SovereignAssetError::CapViolation(_))
+        ));
+
+        // Issue valid cert for low_asset
+        let cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            3,
+            agent_tree.public_key(),
+            1,
+            0,
+            1,
+            50,
+            10_000,
+            5_000,
+            10_000,
+            CAP_DOMAIN_EXPRESS,
+            vec![*vendor.as_bytes()],
+            2,
+        )
+        .unwrap();
+
+        // Agent cannot forge binding to VRNM using agent's own key
+        let forged_binding =
+            AssetCertBinding::sign(&agent_tree, &agent_seed, 0, 1, cert.cert_id, AssetId::VRNM)
+                .unwrap();
+        assert!(matches!(
+            ledger.register_agent_capability_cert(&cert, &forged_binding),
+            Err(SovereignAssetError::Unauthorized(_))
+        ));
+
+        // Same owner leaf for cert and binding is rejected
+        let same_leaf_bind =
+            AssetCertBinding::sign(&owner_tree, &owner_seed, 3, 1, cert.cert_id, low_asset)
+                .unwrap();
+        assert!(matches!(
+            ledger.register_agent_capability_cert(&cert, &same_leaf_bind),
+            Err(SovereignAssetError::ReplayDetected(_))
+        ));
+
+        // Legitimate owner-signed binding for low_asset succeeds
+        let ok_bind =
+            AssetCertBinding::sign(&owner_tree, &owner_seed, 4, 1, cert.cert_id, low_asset)
+                .unwrap();
+        ledger
+            .register_agent_capability_cert(&cert, &ok_bind)
+            .unwrap();
+
+        // Attempting to re-register the same cert_id on VRNM (budget multiplication) is rejected
+        let second_bind =
+            AssetCertBinding::sign(&owner_tree, &owner_seed, 5, 1, cert.cert_id, AssetId::VRNM)
+                .unwrap();
+        assert!(matches!(
+            ledger.register_agent_capability_cert(&cert, &second_bind),
+            Err(SovereignAssetError::ReplayDetected(_))
+        ));
+    }
+
+    #[test]
+    fn test_crit08_stream_auth_asset_binding_burn_bps_and_pause_enforcement() {
+        let (payer_seed, payer_tree, payer) = make_keypair(23);
+        let (payee_seed, payee_tree, payee) = make_keypair(24);
+        let (atk_seed, atk_tree, _atk) = make_keypair(25);
+
+        let mut ledger = MultiAssetLedger::new(1);
+        let manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "STRM".to_owned(),
+            name: "Streamable Burn Token".to_owned(),
+            decimals: 6,
+            creator: payer,
+            creator_nonce: 1,
+            supply_policy: AssetSupplyPolicy::FixedCap {
+                initial_supply: 100_000,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls {
+                can_pause: true,
+                allowlist_only: true,
+                burn_bps: 500, // 5%
+                controller: Some(payer),
+            },
+            metadata_hash: [0x44; 32],
+        };
+        let asset_id = manifest.derive_asset_id().unwrap();
+        let create = SignedAssetOp::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest,
+                initial_recipient: payer,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create, 1).unwrap();
+
+        // Allowlist payee
+        let allow_payee = SignedAssetOp::sign(
+            &payer_tree,
+            &payer_seed,
+            1,
+            1,
+            1,
+            AssetOpPayload::SetAllowlist {
+                asset_id,
+                account: payee,
+                allowed: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&allow_payee, 1).unwrap();
+
+        // Attacker cannot open a stream debiting payer (even with attacker's own sig, attacker has 0 balance)
+        let atk_open = SignedStreamOpenAuth::sign(
+            &atk_tree,
+            &atk_seed,
+            0,
+            1,
+            100,
+            asset_id,
+            payee,
+            1_000,
+            100,
+        )
+        .unwrap();
+        assert!(ledger.open_stream_channel(&atk_open).is_err());
+
+        // Payer opens stream channel 100
+        let open_auth = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            2,
+            1,
+            100,
+            asset_id,
+            payee,
+            10_000,
+            1_000,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&open_auth).unwrap();
+
+        // Cooperative close with slashed_cheater = true MUST fail
+        let slashed_settlement = ChannelSettlement {
+            channel_id: 100,
+            final_seq: 1,
+            payee_payout: 11_000,
+            payer_refund: 0,
+            total_ticks_netted: 1,
+            slashed_cheater: true,
+        };
+        let wrong_asset_auth = MultiAssetStreamCloseAuth::sign_both(
+            1,
+            100,
+            AssetId::VRNM,
+            1,
+            6_000,
+            4_000,
+            &payer_tree,
+            &payer_seed,
+            3,
+            &payee_tree,
+            &payee_seed,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.settle_stream_channel(100, &slashed_settlement, &wrong_asset_auth),
+            Err(SovereignAssetError::StreamEscrowError(_))
+        ));
+
+        // Wrong asset_id bound in close auth MUST fail
+        let settlement = ChannelSettlement {
+            channel_id: 100,
+            final_seq: 1,
+            payee_payout: 6_000,
+            payer_refund: 4_000,
+            total_ticks_netted: 1,
+            slashed_cheater: false,
+        };
+        assert!(matches!(
+            ledger.settle_stream_channel(100, &settlement, &wrong_asset_auth),
+            Err(SovereignAssetError::StreamEscrowError(_))
+        ));
+
+        // Pause asset -> settlement MUST be blocked while paused
+        let pause = SignedAssetOp::sign(
+            &payer_tree,
+            &payer_seed,
+            4,
+            1,
+            2,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&pause, 1).unwrap();
+
+        let good_close = MultiAssetStreamCloseAuth::sign_both(
+            1,
+            100,
+            asset_id,
+            1,
+            6_000,
+            4_000,
+            &payer_tree,
+            &payer_seed,
+            5,
+            &payee_tree,
+            &payee_seed,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.settle_stream_channel(100, &settlement, &good_close),
+            Err(SovereignAssetError::AssetPaused(id)) if id == asset_id
+        ));
+
+        // Unpause -> settlement succeeds and enforces 5% burn_bps on 6_000 (= 300 burned, 5_700 to payee)
+        let unpause = SignedAssetOp::sign(
+            &payer_tree,
+            &payer_seed,
+            6,
+            1,
+            3,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: false,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&unpause, 1).unwrap();
+
+        ledger
+            .settle_stream_channel(100, &settlement, &good_close)
+            .unwrap();
+        assert_eq!(ledger.balance_of(asset_id, payee), 5_700);
+        assert_eq!(ledger.balance_of(asset_id, payer), 94_000);
+        assert_eq!(ledger.asset(asset_id).unwrap().total_burned, 300);
+        ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_crit09_backed_turnstile_enforces_backing_controls_and_burn_bps() {
+        let (alice_seed, alice_tree, alice) = make_keypair(26);
+        let (bob_seed, bob_tree, bob) = make_keypair(27);
+        let mut ledger = MultiAssetLedger::new(1);
+
+        // Regulated backing asset B: pausable, allowlist_only, 5% burn_bps
+        let backing_manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "REGB".to_owned(),
+            name: "Regulated Backing Asset".to_owned(),
+            decimals: 6,
+            creator: alice,
+            creator_nonce: 1,
+            supply_policy: AssetSupplyPolicy::FixedCap {
+                initial_supply: 100_000,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls {
+                can_pause: true,
+                allowlist_only: true,
+                burn_bps: 500,
+                controller: Some(alice),
+            },
+            metadata_hash: [0x55; 32],
+        };
+        let backing_id = backing_manifest.derive_asset_id().unwrap();
+        let create_b = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest: backing_manifest,
+                initial_recipient: alice,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create_b, 1).unwrap();
+
+        // BackedTurnstile with burn_bps > 0 must be rejected by manifest validation
+        let bad_wrapper = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "BADW".to_owned(),
+            name: "Bad Burn Wrapper".to_owned(),
+            decimals: 6,
+            creator: bob,
+            creator_nonce: 0,
+            supply_policy: AssetSupplyPolicy::BackedTurnstile {
+                backing_asset: backing_id,
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls::trustless_immutable(100),
+            metadata_hash: [0x56; 32],
+        };
+        assert!(bad_wrapper.validate().is_err());
+
+        // Permissionless trustless wrapper W over regulated B
+        let wrapper_manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "WREGB".to_owned(),
+            name: "Wrapped Regulated Asset".to_owned(),
+            decimals: 6,
+            creator: bob,
+            creator_nonce: 1,
+            supply_policy: AssetSupplyPolicy::BackedTurnstile {
+                backing_asset: backing_id,
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls::trustless_immutable(0),
+            metadata_hash: [0x57; 32],
+        };
+        let wrapper_id = wrapper_manifest.derive_asset_id().unwrap();
+        let create_w = SignedAssetOp::sign(
+            &bob_tree,
+            &bob_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest: wrapper_manifest,
+                initial_recipient: bob,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create_w, 1).unwrap();
+
+        // Alice tries to wrap B and mint W to non-allowlisted Bob -> REJECTED!
+        let mint_to_unallowed = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            1,
+            1,
+            1,
+            AssetOpPayload::Mint {
+                asset_id: wrapper_id,
+                to: bob,
+                amount: 1_000,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&mint_to_unallowed, 1),
+            Err(SovereignAssetError::NotAllowlisted { asset_id, account })
+                if asset_id == backing_id && account == bob
+        ));
+
+        // Allowlist Bob on B, then pause B -> minting W MUST fail while B is paused
+        let allow_bob = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            2,
+            1,
+            1,
+            AssetOpPayload::SetAllowlist {
+                asset_id: backing_id,
+                account: bob,
+                allowed: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&allow_bob, 1).unwrap();
+
+        let pause_b = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            3,
+            1,
+            2,
+            AssetOpPayload::SetPaused {
+                asset_id: backing_id,
+                paused: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&pause_b, 1).unwrap();
+
+        let mint_while_paused = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            4,
+            1,
+            3,
+            AssetOpPayload::Mint {
+                asset_id: wrapper_id,
+                to: bob,
+                amount: 1_000,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&mint_while_paused, 1),
+            Err(SovereignAssetError::AssetPaused(id)) if id == backing_id
+        ));
+
+        // Unpause B -> minting 1_000 W locks 1_000 B + burns 50 B (5% burn_bps)
+        let unpause_b = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            5,
+            1,
+            3,
+            AssetOpPayload::SetPaused {
+                asset_id: backing_id,
+                paused: false,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&unpause_b, 1).unwrap();
+
+        let ok_mint = SignedAssetOp::sign(
+            &alice_tree,
+            &alice_seed,
+            6,
+            1,
+            4,
+            AssetOpPayload::Mint {
+                asset_id: wrapper_id,
+                to: bob,
+                amount: 1_000,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&ok_mint, 1).unwrap();
+        assert_eq!(ledger.balance_of(backing_id, alice), 98_950);
+        assert_eq!(ledger.balance_of(wrapper_id, bob), 1_000);
+        assert_eq!(ledger.asset(backing_id).unwrap().total_burned, 50);
+
+        // Bob redeems 1_000 W -> 5% burn_bps enforced on release (950 B received, 50 B burned)
+        let redeem = SignedAssetOp::sign(
+            &bob_tree,
+            &bob_seed,
+            1,
+            1,
+            1,
+            AssetOpPayload::Burn {
+                asset_id: wrapper_id,
+                amount: 1_000,
+            },
+        )
+        .unwrap();
+        let rec = ledger.apply_signed_op(&redeem, 1).unwrap();
+        assert_eq!(
+            rec,
+            AssetOpReceipt::Burned {
+                asset_id: wrapper_id,
+                from: bob,
+                amount: 1_000,
+                backing_released: 950,
+            }
+        );
+        assert_eq!(ledger.balance_of(backing_id, bob), 950);
+        assert_eq!(ledger.asset(backing_id).unwrap().total_burned, 100);
+        ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_high03_epoch_spoofing_and_med02_dust_burn_evasion_blocked() {
+        let (creator_seed, creator_tree, creator) = make_keypair(28);
+        let (agent_seed, agent_tree, _agent) = make_keypair(29);
+        let (_bob_seed, _bob_tree, bob) = make_keypair(30);
+
+        let mut ledger = MultiAssetLedger::new(1);
+        // TailEmission + 1 bps burn to test both HIGH-03 and MED-02
+        let manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "DUST".to_owned(),
+            name: "Dust Proof Tail Token".to_owned(),
+            decimals: 8,
+            creator,
+            creator_nonce: 1,
+            supply_policy: AssetSupplyPolicy::TailEmission {
+                initial_supply: 1_000,
+                epoch_tail: 50,
+                max_pre_tail: 1_000,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: AssetControls::trustless_immutable(1), // 0.01% burn
+            metadata_hash: [0x66; 32],
+        };
+        let asset_id = manifest.derive_asset_id().unwrap();
+        let create = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest,
+                initial_recipient: creator,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create, 5).unwrap();
+
+        // MED-02: 1-unit dust transfer with burn_bps=1 MUST burn 1 (ceiling division), not 0!
+        let dust_tx = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            1,
+            1,
+            1,
+            AssetOpPayload::Transfer {
+                asset_id,
+                to: bob,
+                amount: 1,
+                memo_hash: [0u8; 32],
+            },
+        )
+        .unwrap();
+        let dust_rec = ledger.apply_signed_op(&dust_tx, 5).unwrap();
+        assert_eq!(
+            dust_rec,
+            AssetOpReceipt::Transferred {
+                asset_id,
+                from: creator,
+                to: bob,
+                net_received: 0,
+                burned_fee: 1,
+            }
+        );
+
+        // HIGH-03: Creator claims TailEmission at consensus epoch 5, then tries to spoof epoch=6 while consensus is still at 5
+        let tail_e5 = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            2,
+            1,
+            2,
+            AssetOpPayload::Mint {
+                asset_id,
+                to: creator,
+                amount: 50,
+                epoch: 5,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&tail_e5, 5).unwrap();
+
+        let spoof_tail_e6 = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            3,
+            1,
+            3,
+            AssetOpPayload::Mint {
+                asset_id,
+                to: creator,
+                amount: 50,
+                epoch: 6,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&spoof_tail_e6, 5),
+            Err(SovereignAssetError::PolicyViolation(_))
+        ));
+
+        // HIGH-03: Agent cap valid only for epoch 5..=6 cannot spend at consensus epoch 7 by spoofing payload epoch=5
+        let approve = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            4,
+            1,
+            3,
+            AssetOpPayload::ApproveAgentCap {
+                asset_id,
+                agent_pubkey: agent_tree.public_key(),
+                max_total_budget: 200,
+                max_per_tx: 100,
+                max_per_epoch: 100,
+                epoch_start: 5,
+                epoch_end: 6,
+                allowed_recipients: vec![bob],
+                linked_cert_id: None,
+            },
+        )
+        .unwrap();
+        let cap_id = match ledger.apply_signed_op(&approve, 5).unwrap() {
+            AssetOpReceipt::AgentCapApproved { cap_id, .. } => cap_id,
+            _ => panic!("expected AgentCapApproved"),
+        };
+
+        let expired_spoof = SignedAssetOp::sign(
+            &agent_tree,
+            &agent_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::AgentTransfer {
+                cap_id,
+                asset_id,
+                to: bob,
+                amount: 50,
+                epoch: 5,
+                memo_hash: [0u8; 32],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&expired_spoof, 7),
+            Err(SovereignAssetError::CapViolation(_))
+        ));
+
+        // Consensus epoch regression (4 < 5) must be rejected
+        assert!(matches!(
+            ledger.apply_signed_op(&expired_spoof, 4),
+            Err(SovereignAssetError::PolicyViolation(_))
+        ));
         ledger.verify_all_conservation().unwrap();
     }
 }
