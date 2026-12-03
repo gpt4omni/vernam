@@ -672,14 +672,10 @@ fn fuzz_crash_storage_wal_pad_book_burn_atomicity_and_corruption() {
     //     Recovery MUST replay WAL, wipe slots 0..=3 on disk, and NEVER re-issue pages 0..=3!
     {
         let work = TempDirGuard::new("pad_crash_mid_burn");
+        copy_dir_files(base_dir.path(), work.path());
         fs::copy(
             pre_burn_dir.path().join(data_file_name),
             work.path().join(data_file_name),
-        )
-        .unwrap();
-        fs::copy(
-            base_dir.path().join(&wal_file_name),
-            work.path().join(&wal_file_name),
         )
         .unwrap();
 

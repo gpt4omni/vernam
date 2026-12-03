@@ -33,7 +33,7 @@ use vernam_rs::fractal_wan_mesh::{
     FractalShardMesh, HomomorphicDeltaNetter, RsErasureDa, ShardDeltaFraudProof,
 };
 use vernam_rs::glass_break::{
-    ChannelAnchorRecord, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
+    ChannelAnchorRecord, MAX_UNIVERSAL_FRAUD_CERT_BYTES,
     UniversalFraudCert, UniversalFraudKind, UniversalFraudVerifyContext,
     shard_delta_sign_bytes, unilateral_close_claim_sign_bytes,
 };
@@ -180,9 +180,22 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let mut bdoz_commits = std::collections::BTreeMap::new();
     bdoz_commits.insert(
         (99u64, 10u64, 13u64),
-        vernam_rs::state_validity::compute_bdoz_key_commitment(99, 10, 13, spdz_k, spdz_s, &spdz_rho),
+        vernam_rs::state_validity::compute_bdoz_key_commitment_scoped(
+            chain_id,
+            2,
+            5,
+            99,
+            10,
+            13,
+            spdz_k,
+            spdz_s,
+            &spdz_rho,
+        ),
     );
-    let spdz_msg = vernam_rs::state_validity::spdz_blame_culprit_sign_bytes(
+    let spdz_msg = vernam_rs::state_validity::spdz_blame_culprit_sign_bytes_scoped(
+        chain_id,
+        2,
+        5,
         &spdz_ctx,
         99,
         13,
@@ -192,6 +205,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let spdz_sig = vkeys[&13].sign_message(&spdz_msg);
     let c2 = bridge_spdz_blame_to_universal_cert(
         &blame,
+        chain_id,
         2,
         5,
         &committee_map,
@@ -458,42 +472,112 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
         EpochRatchetEngine::deal_epoch_bound_slot(10, &old_engine, 9_999_999).unwrap(),
     ];
 
-    // Simulate a 90% cartel Glass-Break RecoveryCommitteePlan shrinking 10 -> 5 honest survivors+standby!
-    let plan = RecoveryCommitteePlan {
-        shard_id: 3,
-        compromised_epoch: 10,
-        recovery_epoch: 11,
-        last_safe_checkpoint: SubjectiveCheckpoint {
-            height: 100,
-            header_hash: [0x5Au8; 32],
-            state_root: [0x11u8; 32],
-            validator_set_root: [0x22u8; 32],
-        },
-        slashed_offenders: vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
-        reconstituted_committee: vec![9, 10, 11, 12, 13],
-        recovery_seed: [0x99u8; 32],
-        fraud_bundle_root: [0xAAu8; 32],
-    };
-
-    // Sign RecoveryGenesisHeader with >= 2f_new + 1 (4 of 5) reconstituted honest validators (M-10).
+    // Simulate a 90% cartel Glass-Break recovery on shard 3, epoch 10 -> 11, shrinking 10 -> 5
+    // honest survivors+standby via an activated GlassBreakCoordinator (R12 C-03).
     let mut auth = vernam_rs::safety_finality::ValidatorAuthRegistry::new();
-    let mut rec_hdr = plan.build_genesis_header();
-    let rec_msg = rec_hdr.sign_bytes();
-    for &vid in &[9u64, 10, 11, 12, 13] {
+    let mut vkeys = std::collections::BTreeMap::new();
+    for vid in 0..=13u64 {
         let mut seed = [0u8; 32];
-        seed[0] = vid as u8;
+        seed[0] = (vid + 1) as u8;
         let k = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
         auth.register_public_key(k.public_key());
-        if vid <= 12 {
-            rec_hdr.signatures.push(k.sign_message(&rec_msg));
-        }
+        vkeys.insert(vid, k);
     }
+
+    let safe_cp = SubjectiveCheckpoint {
+        height: 100,
+        header_hash: [0x5Au8; 32],
+        state_root: [0x11u8; 32],
+        validator_set_root: [0x22u8; 32],
+    };
+    let mut gb = vernam_rs::glass_break::GlassBreakCoordinator::new(
+        3,
+        10,
+        (0..10u64).collect(),
+        safe_cp,
+        vernam_rs::dynamic_quorum::QuorumDiversityPolicy::default(),
+    )
+    .expect("create GlassBreakCoordinator");
+    let mut tok = vernam_rs::tokenomics::TokenomicsEngine::with_defaults();
+    for vid in 0..10u64 {
+        tok.register_genesis_validator(vid).unwrap();
+    }
+
+    let h_a = vernam_rs::safety_finality::BlockHeader {
+        shard_id: 3,
+        height: 101,
+        epoch: 10,
+        view: 0,
+        proposer_id: 0,
+        prev_header_hash: [0x5Au8; 32],
+        tx_root: [0xA1u8; 32],
+        state_root: [0x11u8; 32],
+        validator_set_root: [0x22u8; 32],
+        nullifier_root: [0x33u8; 32],
+        total_minted: 0,
+        total_burned: 0,
+        circulating_supply: 0,
+        timestamp_secs: 1000,
+    };
+    let mut h_b = h_a.clone();
+    h_b.tx_root = [0xB1u8; 32];
+    let msg_a = h_a.vote_sign_bytes(vernam_rs::safety_finality::VotePhase::Commit);
+    let msg_b = h_b.vote_sign_bytes(vernam_rs::safety_finality::VotePhase::Commit);
+    for evil in 0..9u64 {
+        let eq = vernam_rs::safety_finality::EquivocationProof {
+            validator_id: evil,
+            height: 101,
+            view_a: 0,
+            view_b: 0,
+            phase: vernam_rs::safety_finality::VotePhase::Commit,
+            phase_b: None,
+            sig_a: vkeys[&evil].sign_message(&msg_a),
+            header_a: h_a.clone(),
+            sig_b: vkeys[&evil].sign_message(&msg_b),
+            header_b: h_b.clone(),
+        };
+        let cert = UniversalFraudCert::from_verified_equivocation(3, &eq, &auth)
+            .expect("verified equivocation cert");
+        gb.ingest_fraud_cert(cert, &auth, &mut tok)
+            .expect("ingest cartel equivocation cert");
+    }
+    assert!(gb.is_frozen(), "9/10 equivocators (> f) must freeze GlassBreakCoordinator");
+
+    let candidates: Vec<vernam_rs::glass_break::RecoveryCandidate> = (9..=13u64)
+        .map(|vid| vernam_rs::glass_break::RecoveryCandidate {
+            validator_id: vid,
+            was_honest_core_survivor: vid == 9,
+            verified_pop_epochs: 10,
+            diversity: vernam_rs::dynamic_quorum::QuorumDiversityProfile {
+                os_family: (vid - 9) as u8,
+                cpu_isa: (vid - 9) as u8,
+                compiler_lineage: (vid - 9) as u8,
+                asn: 64_800 + vid as u32,
+                geo_cell_id: vid as u16,
+            },
+        })
+        .collect();
+    let plan = gb
+        .propose_reconstitution(&candidates, 5)
+        .expect("propose 5-member honest reconstitution plan");
+    assert_eq!(plan.reconstituted_committee.len(), 5);
+
+    // Sign RecoveryGenesisHeader with >= 2f_new + 1 (4 of 5) reconstituted honest validators (M-10).
+    let mut rec_hdr = plan.build_genesis_header();
+    let rec_msg = rec_hdr.sign_bytes();
+    for &vid in &plan.reconstituted_committee[..4] {
+        rec_hdr.signatures.push(vkeys[&vid].sign_message(&rec_msg));
+    }
+    let activated = gb
+        .activate_recovery(rec_hdr, &auth)
+        .expect("activate Glass-Break recovery");
 
     let mut ratchet = EpochRatchetEngine::new(10);
     let handed = handover_spdz_for_glass_break_plan(
+        &gb,
         &mut ratchet,
         &plan,
-        &rec_hdr,
+        &activated,
         &auth,
         5000,
         old_engine,

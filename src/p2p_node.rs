@@ -2361,7 +2361,7 @@ impl P2pNodeState {
         if peers_path.exists() {
             let raw_bytes = fs::read(&peers_path)?;
             let raw = self.decode_mac_envelope(b"VRNM_P2P_PEERS_V2", &raw_bytes, "peers.json")?;
-            let peers = parse_peers_json(&raw).map_err(|e| {
+            let peers = parse_persisted_peers_json(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("peers.json parse failed: {e}"),
@@ -9224,6 +9224,25 @@ fn parse_peers_json(json_str: &str) -> Result<Vec<PeerInfo>, String> {
     Ok(peers)
 }
 
+/// Parse locally MAC-authenticated (`VP2PMAC1`) `peers.json` persisted by THIS node.
+/// Preserves the locally verified `healthy` flag written by `try_persist_peers_json` so
+/// verified peers survive restarts while still skipping any `healthy: false` entries (H-08),
+/// whereas untrusted network gossip (`parse_peers_json`) unconditionally forces `healthy: false` (H-36).
+fn parse_persisted_peers_json(json_str: &str) -> Result<Vec<PeerInfo>, String> {
+    let val = parse_json(json_str)?;
+    let JsonValue::Array(items) = val else {
+        return Err("expected JSON array of peers".to_string());
+    };
+    let mut peers = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Ok(mut p) = peer_info_from_json(item) {
+            p.healthy = item.get_bool("healthy").unwrap_or(false);
+            peers.push(p);
+        }
+    }
+    Ok(peers)
+}
+
 fn parse_blocks_json(json_str: &str) -> Result<Vec<P2pBlock>, String> {
     let val = parse_json(json_str)?;
     let JsonValue::Array(items) = val else {
@@ -9296,6 +9315,13 @@ impl JsonValue {
     fn get_str(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key)? {
+            JsonValue::Bool(b) => Some(*b),
             _ => None,
         }
     }

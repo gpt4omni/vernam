@@ -1092,6 +1092,7 @@ fn fuzz_byzantine_regime2_dishonest_majority_spdz_freeze_and_glass_break() {
             .collect();
         let mut ratchet = EpochRatchetEngine::new(epoch);
         let handed = handover_spdz_for_glass_break_plan(
+            &gb,
             &mut ratchet,
             &plan,
             &activated,
