@@ -30,6 +30,7 @@ pub mod ct_hardening;
 pub mod dag_consensus;
 pub mod distributed_beaver;
 pub mod distributed_mpc;
+pub mod durable_session_l1;
 pub mod dynamic_quorum;
 pub mod entropy_beacon;
 pub mod entropy_harvester;

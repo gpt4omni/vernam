@@ -3740,8 +3740,12 @@ mod tests {
         );
 
         // M-16: Program emitting [(vendor_a, 50), (vendor_b, 0)] MUST be rejected (zero-amount padding transfer)!
-        let mut agent_wallet =
-            DelegatedAgentWallet::new(cert, agent_seed.clone(), agent_tree.clone()).unwrap();
+        let mut agent_wallet = DelegatedAgentWallet::new(
+            cert,
+            OtsSecretSeed::from_parts([0x32u8; 32], [0x42u8; 32]),
+            agent_tree.clone(),
+        )
+        .unwrap();
         let pad_bundle = AgiIntentBundle {
             bundle_id: 4,
             legs: vec![IntentLeg::InvokeProgram {
@@ -3930,7 +3934,7 @@ mod tests {
         tracker.register_cert(cert_expired.clone()).unwrap();
         let mut exp_wallet = DelegatedAgentWallet::new(
             cert_expired.clone(),
-            agent_seed.clone(),
+            OtsSecretSeed::from_master_seed(&[0xE2u8; 32]),
             agent_tree.clone(),
         )
         .unwrap();
@@ -3974,7 +3978,7 @@ mod tests {
         tracker.register_cert(cert_unref.clone()).unwrap();
         let mut unref_wallet = DelegatedAgentWallet::new(
             cert_unref.clone(),
-            agent_seed.clone(),
+            OtsSecretSeed::from_master_seed(&[0xE2u8; 32]),
             agent_tree.clone(),
         )
         .unwrap();

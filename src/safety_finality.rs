@@ -154,6 +154,8 @@ pub enum FinalityError {
     InvalidQuorumCertificate(String),
     /// Submitted fraud proof is invalid or does not prove misbehavior.
     InvalidFraudProof(String),
+    /// Header post-state commitments disagree with locally executed state transition.
+    ExecutionCommitmentMismatch(String),
     /// Invalid configuration parameter.
     InvalidConfig(&'static str),
 }
@@ -174,6 +176,9 @@ impl fmt::Display for FinalityError {
             }
             Self::InvalidQuorumCertificate(msg) => write!(f, "invalid quorum certificate: {msg}"),
             Self::InvalidFraudProof(msg) => write!(f, "invalid fraud proof: {msg}"),
+            Self::ExecutionCommitmentMismatch(msg) => {
+                write!(f, "execution commitment mismatch: {msg}")
+            }
             Self::InvalidConfig(msg) => write!(f, "invalid finality config: {msg}"),
         }
     }
@@ -390,6 +395,44 @@ impl BlockHeader {
             return Err(FinalityError::SupplyInvariantViolation(format!(
                 "circulating ({}) + burned ({}) != minted ({})",
                 self.circulating_supply, self.total_burned, self.total_minted
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify that this certified header's post-state commitments (`state_root`, `nullifier_root`,
+    /// `circulating_supply`, and `total_burned`) exactly match the locally executed post-state
+    /// commitments AND satisfy header supply conservation and epoch ceiling invariants.
+    pub fn verify_reconciled_execution(
+        &self,
+        local_state_root: &Digest32,
+        local_nullifier_root: &Digest32,
+        local_circulating_supply: u64,
+        local_total_burned: u64,
+    ) -> Result<(), FinalityError> {
+        self.check_supply_invariants()?;
+        if !ct_eq_32(&self.state_root, local_state_root) {
+            return Err(FinalityError::ExecutionCommitmentMismatch(
+                "certified header state_root does not match locally staged post-state root"
+                    .to_string(),
+            ));
+        }
+        if !ct_eq_32(&self.nullifier_root, local_nullifier_root) {
+            return Err(FinalityError::ExecutionCommitmentMismatch(
+                "certified header nullifier_root does not match locally staged nullifier root"
+                    .to_string(),
+            ));
+        }
+        if self.circulating_supply != local_circulating_supply {
+            return Err(FinalityError::ExecutionCommitmentMismatch(format!(
+                "certified header circulating_supply ({}) != locally executed circulating_supply ({local_circulating_supply})",
+                self.circulating_supply
+            )));
+        }
+        if self.total_burned != local_total_burned {
+            return Err(FinalityError::ExecutionCommitmentMismatch(format!(
+                "certified header total_burned ({}) != locally executed total_burned ({local_total_burned})",
+                self.total_burned
             )));
         }
         Ok(())
@@ -815,6 +858,9 @@ pub struct HashOtsValidatorKey {
     merkle_levels: Vec<Vec<[u8; VAL_WOTS_N]>>,
     merkle_root: [u8; VAL_WOTS_N],
     next_leaf: AtomicU32,
+    /// Optional fsync-gated monotonic OTS WAL (`vernam_persist::OtsWalStore`) guaranteeing
+    /// burn-before-sign leaf persistence across process restarts.
+    wal: Option<std::sync::Mutex<vernam_persist::OtsWalStore>>,
     pub public_commitment: Digest32,
 }
 
@@ -825,6 +871,7 @@ impl fmt::Debug for HashOtsValidatorKey {
             .field("secret_seed", &"[REDACTED]")
             .field("tree_height", &self.tree_height)
             .field("next_leaf", &self.next_leaf.load(Ordering::Relaxed))
+            .field("durable_wal_backed", &self.wal.is_some())
             .field("public_commitment", &self.public_commitment)
             .finish()
     }
@@ -912,8 +959,83 @@ impl HashOtsValidatorKey {
             merkle_levels: levels,
             merkle_root,
             next_leaf: AtomicU32::new(0),
+            wal: None,
             public_commitment,
         }
+    }
+
+    /// Open or initialize a crash-safe, WAL-backed stateful Merkle WOTS+ validator key using
+    /// `vernam_persist::OtsWalStore` (`nest_ots_wal.bin` + `nest_ots_hwm.bin` + exclusive lock)
+    /// inside `wal_dir`.
+    ///
+    /// Restores the durably persisted monotonic leaf counter across restarts and guarantees
+    /// `fsync` + atomic rename + directory `fsync` BEFORE any WOTS+ signature is computed.
+    pub fn open_durable(
+        validator_id: ValidatorId,
+        secret_seed: [u8; 32],
+        chain_id: u64,
+        wal_dir: impl AsRef<std::path::Path>,
+    ) -> Result<Self, FinalityError> {
+        Self::open_durable_with_height(
+            validator_id,
+            secret_seed,
+            DEFAULT_VAL_WOTS_HEIGHT,
+            chain_id,
+            wal_dir,
+        )
+    }
+
+    /// Durable WAL-backed counterpart to [`Self::from_seed_with_height`] with explicit tree height.
+    pub fn open_durable_with_height(
+        validator_id: ValidatorId,
+        secret_seed: [u8; 32],
+        tree_height: u8,
+        chain_id: u64,
+        wal_dir: impl AsRef<std::path::Path>,
+    ) -> Result<Self, FinalityError> {
+        let h = tree_height.clamp(MIN_VAL_WOTS_HEIGHT, MAX_VAL_WOTS_HEIGHT);
+        let max_leaves = 1u64 << h;
+        let mut wal_seed = domain_digest_256(
+            b"VRNM_VAL_OTS_WAL_SEED_V1",
+            &[&validator_id.to_le_bytes(), &chain_id.to_le_bytes(), &secret_seed],
+        );
+        let wal = vernam_persist::OtsWalStore::open(wal_dir, chain_id, wal_seed).map_err(|_| {
+            crate::ct_hardening::zeroize_bytes(&mut wal_seed);
+            FinalityError::InvalidConfig(
+                "failed to open durable OtsWalStore for HashOtsValidatorKey",
+            )
+        })?;
+        crate::ct_hardening::zeroize_bytes(&mut wal_seed);
+        let persisted_next = wal.next_leaf_index();
+        if persisted_next > max_leaves {
+            return Err(FinalityError::InvalidConfig(
+                "persisted OtsWalStore leaf index exceeds HashOtsValidatorKey tree capacity",
+            ));
+        }
+        let mut key = Self::from_seed_with_height(validator_id, secret_seed, h);
+        key.next_leaf = AtomicU32::new(persisted_next as u32);
+        key.wal = Some(std::sync::Mutex::new(wal));
+        Ok(key)
+    }
+
+    /// Returns `true` when this validator key is backed by an fsync-gated durable `OtsWalStore`.
+    #[inline]
+    pub fn is_durable_wal_backed(&self) -> bool {
+        self.wal.is_some()
+    }
+
+    /// Parse the 32-bit WOTS+ leaf index embedded in a canonical `VW2+` signature byte vector.
+    #[inline]
+    pub fn parse_sig_leaf_index(sig_bytes: &[u8]) -> Option<u32> {
+        if sig_bytes.len() < 9 || &sig_bytes[0..4] != b"VW2+" {
+            return None;
+        }
+        Some(u32::from_le_bytes([
+            sig_bytes[5],
+            sig_bytes[6],
+            sig_bytes[7],
+            sig_bytes[8],
+        ]))
     }
 
     fn leaf_chain_secret(
@@ -955,26 +1077,63 @@ impl HashOtsValidatorKey {
         self.next_leaf.load(Ordering::Acquire)
     }
 
-    /// Atomically burn the next WOTS+ leaf and sign `msg`, returning `Err` if exhausted.
+    /// Atomically burn the next WOTS+ leaf and sign `msg`, returning `Err` if exhausted or if
+    /// durable WAL persistence fails.
+    ///
+    /// When backed by a durable `OtsWalStore` (via [`Self::open_durable`]), atomically burns and
+    /// `fsync`s the leaf index to disk BEFORE computing or returning any WOTS+ signature.
     ///
     /// Wire encoding of `ots_sig_bytes`:
     /// `b"VW2+"(4) | tree_height(1) | leaf_index(4) | sig_rand(16) | wots_chains(35 * 16 = 560) | auth_path(tree_height * 16)`
     pub fn try_sign_message(&self, msg: &[u8]) -> Result<ValidatorVoteSig, FinalityError> {
         let max_leaves = 1u32 << self.tree_height;
-        // Burn-before-sign via CAS loop so no leaf index can EVER be reused or wrap around.
-        let leaf_idx = loop {
-            let cur = self.next_leaf.load(Ordering::Acquire);
-            if cur >= max_leaves {
+        let leaf_idx = if let Some(ref wal_mtx) = self.wal {
+            let mut wal = wal_mtx.lock().map_err(|_| {
+                FinalityError::InvalidConfig("HashOtsValidatorKey durable WAL mutex poisoned")
+            })?;
+            let next_u64 = wal.next_leaf_index();
+            if next_u64 >= max_leaves as u64 {
                 return Err(FinalityError::InvalidConfig(
                     "HashOtsValidatorKey exhausted all one-time WOTS+ leaves; rotate key",
                 ));
             }
-            if self
-                .next_leaf
-                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break cur;
+            let msg_digest = domain_digest_256(
+                b"VRNM_VAL_WOTS_WAL_MSG_V1",
+                &[&self.validator_id.to_le_bytes(), msg],
+            );
+            let burned = wal.burn_leaf_and_fsync(msg_digest, 1).map_err(|_| {
+                FinalityError::InvalidConfig(
+                    "HashOtsValidatorKey durable WAL burn_leaf_and_fsync failed",
+                )
+            })?;
+            let burned_u64 = burned.consume_for_signing(|idx, _, _| idx);
+            let burned_u32 = u32::try_from(burned_u64).map_err(|_| {
+                FinalityError::InvalidConfig("HashOtsValidatorKey WAL leaf index overflow")
+            })?;
+            if burned_u32 >= max_leaves {
+                return Err(FinalityError::InvalidConfig(
+                    "HashOtsValidatorKey exhausted all one-time WOTS+ leaves; rotate key",
+                ));
+            }
+            let updated_next = wal.next_leaf_index().min(max_leaves as u64) as u32;
+            self.next_leaf.store(updated_next, Ordering::Release);
+            burned_u32
+        } else {
+            // Ephemeral in-memory CAS burn-before-sign loop (for test / non-persistent use only).
+            loop {
+                let cur = self.next_leaf.load(Ordering::Acquire);
+                if cur >= max_leaves {
+                    return Err(FinalityError::InvalidConfig(
+                        "HashOtsValidatorKey exhausted all one-time WOTS+ leaves; rotate key",
+                    ));
+                }
+                if self
+                    .next_leaf
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break cur;
+                }
             }
         };
 
@@ -1041,6 +1200,17 @@ impl HashOtsValidatorKey {
             ots_sig_bytes: sig_bytes,
             uss_tag: None,
         })
+    }
+
+    /// Strictly durable burn-before-sign helper requiring an attached `OtsWalStore`.
+    /// Fails closed if this key was constructed via ephemeral `from_seed*` without a durable WAL.
+    pub fn sign_durable(&self, msg: &[u8]) -> Result<ValidatorVoteSig, FinalityError> {
+        if self.wal.is_none() {
+            return Err(FinalityError::InvalidConfig(
+                "sign_durable requires a WAL-backed HashOtsValidatorKey (use open_durable)",
+            ));
+        }
+        self.try_sign_message(msg)
     }
 
     /// Produce a transferable one-time Merkle WOTS+ signature on `msg`, strictly burning one leaf.
@@ -2637,6 +2807,12 @@ impl FinalityGuard {
             self.current_epoch = epoch;
         }
         Ok(())
+    }
+
+    /// Configured BFT committee size for this finality guard.
+    #[inline]
+    pub const fn committee_size(&self) -> usize {
+        self.committee_size
     }
 
     /// Restore safety-freeze & slashed-equivocator state directly on restart (H-21).

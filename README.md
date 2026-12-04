@@ -40,13 +40,15 @@ Intel i9-11900 (8 AVX-512IFMA cores / 16 threads, `./target/release/vernam-bench
 | Shielded `(3-of-4)` SPDZ (52-bit) | **19.8k TPS online** / **912 TPS prep+online** (`prep 2.14 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
 | Owned-object fast path | **7.44M TPS exec** / **1.68M TPS pre-sign+exec** | 8 independent single-node non-consensus clusters, counterparty-bound zero-sum transfers, per-round keygen timed in pre-sign |
 | L2 streaming channels (full tick) | **1,280 ns/tick** (`780k ticks/s` 1T, `238 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + full 256-bit PQ WOTS+ height-8 checkpointing |
-| Production `DurableKernel` L1 (Track G, 16T) | **14,304 TPS** (tmpfs) / **12,584 TPS** (real NVMe `btrfs` `fsync`) | Single-shard `10 x 2,048` waves: parallel 16T full asymmetric SHA3-256 WOTS+ `VerifiedAuth` + atomic `MANIFEST.current` commit + `fsync` + full reboot verify (`142-159 ms` p50 wave) |
+| Production `DurableKernel` L1 (Track G, 16T raw WOTS+) | **14,304 TPS** (tmpfs) / **12,584 TPS** (real NVMe `btrfs` `fsync`) | Single-shard `10 x 2,048` waves: parallel 16T full asymmetric SHA3-256 WOTS+ `VerifiedAuth` + atomic `MANIFEST.current` commit + `fsync` + full reboot verify (`142-159 ms` p50 wave) |
+| Production `DurableKernel` L1 (Track H, 16 shards, WOTS+ sessions + CW-MAC) | **25.03M TPS** (tmpfs) / **16.06M TPS** (real NVMe `btrfs` `fsync`; **14.91M TPS** amortized incl. 512 WOTS+ certs) | 16 shards x 16T, `8,388,608` txs: cold WOTS+ `SessionDelegationCert` + live SHAKE256 pads + AVX-512IFMA 127-bit CW-MAC + 3-of-4 BFT WOTS+ QC + atomic `DurableKernel` `fsync` + cold reboot verify (`vernam-bench durable-1000x`) |
+| Live 4-node hardened daemon (`vernam-rs testnet --hardened`) | **1.39M TPS** 4-node converged (**1.58M TPS** Node-0 ingress, `10.50 ms` p50) | 4 real OS processes on localhost TCP (`524,288` txs, `VRWV` binary waves): WOTS+ sessions + AVX-512IFMA CW-MAC re-verified independently on all 4 nodes + append-only `waves.wal` `fdatasync` + persistent keep-alive P2P replication (`vernam-rs bench-live`) |
 
 ---
 
 ## Build & Run
 
-Requires Rust `>= 1.85`:
+Requires Rust `>= 1.94`:
 
 ```bash
 git clone https://github.com/gpt4omni/vernam.git

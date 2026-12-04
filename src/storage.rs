@@ -4872,12 +4872,77 @@ fn load_safety_freeze_latch(
 /// Write-ahead pending commit metadata persisted in `kernel_guard_anchor.bin` BEFORE calling
 /// `DurableKernel::commit_wave` so a crash between `commit_wave` and post-commit anchor update
 /// reconciles deterministically against `MANIFEST.current` on reboot (`H-01`).
+/// Locally executed post-state commitments verified to match a certified BFT `BlockHeader`
+/// before committing a hardened QC bridge checkpoint into Ring 0 `DurableKernel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconciledQcExecution {
+    pub state_root: [u8; 32],
+    pub nullifier_root: [u8; 32],
+    pub circulating_supply: u64,
+    pub total_burned: u64,
+    pub total_minted: u64,
+}
+
+impl ReconciledQcExecution {
+    const BYTE_LEN: usize = 32 + 32 + 8 + 8 + 8;
+
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.state_root);
+        buf.extend_from_slice(&self.nullifier_root);
+        buf.extend_from_slice(&self.circulating_supply.to_le_bytes());
+        buf.extend_from_slice(&self.total_burned.to_le_bytes());
+        buf.extend_from_slice(&self.total_minted.to_le_bytes());
+    }
+
+    fn decode_from(slice: &[u8]) -> Option<Self> {
+        if slice.len() < Self::BYTE_LEN {
+            return None;
+        }
+        let mut state_root = [0u8; 32];
+        state_root.copy_from_slice(&slice[0..32]);
+        let mut nullifier_root = [0u8; 32];
+        nullifier_root.copy_from_slice(&slice[32..64]);
+        let circulating_supply = u64::from_le_bytes(slice[64..72].try_into().ok()?);
+        let total_burned = u64::from_le_bytes(slice[72..80].try_into().ok()?);
+        let total_minted = u64::from_le_bytes(slice[80..88].try_into().ok()?);
+        Some(Self {
+            state_root,
+            nullifier_root,
+            circulating_supply,
+            total_burned,
+            total_minted,
+        })
+    }
+}
+
+/// Deterministic zero-balance protocol fee-sink slot used ONLY when `genesis_accounts` is
+/// explicitly empty (`&[]`, e.g. `genesis/mainnet.json` zero-premine) so Ring 0 initializes
+/// with `0` balances, `0` total_minted, `0` circulating_supply, and `0` express_balances_sum
+/// while keeping `AccountId(0)` registered for empty-wave fee-recipient checks.
+fn zero_balance_genesis_fee_sink() -> ([u8; 32], u64) {
+    let mut sink_key = [0u8; 32];
+    sink_key[0..8].copy_from_slice(b"FEESINK0");
+    let sink = vernam_primitives::proof_tokens::derive_signer_addr(&sink_key);
+    (sink, 0u64)
+}
+
+/// Explicit demo/devnet treasury allocation (`1_000_000_000 vern` = 10 VRNM) for tests or
+/// local devnets that explicitly opt into a pre-funded treasury. Never injected silently when
+/// callers pass an empty `&[]` genesis allocation slice.
+pub fn default_dev_treasury_allocation() -> ([u8; 32], u64) {
+    let mut treasury_key = [0u8; 32];
+    treasury_key[0..8].copy_from_slice(b"TREASURY");
+    let treasury = vernam_primitives::proof_tokens::derive_signer_addr(&treasury_key);
+    (treasury, 1_000_000_000u64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAnchorCommit {
     generation: u64,
     target_kernel_height: u64,
     epoch: u64,
     qc_header_hash: Option<[u8; 32]>,
+    reconciled: Option<ReconciledQcExecution>,
 }
 
 /// Persisted MAC-authenticated monotonic guard anchor (`C-01`, `H-01`, `H-02`, `M-07`, `L-03`, `HIGH-5`).
@@ -4903,6 +4968,8 @@ struct KernelGuardAnchor {
     bound_header_hash: [u8; 32],
     /// HIGH-5: Write-ahead expected `manifest_seq` for an in-flight `commit_wave` or leaf-burn bump.
     pending_manifest_seq: Option<u64>,
+    /// Reconciled post-state execution commitments from the last committed hardened QC block.
+    last_qc_reconciled: Option<ReconciledQcExecution>,
 }
 
 fn kernel_guard_anchor_mac(manifest_seed: &[u8; 32], chain_id: u64, body: &[u8]) -> [u8; 32] {
@@ -4926,11 +4993,17 @@ fn load_kernel_guard_anchor(
         Err(e) => return Err(format!("L-03: failed to read {}: {e}", path.display())),
     };
     // Magic(4) + epoch(8) + has_qc(1) + qc_hash(32) + has_freeze(1) + reason_len(4) + mac(32) = 82 min
-    if raw.len() < 82 || (&raw[0..4] != b"VGA1" && &raw[0..4] != b"VGA2" && &raw[0..4] != b"VGA3") {
+    if raw.len() < 82
+        || (&raw[0..4] != b"VGA1"
+            && &raw[0..4] != b"VGA2"
+            && &raw[0..4] != b"VGA3"
+            && &raw[0..4] != b"VGA4")
+    {
         return Err(format!("L-03: corrupt guard anchor header in {}", path.display()));
     }
     let is_v1 = &raw[0..4] == b"VGA1";
     let is_v3 = &raw[0..4] == b"VGA3";
+    let is_v4 = &raw[0..4] == b"VGA4";
     let body = &raw[..raw.len() - 32];
     let mut stored_mac = [0u8; 32];
     stored_mac.copy_from_slice(&raw[raw.len() - 32..]);
@@ -4975,13 +5048,14 @@ fn load_kernel_guard_anchor(
             bound_manifest_seq: 0,
             bound_header_hash: [0u8; 32],
             pending_manifest_seq: None,
+            last_qc_reconciled: None,
         }));
     }
 
-    // VGA2/VGA3 fields: gen(8) + next_leaf(8) + base_h(8) + prev_gen_hash(32) + has_pending(1) [=57]
+    // VGA2/VGA3/VGA4 fields: gen(8) + next_leaf(8) + base_h(8) + prev_gen_hash(32) + has_pending(1) [=57]
     let mut pos = reason_end;
     if body.len().saturating_sub(pos) < 57 {
-        return Err(format!("L-03: truncated VGA2/VGA3 guard anchor in {}", path.display()));
+        return Err(format!("L-03: truncated VGA2/VGA3/VGA4 guard anchor in {}", path.display()));
     }
     let bridge_generation = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
     pos += 8;
@@ -4994,9 +5068,9 @@ fn load_kernel_guard_anchor(
     pos += 32;
     let has_pending = body[pos];
     pos += 1;
-    let pending_commit = if has_pending != 0 {
+    let mut pending_commit = if has_pending != 0 {
         if body.len().saturating_sub(pos) < 57 {
-            return Err(format!("L-03: corrupt VGA2/VGA3 pending commit in {}", path.display()));
+            return Err(format!("L-03: corrupt VGA2/VGA3/VGA4 pending commit in {}", path.display()));
         }
         let generation = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
         pos += 8;
@@ -5014,15 +5088,16 @@ fn load_kernel_guard_anchor(
             target_kernel_height,
             epoch,
             qc_header_hash: if has_pqc != 0 { Some(pqc) } else { None },
+            reconciled: None,
         })
     } else {
         None
     };
 
-    let (bound_manifest_seq, bound_header_hash, pending_manifest_seq) = if is_v3 {
-        // VGA3 trailing fields: bound_manifest_seq(8) + bound_header_hash(32) + has_pending_seq(1) [+ pending_seq(8)]
+    let (bound_manifest_seq, bound_header_hash, pending_manifest_seq, last_qc_reconciled) = if is_v3 || is_v4 {
+        // VGA3/VGA4 fields: bound_manifest_seq(8) + bound_header_hash(32) + has_pending_seq(1) [+ pending_seq(8)]
         if body.len().saturating_sub(pos) < 41 {
-            return Err(format!("HIGH-5: truncated VGA3 manifest binding in {}", path.display()));
+            return Err(format!("HIGH-5: truncated VGA3/VGA4 manifest binding in {}", path.display()));
         }
         let b_seq = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
         pos += 8;
@@ -5032,8 +5107,8 @@ fn load_kernel_guard_anchor(
         let has_pseq = body[pos];
         pos += 1;
         let p_seq = if has_pseq != 0 {
-            if body.len().saturating_sub(pos) != 8 {
-                return Err(format!("HIGH-5: corrupt VGA3 pending_manifest_seq in {}", path.display()));
+            if body.len().saturating_sub(pos) < 8 {
+                return Err(format!("HIGH-5: corrupt VGA3/VGA4 pending_manifest_seq in {}", path.display()));
             }
             let v = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
             pos += 8;
@@ -5041,15 +5116,52 @@ fn load_kernel_guard_anchor(
         } else {
             None
         };
+        let last_rec = if is_v4 {
+            if body.len().saturating_sub(pos) < 1 {
+                return Err(format!("truncated VGA4 last_qc_reconciled flag in {}", path.display()));
+            }
+            let has_last_rec = body[pos];
+            pos += 1;
+            let lr = if has_last_rec != 0 {
+                if body.len().saturating_sub(pos) < ReconciledQcExecution::BYTE_LEN {
+                    return Err(format!("truncated VGA4 last_qc_reconciled body in {}", path.display()));
+                }
+                let rec = ReconciledQcExecution::decode_from(&body[pos..pos + ReconciledQcExecution::BYTE_LEN])
+                    .ok_or_else(|| format!("malformed VGA4 last_qc_reconciled in {}", path.display()))?;
+                pos += ReconciledQcExecution::BYTE_LEN;
+                Some(rec)
+            } else {
+                None
+            };
+            if body.len().saturating_sub(pos) < 1 {
+                return Err(format!("truncated VGA4 pending_reconciled flag in {}", path.display()));
+            }
+            let has_pend_rec = body[pos];
+            pos += 1;
+            if has_pend_rec != 0 {
+                if body.len().saturating_sub(pos) < ReconciledQcExecution::BYTE_LEN {
+                    return Err(format!("truncated VGA4 pending_reconciled body in {}", path.display()));
+                }
+                let rec = ReconciledQcExecution::decode_from(&body[pos..pos + ReconciledQcExecution::BYTE_LEN])
+                    .ok_or_else(|| format!("malformed VGA4 pending_reconciled in {}", path.display()))?;
+                pos += ReconciledQcExecution::BYTE_LEN;
+                if let Some(ref mut pc) = pending_commit {
+                    pc.reconciled = Some(rec);
+                }
+            }
+            lr
+        } else {
+            None
+        };
         if pos != body.len() {
-            return Err(format!("HIGH-5: trailing bytes in VGA3 guard anchor {}", path.display()));
+            return Err(format!("HIGH-5: trailing bytes in VGA3/VGA4 guard anchor {}", path.display()));
         }
-        (b_seq, b_hash, p_seq)
+        (b_seq, b_hash, p_seq, last_rec)
     } else {
         if pos != body.len() {
             return Err(format!("L-03: trailing bytes in VGA2 guard anchor {}", path.display()));
         }
-        (0, [0u8; 32], None)
+        (0, [0u8; 32], None, None)
     };
 
     Ok(Some(KernelGuardAnchor {
@@ -5064,6 +5176,7 @@ fn load_kernel_guard_anchor(
         bound_manifest_seq,
         bound_header_hash,
         pending_manifest_seq,
+        last_qc_reconciled,
     }))
 }
 
@@ -5081,8 +5194,21 @@ fn save_kernel_guard_anchor(
     let capped_len = reason_bytes.len().min(1024);
     let pending_extra = if anchor.pending_commit.is_some() { 57 } else { 0 };
     let pseq_extra = if anchor.pending_manifest_seq.is_some() { 8 } else { 0 };
-    let mut buf = Vec::with_capacity(50 + capped_len + 57 + pending_extra + 41 + pseq_extra + 32);
-    buf.extend_from_slice(b"VGA3");
+    let last_rec_extra = if anchor.last_qc_reconciled.is_some() {
+        ReconciledQcExecution::BYTE_LEN
+    } else {
+        0
+    };
+    let pend_rec = anchor.pending_commit.as_ref().and_then(|p| p.reconciled);
+    let pend_rec_extra = if pend_rec.is_some() {
+        ReconciledQcExecution::BYTE_LEN
+    } else {
+        0
+    };
+    let mut buf = Vec::with_capacity(
+        50 + capped_len + 57 + pending_extra + 41 + pseq_extra + 2 + last_rec_extra + pend_rec_extra + 32,
+    );
+    buf.extend_from_slice(b"VGA4");
     buf.extend_from_slice(&anchor.last_verified_epoch.to_le_bytes());
     match anchor.last_qc_header_hash {
         Some(h) => {
@@ -5128,6 +5254,24 @@ fn save_kernel_guard_anchor(
         Some(pseq) => {
             buf.push(1);
             buf.extend_from_slice(&pseq.to_le_bytes());
+        }
+        None => {
+            buf.push(0);
+        }
+    }
+    match anchor.last_qc_reconciled {
+        Some(rec) => {
+            buf.push(1);
+            rec.encode_into(&mut buf);
+        }
+        None => {
+            buf.push(0);
+        }
+    }
+    match pend_rec {
+        Some(rec) => {
+            buf.push(1);
+            rec.encode_into(&mut buf);
         }
         None => {
             buf.push(0);
@@ -5654,6 +5798,36 @@ impl HashOtsBootStatusAck {
         }
     }
 
+    /// Fallible variant of [`Self::sign`] propagating WAL persistence or leaf-exhaustion errors.
+    pub fn try_sign(
+        key: &crate::safety_finality::HashOtsValidatorKey,
+        chain_id: u64,
+        boot_nonce: [u8; 32],
+        tip_height: u64,
+        tip_header_hash: [u8; 32],
+        safety_frozen: bool,
+    ) -> Result<Self, String> {
+        let msg = hash_ots_boot_ack_sign_bytes(
+            chain_id,
+            &boot_nonce,
+            tip_height,
+            &tip_header_hash,
+            safety_frozen,
+        );
+        let signature = key
+            .try_sign_message(&msg)
+            .map_err(|e| format!("failed to sign HashOtsBootStatusAck: {e}"))?;
+        Ok(Self {
+            validator_id: key.validator_id,
+            chain_id,
+            boot_nonce,
+            tip_height,
+            tip_header_hash,
+            safety_frozen,
+            signature,
+        })
+    }
+
     /// Cryptographically verify this peer boot status attestation against `verifier`.
     pub fn verify(&self, verifier: &dyn crate::safety_finality::ConsensusAuthVerifier) -> bool {
         if self.signature.validator_id != self.validator_id {
@@ -5677,7 +5851,7 @@ fn qc_bridge_binding_digest(
     prev_gen_manifest_hash: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_QC_BRIDGE_BIND_V2");
+    h.update(b"VRNM_QC_BRIDGE_BIND_V3");
     h.update(&chain_id.to_le_bytes());
     h.update(&bridge_generation.to_le_bytes());
     h.update(prev_gen_manifest_hash);
@@ -5686,6 +5860,10 @@ fn qc_bridge_binding_digest(
     h.update(&header.epoch.to_le_bytes());
     h.update(&header.header_hash());
     h.update(&header.state_root);
+    h.update(&header.nullifier_root);
+    h.update(&header.circulating_supply.to_le_bytes());
+    h.update(&header.total_burned.to_le_bytes());
+    h.update(&header.total_minted.to_le_bytes());
     h.finalize()
 }
 
@@ -5830,6 +6008,8 @@ pub struct LiveDurableKernelGuard {
     last_verified_epoch: u64,
     /// H-02: Last committed QC bridge `BlockHeader::header_hash()` for contiguous parent linkage.
     last_qc_header_hash: Option<[u8; 32]>,
+    /// Reconciled post-state commitments from the last committed hardened QC block.
+    last_qc_reconciled: Option<ReconciledQcExecution>,
     /// CRIT-1: Current bridge/local signer generation (rotates in-place before WOTS+ leaf exhaustion).
     bridge_generation: u64,
     /// C-01: Strictly monotonic next unused WOTS+ leaf index within `bridge_generation`.
@@ -5899,7 +6079,7 @@ impl LiveDurableKernelGuard {
         genesis_accounts: &[([u8; 32], u64)],
     ) -> Result<Self, String> {
         use vernam_persist::{AccountId, DurableKernel};
-        use vernam_primitives::proof_tokens::{compute_committee_root, derive_signer_addr};
+        use vernam_primitives::proof_tokens::compute_committee_root;
 
         validate_non_public_node_seed(&manifest_secret_key)?;
         if committee_keys.len() < 4 {
@@ -5933,10 +6113,7 @@ impl LiveDurableKernelGuard {
 
         let default_genesis: Vec<([u8; 32], u64)>;
         let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
-            let mut treasury_key = [0u8; 32];
-            treasury_key[0..8].copy_from_slice(b"TREASURY");
-            let treasury = derive_signer_addr(&treasury_key);
-            default_genesis = vec![(treasury, 1_000_000_000u64)];
+            default_genesis = vec![zero_balance_genesis_fee_sink()];
             &default_genesis
         } else {
             genesis_accounts
@@ -5987,6 +6164,7 @@ impl LiveDurableKernelGuard {
         };
         let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
         let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_qc_reconciled = anchor.last_qc_reconciled;
         // H-01: Reconcile any write-ahead pending commit against MANIFEST.current's actual height.
         if let Some(pending) = anchor.pending_commit
             && pending.generation == 0
@@ -5995,6 +6173,9 @@ impl LiveDurableKernelGuard {
             last_verified_epoch = last_verified_epoch.max(pending.epoch);
             if let Some(h) = pending.qc_header_hash {
                 last_qc_header_hash = Some(h);
+            }
+            if let Some(rec) = pending.reconciled {
+                last_qc_reconciled = Some(rec);
             }
         }
 
@@ -6015,6 +6196,7 @@ impl LiveDurableKernelGuard {
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            last_qc_reconciled,
             bridge_generation: 0,
             next_bridge_leaf: 0,
             base_height: 0,
@@ -6046,7 +6228,6 @@ impl LiveDurableKernelGuard {
         genesis_accounts: &[([u8; 32], u64)],
     ) -> Result<Self, String> {
         use vernam_persist::{AccountId, DurableKernel};
-        use vernam_primitives::proof_tokens::derive_signer_addr;
 
         validate_non_public_node_seed(&node_seed)?;
 
@@ -6078,10 +6259,7 @@ impl LiveDurableKernelGuard {
 
         let default_genesis: Vec<([u8; 32], u64)>;
         let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
-            let mut treasury_key = [0u8; 32];
-            treasury_key[0..8].copy_from_slice(b"TREASURY");
-            let treasury = derive_signer_addr(&treasury_key);
-            default_genesis = vec![(treasury, 1_000_000_000u64)];
+            default_genesis = vec![zero_balance_genesis_fee_sink()];
             &default_genesis
         } else {
             genesis_accounts
@@ -6163,6 +6341,7 @@ impl LiveDurableKernelGuard {
         };
         let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
         let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_qc_reconciled = anchor.last_qc_reconciled;
         // H-01: Reconcile any write-ahead pending commit against MANIFEST.current's actual height.
         if let Some(pending) = anchor.pending_commit
             && pending.generation == active_gen
@@ -6171,6 +6350,9 @@ impl LiveDurableKernelGuard {
             last_verified_epoch = last_verified_epoch.max(pending.epoch);
             if let Some(h) = pending.qc_header_hash {
                 last_qc_header_hash = Some(h);
+            }
+            if let Some(rec) = pending.reconciled {
+                last_qc_reconciled = Some(rec);
             }
         }
         let next_bridge_leaf = if rolled_over_on_crash {
@@ -6202,6 +6384,7 @@ impl LiveDurableKernelGuard {
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            last_qc_reconciled,
             bridge_generation: active_gen,
             next_bridge_leaf,
             base_height: anchor.base_height,
@@ -6236,6 +6419,17 @@ impl LiveDurableKernelGuard {
         res
     }
 
+    /// Open an explicit local single-node devnet kernel pre-funded with the demo treasury
+    /// allocation (`1_000_000_000 vern` = 10 VRNM). Forbidden in mainnet builds.
+    pub fn open_or_genesis_with_dev_treasury(
+        base_dir: impl AsRef<Path>,
+        chain_id: u64,
+        node_seed: [u8; 32],
+    ) -> Result<Self, String> {
+        let dev_treasury = [default_dev_treasury_allocation()];
+        Self::open_or_genesis(base_dir, chain_id, node_seed, &dev_treasury)
+    }
+
     /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
     /// fresh Genesis kernel in explicit [`LiveKernelConsensusMode::LocalSingleNodeTestnet`] mode.
     ///
@@ -6250,7 +6444,6 @@ impl LiveDurableKernelGuard {
         genesis_accounts: &[([u8; 32], u64)],
     ) -> Result<Self, String> {
         use vernam_persist::{AccountId, DurableKernel};
-        use vernam_primitives::proof_tokens::derive_signer_addr;
 
         if cfg!(feature = "mainnet") {
             return Err(
@@ -6287,10 +6480,7 @@ impl LiveDurableKernelGuard {
 
         let default_genesis: Vec<([u8; 32], u64)>;
         let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
-            let mut treasury_key = [0u8; 32];
-            treasury_key[0..8].copy_from_slice(b"TREASURY");
-            let treasury = derive_signer_addr(&treasury_key);
-            default_genesis = vec![(treasury, 1_000_000_000u64)];
+            default_genesis = vec![zero_balance_genesis_fee_sink()];
             &default_genesis
         } else {
             genesis_accounts
@@ -6370,6 +6560,7 @@ impl LiveDurableKernelGuard {
         };
         let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
         let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_qc_reconciled = anchor.last_qc_reconciled;
         if let Some(pending) = anchor.pending_commit
             && pending.generation == active_gen
             && kernel.header().height() == pending.target_kernel_height
@@ -6377,6 +6568,9 @@ impl LiveDurableKernelGuard {
             last_verified_epoch = last_verified_epoch.max(pending.epoch);
             if let Some(h) = pending.qc_header_hash {
                 last_qc_header_hash = Some(h);
+            }
+            if let Some(rec) = pending.reconciled {
+                last_qc_reconciled = Some(rec);
             }
         }
         let next_bridge_leaf = if rolled_over_on_crash {
@@ -6408,6 +6602,7 @@ impl LiveDurableKernelGuard {
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            last_qc_reconciled,
             bridge_generation: active_gen,
             next_bridge_leaf,
             base_height: anchor.base_height,
@@ -6458,6 +6653,7 @@ impl LiveDurableKernelGuard {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     #[inline]
     fn kernel(&self) -> &vernam_persist::DurableKernel {
         self.kernel
@@ -6917,7 +7113,56 @@ impl LiveDurableKernelGuard {
             bound_manifest_seq: self.manifest_seq(),
             bound_header_hash: self.header().compute_header_hash(),
             pending_manifest_seq: self.pending_manifest_seq,
+            last_qc_reconciled: self.last_qc_reconciled,
         }
+    }
+
+    /// Last committed hardened QC `BlockHeader::header_hash()`.
+    #[inline]
+    pub const fn last_qc_header_hash(&self) -> Option<[u8; 32]> {
+        self.last_qc_header_hash
+    }
+
+    /// Last reconciled hardened QC post-state commitments persisted in `kernel_guard_anchor.bin`.
+    #[inline]
+    pub const fn last_qc_reconciled(&self) -> Option<ReconciledQcExecution> {
+        self.last_qc_reconciled
+    }
+
+    /// Last committed hardened QC `state_root` (if at least one QC block has been committed).
+    #[inline]
+    pub fn last_qc_state_root(&self) -> Option<[u8; 32]> {
+        self.last_qc_reconciled.map(|r| r.state_root)
+    }
+
+    /// Last committed hardened QC `nullifier_root` (if at least one QC block has been committed).
+    #[inline]
+    pub fn last_qc_nullifier_root(&self) -> Option<[u8; 32]> {
+        self.last_qc_reconciled.map(|r| r.nullifier_root)
+    }
+
+    /// Last reconciled hardened QC circulating supply (falls back to Ring 0 supply at genesis).
+    #[inline]
+    pub fn last_qc_circulating_supply(&self) -> u64 {
+        self.last_qc_reconciled
+            .map(|r| r.circulating_supply)
+            .unwrap_or_else(|| self.header().supply().circulating_supply)
+    }
+
+    /// Last reconciled hardened QC cumulative burned supply (falls back to Ring 0 supply at genesis).
+    #[inline]
+    pub fn last_qc_total_burned(&self) -> u64 {
+        self.last_qc_reconciled
+            .map(|r| r.total_burned)
+            .unwrap_or_else(|| self.header().supply().total_burned)
+    }
+
+    /// Last reconciled hardened QC cumulative minted supply (falls back to Ring 0 supply at genesis).
+    #[inline]
+    pub fn last_qc_total_minted(&self) -> u64 {
+        self.last_qc_reconciled
+            .map(|r| r.total_minted)
+            .unwrap_or_else(|| self.header().supply().total_minted)
     }
 
     fn persist_candidate_anchor(&self, anchor: &KernelGuardAnchor) -> Result<(), String> {
@@ -7513,6 +7758,7 @@ impl LiveDurableKernelGuard {
             target_kernel_height: new_height,
             epoch: target_epoch,
             qc_header_hash: None,
+            reconciled: None,
         });
         self.pending_manifest_seq = Some(next_manifest_seq);
         self.persist_guard_anchor()?;
@@ -7892,6 +8138,39 @@ impl LiveDurableKernelGuard {
         registry: &crate::safety_finality::ValidatorAuthRegistry,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
+        let reconciled = ReconciledQcExecution {
+            state_root: header.state_root,
+            nullifier_root: header.nullifier_root,
+            circulating_supply: circulating_supply_check,
+            total_burned: header.total_burned,
+            total_minted: circulating_supply_check.saturating_add(header.total_burned),
+        };
+        self.commit_reconciled_hash_ots_qc_checkpoint(
+            header,
+            qc,
+            committee_size,
+            active_committee,
+            excluded_validators,
+            registry,
+            &reconciled,
+        )
+    }
+
+    /// Commit a hardened QC bridge checkpoint ONLY AFTER verifying exact equality between the
+    /// certified BFT `header` and the locally executed [`ReconciledQcExecution`] commitments
+    /// (`state_root`, `nullifier_root`, `circulating_supply`, `total_burned`, `total_minted`),
+    /// binding all of them into Ring 0's `MANIFEST.current` + `kernel_guard_anchor.bin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_reconciled_hash_ots_qc_checkpoint(
+        &mut self,
+        header: &crate::safety_finality::BlockHeader,
+        qc: &crate::safety_finality::QuorumCertificate,
+        committee_size: usize,
+        active_committee: Option<&std::collections::BTreeSet<crate::tokenomics::ValidatorId>>,
+        excluded_validators: &std::collections::BTreeSet<crate::tokenomics::ValidatorId>,
+        registry: &crate::safety_finality::ValidatorAuthRegistry,
+        reconciled: &ReconciledQcExecution,
+    ) -> Result<u64, String> {
         use vernam_persist::WaveProposal;
         use vernam_primitives::bft_sm::compute_bft_params;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
@@ -7916,6 +8195,22 @@ impl LiveDurableKernelGuard {
         }
         if qc.phase != crate::safety_finality::VotePhase::Commit {
             return Err("C-2: QC checkpoint requires VotePhase::Commit".into());
+        }
+
+        // Exact execution reconciliation BEFORE touching any kernel state or burning a bridge leaf.
+        header
+            .verify_reconciled_execution(
+                &reconciled.state_root,
+                &reconciled.nullifier_root,
+                reconciled.circulating_supply,
+                reconciled.total_burned,
+            )
+            .map_err(|e| format!("QC bridge execution reconciliation failed: {e}"))?;
+        if reconciled.total_minted != header.total_minted {
+            return Err(format!(
+                "QC bridge execution reconciliation failed: header total_minted ({}) != reconciled total_minted ({})",
+                header.total_minted, reconciled.total_minted
+            ));
         }
 
         // H-02: Enforce strictly contiguous height progression and parent hash linkage to prevent
@@ -7953,7 +8248,7 @@ impl LiveDurableKernelGuard {
         qc.verify(header, quorum, active_committee, excluded_validators, registry)
             .map_err(|e| format!("C-2: QuorumCertificate cryptographic verification failed: {e}"))?;
 
-        self.check_supply_and_freeze_at_epoch(circulating_supply_check, header.epoch)?;
+        self.check_supply_and_freeze_at_epoch(reconciled.circulating_supply, header.epoch)?;
 
         // CRIT-1: Seamlessly rotate bridge signer generation in-place BEFORE leaf exhaustion,
         // preserving 100% of Ring 0 state (height, balances, OTS HWMs, turnstiles, nullifiers).
@@ -7975,8 +8270,9 @@ impl LiveDurableKernelGuard {
             .checked_add(1)
             .ok_or_else(|| "DurableKernel local generation height overflow".to_string())?;
 
-        // H-02 / C-01: Cryptographically bind `(header.header_hash(), header.state_root)` and
-        // generation continuity directly into Ring 0's `WaveProposal::pop_submission`.
+        // H-02 / C-01: Cryptographically bind `(header.header_hash(), header.state_root,
+        // header.nullifier_root, circulating_supply, total_burned, total_minted)` and generation
+        // continuity directly into Ring 0's `WaveProposal::pop_submission`.
         let binding_digest = qc_bridge_binding_digest(
             self.chain_id,
             header,
@@ -8031,6 +8327,7 @@ impl LiveDurableKernelGuard {
             target_kernel_height: local_new_height,
             epoch: target_epoch,
             qc_header_hash: Some(target_qc_hash),
+            reconciled: Some(*reconciled),
         };
         let mut candidate_anchor = self.current_anchor();
         candidate_anchor.next_bridge_leaf = next_leaf;
@@ -8123,6 +8420,7 @@ impl LiveDurableKernelGuard {
         let committed_ep = committed_hdr.epoch();
         self.last_verified_epoch = target_epoch.max(committed_ep);
         self.last_qc_header_hash = Some(target_qc_hash);
+        self.last_qc_reconciled = Some(*reconciled);
         self.pending_commit = None;
         self.pending_manifest_seq = None;
         self.persist_guard_anchor()?;
@@ -10169,10 +10467,12 @@ mod tests {
                     target_kernel_height: 2,
                     epoch: 1,
                     qc_header_hash: Some(hdr2.header_hash()),
+                    reconciled: None,
                 }),
                 bound_manifest_seq: dk.manifest_seq().saturating_sub(1),
                 bound_header_hash: [0x11u8; 32],
                 pending_manifest_seq: Some(dk.manifest_seq()),
+                last_qc_reconciled: None,
             };
             save_kernel_guard_anchor(
                 dk.storage_dir(),

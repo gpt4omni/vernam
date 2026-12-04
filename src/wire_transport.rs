@@ -19,7 +19,7 @@
 //!   reuse `(r_seq, s_seq)`.
 //!
 //! # Speed-of-Light WAN Decoupling
-//! Speed of light sets a lower bound on single-hop propagation latency (`50–150 ms` across continents),
+//! Speed of light sets a lower bound on single-hop propagation latency (`50-150 ms` across continents),
 //! NOT pipelined bandwidth (`Throughput = Window / RTT`). [`PeerTcpPool`] maintains persistent
 //! `TCP_NODELAY` full-duplex streams with configurable sliding-window `max_in_flight_waves = 8..=64`,
 //! `write_vectored` zero-copy framing, per-peer token-bucket rate limiting, automatic
@@ -246,6 +246,33 @@ impl WireLinkKey {
             master_r: r,
             master_s: s,
         })
+    }
+
+    /// Encode this link key as `"<r_hex>:<s_hex>"` (64 lowercase hex chars + colon).
+    pub fn to_hex_string(&self) -> String {
+        format!("{:032x}:{:032x}", self.master_r, self.master_s)
+    }
+
+    /// Parse a link key from `"<r_hex>:<s_hex>"` or 64-char hex.
+    pub fn from_hex_str(raw: &str) -> Result<Self, WireError> {
+        let trimmed = raw.trim();
+        let (r_hex, s_hex) = if let Some(pair) = trimmed
+            .split_once(':')
+            .or_else(|| trimmed.split_once(','))
+        {
+            pair
+        } else if trimmed.len() == 64 {
+            (&trimmed[..32], &trimmed[32..])
+        } else {
+            return Err(WireError::InvalidConfig(
+                "expected '<r_hex>:<s_hex>' or 64-char hex WireLinkKey",
+            ));
+        };
+        let r = u128::from_str_radix(r_hex.trim(), 16)
+            .map_err(|_| WireError::InvalidConfig("invalid hex for WireLinkKey.r"))?;
+        let s = u128::from_str_radix(s_hex.trim(), 16)
+            .map_err(|_| WireError::InvalidConfig("invalid hex for WireLinkKey.s"))?;
+        Self::from_raw(r, s)
     }
 
     /// Derive a strictly direction- and session-nonce-bound [`WireLinkKey`] for
@@ -1852,6 +1879,2343 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+// ============================================================================
+// Live Batched Wave Engine (`VRWV` Codec, WOTS+ Delegated Session Auth,
+// Parallel AVX-512IFMA CW-MAC Verifier, Group-Commit Binary WAL, and
+// Persistent Keep-Alive P2P Wave Replicator)
+// ============================================================================
+
+pub mod live_wave {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+    use std::fmt;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use crate::address::VernamAddress;
+    use crate::ct_hardening::zeroize_u64_slice;
+    use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce, zeroize_slice, zeroize_u128};
+    use crate::keccak::{Sha3_256, ct_eq_32, keccak_f1600};
+    use crate::ots_session::{MAX_COMPACT_AMOUNT, SessionDelegationCert, SessionLane};
+    use crate::ots_sig::SpentLeafRegistry;
+    use crate::safety_finality::{ValidatorAuthRegistry, domain_digest_256};
+    use crate::simd_field::verify_wc_tx_batch_8x;
+    use crate::tokenomics::{BPS_DENOMINATOR, DEFAULT_FEE_BURN_BPS, MAX_SUPPLY};
+    use crate::uss_it::UssVerifierKeyStore;
+
+    use super::{WireLinkKey, WireMsgKind, cw_mac_two_slices};
+
+    /// Compact binary wave magic (`"VRWV"`).
+    pub const WAVE_MAGIC: [u8; 4] = *b"VRWV";
+
+    /// Current binary wave wire version.
+    pub const WAVE_VERSION: u8 = 1;
+
+    /// Fixed wave header length in bytes.
+    pub const WAVE_HEADER_LEN: usize = 36;
+
+    /// Fixed per-transaction compact binary record size in bytes (`4 + 4 + 8 + 8 + 4 + 16 = 44`).
+    pub const WAVE_TX_LEN: usize = 44;
+
+    /// Trailing P2P validator auth envelope size (`validator_id(8) + seq_no(8) + mac(16) = 32`).
+    pub const WAVE_P2P_AUTH_LEN: usize = 32;
+
+    /// Header flag bit 0: payload carries trailing validator P2P authentication envelope.
+    pub const WAVE_FLAG_P2P_AUTH: u8 = 1 << 0;
+
+    /// Maximum transactions allowed in a single binary wave (`16,384` txs = ~704 KiB).
+    pub const MAX_WAVE_TXS: usize = 16_384;
+
+    /// Hard upper bound on HTTP body size for `/tx/wave` and `/p2p/wave` (2 MiB).
+    pub const MAX_WAVE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Compact binary session registration magic (`"VRSR"`).
+    pub const SESSION_REG_MAGIC: [u8; 4] = *b"VRSR";
+
+    /// Current binary session registration wire version.
+    pub const SESSION_REG_VERSION: u8 = 1;
+
+    /// Hard upper bound on `/session/register` and `/p2p/session` payload size (32 KiB).
+    pub const MAX_SESSION_REG_BYTES: usize = 32 * 1024;
+
+    /// Maximum flat-indexed wave ledger accounts (`0..65_536`).
+    pub const MAX_WAVE_ACCOUNTS: usize = 65_536;
+
+    /// Maximum active registered WOTS+-delegated wave sessions per node.
+    pub const MAX_ACTIVE_WAVE_SESSIONS: usize = 16_384;
+
+    /// Maximum deduplicated wave hashes/IDs retained in RAM (bounded ring buffer).
+    pub const MAX_SEEN_WAVES: usize = 65_536;
+
+    /// Append-only group-commit WAL record magic (`"VWAL"`).
+    pub const WAVE_WAL_MAGIC: [u8; 4] = *b"VWAL";
+
+    /// WAL record kind: genesis funding allocation.
+    const WAL_KIND_GENESIS_FUND: u8 = 1;
+    /// WAL record kind: WOTS+-verified session delegation registration.
+    const WAL_KIND_SESSION_REG: u8 = 2;
+    /// WAL record kind: committed authenticated wave.
+    const WAL_KIND_WAVE_COMMIT: u8 = 3;
+
+    /// Maximum queued async replication jobs per peer.
+    const MAX_PEER_REPLICATION_QUEUE: usize = 256;
+
+    /// Maximum HTTP requests served on one keep-alive connection.
+    pub const MAX_HTTP_KEEPALIVE_REQUESTS: usize = 10_000;
+
+    /// Idle read timeout between requests on a keep-alive HTTP connection.
+    pub const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Sliding anti-replay window width for peer P2P wave/session authentication.
+    const P2P_WAVE_REPLAY_WINDOW: usize = 4_096;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0;
+
+    /// Errors returned by binary wave decoding, parallel crypto verification, state apply, or WAL.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WaveError {
+        PayloadTooLarge { actual: usize, max: usize },
+        Malformed(String),
+        ChainIdMismatch { expected: u64, got: u64 },
+        MissingPeerAuth,
+        UnauthorizedPeer(String),
+        UnknownSession(u32),
+        SessionExpired {
+            session_id: u32,
+            current_epoch: u64,
+            expiry_epoch: u64,
+        },
+        InvalidMac { tx_index: usize },
+        NonceMismatch {
+            tx_index: usize,
+            session_id: u32,
+            expected: u64,
+            got: u64,
+        },
+        SeqCapExceeded {
+            tx_index: usize,
+            session_id: u32,
+            nonce: u64,
+            max_seq: u64,
+        },
+        SpendCapExceeded {
+            tx_index: usize,
+            session_id: u32,
+            attempted: u64,
+            max_cap: u64,
+        },
+        InsufficientBalance {
+            tx_index: usize,
+            account_id: u32,
+            balance: u64,
+            needed: u64,
+        },
+        InvalidAmount { tx_index: usize },
+        InvalidRecipient { tx_index: usize, recipient_id: u32 },
+        BalanceOverflow { tx_index: usize },
+        SupplyInvariantViolation(String),
+        SessionRegistrationFailed(String),
+        WalPersistenceError(String),
+        SafetyFrozen,
+    }
+
+    impl WaveError {
+        /// Map this wave error to a canonical HTTP `(status_code, status_text)` pair.
+        pub fn http_status(&self) -> (u16, &'static str) {
+            match self {
+                Self::PayloadTooLarge { .. } => (413, "Payload Too Large"),
+                Self::MissingPeerAuth => (401, "Unauthorized"),
+                Self::UnauthorizedPeer(_)
+                | Self::SessionExpired { .. }
+                | Self::InvalidMac { .. }
+                | Self::SeqCapExceeded { .. }
+                | Self::SpendCapExceeded { .. } => (403, "Forbidden"),
+                Self::NonceMismatch { .. } => (409, "Conflict"),
+                Self::SafetyFrozen => (503, "Service Unavailable"),
+                Self::SupplyInvariantViolation(_) | Self::WalPersistenceError(_) => {
+                    (500, "Internal Server Error")
+                }
+                Self::Malformed(_)
+                | Self::ChainIdMismatch { .. }
+                | Self::UnknownSession(_)
+                | Self::InsufficientBalance { .. }
+                | Self::InvalidAmount { .. }
+                | Self::InvalidRecipient { .. }
+                | Self::BalanceOverflow { .. }
+                | Self::SessionRegistrationFailed(_) => (400, "Bad Request"),
+            }
+        }
+    }
+
+    impl fmt::Display for WaveError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::PayloadTooLarge { actual, max } => {
+                    write!(f, "wave payload too large: {actual} bytes > max {max} bytes")
+                }
+                Self::Malformed(msg) => write!(f, "malformed wave payload: {msg}"),
+                Self::ChainIdMismatch { expected, got } => {
+                    write!(f, "wave chain_id mismatch: expected {expected}, got {got}")
+                }
+                Self::MissingPeerAuth => {
+                    write!(f, "hardened /p2p/wave requires authenticated validator envelope")
+                }
+                Self::UnauthorizedPeer(msg) => write!(f, "unauthorized P2P wave peer: {msg}"),
+                Self::UnknownSession(sid) => write!(f, "unknown wave session_id {sid}"),
+                Self::SessionExpired {
+                    session_id,
+                    current_epoch,
+                    expiry_epoch,
+                } => write!(
+                    f,
+                    "wave session {session_id} expired: current_epoch {current_epoch} > expiry_epoch {expiry_epoch}"
+                ),
+                Self::InvalidMac { tx_index } => {
+                    write!(f, "invalid 127-bit Carter-Wegman MAC at tx index {tx_index}")
+                }
+                Self::NonceMismatch {
+                    tx_index,
+                    session_id,
+                    expected,
+                    got,
+                } => write!(
+                    f,
+                    "replayed or out-of-order nonce at tx index {tx_index} for session {session_id}: expected {expected}, got {got}"
+                ),
+                Self::SeqCapExceeded {
+                    tx_index,
+                    session_id,
+                    nonce,
+                    max_seq,
+                } => write!(
+                    f,
+                    "session {session_id} seq cap exceeded at tx index {tx_index}: nonce {nonce} >= max_seq {max_seq}"
+                ),
+                Self::SpendCapExceeded {
+                    tx_index,
+                    session_id,
+                    attempted,
+                    max_cap,
+                } => write!(
+                    f,
+                    "session {session_id} spend cap exceeded at tx index {tx_index}: attempted {attempted} > max_spend_cap {max_cap}"
+                ),
+                Self::InsufficientBalance {
+                    tx_index,
+                    account_id,
+                    balance,
+                    needed,
+                } => write!(
+                    f,
+                    "insufficient balance at tx index {tx_index} for account {account_id}: have {balance}, need {needed}"
+                ),
+                Self::InvalidAmount { tx_index } => {
+                    write!(f, "invalid amount (zero or > 2^56-1) at tx index {tx_index}")
+                }
+                Self::InvalidRecipient {
+                    tx_index,
+                    recipient_id,
+                } => write!(
+                    f,
+                    "invalid recipient account {recipient_id} at tx index {tx_index}"
+                ),
+                Self::BalanceOverflow { tx_index } => {
+                    write!(f, "recipient balance overflow at tx index {tx_index}")
+                }
+                Self::SupplyInvariantViolation(msg) => {
+                    write!(f, "supply conservation invariant violated: {msg}")
+                }
+                Self::SessionRegistrationFailed(msg) => {
+                    write!(f, "session registration failed: {msg}")
+                }
+                Self::WalPersistenceError(msg) => {
+                    write!(f, "wave group-commit WAL persistence failed: {msg}")
+                }
+                Self::SafetyFrozen => {
+                    write!(f, "chain halted under Emergency Safety Freeze")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for WaveError {}
+
+    /// Compact 44-byte authenticated transaction inside a [`BinaryWave`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WaveTx {
+        pub session_id: u32,
+        pub recipient_id: u32,
+        pub amount: u64,
+        pub nonce: u64,
+        pub fee_vern: u32,
+        pub mac_tag: [u8; 16],
+    }
+
+    impl WaveTx {
+        /// Pack `(session_id, recipient_id, amount)` into canonical `w0 < 2^120 < PRIME_P`
+        /// and `(nonce, fee_vern)` into canonical `w1 < 2^96 < 2^104`.
+        #[inline(always)]
+        pub fn pack_words(&self) -> Option<(u128, u128)> {
+            if self.amount == 0 || self.amount > MAX_COMPACT_AMOUNT {
+                return None;
+            }
+            let w0 = (self.session_id as u128)
+                | ((self.recipient_id as u128) << 32)
+                | ((self.amount as u128) << 64);
+            let w1 = (self.nonce as u128) | ((self.fee_vern as u128) << 64);
+            Some((w0, w1))
+        }
+
+        #[inline(always)]
+        pub fn write_to(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.session_id.to_le_bytes());
+            out.extend_from_slice(&self.recipient_id.to_le_bytes());
+            out.extend_from_slice(&self.amount.to_le_bytes());
+            out.extend_from_slice(&self.nonce.to_le_bytes());
+            out.extend_from_slice(&self.fee_vern.to_le_bytes());
+            out.extend_from_slice(&self.mac_tag);
+        }
+
+        #[inline(always)]
+        pub fn read_from(slice: &[u8]) -> Self {
+            debug_assert_eq!(slice.len(), WAVE_TX_LEN);
+            let session_id = u32::from_le_bytes(slice[0..4].try_into().unwrap());
+            let recipient_id = u32::from_le_bytes(slice[4..8].try_into().unwrap());
+            let amount = u64::from_le_bytes(slice[8..16].try_into().unwrap());
+            let nonce = u64::from_le_bytes(slice[16..24].try_into().unwrap());
+            let fee_vern = u32::from_le_bytes(slice[24..28].try_into().unwrap());
+            let mut mac_tag = [0u8; 16];
+            mac_tag.copy_from_slice(&slice[28..44]);
+            Self {
+                session_id,
+                recipient_id,
+                amount,
+                nonce,
+                fee_vern,
+                mac_tag,
+            }
+        }
+    }
+
+    /// Trailing 32-byte authenticated validator peer envelope for `/p2p/wave` and `/p2p/session`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WaveP2pAuth {
+        pub validator_id: u64,
+        pub seq_no: u64,
+        pub mac: [u8; 16],
+    }
+
+    impl WaveP2pAuth {
+        pub fn write_to(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.validator_id.to_le_bytes());
+            out.extend_from_slice(&self.seq_no.to_le_bytes());
+            out.extend_from_slice(&self.mac);
+        }
+
+        pub fn read_from(slice: &[u8]) -> Self {
+            debug_assert_eq!(slice.len(), WAVE_P2P_AUTH_LEN);
+            let validator_id = u64::from_le_bytes(slice[0..8].try_into().unwrap());
+            let seq_no = u64::from_le_bytes(slice[8..16].try_into().unwrap());
+            let mut mac = [0u8; 16];
+            mac.copy_from_slice(&slice[16..32]);
+            Self {
+                validator_id,
+                seq_no,
+                mac,
+            }
+        }
+    }
+
+    /// Compute the deterministic `session_key_root` committed inside a WOTS+-signed
+    /// [`SessionDelegationCert`], binding `session_id` and `cw_mac_key_seed`.
+    pub fn compute_session_key_root(session_id: u32, cw_mac_key_seed: &[u8; 32]) -> [u8; 32] {
+        domain_digest_256(
+            b"VRNM_WAVE_SESSION_KEY_ROOT_V1",
+            &[&session_id.to_le_bytes(), cw_mac_key_seed],
+        )
+    }
+
+    /// Derive canonical session Wegman-Carter polynomial evaluation keys `(r1, r2)` in `F_p*`
+    /// and 256-bit one-time pad PRF seed `pad_seed`, bound to `(chain_id, session_id, cert_id)`.
+    pub fn derive_session_cw_keys(
+        chain_id: u64,
+        session_id: u32,
+        cert_id: &[u8; 32],
+        cw_mac_key_seed: &[u8; 32],
+    ) -> (u128, u128, [u8; 32]) {
+        let mut d1 = domain_digest_256(
+            b"VRNM_WAVE_SESS_R1_V1",
+            &[
+                &chain_id.to_le_bytes(),
+                &session_id.to_le_bytes(),
+                cert_id,
+                cw_mac_key_seed,
+            ],
+        );
+        let mut d2 = domain_digest_256(
+            b"VRNM_WAVE_SESS_R2_V1",
+            &[
+                &chain_id.to_le_bytes(),
+                &session_id.to_le_bytes(),
+                cert_id,
+                cw_mac_key_seed,
+            ],
+        );
+        let pad_seed = domain_digest_256(
+            b"VRNM_WAVE_SESS_PAD_V1",
+            &[
+                &chain_id.to_le_bytes(),
+                &session_id.to_le_bytes(),
+                cert_id,
+                cw_mac_key_seed,
+            ],
+        );
+        let mut r1 = reduce(u128::from_le_bytes(d1[0..16].try_into().unwrap()));
+        if r1 == 0 {
+            r1 = 1;
+        }
+        let mut r2 = reduce(u128::from_le_bytes(d2[0..16].try_into().unwrap()));
+        if r2 == 0 {
+            r2 = 1;
+        }
+        zeroize_slice(&mut d1);
+        zeroize_slice(&mut d2);
+        (r1, r2, pad_seed)
+    }
+
+    /// Derive 8 strictly independent canonical `F_(2^127 - 1)` one-time additive pads for nonces
+    /// `block_idx * 8 .. block_idx * 8 + 8` using ONE zero-allocation NIST FIPS 202 SHAKE256
+    /// `Keccak-f[1600]` permutation (60-byte input < 136-byte rate, 128-byte output <= 136-byte rate).
+    #[inline]
+    pub fn derive_pad_block_8(pad_seed: &[u8; 32], block_idx: u64) -> [u128; 8] {
+        let mut input = [0u8; 64];
+        input[0..20].copy_from_slice(b"VRNM_WAVE_PAD_BLK_V1");
+        input[20..52].copy_from_slice(pad_seed);
+        input[52..60].copy_from_slice(&block_idx.to_le_bytes());
+        // FIPS 202 SHAKE256 domain separation byte `0x1F` at offset 60.
+        input[60] = 0x1F;
+
+        let mut state = [0u64; 25];
+        for i in 0..8 {
+            state[i] = u64::from_le_bytes(input[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+        // Final padding bit `0x80` at byte 135 (`KECCAK_RATE_256 - 1`), which is MSB of lane 16.
+        state[16] ^= 0x80u64 << 56;
+        keccak_f1600(&mut state);
+
+        let mut pads = [0u128; 8];
+        for k in 0..8 {
+            let raw = (state[2 * k] as u128) | ((state[2 * k + 1] as u128) << 64);
+            pads[k] = reduce(raw);
+        }
+        zeroize_u64_slice(&mut state);
+        zeroize_slice(&mut input);
+        pads
+    }
+
+    /// Derive the single-use canonical pad `s` in `F_(2^127 - 1)` for a specific `nonce`.
+    #[inline]
+    pub fn derive_tx_pad(pad_seed: &[u8; 32], nonce: u64) -> u128 {
+        let block = derive_pad_block_8(pad_seed, nonce >> 3);
+        block[(nonce & 7) as usize]
+    }
+
+    /// Compute the canonical 127-bit Wegman-Carter MAC tag for a single [`WaveTx`].
+    #[inline]
+    pub fn compute_wave_tx_mac(r1: u128, r2: u128, pad_s: u128, tx: &WaveTx) -> Option<[u8; 16]> {
+        let (w0, w1) = tx.pack_words()?;
+        let t = add_mod(add_mod(mul_mod(w0, r1), mul_mod(w1, r2)), pad_s);
+        Some(t.to_le_bytes())
+    }
+
+    /// Sign a slice of transactions belonging to the same session in place, caching 8 pads per
+    /// Keccak block for maximal client / benchmark signing speed.
+    pub fn sign_wave_txs_for_session(
+        r1: u128,
+        r2: u128,
+        pad_seed: &[u8; 32],
+        txs: &mut [WaveTx],
+    ) -> Result<(), WaveError> {
+        let mut cached_blk: Option<(u64, [u128; 8])> = None;
+        for (idx, tx) in txs.iter_mut().enumerate() {
+            let blk_id = tx.nonce >> 3;
+            let pads = match cached_blk {
+                Some((id, p)) if id == blk_id => p,
+                _ => {
+                    let p = derive_pad_block_8(pad_seed, blk_id);
+                    cached_blk = Some((blk_id, p));
+                    p
+                }
+            };
+            let pad_s = pads[(tx.nonce & 7) as usize];
+            tx.mac_tag = compute_wave_tx_mac(r1, r2, pad_s, tx)
+                .ok_or(WaveError::InvalidAmount { tx_index: idx })?;
+        }
+        if let Some((_, ref mut p)) = cached_blk {
+            for elem in p.iter_mut() {
+                zeroize_u128(elem);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute the per-`seq_no` single-use Carter-Wegman P2P MAC binding `(domain, validator_id,
+    /// seq_no, core_bytes)` under `key`.
+    pub fn compute_p2p_envelope_mac(
+        key: &WireLinkKey,
+        domain: &[u8],
+        validator_id: u64,
+        seq_no: u64,
+        core_bytes: &[u8],
+    ) -> [u8; 16] {
+        let digest = domain_digest_256(domain, &[&validator_id.to_le_bytes(), &seq_no.to_le_bytes(), core_bytes]);
+        let (mut r, mut s) = key.derive_frame_scalars(validator_id as u32, seq_no, WireMsgKind::DagBatch);
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&validator_id.to_le_bytes());
+        hdr[8..16].copy_from_slice(&seq_no.to_le_bytes());
+        let tag = cw_mac_two_slices(r, s, &hdr, &digest);
+        zeroize_u128(&mut r);
+        zeroize_u128(&mut s);
+        tag
+    }
+
+    /// Decoded compact binary wave (`Magic = "VRWV"`, version `1`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BinaryWave {
+        pub wave_id: u64,
+        pub chain_id: u64,
+        pub timestamp_secs: u64,
+        pub txs: Vec<WaveTx>,
+        pub p2p_auth: Option<WaveP2pAuth>,
+    }
+
+    impl BinaryWave {
+        /// Encode the wave core (header with `flags = 0` + all `tx_count` compact 44-byte txs).
+        pub fn encode_core(&self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(WAVE_HEADER_LEN + self.txs.len() * WAVE_TX_LEN);
+            out.extend_from_slice(&WAVE_MAGIC);
+            out.push(WAVE_VERSION);
+            out.push(0u8);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&self.wave_id.to_le_bytes());
+            out.extend_from_slice(&self.chain_id.to_le_bytes());
+            out.extend_from_slice(&(self.txs.len() as u32).to_le_bytes());
+            out.extend_from_slice(&self.timestamp_secs.to_le_bytes());
+            for tx in &self.txs {
+                tx.write_to(&mut out);
+            }
+            out
+        }
+
+        /// Encode this wave, including trailing P2P auth envelope if present.
+        pub fn encode(&self) -> Vec<u8> {
+            let mut out = self.encode_core();
+            if let Some(auth) = self.p2p_auth {
+                out[5] |= WAVE_FLAG_P2P_AUTH;
+                auth.write_to(&mut out);
+            }
+            out
+        }
+
+        /// Encode this wave with a fresh single-use validator P2P authentication envelope.
+        pub fn encode_with_p2p_auth(
+            &self,
+            validator_id: u64,
+            seq_no: u64,
+            key: &WireLinkKey,
+        ) -> Vec<u8> {
+            let mut out = self.encode_core();
+            let mac = compute_p2p_envelope_mac(
+                key,
+                b"VRNM_P2P_WAVE_AUTH_V1",
+                validator_id,
+                seq_no,
+                &out,
+            );
+            out[5] |= WAVE_FLAG_P2P_AUTH;
+            WaveP2pAuth {
+                validator_id,
+                seq_no,
+                mac,
+            }
+            .write_to(&mut out);
+            out
+        }
+
+        /// Compute canonical SHA3-256 wave hash over the un-enveloped core bytes.
+        pub fn wave_hash(&self) -> [u8; 32] {
+            let core = self.encode_core();
+            Self::wave_hash_from_core(&core)
+        }
+
+        /// Compute canonical SHA3-256 wave hash directly from encoded core bytes.
+        pub fn wave_hash_from_core(core: &[u8]) -> [u8; 32] {
+            domain_digest_256(b"VRNM_WAVE_HASH_V1", &[core])
+        }
+
+        /// Strictly decode a binary `VRWV` wave, enforcing hard size and tx-count bounds BEFORE
+        /// allocating the transaction vector.
+        pub fn decode(bytes: &[u8]) -> Result<(Self, [u8; 32]), WaveError> {
+            if bytes.len() > MAX_WAVE_BODY_BYTES {
+                return Err(WaveError::PayloadTooLarge {
+                    actual: bytes.len(),
+                    max: MAX_WAVE_BODY_BYTES,
+                });
+            }
+            if bytes.len() < WAVE_HEADER_LEN {
+                return Err(WaveError::Malformed("wave shorter than 36-byte header".into()));
+            }
+            if bytes[0..4] != WAVE_MAGIC {
+                return Err(WaveError::Malformed("invalid wave magic (expected VRWV)".into()));
+            }
+            if bytes[4] != WAVE_VERSION {
+                return Err(WaveError::Malformed(format!(
+                    "unsupported wave version {}",
+                    bytes[4]
+                )));
+            }
+            let flags = bytes[5];
+            if (flags & !WAVE_FLAG_P2P_AUTH) != 0 {
+                return Err(WaveError::Malformed(format!("unknown wave flags 0x{flags:02x}")));
+            }
+            let reserved = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+            if reserved != 0 {
+                return Err(WaveError::Malformed("non-zero reserved header field".into()));
+            }
+            let wave_id = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let chain_id = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+            let tx_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+            let timestamp_secs = u64::from_le_bytes(bytes[28..36].try_into().unwrap());
+            if tx_count == 0 || tx_count > MAX_WAVE_TXS {
+                return Err(WaveError::Malformed(format!(
+                    "tx_count {tx_count} out of range 1..={MAX_WAVE_TXS}"
+                )));
+            }
+            let has_p2p = (flags & WAVE_FLAG_P2P_AUTH) != 0;
+            let core_len = WAVE_HEADER_LEN
+                .checked_add(
+                    tx_count
+                        .checked_mul(WAVE_TX_LEN)
+                        .ok_or_else(|| WaveError::Malformed("tx byte length overflow".into()))?,
+                )
+                .ok_or_else(|| WaveError::Malformed("wave byte length overflow".into()))?;
+            let expected_len = core_len
+                .checked_add(if has_p2p { WAVE_P2P_AUTH_LEN } else { 0 })
+                .ok_or_else(|| WaveError::Malformed("wave total length overflow".into()))?;
+            if bytes.len() != expected_len {
+                return Err(WaveError::Malformed(format!(
+                    "wave length mismatch: got {} bytes, expected {expected_len}",
+                    bytes.len()
+                )));
+            }
+
+            let mut txs = Vec::with_capacity(tx_count);
+            let mut off = WAVE_HEADER_LEN;
+            for _ in 0..tx_count {
+                txs.push(WaveTx::read_from(&bytes[off..off + WAVE_TX_LEN]));
+                off += WAVE_TX_LEN;
+            }
+            let p2p_auth = if has_p2p {
+                Some(WaveP2pAuth::read_from(&bytes[core_len..expected_len]))
+            } else {
+                None
+            };
+
+            // Compute canonical wave_hash with `flags = 0` (independent of P2P auth envelope).
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_WAVE_HASH_V1");
+            h.update(&bytes[0..5]);
+            h.update(&[0u8]);
+            h.update(&bytes[6..core_len]);
+            let wave_hash = h.finalize();
+
+            Ok((
+                Self {
+                    wave_id,
+                    chain_id,
+                    timestamp_secs,
+                    txs,
+                    p2p_auth,
+                },
+                wave_hash,
+            ))
+        }
+
+        /// Verify the trailing P2P validator auth MAC directly against the raw received bytes.
+        pub fn verify_raw_p2p_auth(
+            raw_bytes: &[u8],
+            auth: &WaveP2pAuth,
+            key: &WireLinkKey,
+        ) -> bool {
+            if raw_bytes.len() < WAVE_HEADER_LEN + WAVE_P2P_AUTH_LEN {
+                return false;
+            }
+            let core_len = raw_bytes.len() - WAVE_P2P_AUTH_LEN;
+            let mut core = Vec::with_capacity(core_len);
+            core.extend_from_slice(&raw_bytes[..core_len]);
+            core[5] = 0;
+            let expected = compute_p2p_envelope_mac(
+                key,
+                b"VRNM_P2P_WAVE_AUTH_V1",
+                auth.validator_id,
+                auth.seq_no,
+                &core,
+            );
+            ct_eq_16(&expected, &auth.mac)
+        }
+    }
+
+    /// Compact binary session delegation registration payload (`POST /session/register` & `POST /p2p/session`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SessionRegisterPayload {
+        pub session_id: u32,
+        pub cw_mac_key_seed: [u8; 32],
+        pub cert: SessionDelegationCert,
+        pub p2p_auth: Option<WaveP2pAuth>,
+    }
+
+    impl SessionRegisterPayload {
+        pub fn encode_core(&self) -> Vec<u8> {
+            let cert_bytes = self.cert.to_bytes();
+            let mut out = Vec::with_capacity(4 + 1 + 1 + 2 + 4 + 32 + 4 + cert_bytes.len());
+            out.extend_from_slice(&SESSION_REG_MAGIC);
+            out.push(SESSION_REG_VERSION);
+            out.push(0u8);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&self.session_id.to_le_bytes());
+            out.extend_from_slice(&self.cw_mac_key_seed);
+            out.extend_from_slice(&(cert_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cert_bytes);
+            out
+        }
+
+        pub fn encode(&self) -> Vec<u8> {
+            let mut out = self.encode_core();
+            if let Some(auth) = self.p2p_auth {
+                out[5] |= WAVE_FLAG_P2P_AUTH;
+                auth.write_to(&mut out);
+            }
+            out
+        }
+
+        pub fn encode_with_p2p_auth(
+            &self,
+            validator_id: u64,
+            seq_no: u64,
+            key: &WireLinkKey,
+        ) -> Vec<u8> {
+            let mut out = self.encode_core();
+            let mac = compute_p2p_envelope_mac(
+                key,
+                b"VRNM_P2P_SESSION_AUTH_V1",
+                validator_id,
+                seq_no,
+                &out,
+            );
+            out[5] |= WAVE_FLAG_P2P_AUTH;
+            WaveP2pAuth {
+                validator_id,
+                seq_no,
+                mac,
+            }
+            .write_to(&mut out);
+            out
+        }
+
+        pub fn decode(bytes: &[u8]) -> Result<Self, WaveError> {
+            if bytes.len() > MAX_SESSION_REG_BYTES {
+                return Err(WaveError::PayloadTooLarge {
+                    actual: bytes.len(),
+                    max: MAX_SESSION_REG_BYTES,
+                });
+            }
+            let min_hdr = 4 + 1 + 1 + 2 + 4 + 32 + 4;
+            if bytes.len() < min_hdr {
+                return Err(WaveError::Malformed("session register payload truncated".into()));
+            }
+            if bytes[0..4] != SESSION_REG_MAGIC {
+                return Err(WaveError::Malformed(
+                    "invalid session register magic (expected VRSR)".into(),
+                ));
+            }
+            if bytes[4] != SESSION_REG_VERSION {
+                return Err(WaveError::Malformed(format!(
+                    "unsupported session register version {}",
+                    bytes[4]
+                )));
+            }
+            let flags = bytes[5];
+            if (flags & !WAVE_FLAG_P2P_AUTH) != 0 {
+                return Err(WaveError::Malformed("unknown session register flags".into()));
+            }
+            if bytes[6..8] != [0, 0] {
+                return Err(WaveError::Malformed("non-zero reserved bytes in session register".into()));
+            }
+            let session_id = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            let mut cw_mac_key_seed = [0u8; 32];
+            cw_mac_key_seed.copy_from_slice(&bytes[12..44]);
+            let cert_len = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+            let has_p2p = (flags & WAVE_FLAG_P2P_AUTH) != 0;
+            let core_len = min_hdr
+                .checked_add(cert_len)
+                .ok_or_else(|| WaveError::Malformed("session cert_len overflow".into()))?;
+            let expected_len = core_len
+                .checked_add(if has_p2p { WAVE_P2P_AUTH_LEN } else { 0 })
+                .ok_or_else(|| WaveError::Malformed("session total len overflow".into()))?;
+            if bytes.len() != expected_len {
+                return Err(WaveError::Malformed(format!(
+                    "session register length mismatch: got {}, expected {expected_len}",
+                    bytes.len()
+                )));
+            }
+            let cert = SessionDelegationCert::from_bytes(&bytes[min_hdr..core_len])
+                .map_err(|e| WaveError::SessionRegistrationFailed(e.to_string()))?;
+            let p2p_auth = if has_p2p {
+                Some(WaveP2pAuth::read_from(&bytes[core_len..expected_len]))
+            } else {
+                None
+            };
+            Ok(Self {
+                session_id,
+                cw_mac_key_seed,
+                cert,
+                p2p_auth,
+            })
+        }
+
+        pub fn verify_raw_p2p_auth(
+            raw_bytes: &[u8],
+            auth: &WaveP2pAuth,
+            key: &WireLinkKey,
+        ) -> bool {
+            let min_hdr = 4 + 1 + 1 + 2 + 4 + 32 + 4;
+            if raw_bytes.len() < min_hdr + WAVE_P2P_AUTH_LEN {
+                return false;
+            }
+            let core_len = raw_bytes.len() - WAVE_P2P_AUTH_LEN;
+            let mut core = Vec::with_capacity(core_len);
+            core.extend_from_slice(&raw_bytes[..core_len]);
+            core[5] = 0;
+            let expected = compute_p2p_envelope_mac(
+                key,
+                b"VRNM_P2P_SESSION_AUTH_V1",
+                auth.validator_id,
+                auth.seq_no,
+                &core,
+            );
+            ct_eq_16(&expected, &auth.mac)
+        }
+    }
+
+    /// Active WOTS+-delegated session registered on a live node.
+    #[derive(Clone)]
+    pub struct RegisteredWaveSession {
+        pub session_id: u32,
+        pub account_id: u32,
+        pub owner_address: VernamAddress,
+        pub cert_id: [u8; 32],
+        pub max_spend_cap: u64,
+        pub spent_so_far: u64,
+        pub max_seq: u64,
+        pub next_nonce: u64,
+        pub expiry_epoch: u64,
+        pub r1: u128,
+        pub r2: u128,
+        pub pad_seed: [u8; 32],
+    }
+
+    impl Drop for RegisteredWaveSession {
+        fn drop(&mut self) {
+            zeroize_u128(&mut self.r1);
+            zeroize_u128(&mut self.r2);
+            zeroize_slice(&mut self.pad_seed);
+        }
+    }
+
+    impl fmt::Debug for RegisteredWaveSession {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("RegisteredWaveSession")
+                .field("session_id", &self.session_id)
+                .field("account_id", &self.account_id)
+                .field("max_spend_cap", &self.max_spend_cap)
+                .field("spent_so_far", &self.spent_so_far)
+                .field("next_nonce", &self.next_nonce)
+                .field("expiry_epoch", &self.expiry_epoch)
+                .field("keys", &"[REDACTED]")
+                .finish()
+        }
+    }
+
+    /// Read-only verification snapshot cloned off-lock for parallel AVX-512IFMA verification.
+    #[derive(Clone)]
+    pub struct SessionVerifySnapshot {
+        pub session_id: u32,
+        pub max_seq: u64,
+        pub expiry_epoch: u64,
+        pub r1: u128,
+        pub r2: u128,
+        pub pad_seed: [u8; 32],
+    }
+
+    impl Drop for SessionVerifySnapshot {
+        fn drop(&mut self) {
+            zeroize_u128(&mut self.r1);
+            zeroize_u128(&mut self.r2);
+            zeroize_slice(&mut self.pad_seed);
+        }
+    }
+
+    /// Verify ALL per-transaction 127-bit Wegman-Carter MACs in `wave` off-lock across worker
+    /// threads using `std::thread::scope` and AVX-512IFMA (`verify_wc_tx_batch_8x`).
+    pub fn verify_wave_macs_parallel(
+        wave: &BinaryWave,
+        sessions: &BTreeMap<u32, SessionVerifySnapshot>,
+        current_epoch: u64,
+    ) -> Result<(), WaveError> {
+        let tx_count = wave.txs.len();
+        if tx_count == 0 {
+            return Err(WaveError::Malformed("empty wave".into()));
+        }
+
+        // Fast check: collect distinct session groups preserving exact original tx indices.
+        let mut by_session: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (idx, tx) in wave.txs.iter().enumerate() {
+            let Some(sess) = sessions.get(&tx.session_id) else {
+                return Err(WaveError::UnknownSession(tx.session_id));
+            };
+            if current_epoch > sess.expiry_epoch {
+                return Err(WaveError::SessionExpired {
+                    session_id: tx.session_id,
+                    current_epoch,
+                    expiry_epoch: sess.expiry_epoch,
+                });
+            }
+            if tx.amount == 0 || tx.amount > MAX_COMPACT_AMOUNT {
+                return Err(WaveError::InvalidAmount { tx_index: idx });
+            }
+            if tx.nonce >= sess.max_seq {
+                return Err(WaveError::SeqCapExceeded {
+                    tx_index: idx,
+                    session_id: tx.session_id,
+                    nonce: tx.nonce,
+                    max_seq: sess.max_seq,
+                });
+            }
+            by_session.entry(tx.session_id).or_default().push(idx);
+        }
+
+        // Build work chunks (~1,024-2,048 txs per chunk so multi-core saturates cleanly even for 1 session).
+        let num_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let chunk_target = (tx_count / num_workers).clamp(256, 2_048);
+
+        let mut work_items: Vec<(&SessionVerifySnapshot, &[usize])> = Vec::new();
+        for (sid, indices) in &by_session {
+            let sess = &sessions[sid];
+            for slice in indices.chunks(chunk_target) {
+                work_items.push((sess, slice));
+            }
+        }
+
+        let verify_chunk = |sess: &SessionVerifySnapshot, indices: &[usize]| -> Result<(), WaveError> {
+            // L1-cache-resident 512-tx tiles (`512 * 16 B * 4 = 32 KiB`).
+            const TILE: usize = 512;
+            let mut w0 = [0u128; TILE];
+            let mut w1 = [0u128; TILE];
+            let mut pads_s = [0u128; TILE];
+            let mut tags = [0u128; TILE];
+            let mut cached_blk: Option<(u64, [u128; 8])> = None;
+
+            for tile_indices in indices.chunks(TILE) {
+                let m = tile_indices.len();
+                for (k, &orig_idx) in tile_indices.iter().enumerate() {
+                    let tx = &wave.txs[orig_idx];
+                    let Some((x0, x1)) = tx.pack_words() else {
+                        return Err(WaveError::InvalidAmount { tx_index: orig_idx });
+                    };
+                    w0[k] = x0;
+                    w1[k] = x1;
+                    let tag_val = u128::from_le_bytes(tx.mac_tag);
+                    if tag_val >= PRIME_P {
+                        return Err(WaveError::InvalidMac { tx_index: orig_idx });
+                    }
+                    tags[k] = tag_val;
+                    let blk_id = tx.nonce >> 3;
+                    let pads = match cached_blk {
+                        Some((id, p)) if id == blk_id => p,
+                        _ => {
+                            let p = derive_pad_block_8(&sess.pad_seed, blk_id);
+                            cached_blk = Some((blk_id, p));
+                            p
+                        }
+                    };
+                    pads_s[k] = pads[(tx.nonce & 7) as usize];
+                }
+
+                let res = verify_wc_tx_batch_8x(
+                    sess.r1,
+                    sess.r2,
+                    &w0[..m],
+                    &w1[..m],
+                    &pads_s[..m],
+                    &tags[..m],
+                );
+                for p in &mut pads_s[..m] {
+                    zeroize_u128(p);
+                }
+                if let Err(bad_k) = res {
+                    return Err(WaveError::InvalidMac {
+                        tx_index: tile_indices[bad_k],
+                    });
+                }
+            }
+            if let Some((_, ref mut p)) = cached_blk {
+                for elem in p.iter_mut() {
+                    zeroize_u128(elem);
+                }
+            }
+            Ok(())
+        };
+
+        if work_items.len() <= 1 || tx_count < 256 {
+            for (sess, slice) in work_items {
+                verify_chunk(sess, slice)?;
+            }
+            return Ok(());
+        }
+
+        let first_err: Mutex<Option<WaveError>> = Mutex::new(None);
+        let aborted = AtomicBool::new(false);
+        let work_per_thread = work_items.len().div_ceil(num_workers);
+        thread::scope(|s| {
+            for worker_batch in work_items.chunks(work_per_thread) {
+                let first_err_ref = &first_err;
+                let aborted_ref = &aborted;
+                s.spawn(move || {
+                    for &(sess, slice) in worker_batch {
+                        if aborted_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = verify_chunk(sess, slice) {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            let mut guard = first_err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Sliding anti-replay window for per-validator P2P wave/session messages.
+    #[derive(Debug, Default)]
+    struct PeerSeqReplayWindow {
+        highest: u64,
+        recent: HashSet<u64>,
+        order: VecDeque<u64>,
+    }
+
+    impl PeerSeqReplayWindow {
+        fn check_and_record(&mut self, seq: u64) -> bool {
+            if seq == 0 {
+                return false;
+            }
+            if self.recent.contains(&seq) {
+                return false;
+            }
+            if self.highest > P2P_WAVE_REPLAY_WINDOW as u64
+                && seq <= self.highest - P2P_WAVE_REPLAY_WINDOW as u64
+            {
+                return false;
+            }
+            if seq > self.highest {
+                self.highest = seq;
+            }
+            self.recent.insert(seq);
+            self.order.push_back(seq);
+            while self.order.len() > P2P_WAVE_REPLAY_WINDOW {
+                if let Some(old) = self.order.pop_front() {
+                    self.recent.remove(&old);
+                }
+            }
+            true
+        }
+    }
+
+    /// Append-only checksum-verified binary group-commit WAL (`1 write_all + 1 sync_data per wave`).
+    pub struct WaveGroupCommitWal {
+        path: PathBuf,
+        file: File,
+        records_written: u64,
+    }
+
+    impl WaveGroupCommitWal {
+        /// Open or create `<dir>/waves.wal` with `0600` + `O_NOFOLLOW`, verify and replay all
+        /// complete records, and truncate any torn trailing bytes cleanly.
+        pub fn open_and_replay(dir: &Path) -> io::Result<(Self, Vec<(u8, Vec<u8>)>)> {
+            #[cfg(unix)]
+            {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)?;
+            }
+            let path = dir.join("waves.wal");
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600).custom_flags(UNIX_O_NOFOLLOW);
+            }
+            let mut file = opts.open(&path)?;
+            let file_len = file.metadata()?.len();
+            let mut records = Vec::new();
+            let mut valid_offset = 0u64;
+
+            if file_len > 0 {
+                file.seek(SeekFrom::Start(0))?;
+                let mut raw = Vec::new();
+                file.read_to_end(&mut raw)?;
+                let mut pos = 0usize;
+                while pos + 9 <= raw.len() {
+                    if raw[pos..pos + 4] != WAVE_WAL_MAGIC {
+                        break;
+                    }
+                    let kind = raw[pos + 4];
+                    let plen =
+                        u32::from_le_bytes(raw[pos + 5..pos + 9].try_into().unwrap()) as usize;
+                    if plen > MAX_WAVE_BODY_BYTES + 64 {
+                        break;
+                    }
+                    let rec_end = match pos.checked_add(9 + plen + 32) {
+                        Some(end) if end <= raw.len() => end,
+                        _ => break,
+                    };
+                    let payload = &raw[pos + 9..pos + 9 + plen];
+                    let stored_mac: [u8; 32] =
+                        raw[pos + 9 + plen..rec_end].try_into().unwrap();
+                    let expected_mac = Self::record_checksum(kind, payload);
+                    if !ct_eq_32(&stored_mac, &expected_mac) {
+                        break;
+                    }
+                    records.push((kind, payload.to_vec()));
+                    pos = rec_end;
+                    valid_offset = pos as u64;
+                }
+                if valid_offset < file_len {
+                    file.set_len(valid_offset)?;
+                    file.sync_data()?;
+                }
+            }
+            file.seek(SeekFrom::End(0))?;
+            let count = records.len() as u64;
+            Ok((
+                Self {
+                    path,
+                    file,
+                    records_written: count,
+                },
+                records,
+            ))
+        }
+
+        fn record_checksum(kind: u8, payload: &[u8]) -> [u8; 32] {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_WAL_REC_V1");
+            h.update(&[kind]);
+            h.update(&(payload.len() as u32).to_le_bytes());
+            h.update(payload);
+            h.finalize()
+        }
+
+        /// Append one atomic group-commit record and call `sync_data()` (`fdatasync` / `fsync`).
+        pub fn append_and_fsync(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+            let checksum = Self::record_checksum(kind, payload);
+            let mut hdr = [0u8; 9];
+            hdr[0..4].copy_from_slice(&WAVE_WAL_MAGIC);
+            hdr[4] = kind;
+            hdr[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+            // Build single write buffer for atomic append syscall.
+            let mut buf = Vec::with_capacity(9 + payload.len() + 32);
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(&checksum);
+            self.file.write_all(&buf)?;
+            self.file.sync_data()?;
+            self.records_written = self.records_written.saturating_add(1);
+            Ok(())
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn records_written(&self) -> u64 {
+            self.records_written
+        }
+    }
+
+    /// Outcome of committing a verified wave to [`WaveLedgerEngine`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WaveCommitOutcome {
+        pub duplicate: bool,
+        pub wave_id: u64,
+        pub wave_hash: [u8; 32],
+        pub tx_count: usize,
+        pub wave_height: u64,
+        pub wave_txs_committed: u64,
+        pub wave_fees_vern: u64,
+        pub wave_burned_vern: u64,
+        pub total_supply_vern: u64,
+        pub total_burned_vern: u64,
+        pub state_digest: [u8; 32],
+        pub touched_balances: Vec<(u32, u64)>,
+    }
+
+    /// Core live wave ledger engine embedded inside `TestnetState` and `P2pNodeState`.
+    ///
+    /// Enforces:
+    /// - Full WOTS+ verification (`SessionDelegationCert::verify_and_burn_stateful_validator`) on
+    ///   session registration (zero replay, zero USS tier downgrade).
+    /// - Off-lock parallel AVX-512IFMA 127-bit Carter-Wegman MAC verification across worker threads.
+    /// - Atomic all-or-nothing staged validation (balances, strictly monotonic per-session nonces,
+    ///   spend caps, expiry epoch, zero overflow, exact supply conservation).
+    /// - Single `write_all + sync_data` group-commit WAL durability per wave BEFORE RAM mutation.
+    /// - O(1) bounded deduplication by `wave_hash` & `wave_id` (clean 1-hop P2P gossip termination).
+    pub struct WaveLedgerEngine {
+        balances: Vec<u64>,
+        nonzero_accounts: BTreeSet<u32>,
+        sessions: BTreeMap<u32, RegisteredWaveSession>,
+        seen_session_certs: BTreeSet<[u8; 32]>,
+        seen_wave_hashes: HashSet<[u8; 32]>,
+        seen_wave_hash_order: VecDeque<[u8; 32]>,
+        seen_wave_ids: HashSet<u64>,
+        seen_wave_id_order: VecDeque<u64>,
+        peer_replay: HashMap<u64, PeerSeqReplayWindow>,
+        pub wave_height: u64,
+        pub wave_txs_committed: u64,
+        pub total_supply: u64,
+        pub total_burned: u64,
+        pub total_validator_fees: u64,
+        pub local_validator_id: u64,
+        p2p_key: Option<WireLinkKey>,
+        outbound_p2p_seq: AtomicU64,
+        wal: Option<WaveGroupCommitWal>,
+        configured_peers: Vec<String>,
+        replicator: Option<Arc<WavePeerReplicator>>,
+    }
+
+    impl Default for WaveLedgerEngine {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl WaveLedgerEngine {
+        pub fn new() -> Self {
+            Self {
+                balances: vec![0u64; MAX_WAVE_ACCOUNTS],
+                nonzero_accounts: BTreeSet::new(),
+                sessions: BTreeMap::new(),
+                seen_session_certs: BTreeSet::new(),
+                seen_wave_hashes: HashSet::new(),
+                seen_wave_hash_order: VecDeque::new(),
+                seen_wave_ids: HashSet::new(),
+                seen_wave_id_order: VecDeque::new(),
+                peer_replay: HashMap::new(),
+                wave_height: 0,
+                wave_txs_committed: 0,
+                total_supply: 0,
+                total_burned: 0,
+                total_validator_fees: 0,
+                local_validator_id: 0,
+                p2p_key: None,
+                outbound_p2p_seq: AtomicU64::new(1),
+                wal: None,
+                configured_peers: Vec::new(),
+                replicator: None,
+            }
+        }
+
+        /// Install the cluster pairwise P2P authentication key and local validator ID.
+        pub fn set_p2p_auth(&mut self, local_validator_id: u64, key: WireLinkKey) {
+            self.local_validator_id = local_validator_id;
+            self.p2p_key = Some(key);
+        }
+
+        /// Borrow the configured P2P link key, if any.
+        pub fn p2p_key(&self) -> Option<&WireLinkKey> {
+            self.p2p_key.as_ref()
+        }
+
+        /// Allocate the next strictly monotonic outbound P2P sequence number.
+        pub fn next_p2p_seq(&self) -> u64 {
+            self.outbound_p2p_seq.fetch_add(1, Ordering::Relaxed)
+        }
+
+        /// Configure static operator peers (`--peer host:port`) and initialize persistent
+        /// keep-alive replication channels.
+        pub fn set_configured_peers(&mut self, peers: Vec<String>) {
+            let clean: Vec<String> = peers
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            self.configured_peers = clean.clone();
+            if clean.is_empty() {
+                self.replicator = None;
+            } else {
+                self.replicator = Some(Arc::new(WavePeerReplicator::new(clean)));
+            }
+        }
+
+        /// Return the configured static peer list.
+        pub fn configured_peers(&self) -> &[String] {
+            &self.configured_peers
+        }
+
+        /// Clone the replicator handle so HTTP handlers can enqueue replication AFTER releasing
+        /// the state mutex.
+        pub fn replicator(&self) -> Option<Arc<WavePeerReplicator>> {
+            self.replicator.as_ref().map(Arc::clone)
+        }
+
+        /// Enable crash-safe append-only group-commit WAL inside `data_dir` and replay any
+        /// persisted genesis funds, WOTS+ sessions, and committed waves.
+        pub fn enable_wal(
+            &mut self,
+            data_dir: &Path,
+            chain_id: u64,
+            current_epoch: u64,
+            leaf_registry: &mut SpentLeafRegistry,
+            uss_store: &UssVerifierKeyStore,
+        ) -> io::Result<u64> {
+            let (wal, records) = WaveGroupCommitWal::open_and_replay(data_dir)?;
+            let mut replayed_txs = 0u64;
+            for (kind, payload) in records {
+                match kind {
+                    WAL_KIND_GENESIS_FUND if payload.len() == 12 => {
+                        let acct = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let amt = u64::from_le_bytes(payload[4..12].try_into().unwrap());
+                        let _ = self.fund_genesis_account_inner(acct, amt, false);
+                    }
+                    WAL_KIND_SESSION_REG => {
+                        if let Ok(req) = SessionRegisterPayload::decode(&payload) {
+                            let _ = self.register_session_inner(
+                                &req,
+                                chain_id,
+                                current_epoch,
+                                leaf_registry,
+                                uss_store,
+                                false,
+                            );
+                        }
+                    }
+                    WAL_KIND_WAVE_COMMIT => {
+                        if let Ok((wave, wave_hash)) = BinaryWave::decode(&payload) {
+                            if let Ok(outcome) =
+                                self.apply_verified_wave_inner(&wave, wave_hash, current_epoch, false)
+                            {
+                                if !outcome.duplicate {
+                                    replayed_txs =
+                                        replayed_txs.saturating_add(outcome.tx_count as u64);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.wal = Some(wal);
+            Ok(replayed_txs)
+        }
+
+        /// Check if WAL persistence is active.
+        pub fn has_wal(&self) -> bool {
+            self.wal.is_some()
+        }
+
+        /// Number of records persisted in the wave group-commit WAL.
+        pub fn wal_records_written(&self) -> u64 {
+            self.wal.as_ref().map_or(0, |w| w.records_written())
+        }
+
+        /// Fund a deterministic genesis account balance at startup (strictly bounded by `MAX_SUPPLY`).
+        pub fn fund_genesis_account(&mut self, account_id: u32, amount: u64) -> Result<(), WaveError> {
+            self.fund_genesis_account_inner(account_id, amount, true)
+        }
+
+        fn fund_genesis_account_inner(
+            &mut self,
+            account_id: u32,
+            amount: u64,
+            persist: bool,
+        ) -> Result<(), WaveError> {
+            if (account_id as usize) >= MAX_WAVE_ACCOUNTS {
+                return Err(WaveError::InvalidRecipient {
+                    tx_index: 0,
+                    recipient_id: account_id,
+                });
+            }
+            if amount == 0 {
+                return Ok(());
+            }
+            let new_supply = self
+                .total_supply
+                .checked_add(amount)
+                .ok_or_else(|| WaveError::SupplyInvariantViolation("total_supply overflow".into()))?;
+            if new_supply > MAX_SUPPLY {
+                return Err(WaveError::SupplyInvariantViolation(format!(
+                    "genesis allocation exceeds MAX_SUPPLY ({new_supply} > {MAX_SUPPLY})"
+                )));
+            }
+            let new_bal = self.balances[account_id as usize]
+                .checked_add(amount)
+                .ok_or(WaveError::BalanceOverflow { tx_index: 0 })?;
+            if persist {
+                if let Some(ref mut wal) = self.wal {
+                    let mut rec = [0u8; 12];
+                    rec[0..4].copy_from_slice(&account_id.to_le_bytes());
+                    rec[4..12].copy_from_slice(&amount.to_le_bytes());
+                    wal.append_and_fsync(WAL_KIND_GENESIS_FUND, &rec)
+                        .map_err(|e| WaveError::WalPersistenceError(e.to_string()))?;
+                }
+            }
+            self.balances[account_id as usize] = new_bal;
+            self.nonzero_accounts.insert(account_id);
+            self.total_supply = new_supply;
+            Ok(())
+        }
+
+        /// Read the live wave balance of `account_id`.
+        #[inline]
+        pub fn balance_of(&self, account_id: u32) -> u64 {
+            self.balances.get(account_id as usize).copied().unwrap_or(0)
+        }
+
+        /// Number of currently registered active wave sessions.
+        #[inline]
+        pub fn active_sessions_count(&self) -> usize {
+            self.sessions.len()
+        }
+
+        /// Check if a wave has already been committed (1-hop gossip deduplication).
+        #[inline]
+        pub fn is_duplicate_wave(&self, wave_id: u64, wave_hash: &[u8; 32]) -> bool {
+            self.seen_wave_hashes.contains(wave_hash) || self.seen_wave_ids.contains(&wave_id)
+        }
+
+        /// Authenticate an inbound `/p2p/wave` or `/p2p/session` envelope in hardened mode.
+        pub fn verify_inbound_p2p_auth(
+            &mut self,
+            hardened: bool,
+            raw_bytes: &[u8],
+            auth_opt: Option<WaveP2pAuth>,
+            is_session: bool,
+            validator_registry: &ValidatorAuthRegistry,
+        ) -> Result<Option<u64>, WaveError> {
+            let Some(auth) = auth_opt else {
+                if hardened {
+                    return Err(WaveError::MissingPeerAuth);
+                }
+                return Ok(None);
+            };
+            if hardened && !validator_registry.ots_keys.contains_key(&auth.validator_id) {
+                return Err(WaveError::UnauthorizedPeer(format!(
+                    "validator_id {} is not registered in ValidatorAuthRegistry",
+                    auth.validator_id
+                )));
+            }
+            let Some(ref key) = self.p2p_key else {
+                return Err(WaveError::UnauthorizedPeer(
+                    "node has no configured wave P2P authentication key".into(),
+                ));
+            };
+            let mac_ok = if is_session {
+                SessionRegisterPayload::verify_raw_p2p_auth(raw_bytes, &auth, key)
+            } else {
+                BinaryWave::verify_raw_p2p_auth(raw_bytes, &auth, key)
+            };
+            if !mac_ok {
+                return Err(WaveError::UnauthorizedPeer(
+                    "invalid P2P validator Carter-Wegman MAC".into(),
+                ));
+            }
+            let win = self.peer_replay.entry(auth.validator_id).or_default();
+            if !win.check_and_record(auth.seq_no) {
+                return Err(WaveError::UnauthorizedPeer(format!(
+                    "replayed P2P seq_no {} from validator {}",
+                    auth.seq_no, auth.validator_id
+                )));
+            }
+            Ok(Some(auth.validator_id))
+        }
+
+        /// Register a WOTS+-signed session delegation (`POST /session/register` & `POST /p2p/session`).
+        /// Returns `Ok(true)` if newly registered, `Ok(false)` if idempotent duplicate.
+        pub fn register_session(
+            &mut self,
+            req: &SessionRegisterPayload,
+            chain_id: u64,
+            current_epoch: u64,
+            leaf_registry: &mut SpentLeafRegistry,
+            uss_store: &UssVerifierKeyStore,
+        ) -> Result<bool, WaveError> {
+            self.register_session_inner(req, chain_id, current_epoch, leaf_registry, uss_store, true)
+        }
+
+        fn register_session_inner(
+            &mut self,
+            req: &SessionRegisterPayload,
+            chain_id: u64,
+            current_epoch: u64,
+            leaf_registry: &mut SpentLeafRegistry,
+            uss_store: &UssVerifierKeyStore,
+            persist: bool,
+        ) -> Result<bool, WaveError> {
+            let cert_id = req.cert.cert_id();
+            if let Some(existing) = self.sessions.get(&req.session_id) {
+                if ct_eq_32(&existing.cert_id, &cert_id) {
+                    return Ok(false);
+                }
+                return Err(WaveError::SessionRegistrationFailed(format!(
+                    "session_id {} already registered to a different certificate",
+                    req.session_id
+                )));
+            }
+            if self.sessions.len() >= MAX_ACTIVE_WAVE_SESSIONS {
+                return Err(WaveError::SessionRegistrationFailed(format!(
+                    "active session limit reached ({MAX_ACTIVE_WAVE_SESSIONS})"
+                )));
+            }
+            if req.cert.header.allowed_lane != SessionLane::Express {
+                return Err(WaveError::SessionRegistrationFailed(
+                    "wave session delegation requires SessionLane::Express".into(),
+                ));
+            }
+            let Some(account_id) = req.cert.header.owner_account_idx else {
+                return Err(WaveError::SessionRegistrationFailed(
+                    "session delegation missing owner_account_idx".into(),
+                ));
+            };
+            if (account_id as usize) >= MAX_WAVE_ACCOUNTS {
+                return Err(WaveError::SessionRegistrationFailed(format!(
+                    "owner_account_idx {account_id} exceeds MAX_WAVE_ACCOUNTS"
+                )));
+            }
+            let expected_root = compute_session_key_root(req.session_id, &req.cw_mac_key_seed);
+            if !ct_eq_32(&expected_root, &req.cert.header.session_key_root) {
+                return Err(WaveError::SessionRegistrationFailed(
+                    "session_key_root mismatch: cw_mac_key_seed / session_id not bound by WOTS+ signature"
+                        .into(),
+                ));
+            }
+            // Real full WOTS+ signature verification + leaf burn + USS downgrade protection!
+            req.cert
+                .verify_and_burn_stateful_validator(
+                    chain_id,
+                    current_epoch,
+                    leaf_registry,
+                    uss_store,
+                    &mut self.seen_session_certs,
+                )
+                .map_err(|e| WaveError::SessionRegistrationFailed(e.to_string()))?;
+
+            if persist {
+                if let Some(ref mut wal) = self.wal {
+                    let core = req.encode_core();
+                    wal.append_and_fsync(WAL_KIND_SESSION_REG, &core)
+                        .map_err(|e| WaveError::WalPersistenceError(e.to_string()))?;
+                }
+            }
+
+            let (r1, r2, pad_seed) =
+                derive_session_cw_keys(chain_id, req.session_id, &cert_id, &req.cw_mac_key_seed);
+            self.sessions.insert(
+                req.session_id,
+                RegisteredWaveSession {
+                    session_id: req.session_id,
+                    account_id,
+                    owner_address: req.cert.header.owner_address,
+                    cert_id,
+                    max_spend_cap: req.cert.header.max_spend_cap,
+                    spent_so_far: 0,
+                    max_seq: req.cert.header.max_seq,
+                    next_nonce: 0,
+                    expiry_epoch: req.cert.header.epoch_end,
+                    r1,
+                    r2,
+                    pad_seed,
+                },
+            );
+            Ok(true)
+        }
+
+        /// Snapshot read-only crypto verification parameters for every session referenced in `wave`
+        /// so parallel AVX-512IFMA verification can run completely OFF the state lock.
+        pub fn snapshot_sessions_for_wave(
+            &self,
+            wave: &BinaryWave,
+        ) -> Result<BTreeMap<u32, SessionVerifySnapshot>, WaveError> {
+            let mut snap = BTreeMap::new();
+            for tx in &wave.txs {
+                if snap.contains_key(&tx.session_id) {
+                    continue;
+                }
+                let Some(sess) = self.sessions.get(&tx.session_id) else {
+                    return Err(WaveError::UnknownSession(tx.session_id));
+                };
+                snap.insert(
+                    tx.session_id,
+                    SessionVerifySnapshot {
+                        session_id: sess.session_id,
+                        max_seq: sess.max_seq,
+                        expiry_epoch: sess.expiry_epoch,
+                        r1: sess.r1,
+                        r2: sess.r2,
+                        pad_seed: sess.pad_seed,
+                    },
+                );
+            }
+            Ok(snap)
+        }
+
+        /// Atomically validate and commit a wave whose per-tx MACs have ALREADY been verified
+        /// off-lock by [`verify_wave_macs_parallel`].
+        ///
+        /// Performs all balance, monotonic nonce, spend-cap, overflow, and supply conservation
+        /// checks on staged scratch state, writes + `sync_data()`s 1 compact binary WAL record,
+        /// and only then applies staged mutations to RAM (100% atomic all-or-nothing!).
+        pub fn apply_verified_wave(
+            &mut self,
+            wave: &BinaryWave,
+            wave_hash: [u8; 32],
+            current_epoch: u64,
+        ) -> Result<WaveCommitOutcome, WaveError> {
+            self.apply_verified_wave_inner(wave, wave_hash, current_epoch, true)
+        }
+
+        fn apply_verified_wave_inner(
+            &mut self,
+            wave: &BinaryWave,
+            wave_hash: [u8; 32],
+            current_epoch: u64,
+            persist: bool,
+        ) -> Result<WaveCommitOutcome, WaveError> {
+            if self.is_duplicate_wave(wave.wave_id, &wave_hash) {
+                return Ok(WaveCommitOutcome {
+                    duplicate: true,
+                    wave_id: wave.wave_id,
+                    wave_hash,
+                    tx_count: wave.txs.len(),
+                    wave_height: self.wave_height,
+                    wave_txs_committed: self.wave_txs_committed,
+                    wave_fees_vern: 0,
+                    wave_burned_vern: 0,
+                    total_supply_vern: self.total_supply,
+                    total_burned_vern: self.total_burned,
+                    state_digest: self.canonical_state_digest(),
+                    touched_balances: Vec::new(),
+                });
+            }
+
+            // Stage ALL mutations against scratch maps BEFORE touching RAM or WAL.
+            let mut staged_bal: HashMap<u32, u64> = HashMap::new();
+            let mut staged_sess: HashMap<u32, (u64, u64)> = HashMap::new(); // (next_nonce, spent_so_far)
+            let mut wave_fees: u64 = 0;
+
+            for (idx, tx) in wave.txs.iter().enumerate() {
+                if tx.amount == 0 || tx.amount > MAX_COMPACT_AMOUNT {
+                    return Err(WaveError::InvalidAmount { tx_index: idx });
+                }
+                if (tx.recipient_id as usize) >= MAX_WAVE_ACCOUNTS {
+                    return Err(WaveError::InvalidRecipient {
+                        tx_index: idx,
+                        recipient_id: tx.recipient_id,
+                    });
+                }
+                let Some(sess) = self.sessions.get(&tx.session_id) else {
+                    return Err(WaveError::UnknownSession(tx.session_id));
+                };
+                if current_epoch > sess.expiry_epoch {
+                    return Err(WaveError::SessionExpired {
+                        session_id: tx.session_id,
+                        current_epoch,
+                        expiry_epoch: sess.expiry_epoch,
+                    });
+                }
+                let (cur_nonce, cur_spent) = *staged_sess
+                    .entry(tx.session_id)
+                    .or_insert((sess.next_nonce, sess.spent_so_far));
+
+                if tx.nonce != cur_nonce {
+                    return Err(WaveError::NonceMismatch {
+                        tx_index: idx,
+                        session_id: tx.session_id,
+                        expected: cur_nonce,
+                        got: tx.nonce,
+                    });
+                }
+                if tx.nonce >= sess.max_seq {
+                    return Err(WaveError::SeqCapExceeded {
+                        tx_index: idx,
+                        session_id: tx.session_id,
+                        nonce: tx.nonce,
+                        max_seq: sess.max_seq,
+                    });
+                }
+                let fee_u64 = tx.fee_vern as u64;
+                let total_debit = tx
+                    .amount
+                    .checked_add(fee_u64)
+                    .ok_or(WaveError::BalanceOverflow { tx_index: idx })?;
+                let new_spent = cur_spent
+                    .checked_add(total_debit)
+                    .ok_or(WaveError::SpendCapExceeded {
+                        tx_index: idx,
+                        session_id: tx.session_id,
+                        attempted: u64::MAX,
+                        max_cap: sess.max_spend_cap,
+                    })?;
+                if new_spent > sess.max_spend_cap {
+                    return Err(WaveError::SpendCapExceeded {
+                        tx_index: idx,
+                        session_id: tx.session_id,
+                        attempted: new_spent,
+                        max_cap: sess.max_spend_cap,
+                    });
+                }
+
+                let sender_acct = sess.account_id;
+                let sender_bal = *staged_bal
+                    .entry(sender_acct)
+                    .or_insert(self.balances[sender_acct as usize]);
+                if sender_bal < total_debit {
+                    return Err(WaveError::InsufficientBalance {
+                        tx_index: idx,
+                        account_id: sender_acct,
+                        balance: sender_bal,
+                        needed: total_debit,
+                    });
+                }
+                staged_bal.insert(sender_acct, sender_bal - total_debit);
+
+                let recip_bal = *staged_bal
+                    .entry(tx.recipient_id)
+                    .or_insert(self.balances[tx.recipient_id as usize]);
+                let new_recip_bal = recip_bal
+                    .checked_add(tx.amount)
+                    .ok_or(WaveError::BalanceOverflow { tx_index: idx })?;
+                staged_bal.insert(tx.recipient_id, new_recip_bal);
+
+                staged_sess.insert(tx.session_id, (cur_nonce + 1, new_spent));
+                wave_fees = wave_fees
+                    .checked_add(fee_u64)
+                    .ok_or(WaveError::BalanceOverflow { tx_index: idx })?;
+            }
+
+            // Exact 80/20 fee split + strict supply conservation check over touched accounts.
+            let burned = ((wave_fees as u128 * DEFAULT_FEE_BURN_BPS as u128)
+                / BPS_DENOMINATOR as u128) as u64;
+            let validator_fee = wave_fees - burned;
+
+            let mut before_sum: u128 = 0;
+            let mut after_sum: u128 = 0;
+            for (&acct, &new_bal) in &staged_bal {
+                before_sum += self.balances[acct as usize] as u128;
+                after_sum += new_bal as u128;
+            }
+            if after_sum + (wave_fees as u128) != before_sum {
+                return Err(WaveError::SupplyInvariantViolation(format!(
+                    "touched delta mismatch: before={before_sum}, after={after_sum}, fees={wave_fees}"
+                )));
+            }
+
+            // Group-commit WAL append + fsync BEFORE mutating live RAM!
+            if persist {
+                if let Some(ref mut wal) = self.wal {
+                    let core = wave.encode_core();
+                    wal.append_and_fsync(WAL_KIND_WAVE_COMMIT, &core)
+                        .map_err(|e| WaveError::WalPersistenceError(e.to_string()))?;
+                }
+            }
+
+            // Infallible atomic RAM commit.
+            let mut touched_balances = Vec::with_capacity(staged_bal.len());
+            for (acct, new_bal) in staged_bal {
+                self.balances[acct as usize] = new_bal;
+                if new_bal == 0 {
+                    self.nonzero_accounts.remove(&acct);
+                } else {
+                    self.nonzero_accounts.insert(acct);
+                }
+                touched_balances.push((acct, new_bal));
+            }
+            for (sid, (next_nonce, spent_so_far)) in staged_sess {
+                if let Some(sess) = self.sessions.get_mut(&sid) {
+                    sess.next_nonce = next_nonce;
+                    sess.spent_so_far = spent_so_far;
+                }
+            }
+            self.total_burned = self.total_burned.saturating_add(burned);
+            self.total_validator_fees = self.total_validator_fees.saturating_add(validator_fee);
+            self.wave_height = self.wave_height.saturating_add(1);
+            self.wave_txs_committed = self
+                .wave_txs_committed
+                .saturating_add(wave.txs.len() as u64);
+
+            self.record_seen_wave(wave.wave_id, wave_hash);
+
+            Ok(WaveCommitOutcome {
+                duplicate: false,
+                wave_id: wave.wave_id,
+                wave_hash,
+                tx_count: wave.txs.len(),
+                wave_height: self.wave_height,
+                wave_txs_committed: self.wave_txs_committed,
+                wave_fees_vern: wave_fees,
+                wave_burned_vern: burned,
+                total_supply_vern: self.total_supply,
+                total_burned_vern: self.total_burned,
+                state_digest: self.canonical_state_digest(),
+                touched_balances,
+            })
+        }
+
+        fn record_seen_wave(&mut self, wave_id: u64, wave_hash: [u8; 32]) {
+            if self.seen_wave_hashes.insert(wave_hash) {
+                self.seen_wave_hash_order.push_back(wave_hash);
+                while self.seen_wave_hash_order.len() > MAX_SEEN_WAVES {
+                    if let Some(old) = self.seen_wave_hash_order.pop_front() {
+                        self.seen_wave_hashes.remove(&old);
+                    }
+                }
+            }
+            if self.seen_wave_ids.insert(wave_id) {
+                self.seen_wave_id_order.push_back(wave_id);
+                while self.seen_wave_id_order.len() > MAX_SEEN_WAVES {
+                    if let Some(old) = self.seen_wave_id_order.pop_front() {
+                        self.seen_wave_ids.remove(&old);
+                    }
+                }
+            }
+        }
+
+        /// Compute exact sum of all account balances + burned + validator fees to prove conservation.
+        pub fn sum_conserved_supply(&self) -> u64 {
+            let bal_sum: u64 = self
+                .nonzero_accounts
+                .iter()
+                .map(|&acct| self.balances[acct as usize])
+                .sum();
+            bal_sum
+                .saturating_add(self.total_burned)
+                .saturating_add(self.total_validator_fees)
+        }
+
+        /// Deterministic order-independent canonical SHA3-256 state digest over all balances,
+        /// session nonces/spend totals, supply, and committed tx count.
+        pub fn canonical_state_digest(&self) -> [u8; 32] {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_WAVE_STATE_ROOT_V1");
+            h.update(&self.total_supply.to_le_bytes());
+            h.update(&self.total_burned.to_le_bytes());
+            h.update(&self.total_validator_fees.to_le_bytes());
+            h.update(&self.wave_txs_committed.to_le_bytes());
+            h.update(&(self.nonzero_accounts.len() as u64).to_le_bytes());
+            for &acct in &self.nonzero_accounts {
+                h.update(&acct.to_le_bytes());
+                h.update(&self.balances[acct as usize].to_le_bytes());
+            }
+            h.update(&(self.sessions.len() as u64).to_le_bytes());
+            for (&sid, sess) in &self.sessions {
+                h.update(&sid.to_le_bytes());
+                h.update(&sess.account_id.to_le_bytes());
+                h.update(&sess.next_nonce.to_le_bytes());
+                h.update(&sess.spent_so_far.to_le_bytes());
+            }
+            h.finalize()
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Persistent Keep-Alive TCP Peer Replicator (`POST /p2p/wave`, `/p2p/session`)
+    // ------------------------------------------------------------------------
+
+    struct ReplicationJob {
+        path: &'static str,
+        body: Arc<Vec<u8>>,
+    }
+
+    struct PeerWorker {
+        queue: Arc<(Mutex<VecDeque<ReplicationJob>>, Condvar)>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    /// Persistent HTTP/1.1 Keep-Alive `TCP_NODELAY` P2P replication pool.
+    /// Maintains one dedicated async worker and reusable socket per configured peer so
+    /// wave replication pays zero TCP handshake and zero thread-spawn overhead.
+    pub struct WavePeerReplicator {
+        workers: Mutex<Vec<PeerWorker>>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl WavePeerReplicator {
+        pub fn new(peers: Vec<String>) -> Self {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut workers = Vec::with_capacity(peers.len());
+            for peer_addr in peers {
+                let queue = Arc::new((Mutex::new(VecDeque::with_capacity(64)), Condvar::new()));
+                let q_clone = Arc::clone(&queue);
+                let stop_clone = Arc::clone(&shutdown);
+                let peer_name = peer_addr.clone();
+                let handle = thread::Builder::new()
+                    .name(format!("vrnm-wave-rep-{}", peer_name))
+                    .spawn(move || {
+                        peer_replication_loop(&peer_addr, q_clone, stop_clone);
+                    })
+                    .ok();
+                workers.push(PeerWorker {
+                    queue,
+                    shutdown: Arc::clone(&shutdown),
+                    handle,
+                });
+            }
+            Self {
+                workers: Mutex::new(workers),
+                shutdown,
+            }
+        }
+
+        /// Enqueue a binary payload (`POST /p2p/wave` or `POST /p2p/session`) for asynchronous
+        /// parallel broadcast across all configured peers over persistent keep-alive streams.
+        pub fn broadcast(&self, path: &'static str, body: Arc<Vec<u8>>) {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            for w in workers.iter() {
+                let (lock, cv) = &*w.queue;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= MAX_PEER_REPLICATION_QUEUE {
+                    let _ = q.pop_front();
+                }
+                q.push_back(ReplicationJob {
+                    path,
+                    body: Arc::clone(&body),
+                });
+                cv.notify_one();
+            }
+        }
+    }
+
+    impl Drop for WavePeerReplicator {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            for w in workers.iter_mut() {
+                w.shutdown.store(true, Ordering::Release);
+                w.queue.1.notify_all();
+            }
+            for w in workers.iter_mut() {
+                if let Some(h) = w.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
+    /// Reusable persistent HTTP/1.1 Keep-Alive binary POST client (used by both peer workers and
+    /// live benchmarks/tests).
+    pub struct PersistentHttpClient {
+        peer_addr: String,
+        sock_addr: Option<SocketAddr>,
+        stream: Option<TcpStream>,
+        read_buf: Vec<u8>,
+    }
+
+    impl PersistentHttpClient {
+        pub fn new(peer_addr: impl Into<String>) -> Self {
+            Self {
+                peer_addr: peer_addr.into(),
+                sock_addr: None,
+                stream: None,
+                read_buf: Vec::with_capacity(4096),
+            }
+        }
+
+        fn ensure_connected(&mut self) -> io::Result<&mut TcpStream> {
+            if self.stream.is_none() {
+                let sa = match self.sock_addr {
+                    Some(sa) => sa,
+                    None => {
+                        let resolved = self
+                            .peer_addr
+                            .to_socket_addrs()?
+                            .next()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::AddrNotAvailable,
+                                    "peer address resolved to empty list",
+                                )
+                            })?;
+                        self.sock_addr = Some(resolved);
+                        resolved
+                    }
+                };
+                let s = TcpStream::connect_timeout(&sa, Duration::from_millis(1500))?;
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                self.read_buf.clear();
+                self.stream = Some(s);
+            }
+            Ok(self.stream.as_mut().expect("connected above"))
+        }
+
+        /// Send a binary `POST` (`application/octet-stream`) with `Connection: keep-alive` and
+        /// return `(status_code, response_body_string)`. Automatically reconnects once on EOF/reset.
+        pub fn post_binary(&mut self, path: &str, body: &[u8]) -> io::Result<(u16, String)> {
+            self.request_keepalive("POST", path, Some("application/octet-stream"), body)
+        }
+
+        /// Send a `GET` request over the persistent keep-alive stream.
+        pub fn get(&mut self, path: &str) -> io::Result<(u16, String)> {
+            self.request_keepalive("GET", path, None, &[])
+        }
+
+        fn request_keepalive(
+            &mut self,
+            method: &str,
+            path: &str,
+            content_type: Option<&str>,
+            body: &[u8],
+        ) -> io::Result<(u16, String)> {
+            for attempt in 0..2 {
+                match self.request_once(method, path, content_type, body) {
+                    Ok(res) => return Ok(res),
+                    Err(e) => {
+                        self.stream = None;
+                        self.read_buf.clear();
+                        if attempt == 1 {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            unreachable!()
+        }
+
+        fn request_once(
+            &mut self,
+            method: &str,
+            path: &str,
+            content_type: Option<&str>,
+            body: &[u8],
+        ) -> io::Result<(u16, String)> {
+            let host = self.peer_addr.clone();
+            let header = match content_type {
+                Some(ct) => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                ),
+                None => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n"
+                ),
+            };
+            {
+                let stream = self.ensure_connected()?;
+                if body.is_empty() {
+                    stream.write_all(header.as_bytes())?;
+                } else {
+                    write_all_vectored_pair(stream, header.as_bytes(), body)?;
+                }
+            }
+
+            // Read HTTP response headers + Content-Length body from persistent buffer.
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = find_crlf2(&self.read_buf) {
+                    break pos;
+                }
+                let stream = self.stream.as_mut().expect("connected");
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "keep-alive peer closed before response headers",
+                    ));
+                }
+                self.read_buf.extend_from_slice(&tmp[..n]);
+                if self.read_buf.len() > 64 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "peer HTTP response header too large",
+                    ));
+                }
+            };
+
+            let hdr_str = std::str::from_utf8(&self.read_buf[..header_end]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 response headers")
+            })?;
+            let mut lines = hdr_str.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            let status_code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line")
+                })?;
+            let mut content_length = 0usize;
+            let mut peer_wants_close = false;
+            for line in lines {
+                if let Some((name, val)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = val.trim().parse::<usize>().unwrap_or(0);
+                    } else if name.eq_ignore_ascii_case("connection")
+                        && val.trim().eq_ignore_ascii_case("close")
+                    {
+                        peer_wants_close = true;
+                    }
+                }
+            }
+            if content_length > MAX_WAVE_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "response body exceeds cap",
+                ));
+            }
+            let total_needed = header_end + 4 + content_length;
+            while self.read_buf.len() < total_needed {
+                let stream = self.stream.as_mut().expect("connected");
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed mid-response body",
+                    ));
+                }
+                self.read_buf.extend_from_slice(&tmp[..n]);
+            }
+            let resp_body = String::from_utf8_lossy(&self.read_buf[header_end + 4..total_needed])
+                .into_owned();
+            self.read_buf.drain(..total_needed);
+            if peer_wants_close {
+                self.stream = None;
+                self.read_buf.clear();
+            }
+            Ok((status_code, resp_body))
+        }
+    }
+
+    fn write_all_vectored_pair(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> io::Result<()> {
+        let mut off_a = 0usize;
+        let mut off_b = 0usize;
+        while off_a < a.len() || off_b < b.len() {
+            let written = if off_a < a.len() && off_b < b.len() {
+                let bufs = [IoSlice::new(&a[off_a..]), IoSlice::new(&b[off_b..])];
+                stream.write_vectored(&bufs)?
+            } else if off_a < a.len() {
+                stream.write(&a[off_a..])?
+            } else {
+                stream.write(&b[off_b..])?
+            };
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write HTTP keep-alive request",
+                ));
+            }
+            if off_a < a.len() {
+                let take_a = written.min(a.len() - off_a);
+                off_a += take_a;
+                off_b += written - take_a;
+            } else {
+                off_b += written;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn find_crlf2(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn peer_replication_loop(
+        peer_addr: &str,
+        queue: Arc<(Mutex<VecDeque<ReplicationJob>>, Condvar)>,
+        shutdown: Arc<AtomicBool>,
+    ) {
+        let mut client = PersistentHttpClient::new(peer_addr);
+        loop {
+            let job = {
+                let (lock, cv) = &*queue;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while q.is_empty() && !shutdown.load(Ordering::Acquire) {
+                    let (g, _) = cv
+                        .wait_timeout(q, Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = g;
+                }
+                if shutdown.load(Ordering::Acquire) && q.is_empty() {
+                    break;
+                }
+                q.pop_front()
+            };
+            let Some(job) = job else {
+                continue;
+            };
+            // Best-effort delivery with 1 immediate reconnect retry; if peer was starting up, retry once more after brief pause.
+            if client.post_binary(job.path, &job.body).is_err()
+                && !shutdown.load(Ordering::Acquire)
+            {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(25)
+                    && !shutdown.load(Ordering::Acquire)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = client.post_binary(job.path, &job.body);
+            }
+        }
+    }
+
+    /// Lowercase hex helper for wave digests.
+    pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// Parse comma-separated `account:amount` genesis wave allocations.
+    pub fn parse_genesis_allocs(raw: &str) -> Result<Vec<(u32, u64)>, String> {
+        let mut out = Vec::new();
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (acct_s, amt_s) = trimmed
+                .split_once(':')
+                .ok_or_else(|| format!("invalid --genesis-alloc entry '{trimmed}' (expected acct:amount)"))?;
+            let acct = acct_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("invalid account id in '{trimmed}'"))?;
+            let amt = amt_s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid amount in '{trimmed}'"))?;
+            out.push((acct, amt));
+        }
+        Ok(out)
+    }
+
+    /// Load a `WireLinkKey` from `VRNM_WAVE_P2P_KEY` or a keyfile (creating one with `0600`
+    /// permissions if missing).
+    pub fn load_or_create_wave_key(path: &Path) -> Result<WireLinkKey, String> {
+        if let Ok(mut raw) = std::env::var("VRNM_WAVE_P2P_KEY") {
+            if !raw.trim().is_empty() {
+                let res = WireLinkKey::from_hex_str(&raw).map_err(|e| e.to_string());
+                // Best-effort clear via fresh copy avoided; drop String.
+                raw.clear();
+                return res;
+            }
+        }
+        match fs::read_to_string(path) {
+            Ok(raw) => WireLinkKey::from_hex_str(&raw).map_err(|e| e.to_string()),
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                let key = WireLinkKey::generate();
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut opts = OpenOptions::new();
+                opts.create(true).write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    opts.mode(0o600).custom_flags(UNIX_O_NOFOLLOW);
+                }
+                let mut f = opts
+                    .open(path)
+                    .map_err(|e| format!("failed to create wave keyfile {}: {e}", path.display()))?;
+                f.write_all(key.to_hex_string().as_bytes())
+                    .map_err(|e| format!("failed to write wave keyfile: {e}"))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to sync wave keyfile: {e}"))?;
+                Ok(key)
+            }
+            Err(e) => Err(format!("failed to read wave keyfile {}: {e}", path.display())),
+        }
+    }
 }
 
 // ============================================================================

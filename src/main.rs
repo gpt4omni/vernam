@@ -211,8 +211,11 @@ NETWORK & GATEWAY COMMANDS:
                                         Start an independent decentralized P2P validator node
   validator [--id 0] [--committee 4] [--bind 127.0.0.1:9100] [--http 127.0.0.1:9200] [--peers 1=ip:port,...] [--max-epochs N]
                                         Start a single-share multi-host IT-MPC validator daemon
-  testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened]
-                                        Start all-in-one local 4-validator dev testnet + web explorer
+  testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened] [--peer <HOST:PORT> ...]
+          [--validator-id <u64>] [--wave-key-file <path>] [--genesis-alloc <acct:amt,...>]
+                                        Start live testnet node + web explorer + batched binary wave engine
+  bench-live [--nodes <h1:p1,h2:p2,...>] [--waves 32] [--wave-size 16384] [--sessions 8] [--chain-id 2]
+                                        Benchmark live multi-node hardened wave TPS + 4-node convergence
   miner   --payout <vrnm1...> [--cores 4] [--node <url>] [--rounds 0] [--interval 0]
                                         Permissionless public LWMA-1 SHA3-256 CPU miner (no keystore required!)
           [--validator-keystore <path>] [--id 0] [--pages 16] [--triples 32] [--interval 15]
@@ -2612,10 +2615,30 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     if let Some(dir) = data_dir {
         node.enable_persistence(dir)
             .map_err(|e| format!("failed to enable P2P persistence: {e}"))?;
+        let boot_sync_pending = node
+            .state()
+            .lock()
+            .ok()
+            .and_then(|st| st.durable_kernel().map(|dk| dk.is_boot_sync_pending()))
+            .unwrap_or(false);
+        if boot_sync_pending {
+            match node.run_authenticated_peer_catchup() {
+                Ok(acks) => {
+                    println!(
+                        "  Boot Catch-Up   : unlocked DurableKernel with {acks} verified peer acks"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[p2p] authenticated boot catch-up pending (sync loop will retry): {err}"
+                    );
+                }
+            }
+        }
     }
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v4.5 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
+        "  VERNAM (VRNM) v6.3 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
         if hardened {
             " [HARDENED]"
         } else {
@@ -4919,6 +4942,41 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
     }
     let (validator_keys, explicit_keys) =
         resolve_server_validator_keys(args, hardened, 4, "vrnm testnet")?;
+    let validator_id: u64 = match get_flag(args, "--validator-id") {
+        Some(s) => s.parse::<u64>().map_err(|_| "invalid --validator-id <u64>")?,
+        None => 0,
+    };
+    let mut wave_peers = Vec::new();
+    for raw in get_all_flags(args, "--peer") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                wave_peers.push(trimmed.to_string());
+            }
+        }
+    }
+    let wave_key = if let Some(path) = get_flag(args, "--wave-key-file") {
+        Some(vernam_rs::wire_transport::live_wave::load_or_create_wave_key(
+            Path::new(&path),
+        )?)
+    } else if let Ok(raw_env) = env::var("VRNM_WAVE_P2P_KEY") {
+        if raw_env.trim().is_empty() {
+            None
+        } else {
+            Some(
+                vernam_rs::wire_transport::WireLinkKey::from_hex_str(&raw_env)
+                    .map_err(|e| format!("invalid VRNM_WAVE_P2P_KEY: {e}"))?,
+            )
+        }
+    } else {
+        None
+    };
+    let mut genesis_allocs: Vec<(u32, u64)> = Vec::new();
+    for raw in get_all_flags(args, "--genesis-alloc") {
+        let parsed = vernam_rs::wire_transport::live_wave::parse_genesis_allocs(&raw)?;
+        genesis_allocs.extend(parsed);
+    }
+
     let server = TestnetServer::bind(cfg.clone())
         .map_err(|e| format!("failed to bind testnet server on {}: {e}", cfg.bind_addr))?;
     {
@@ -4929,6 +4987,15 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         }
         if hardened {
             guard.enable_hardened_mode_strict()?;
+        }
+        if let Some(wk) = wave_key {
+            guard.set_wave_p2p_auth(validator_id, wk);
+        }
+        if !wave_peers.is_empty() {
+            guard.set_wave_peers(wave_peers.clone());
+        }
+        for (acct, amt) in genesis_allocs {
+            guard.fund_wave_genesis_account(acct, amt)?;
         }
     }
     let addr = server
@@ -4956,12 +5023,374 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(in-memory - pass --data-dir or VRNM_DATA_DIR to persist)".to_string())
     );
+    println!(
+        "  Wave P2P Peers        : {}",
+        if wave_peers.is_empty() {
+            "(none - pass --peer host:port to replicate)".to_string()
+        } else {
+            wave_peers.join(", ")
+        }
+    );
+    println!("  Batched Wave Routes   : POST /session/register | POST /tx/wave | POST /p2p/wave");
     println!("  Public Mining Work    : http://{addr}/mine/work");
     println!("  Health / Ready / Prom : http://{addr}/healthz | /ready | /metrics");
     println!("  JSON Telemetry        : http://{addr}/status");
     println!("  Validators            : 4 (V0..V3, N=3f+1, quorum=3, 100% pure OTP)");
     println!("========================================================================");
     server.start();
+    Ok(())
+}
+
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+fn cmd_bench_live(args: &[String]) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::thread;
+    use vernam_rs::ots_session::{
+        SESSION_DELEGATION_VERSION, SessionDelegationCert, SessionDelegationHeader, SessionLane,
+    };
+    use vernam_rs::ots_wal::OtsKeystoreWal;
+    use vernam_rs::safety_finality::HashOtsValidatorKey;
+    use vernam_rs::wire_transport::WireLinkKey;
+    use vernam_rs::wire_transport::live_wave::{
+        BinaryWave, MAX_WAVE_TXS, PersistentHttpClient, SessionRegisterPayload, WaveTx,
+        compute_session_key_root, derive_session_cw_keys, sign_wave_txs_for_session,
+    };
+
+    let waves: usize = match get_flag(args, "--waves") {
+        Some(s) => s.parse::<usize>().map_err(|_| "invalid --waves <usize>")?,
+        None => 32,
+    };
+    let wave_size: usize = match get_flag(args, "--wave-size") {
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| "invalid --wave-size <usize>")?,
+        None => MAX_WAVE_TXS,
+    };
+    if wave_size == 0 || wave_size > MAX_WAVE_TXS {
+        return Err(format!("--wave-size must be in 1..={MAX_WAVE_TXS}"));
+    }
+    let num_sessions: usize = match get_flag(args, "--sessions") {
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| "invalid --sessions <usize>")?,
+        None => 8,
+    };
+    if num_sessions == 0 || num_sessions > 64 {
+        return Err("--sessions must be in 1..=64".to_string());
+    }
+    let chain_id: u64 = match get_flag(args, "--chain-id") {
+        Some(s) => s.parse::<u64>().map_err(|_| "invalid --chain-id <u64>")?,
+        None => Network::Testnet.chain_id(),
+    };
+
+    let mut remote_nodes: Vec<String> = Vec::new();
+    for raw in get_all_flags(args, "--nodes") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                remote_nodes.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut local_shutdowns: Vec<Arc<std::sync::atomic::AtomicBool>> = Vec::new();
+    let mut local_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut temp_dirs: Vec<PathBuf> = Vec::new();
+
+    let target_addrs: Vec<String> = if !remote_nodes.is_empty() {
+        remote_nodes
+    } else {
+        // Spin up 4 real live --hardened TestnetServer nodes with group-commit WAL + full mesh!
+        let base_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut val_pubkeys = Vec::with_capacity(4);
+        for vid in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0..8].copy_from_slice(&vid.to_le_bytes());
+            seed[8..16].copy_from_slice(&(base_ts as u64).to_le_bytes());
+            seed[16..24].copy_from_slice(b"BNCHLIVE");
+            let vk = HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+            val_pubkeys.push(vk.public_key());
+        }
+        let cluster_wave_key = WireLinkKey::generate();
+        let mut servers = Vec::with_capacity(4);
+        let mut addrs = Vec::with_capacity(4);
+        for vid in 0..4u64 {
+            let dir = std::env::temp_dir().join(format!("vrnm_bench_live_{base_ts}_n{vid}"));
+            temp_dirs.push(dir.clone());
+            let cfg = TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 4,
+                max_accounts: 64,
+                data_dir: Some(dir),
+                enforce_mining_anti_cartel: false,
+            };
+            let srv = TestnetServer::bind(cfg)
+                .map_err(|e| format!("failed to bind bench node {vid}: {e}"))?;
+            let addr_str = srv
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?
+                .to_string();
+            addrs.push(addr_str);
+            servers.push(srv);
+        }
+        let genesis_per_sender = 10_000_000_000u64;
+        for (idx, srv) in servers.into_iter().enumerate() {
+            let peers: Vec<String> = addrs
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx)
+                .map(|(_, a)| a.clone())
+                .collect();
+            {
+                let st = srv.state();
+                let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                g.set_validator_pubkeys(val_pubkeys.clone())?;
+                g.enable_hardened_mode_strict()?;
+                g.set_wave_p2p_auth(idx as u64, cluster_wave_key.clone());
+                g.set_wave_peers(peers);
+                for acct in 0..num_sessions as u32 {
+                    g.fund_wave_genesis_account(acct, genesis_per_sender)?;
+                }
+            }
+            local_shutdowns.push(srv.shutdown_handle());
+            let h = thread::spawn(move || {
+                let _ = srv.serve_until_shutdown();
+            });
+            local_handles.push(h);
+        }
+        addrs
+    };
+
+    // 1. Generate WOTS+ keys and register WOTS+-signed sessions on entry node (replicated to peers).
+    struct LiveSessionSigner {
+        session_id: u32,
+        r1: u128,
+        r2: u128,
+        pad_seed: [u8; 32],
+        next_nonce: u64,
+    }
+    let mut entry_client = PersistentHttpClient::new(target_addrs[0].clone());
+    let mut signers = Vec::with_capacity(num_sessions);
+    let nonce_salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let ks_root = std::env::temp_dir().join(format!("vrnm_bench_live_ks_{nonce_salt}"));
+    temp_dirs.push(ks_root.clone());
+    let ks_network = if chain_id == Network::Mainnet.chain_id() {
+        Network::Mainnet
+    } else {
+        Network::Testnet
+    };
+    for s_idx in 0..num_sessions {
+        let mut seed_bytes = [0u8; 32];
+        seed_bytes[0..8].copy_from_slice(&(s_idx as u64).to_le_bytes());
+        seed_bytes[8..16].copy_from_slice(&nonce_salt.to_le_bytes());
+        let ks_dir = ks_root.join(format!("s{s_idx}"));
+        let mut ks = OtsKeystoreWal::from_master_seed_offline(
+            &ks_dir,
+            &seed_bytes,
+            ks_network,
+            4,
+            None,
+        )
+        .map_err(|e| format!("WOTS+ keystore keygen failed: {e}"))?;
+        let owner_address = ks.address();
+        let session_id = 1000u32 + s_idx as u32;
+        let mut cw_seed = [0u8; 32];
+        vernam_rs::field::fill_os_random(&mut cw_seed);
+        let header = SessionDelegationHeader {
+            version: SESSION_DELEGATION_VERSION,
+            chain_id,
+            shard_id: 0,
+            epoch_start: 0,
+            epoch_end: 1_000_000,
+            max_spend_cap: 5_000_000_000,
+            max_seq: 10_000_000,
+            allowed_lane: SessionLane::Express,
+            owner_address,
+            session_key_root: compute_session_key_root(session_id, &cw_seed),
+            owner_account_idx: Some(s_idx as u32),
+        };
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None)
+            .map_err(|e| format!("WOTS+ offline session sign failed: {e}"))?;
+        let cert_id = cert.cert_id();
+        let (r1, r2, pad_seed) = derive_session_cw_keys(chain_id, session_id, &cert_id, &cw_seed);
+        let reg = SessionRegisterPayload {
+            session_id,
+            cw_mac_key_seed: cw_seed,
+            cert,
+            p2p_auth: None,
+        };
+        let (code, body) = entry_client
+            .post_binary("/session/register", &reg.encode_core())
+            .map_err(|e| format!("POST /session/register failed: {e}"))?;
+        if code != 200 {
+            return Err(format!("POST /session/register returned HTTP {code}: {body}"));
+        }
+        signers.push(LiveSessionSigner {
+            session_id,
+            r1,
+            r2,
+            pad_seed,
+            next_nonce: 0,
+        });
+    }
+
+    // Wait briefly for all peer nodes to finish WOTS+ verifying replicated sessions.
+    let sess_wait_start = Instant::now();
+    loop {
+        let mut all_ready = true;
+        for addr in &target_addrs {
+            let mut c = PersistentHttpClient::new(addr.clone());
+            if let Ok((200, body)) = c.get("/status") {
+                let active = parse_json_u64(&body, "wave_sessions_active").unwrap_or(0) as usize;
+                if active < num_sessions {
+                    all_ready = false;
+                }
+            } else {
+                all_ready = false;
+            }
+        }
+        if all_ready || sess_wait_start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 2. Pre-build and cryptographically sign all waves client-side (so we measure live daemon
+    //    network I/O + parallel crypto verify + group-commit WAL fsync + 4-node P2P convergence!).
+    let mut encoded_waves: Vec<Vec<u8>> = Vec::with_capacity(waves);
+    let per_sess = wave_size / num_sessions;
+    let rem = wave_size % num_sessions;
+    for w in 0..waves {
+        let mut txs = Vec::with_capacity(wave_size);
+        for (s_idx, signer) in signers.iter_mut().enumerate() {
+            let cnt = per_sess + usize::from(s_idx < rem);
+            let start_idx = txs.len();
+            for j in 0..cnt {
+                let recipient_id = ((s_idx + 1 + (j & 7)) % num_sessions) as u32;
+                txs.push(WaveTx {
+                    session_id: signer.session_id,
+                    recipient_id,
+                    amount: 10,
+                    nonce: signer.next_nonce,
+                    fee_vern: 0,
+                    mac_tag: [0u8; 16],
+                });
+                signer.next_nonce += 1;
+            }
+            sign_wave_txs_for_session(signer.r1, signer.r2, &signer.pad_seed, &mut txs[start_idx..])
+                .map_err(|e| format!("sign wave failed: {e}"))?;
+        }
+        let wave = BinaryWave {
+            wave_id: 1 + w as u64,
+            chain_id,
+            timestamp_secs: 1_700_000_000 + w as u64,
+            txs,
+            p2p_auth: None,
+        };
+        encoded_waves.push(wave.encode_core());
+    }
+
+    let total_txs = (waves * wave_size) as u64;
+    let mut wave_latencies_ms = Vec::with_capacity(waves);
+
+    // 3. Blast all authenticated binary waves over persistent HTTP/1.1 Keep-Alive!
+    let t0 = Instant::now();
+    for (idx, payload) in encoded_waves.iter().enumerate() {
+        let wt0 = Instant::now();
+        let (code, body) = entry_client
+            .post_binary("/tx/wave", payload)
+            .map_err(|e| format!("wave {idx} POST /tx/wave failed: {e}"))?;
+        if code != 200 {
+            return Err(format!("wave {idx} rejected HTTP {code}: {body}"));
+        }
+        wave_latencies_ms.push(wt0.elapsed().as_secs_f64() * 1_000.0);
+    }
+    let ingress_elapsed = t0.elapsed();
+
+    // 4. Wait for ALL nodes in the live cluster to converge to exact `wave_txs_committed` & digest!
+    let mut status_clients: Vec<PersistentHttpClient> = target_addrs
+        .iter()
+        .map(|a| PersistentHttpClient::new(a.clone()))
+        .collect();
+    let mut final_digests: Vec<String> = Vec::new();
+    let mut final_supplies: Vec<(u64, u64)> = Vec::new();
+    let conv_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut converged = true;
+        final_digests.clear();
+        final_supplies.clear();
+        for c in &mut status_clients {
+            match c.get("/status") {
+                Ok((200, body)) => {
+                    let committed = parse_json_u64(&body, "wave_txs_committed").unwrap_or(0);
+                    let digest = parse_json_str(&body, "wave_state_digest").unwrap_or_default();
+                    let sup = parse_json_u64(&body, "wave_total_supply_vern").unwrap_or(0);
+                    let conserved = parse_json_u64(&body, "wave_conserved_supply_vern").unwrap_or(0);
+                    if committed < total_txs {
+                        converged = false;
+                    }
+                    final_digests.push(digest);
+                    final_supplies.push((sup, conserved));
+                }
+                _ => {
+                    converged = false;
+                }
+            }
+        }
+        if converged {
+            break;
+        }
+        if Instant::now() > conv_deadline {
+            return Err("timed out waiting for live cluster convergence".to_string());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let full_cluster_elapsed = t0.elapsed();
+
+    wave_latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = wave_latencies_ms[wave_latencies_ms.len() / 2];
+    let p99 = wave_latencies_ms[(wave_latencies_ms.len() * 99) / 100];
+    let ingress_tps = total_txs as f64 / ingress_elapsed.as_secs_f64();
+    let cluster_tps = total_txs as f64 / full_cluster_elapsed.as_secs_f64();
+    let all_digests_match = final_digests.windows(2).all(|w| w[0] == w[1]);
+    let all_supply_conserved = final_supplies.iter().all(|&(s, c)| s == c && s > 0);
+
+    println!("========================================================================");
+    println!("  VERNAM (VRNM) LIVE {}-NODE HARDENED WAVE BENCHMARK", target_addrs.len());
+    println!("========================================================================");
+    println!("  Nodes                : {}", target_addrs.join(", "));
+    println!("  Waves x Wave Size    : {} x {} = {} authenticated txs", waves, wave_size, total_txs);
+    println!("  WOTS+ Sessions       : {} (127-bit AVX-512IFMA CW-MAC + monotonic nonce)", num_sessions);
+    println!("  Ingress Commit Time  : {:.2} ms ({:.0} TPS)", ingress_elapsed.as_secs_f64() * 1000.0, ingress_tps);
+    println!("  Full {}-Node Converge : {:.2} ms ({:.0} real live TPS)", target_addrs.len(), full_cluster_elapsed.as_secs_f64() * 1000.0, cluster_tps);
+    println!("  Wave Latency p50/p99 : {:.2} ms / {:.2} ms", p50, p99);
+    println!("  State Digest Match   : {} ({})", all_digests_match, final_digests.first().map(|s| s.as_str()).unwrap_or(""));
+    println!("  Supply Conserved     : {}", all_supply_conserved);
+    println!("========================================================================");
+
+    // Clean shutdown of local benchmark nodes & temp dirs.
+    for s in local_shutdowns {
+        s.store(true, std::sync::atomic::Ordering::Release);
+    }
+    for h in local_handles {
+        let _ = h.join();
+    }
+    for d in temp_dirs {
+        let _ = fs::remove_dir_all(d);
+    }
+
+    if !all_digests_match {
+        return Err("cluster state digest mismatch after convergence".to_string());
+    }
+    if !all_supply_conserved {
+        return Err("cluster supply conservation check failed".to_string());
+    }
     Ok(())
 }
 
@@ -7307,6 +7736,13 @@ fn main() {
         #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
         "testnet" => Err(
             "H-17: `testnet` server is disabled in mainnet builds (requires feature `testnet-http` without `mainnet`)"
+                .to_string(),
+        ),
+        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+        "bench-live" => cmd_bench_live(rest),
+        #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
+        "bench-live" => Err(
+            "H-17: `bench-live` is disabled in mainnet builds (requires feature `testnet-http` without `mainnet`)"
                 .to_string(),
         ),
         "validator" => cmd_validator(rest),

@@ -6,16 +6,19 @@
 #
 # Reproducible digest-pinned build (recommended for production):
 #   docker build -f deploy/Dockerfile \
-#     --build-arg RUST_IMAGE=rust:1.86.0-slim-bookworm@sha256:<VERIFIED_DIGEST> \
+#     --build-arg RUST_IMAGE=rust:1.94.0-slim-bookworm@sha256:<VERIFIED_DIGEST> \
 #     --build-arg RUNTIME_IMAGE=debian:bookworm-20250407-slim@sha256:<VERIFIED_DIGEST> \
 #     -t vernam-node:latest .
 #
 # Optional testnet / local private-bridge multi-node Compose build (L-12):
 # Hardened `mainnet,simd` builds block RFC1918 private-IP P2P seeds for SSRF defense;
-# local Docker bridge clusters (deploy/docker-compose.multi-node.yml) use `simd,testnet-http`:
-#   docker build -f deploy/Dockerfile --build-arg CARGO_FEATURES="simd,testnet-http" -t vernam-node:local-mesh .
+# local Docker bridge clusters (deploy/docker-compose.multi-node.yml) use `simd,testnet-http,bench-sim`:
+#   docker build -f deploy/Dockerfile --build-arg CARGO_FEATURES="simd,testnet-http,bench-sim" -t vernam-node:local-mesh .
 
-ARG RUST_IMAGE=rust:1.86.0-slim-bookworm
+# Minimum verified Rust toolchain is 1.94.0 (AVX-512IFMA intrinsics stabilized in 1.89.0;
+# safe core::arch::x86_64::{__cpuid, __cpuid_count} in vernam-simd/vernam-rdtsc stabilized in 1.94.0).
+# Pinning -slim-bookworm keeps builder glibc aligned with RUNTIME_IMAGE (debian:bookworm).
+ARG RUST_IMAGE=rust:1.94.0-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-20250407-slim
 
 # -----------------------------------------------------------------------------

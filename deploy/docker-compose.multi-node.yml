@@ -2,7 +2,7 @@
 #
 # Note (L-12): Hardened `mainnet,simd` builds block RFC1918 private-IP P2P seeds
 # (such as Docker bridge 172.16.0.0/12) as an SSRF defense. Therefore, this local
-# multi-node Docker Compose mesh builds with `CARGO_FEATURES=simd,testnet-http`
+# multi-node Docker Compose mesh builds with `CARGO_FEATURES=simd,testnet-http,bench-sim`
 # and passes `--unsafe-devnet` inside the isolated Docker bridge while STILL
 # pinning your operator `validators.json` and binding host ports strictly to
 # loopback `127.0.0.1:8080..8083`.
@@ -28,7 +28,7 @@ x-vrnam-node: &vrnam-node
     context: ..
     dockerfile: deploy/Dockerfile
     args:
-      CARGO_FEATURES: "${VRNM_COMPOSE_FEATURES:-simd,testnet-http}"
+      CARGO_FEATURES: "${VRNM_COMPOSE_FEATURES:-simd,testnet-http,bench-sim}"
   image: vernam-node:local-mesh
   restart: unless-stopped
   read_only: true

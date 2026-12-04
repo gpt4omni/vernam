@@ -4130,10 +4130,14 @@ pub fn run_standalone_daemon_with_provisioned_tapes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pop_mining::{DEFAULT_CHALLENGE_SLOT_COUNT, PopError};
+    #[cfg(not(feature = "mainnet"))]
+    use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
+    use crate::pop_mining::PopError;
+    #[cfg(not(feature = "mainnet"))]
     use crate::tokenomics::{DEFAULT_REQUIRED_BOND, SlashingOffense, ValidatorStatus};
 
     #[test]
+    #[cfg(not(feature = "mainnet"))]
     fn test_4_independent_tcp_validator_daemons_full_epoch_lifecycle() {
         // 1. Spawn 4 completely independent TCP-bound ValidatorDaemons (1 Shamir share each).
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 4)
@@ -4308,6 +4312,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "mainnet"))]
     fn test_validator_daemon_rejects_unauthorized_sybil_pairing_in_epoch() {
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 2)
             .expect("spawn 4-daemon cluster");
@@ -4430,6 +4435,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "mainnet"))]
     fn test_7_validator_extended_committee_cluster_cycle() {
         let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
             .expect("spawn 7-validator extended simulation cluster");
@@ -4569,6 +4575,7 @@ mod tests {
         //    sender_balance (blocks 0-balance PRIME_P wraparound infinite minting!).
         let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
             .expect("spawn 7-validator extended simulation cluster");
+        #[cfg(not(feature = "mainnet"))]
         cluster.set_allow_simulated_provenance(true);
         assert_eq!(cluster.query_shielded_balance_over_tcp(0).unwrap(), 0);
         let err = cluster
@@ -5295,6 +5302,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "mainnet"))]
     fn test_r14_h24_m17_l13_validator_daemon_regressions() {
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::{BootStatusAck, PqSignerKey};
@@ -5326,7 +5334,6 @@ mod tests {
         //    (b) preserve deferred config so `complete_kernel_boot_sync` re-binds the live TCP
         //        MPC listener (`is_mpc_listener_bound() == true`), and
         //    (c) on `latch_safety_freeze()`, transition to Stopped (`is_mpc_listener_bound() == false`).
-        #[cfg(not(feature = "mainnet"))]
         {
             let dir_m17 = std::env::temp_dir().join(format!(
                 "vernam_r14_m17_daemon_{}",
@@ -5402,7 +5409,6 @@ mod tests {
         // 2. H-24 & L-13: ValidatorClusterOrchestrator MUST respect `is_boot_sync_pending()` before
         //    participating in shielded MPC/BFT commits, bind MPC only after `complete_kernel_boot_sync`,
         //    AND `finalize_express_bft_block` must preflight using `d.epoch_clock.current_epoch()`.
-        #[cfg(not(feature = "mainnet"))]
         {
             let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 1).unwrap();
 

@@ -98,6 +98,14 @@ use crate::tokenomics::{
 };
 #[cfg(not(feature = "mainnet"))]
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
+#[cfg(not(feature = "mainnet"))]
+use crate::wire_transport::WireLinkKey;
+#[cfg(not(feature = "mainnet"))]
+use crate::wire_transport::live_wave::{
+    BinaryWave, HTTP_KEEPALIVE_IDLE_TIMEOUT, MAX_HTTP_KEEPALIVE_REQUESTS, MAX_SESSION_REG_BYTES,
+    MAX_WAVE_BODY_BYTES, SessionRegisterPayload, WaveError, WaveLedgerEngine, hex_encode_32,
+    verify_wave_macs_parallel,
+};
 
 /// Default per-block public LWMA-1 CPU mining reward (`10 VRNM = 1_000_000_000 vern`),
 /// always capped against the remaining `smooth_epoch_reward(epoch)` budget and cumulative cap.
@@ -1965,6 +1973,9 @@ pub struct TestnetState {
     started_at: Instant,
     /// Peer misbehavior & backoff tracker respected by the background peer health probe loop.
     peer_ban_manager: PeerBanManager,
+    /// High-throughput authenticated binary wave engine with WOTS+-delegated sessions,
+    /// parallel AVX-512IFMA MAC verification, group-commit WAL, and keep-alive P2P replicator.
+    pub wave_engine: WaveLedgerEngine,
     /// Most recent storage persistence error, if any (H-21: never silently swallow errors).
     pub last_persist_error: Option<String>,
 }
@@ -2571,8 +2582,32 @@ impl TestnetState {
                 DEFAULT_BAN_DURATION_SECS,
                 true,
             ),
+            wave_engine: WaveLedgerEngine::new(),
             last_persist_error: None,
         };
+
+        if let Some(ref dir) = state.config.data_dir.clone() {
+            let cur_epoch = state.tokenomics.current_epoch();
+            let cid = state.chain_id;
+            match state.wave_engine.enable_wal(
+                dir,
+                cid,
+                cur_epoch,
+                &mut state.spent_leaf_registry,
+                &state.uss_verifier_store,
+            ) {
+                Ok(replayed_txs) => {
+                    if replayed_txs > 0 {
+                        state.express_txs = state.express_txs.max(replayed_txs);
+                        state.blocks_finalized =
+                            state.blocks_finalized.max(state.wave_engine.wave_height);
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("failed to open/replay wave group-commit WAL: {e}"));
+                }
+            }
+        }
 
         if restored_flag {
             state.push_event(format!(
@@ -2820,6 +2855,25 @@ impl TestnetState {
         for k in keys {
             q.push_back(k);
         }
+    }
+
+    /// Configure this node's validator ID and pairwise `WireLinkKey` for authenticated
+    /// `/p2p/wave` and `/p2p/session` replication in hardened mode.
+    pub fn set_wave_p2p_auth(&mut self, local_validator_id: u64, key: WireLinkKey) {
+        self.wave_engine.set_p2p_auth(local_validator_id, key);
+    }
+
+    /// Configure static operator peers (`--peer host:port`) for persistent keep-alive P2P wave
+    /// and session replication.
+    pub fn set_wave_peers(&mut self, peers: Vec<String>) {
+        self.wave_engine.set_configured_peers(peers);
+    }
+
+    /// Fund a deterministic genesis account inside the wave ledger at node startup (bounded by `MAX_SUPPLY`).
+    pub fn fund_wave_genesis_account(&mut self, account_id: u32, amount: u64) -> Result<(), String> {
+        self.wave_engine
+            .fund_genesis_account(account_id, amount)
+            .map_err(|e| e.to_string())
     }
 
     /// Enable hardened production decentralization mode on this node state (`H-31`, `L-06`):
@@ -4292,6 +4346,18 @@ impl TestnetState {
                 "# HELP vernam_uptime_seconds Node process uptime in seconds.\n",
                 "# TYPE vernam_uptime_seconds counter\n",
                 "vernam_uptime_seconds {}\n",
+                "# HELP vernam_express_txs Total settled Express transactions including committed waves.\n",
+                "# TYPE vernam_express_txs counter\n",
+                "vernam_express_txs {}\n",
+                "# HELP vernam_wave_height Total committed authenticated binary waves.\n",
+                "# TYPE vernam_wave_height counter\n",
+                "vernam_wave_height {}\n",
+                "# HELP vernam_wave_txs_committed Total transactions committed via authenticated binary waves.\n",
+                "# TYPE vernam_wave_txs_committed counter\n",
+                "vernam_wave_txs_committed {}\n",
+                "# HELP vernam_wave_sessions_active Active WOTS+-delegated wave sessions.\n",
+                "# TYPE vernam_wave_sessions_active gauge\n",
+                "vernam_wave_sessions_active {}\n",
             ),
             self.blocks_finalized,
             self.public_mining_height,
@@ -4306,6 +4372,10 @@ impl TestnetState {
             active_validators,
             hardened,
             uptime_secs,
+            self.express_txs,
+            self.wave_engine.wave_height,
+            self.wave_engine.wave_txs_committed,
+            self.wave_engine.active_sessions_count(),
         )
     }
 
@@ -4378,6 +4448,13 @@ impl TestnetState {
                 "\"max_accounts\":{},",
                 "\"persistence_enabled\":{},",
                 "\"hardened_mode\":{},",
+                "\"wave_height\":{},",
+                "\"wave_txs_committed\":{},",
+                "\"wave_sessions_active\":{},",
+                "\"wave_total_supply_vern\":{},",
+                "\"wave_conserved_supply_vern\":{},",
+                "\"wave_total_burned_vern\":{},",
+                "\"wave_state_digest\":\"{}\",",
                 "\"validators\":{},",
                 "\"recent_events\":{}",
                 "}}"
@@ -4406,6 +4483,13 @@ impl TestnetState {
             self.config.max_accounts,
             self.store.is_some(),
             self.hardened_mode,
+            self.wave_engine.wave_height,
+            self.wave_engine.wave_txs_committed,
+            self.wave_engine.active_sessions_count(),
+            self.wave_engine.total_supply,
+            self.wave_engine.sum_conserved_supply(),
+            self.wave_engine.total_burned,
+            hex_encode_32(&self.wave_engine.canonical_state_digest()),
             validators_json,
             events_json,
         )
@@ -5344,11 +5428,13 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub body: String,
+    pub raw_body: Vec<u8>,
     pub auth_header: Option<String>,
     pub content_type: Option<String>,
     pub host: Option<String>,
     pub origin: Option<String>,
     pub sec_fetch_site: Option<String>,
+    pub keep_alive: bool,
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -5359,11 +5445,29 @@ impl HttpRequest {
             method: "POST".to_string(),
             path: path.into(),
             body: body.into(),
+            raw_body: Vec::new(),
             auth_header: None,
             content_type: Some("application/json".to_string()),
             host: None,
             origin: None,
             sec_fetch_site: None,
+            keep_alive: false,
+        }
+    }
+
+    /// Construct a binary POST request (`application/octet-stream`) for wave/session routes.
+    pub fn post_binary(path: impl Into<String>, raw_body: Vec<u8>) -> Self {
+        Self {
+            method: "POST".to_string(),
+            path: path.into(),
+            body: String::new(),
+            raw_body,
+            auth_header: None,
+            content_type: Some("application/octet-stream".to_string()),
+            host: None,
+            origin: None,
+            sec_fetch_site: None,
+            keep_alive: false,
         }
     }
 
@@ -5373,11 +5477,13 @@ impl HttpRequest {
             method: "GET".to_string(),
             path: path.into(),
             body: String::new(),
+            raw_body: Vec::new(),
             auth_header: None,
             content_type: None,
             host: None,
             origin: None,
             sec_fetch_site: None,
+            keep_alive: false,
         }
     }
 }
@@ -5451,6 +5557,11 @@ impl HttpResponse {
     /// - `Cache-Control: no-store` on JSON/API responses (`M-4`)
     /// - Never emits wildcard `Access-Control-Allow-Origin: *` by default (`M-14`).
     pub fn to_http_bytes(&self) -> Vec<u8> {
+        self.to_http_bytes_with_keep_alive(false)
+    }
+
+    /// Encode this response with optional HTTP/1.1 `Connection: keep-alive` support.
+    pub fn to_http_bytes_with_keep_alive(&self, keep_alive: bool) -> Vec<u8> {
         let cors_header = std::env::var("VRNM_CORS_ORIGIN")
             .ok()
             .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
@@ -5480,6 +5591,12 @@ impl HttpResponse {
                 (std::borrow::Cow::Borrowed(&self.body), csp, "Cache-Control: no-store\r\n")
             };
 
+        let conn_header = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=10000\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
+
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
@@ -5487,7 +5604,7 @@ impl HttpResponse {
              X-Content-Type-Options: nosniff\r\n\
              X-Frame-Options: DENY\r\n\
              Referrer-Policy: no-referrer\r\n\
-             {}{}{}Connection: close\r\n\r\n",
+             {}{}{}{}\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
@@ -5495,6 +5612,7 @@ impl HttpResponse {
             csp_header,
             cache_header,
             cors_header,
+            conn_header,
         );
         let mut buf = Vec::with_capacity(header.len() + body_cow.len());
         buf.extend_from_slice(header.as_bytes());
@@ -6002,82 +6120,160 @@ fn has_disallowed_header_value_bytes(val: &str) -> bool {
         .any(|b| b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
-/// Read and parse a single HTTP/1.1 request from `stream` with an overall wall-clock deadline
+#[cfg(not(feature = "mainnet"))]
+enum HttpReadError {
+    CleanEof,
+    PayloadTooLarge(String),
+    BadRequest(String),
+}
+
+#[cfg(not(feature = "mainnet"))]
+#[inline]
+fn is_wave_binary_path(path: &str) -> bool {
+    matches!(path, "/tx/wave" | "/p2p/wave")
+}
+
+#[cfg(not(feature = "mainnet"))]
+#[inline]
+fn is_session_register_path(path: &str) -> bool {
+    matches!(path, "/session/register" | "/p2p/session")
+}
+
+/// Read and parse a single HTTP/1.1 request from `stream` with an overall wall-clock deadline,
+/// persistent keep-alive buffer preservation, route-aware binary body limits (`HTTP 413`),
 /// and strict request-smuggling / control-byte / header-count hardening.
 #[cfg(not(feature = "mainnet"))]
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    let deadline = Instant::now() + HTTP_READ_DEADLINE;
-    let mut raw = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
+fn read_http_request_buffered(
+    stream: &mut TcpStream,
+    raw: &mut Vec<u8>,
+    first_byte_timeout: Duration,
+    allow_clean_eof: bool,
+) -> Result<HttpRequest, HttpReadError> {
+    let mut chunk = vec![0u8; 65_536];
+    let mut deadline: Option<Instant> = if raw.is_empty() {
+        None
+    } else {
+        Some(Instant::now() + HTTP_READ_DEADLINE)
+    };
 
     let header_end = loop {
-        if let Some(pos) = find_header_end(&raw) {
+        if let Some(pos) = find_header_end(raw) {
             if pos > MAX_HTTP_HEADER_BYTES {
-                return Err("HTTP headers exceed maximum allowed size".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "HTTP headers exceed maximum allowed size".to_string(),
+                ));
             }
             break pos;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
-            return Err("HTTP headers exceed maximum allowed size".to_string());
+            return Err(HttpReadError::BadRequest(
+                "HTTP headers exceed maximum allowed size".to_string(),
+            ));
         }
-        let Some(remaining_time) = deadline.checked_duration_since(Instant::now()) else {
-            return Err("HTTP request read deadline exceeded".to_string());
+        let read_timeout = match deadline {
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(HttpReadError::BadRequest(
+                        "HTTP request read deadline exceeded".to_string(),
+                    ));
+                };
+                if rem.is_zero() {
+                    return Err(HttpReadError::BadRequest(
+                        "HTTP request read deadline exceeded".to_string(),
+                    ));
+                }
+                rem
+            }
+            None => first_byte_timeout,
         };
-        if remaining_time.is_zero() {
-            return Err("HTTP request read deadline exceeded".to_string());
-        }
-        let _ = stream.set_read_timeout(Some(remaining_time));
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("failed to read HTTP request: {e}"))?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(ref e)
+                if allow_clean_eof
+                    && raw.is_empty()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Err(HttpReadError::CleanEof);
+            }
+            Err(e) => {
+                return Err(HttpReadError::BadRequest(format!(
+                    "failed to read HTTP request: {e}"
+                )));
+            }
+        };
         if n == 0 {
-            return Err("connection closed before HTTP header terminator".to_string());
+            if allow_clean_eof && raw.is_empty() {
+                return Err(HttpReadError::CleanEof);
+            }
+            return Err(HttpReadError::BadRequest(
+                "connection closed before HTTP header terminator".to_string(),
+            ));
+        }
+        if deadline.is_none() {
+            deadline = Some(Instant::now() + HTTP_READ_DEADLINE);
         }
         raw.extend_from_slice(&chunk[..n]);
     };
 
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + HTTP_READ_DEADLINE);
     let header_bytes = &raw[..header_end];
     if header_bytes.contains(&0) {
-        return Err("HTTP headers contain NUL byte".to_string());
+        return Err(HttpReadError::BadRequest(
+            "HTTP headers contain NUL byte".to_string(),
+        ));
     }
-    let header_str = std::str::from_utf8(header_bytes)
-        .map_err(|_| "HTTP headers contain invalid UTF-8".to_string())?;
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
+        HttpReadError::BadRequest("HTTP headers contain invalid UTF-8".to_string())
+    })?;
 
     let mut lines = header_str.split("\r\n");
     let request_line = lines
         .next()
-        .ok_or_else(|| "missing HTTP request line".to_string())?;
-    if request_line.is_empty()
-        || request_line.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err("malformed HTTP request line".to_string());
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP request line".to_string()))?;
+    if request_line.is_empty() || request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpReadError::BadRequest(
+            "malformed HTTP request line".to_string(),
+        ));
     }
     let mut parts = request_line.split(' ');
     let method_str = parts
         .next()
-        .ok_or_else(|| "missing HTTP method".to_string())?;
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP method".to_string()))?;
     let raw_target = parts
         .next()
-        .ok_or_else(|| "missing HTTP request target".to_string())?;
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP request target".to_string()))?;
     let version = parts
         .next()
-        .ok_or_else(|| "missing HTTP version".to_string())?;
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP version".to_string()))?;
     if parts.next().is_some() {
-        return Err("malformed HTTP request line: unexpected trailing tokens".to_string());
+        return Err(HttpReadError::BadRequest(
+            "malformed HTTP request line: unexpected trailing tokens".to_string(),
+        ));
     }
     if method_str.is_empty()
         || method_str.len() > 16
         || !method_str.bytes().all(|b| b.is_ascii_uppercase())
     {
-        return Err("invalid HTTP method".to_string());
+        return Err(HttpReadError::BadRequest("invalid HTTP method".to_string()));
     }
     if raw_target.is_empty()
         || (!raw_target.starts_with('/') && !(method_str == "OPTIONS" && raw_target == "*"))
     {
-        return Err("invalid HTTP request target".to_string());
+        return Err(HttpReadError::BadRequest(
+            "invalid HTTP request target".to_string(),
+        ));
     }
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err("unsupported HTTP version".to_string());
+        return Err(HttpReadError::BadRequest(
+            "unsupported HTTP version".to_string(),
+        ));
     }
     let method = method_str.to_string();
     let path = raw_target
@@ -6095,115 +6291,177 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
+    let mut keep_alive = false;
     for line in lines {
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
-            return Err("too many HTTP headers".to_string());
+            return Err(HttpReadError::BadRequest(
+                "too many HTTP headers".to_string(),
+            ));
         }
         if line.is_empty() || line.contains('\r') || line.contains('\n') {
-            return Err("malformed HTTP header line".to_string());
+            return Err(HttpReadError::BadRequest(
+                "malformed HTTP header line".to_string(),
+            ));
         }
         let Some((name, val)) = line.split_once(':') else {
-            return Err("malformed HTTP header: missing colon".to_string());
+            return Err(HttpReadError::BadRequest(
+                "malformed HTTP header: missing colon".to_string(),
+            ));
         };
         if !is_valid_http_header_name(name) {
-            return Err("malformed HTTP header name".to_string());
+            return Err(HttpReadError::BadRequest(
+                "malformed HTTP header name".to_string(),
+            ));
         }
         if has_disallowed_header_value_bytes(val) {
-            return Err("HTTP header contains disallowed control bytes".to_string());
+            return Err(HttpReadError::BadRequest(
+                "HTTP header contains disallowed control bytes".to_string(),
+            ));
         }
         if name.eq_ignore_ascii_case("content-length") {
             if seen_content_length {
-                return Err("duplicate Content-Length header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "duplicate Content-Length header".to_string(),
+                ));
             }
             seen_content_length = true;
             let trimmed_val = val.trim();
             if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("invalid Content-Length header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "invalid Content-Length header".to_string(),
+                ));
             }
             content_length = trimmed_val
                 .parse::<usize>()
-                .map_err(|_| "invalid Content-Length header".to_string())?;
+                .map_err(|_| HttpReadError::BadRequest("invalid Content-Length header".to_string()))?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             seen_transfer_encoding = true;
         } else if name.eq_ignore_ascii_case("authorization") {
             if auth_header.is_some() {
-                return Err("L-04: duplicate Authorization header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "L-04: duplicate Authorization header".to_string(),
+                ));
             }
             auth_header = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type.is_some() {
-                return Err("L-04: duplicate Content-Type header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "L-04: duplicate Content-Type header".to_string(),
+                ));
             }
             content_type = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("host") {
             if host.is_some() {
-                return Err("L-04: duplicate Host header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "L-04: duplicate Host header".to_string(),
+                ));
             }
             host = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("origin") {
             if origin.is_some() {
-                return Err("L-04: duplicate Origin header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "L-04: duplicate Origin header".to_string(),
+                ));
             }
             origin = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
             if sec_fetch_site.is_some() {
-                return Err("L-04: duplicate Sec-Fetch-Site header".to_string());
+                return Err(HttpReadError::BadRequest(
+                    "L-04: duplicate Sec-Fetch-Site header".to_string(),
+                ));
             }
             sec_fetch_site = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("connection") {
+            keep_alive = val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"));
         }
     }
     if version == "HTTP/1.1" && host.as_deref().is_none_or(|h| h.is_empty()) {
-        return Err("L-04: HTTP/1.1 request missing Host header".to_string());
+        return Err(HttpReadError::BadRequest(
+            "L-04: HTTP/1.1 request missing Host header".to_string(),
+        ));
     }
     if seen_transfer_encoding && seen_content_length {
-        return Err("conflicting Transfer-Encoding and Content-Length headers".to_string());
+        return Err(HttpReadError::BadRequest(
+            "conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
     }
     if seen_transfer_encoding {
-        return Err("Transfer-Encoding request header is not supported".to_string());
+        return Err(HttpReadError::BadRequest(
+            "Transfer-Encoding request header is not supported".to_string(),
+        ));
     }
-    if content_length > MAX_HTTP_BODY_BYTES {
-        return Err("HTTP body exceeds maximum allowed size".to_string());
+    let max_body = if is_wave_binary_path(&path) {
+        MAX_WAVE_BODY_BYTES
+    } else if is_session_register_path(&path) {
+        MAX_SESSION_REG_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    if content_length > max_body {
+        return Err(HttpReadError::PayloadTooLarge(format!(
+            "HTTP body {content_length} bytes exceeds maximum allowed size {max_body} bytes"
+        )));
     }
 
     let body_start = header_end + 4;
-    // Cap upfront allocation to avoid OOM from spoofed Content-Length headers.
-    let mut body_bytes = Vec::with_capacity(content_length.min(8192));
-    if raw.len() > body_start {
-        let already = (raw.len() - body_start).min(content_length);
-        body_bytes.extend_from_slice(&raw[body_start..body_start + already]);
-    }
-    while body_bytes.len() < content_length {
+    let total_needed = body_start + content_length;
+    while raw.len() < total_needed {
         let Some(remaining_time) = deadline.checked_duration_since(Instant::now()) else {
-            return Err("HTTP request body read deadline exceeded".to_string());
+            return Err(HttpReadError::BadRequest(
+                "HTTP request body read deadline exceeded".to_string(),
+            ));
         };
         if remaining_time.is_zero() {
-            return Err("HTTP request body read deadline exceeded".to_string());
+            return Err(HttpReadError::BadRequest(
+                "HTTP request body read deadline exceeded".to_string(),
+            ));
         }
         let _ = stream.set_read_timeout(Some(remaining_time));
-        let remaining = content_length - body_bytes.len();
-        let to_read = remaining.min(chunk.len());
         let n = stream
-            .read(&mut chunk[..to_read])
-            .map_err(|e| format!("failed to read HTTP body: {e}"))?;
+            .read(&mut chunk)
+            .map_err(|e| HttpReadError::BadRequest(format!("failed to read HTTP body: {e}")))?;
         if n == 0 {
-            return Err("truncated HTTP request body".to_string());
+            return Err(HttpReadError::BadRequest(
+                "truncated HTTP request body".to_string(),
+            ));
         }
-        body_bytes.extend_from_slice(&chunk[..n]);
+        raw.extend_from_slice(&chunk[..n]);
     }
 
-    let body = String::from_utf8(body_bytes)
-        .map_err(|_| "HTTP request body is not valid UTF-8".to_string())?;
+    let body_bytes = raw[body_start..total_needed].to_vec();
+    raw.drain(..total_needed);
+
+    let is_binary_ct = content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .map(|m| m.trim().to_ascii_lowercase())
+        .is_some_and(|m| m == "application/octet-stream" || m == "application/vnd.vernam.wave");
+
+    let (body, raw_body) = if (is_wave_binary_path(&path) || is_session_register_path(&path))
+        && is_binary_ct
+    {
+        (String::new(), body_bytes)
+    } else {
+        let s = String::from_utf8(body_bytes).map_err(|_| {
+            HttpReadError::BadRequest("HTTP request body is not valid UTF-8".to_string())
+        })?;
+        (s, Vec::new())
+    };
 
     Ok(HttpRequest {
         method,
         path,
         body,
+        raw_body,
         auth_header,
         content_type,
         host,
         origin,
         sec_fetch_site,
+        keep_alive,
     })
 }
 
@@ -6442,6 +6700,11 @@ impl TestnetServer {
         probed
     }
 
+    /// Clone the clean shutdown flag (`Arc<AtomicBool>`).
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
     /// Return the actual bound local socket address (useful when binding `127.0.0.1:0` in tests).
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -6529,14 +6792,70 @@ impl TestnetServer {
                         }
                     };
                     let state = Arc::clone(&self.state);
+                    let rate_limiter = Arc::clone(&self.rate_limiter);
                     thread::spawn(move || {
                         let _guard = slot_guard;
-                        Self::handle_connection(&state, &mut tcp);
+                        Self::handle_connection_with_limiter(&state, Some(&rate_limiter), &mut tcp);
                     });
                 }
                 Err(_) => continue,
             }
         }
+    }
+
+    /// Accept and serve HTTP/1.1 connections (including persistent keep-alive streams) until
+    /// `self.shutdown_handle()` is set to `true`.
+    pub fn serve_until_shutdown(&self) -> io::Result<()> {
+        self.listener.set_nonblocking(true)?;
+        while !self.shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    if !self.check_rate_limit(&mut tcp) {
+                        continue;
+                    }
+                    let peer_ip = tcp.peer_addr().ok().map(|sa| sa.ip());
+                    let slot_guard = match try_acquire_conn_slot(
+                        &self.active_conns,
+                        &self.per_ip_conns,
+                        peer_ip,
+                    ) {
+                        Ok(g) => g,
+                        Err(true) => {
+                            let resp = HttpResponse::err_json(
+                                429,
+                                "Too Many Requests",
+                                "per-IP concurrent connection limit exceeded",
+                            )
+                            .to_http_bytes();
+                            Self::write_early_error_and_close(&mut tcp, &resp);
+                            continue;
+                        }
+                        Err(false) => {
+                            let resp = HttpResponse::err_json(
+                                503,
+                                "Service Unavailable",
+                                "server saturated: too many concurrent connections",
+                            )
+                            .to_http_bytes();
+                            Self::write_early_error_and_close(&mut tcp, &resp);
+                            continue;
+                        }
+                    };
+                    let state = Arc::clone(&self.state);
+                    let rate_limiter = Arc::clone(&self.rate_limiter);
+                    thread::spawn(move || {
+                        let _guard = slot_guard;
+                        Self::handle_connection_with_limiter(&state, Some(&rate_limiter), &mut tcp);
+                    });
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => continue,
+            }
+        }
+        Ok(())
     }
 
     /// Accept and serve exactly `count` HTTP/1.1 requests synchronously, then exit cleanly.
@@ -6608,23 +6927,78 @@ impl TestnetServer {
     }
 
     fn handle_connection(state: &Arc<Mutex<TestnetState>>, stream: &mut TcpStream) {
+        Self::handle_connection_with_limiter(state, None, stream);
+    }
+
+    fn handle_connection_with_limiter(
+        state: &Arc<Mutex<TestnetState>>,
+        rate_limiter: Option<&Arc<Mutex<IpRateLimiter>>>,
+        stream: &mut TcpStream,
+    ) {
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
         let local_addr = stream.local_addr().ok();
-        let response = match read_http_request(stream) {
-            Ok(req) => {
-                if let Some(ref h) = req.host
-                    && let Err(msg) = Self::validate_http_host(local_addr, h)
-                {
-                    HttpResponse::err_json(403, "Forbidden", msg)
-                } else {
-                    Self::route_request(state, &req)
+        let peer_ip = stream.peer_addr().ok().map(|sa| sa.ip());
+        let mut read_buf = Vec::with_capacity(4096);
+
+        for req_idx in 0..MAX_HTTP_KEEPALIVE_REQUESTS {
+            if req_idx > 0
+                && let (Some(rl), Some(ip)) = (rate_limiter, peer_ip)
+            {
+                let allowed = rl.lock().unwrap_or_else(|e| e.into_inner()).allow(ip);
+                if !allowed {
+                    let resp = HttpResponse::err_json(
+                        429,
+                        "Too Many Requests",
+                        "per-IP rate limit exceeded",
+                    )
+                    .to_http_bytes_with_keep_alive(false);
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                    break;
                 }
             }
-            Err(err) => HttpResponse::err_json(400, "Bad Request", &err),
-        };
-        let bytes = response.to_http_bytes();
-        let _ = stream.write_all(&bytes);
-        let _ = stream.flush();
+
+            let first_timeout = if req_idx == 0 {
+                HTTP_READ_DEADLINE
+            } else {
+                HTTP_KEEPALIVE_IDLE_TIMEOUT
+            };
+            let (response, keep_alive) = match read_http_request_buffered(
+                stream,
+                &mut read_buf,
+                first_timeout,
+                req_idx > 0,
+            ) {
+                Ok(req) => {
+                    let wants_ka = req.keep_alive && (req_idx + 1 < MAX_HTTP_KEEPALIVE_REQUESTS);
+                    let resp = if let Some(ref h) = req.host
+                        && let Err(msg) = Self::validate_http_host(local_addr, h)
+                    {
+                        HttpResponse::err_json(403, "Forbidden", msg)
+                    } else {
+                        Self::route_request(state, &req)
+                    };
+                    (resp, wants_ka)
+                }
+                Err(HttpReadError::CleanEof) => break,
+                Err(HttpReadError::PayloadTooLarge(err)) => (
+                    HttpResponse::err_json(413, "Payload Too Large", &err),
+                    false,
+                ),
+                Err(HttpReadError::BadRequest(err)) => {
+                    (HttpResponse::err_json(400, "Bad Request", &err), false)
+                }
+            };
+            let bytes = response.to_http_bytes_with_keep_alive(keep_alive);
+            if stream.write_all(&bytes).is_err() {
+                break;
+            }
+            if !keep_alive {
+                let _ = stream.flush();
+                break;
+            }
+        }
     }
 
     fn peers_json(guard: &TestnetState) -> String {
@@ -6864,11 +7238,20 @@ impl TestnetServer {
             .as_deref()
             .and_then(|ct| ct.split(';').next())
             .map(|m| m.trim().to_ascii_lowercase());
-        if ct_media.as_deref() != Some("application/json") {
+        let allowed_ct = match ct_media.as_deref() {
+            Some("application/json") => true,
+            Some("application/octet-stream") | Some("application/vnd.vernam.wave")
+                if is_wave_binary_path(&req.path) || is_session_register_path(&req.path) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !allowed_ct {
             return Some(HttpResponse::err_json(
                 415,
                 "Unsupported Media Type",
-                "POST requests require Content-Type: application/json",
+                "POST requests require Content-Type: application/json (or application/octet-stream for wave/session routes)",
             ));
         }
         None
@@ -11296,6 +11679,294 @@ impl TestnetServer {
                     height,
                     slash_amt,
                     guard.persisted_equivocations.len(),
+                ))
+            }
+
+            ("POST", "/session/register") | ("POST", "/p2p/session") => {
+                let is_p2p = req.path == "/p2p/session";
+                let raw_bytes: Vec<u8> = if !req.raw_body.is_empty() {
+                    req.raw_body.clone()
+                } else {
+                    // Optional JSON convenience form: {"session_id":u32,"cw_mac_key_seed_hex":"...","cert_hex":"..."}
+                    let Some(session_id_u64) = parse_json_u64(&req.body, "session_id") else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing binary VRSR payload or JSON field 'session_id'",
+                        );
+                    };
+                    let Ok(session_id) = u32::try_from(session_id_u64) else {
+                        return HttpResponse::err_json(400, "Bad Request", "session_id out of u32 range");
+                    };
+                    let Some(seed_hex) = parse_json_str(&req.body, "cw_mac_key_seed_hex") else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing string field 'cw_mac_key_seed_hex'",
+                        );
+                    };
+                    let Some(cw_mac_key_seed) = parse_hex_32(&seed_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid 32-byte hex 'cw_mac_key_seed_hex'",
+                        );
+                    };
+                    let Some(cert_hex) = parse_json_str(&req.body, "cert_hex") else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing string field 'cert_hex'",
+                        );
+                    };
+                    let Some(cert_bytes) = decode_hex_bytes(&cert_hex) else {
+                        return HttpResponse::err_json(400, "Bad Request", "invalid hex 'cert_hex'");
+                    };
+                    let cert = match crate::ots_session::SessionDelegationCert::from_bytes(&cert_bytes) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("invalid SessionDelegationCert: {e}"),
+                            );
+                        }
+                    };
+                    SessionRegisterPayload {
+                        session_id,
+                        cw_mac_key_seed,
+                        cert,
+                        p2p_auth: None,
+                    }
+                    .encode_core()
+                };
+
+                let payload = match SessionRegisterPayload::decode(&raw_bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let (code, text) = e.http_status();
+                        return HttpResponse::err_json(code, text, &e.to_string());
+                    }
+                };
+
+                let (newly_registered, account_id, max_spend_cap, expiry_epoch, replicate_plan) = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_safety_or_kernel_frozen() {
+                        let (code, text) = WaveError::SafetyFrozen.http_status();
+                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
+                    }
+                    if is_p2p {
+                        let TestnetState {
+                            hardened_mode,
+                            ref mut wave_engine,
+                            ref validator_auth_registry,
+                            ..
+                        } = *guard;
+                        if let Err(e) = wave_engine.verify_inbound_p2p_auth(
+                            hardened_mode,
+                            &raw_bytes,
+                            payload.p2p_auth,
+                            true,
+                            validator_auth_registry,
+                        ) {
+                            let (code, text) = e.http_status();
+                            return HttpResponse::err_json(code, text, &e.to_string());
+                        }
+                    }
+                    let cid = guard.chain_id;
+                    let cur_epoch = guard.tokenomics.current_epoch();
+                    let TestnetState {
+                        ref mut wave_engine,
+                        ref mut spent_leaf_registry,
+                        ref uss_verifier_store,
+                        ..
+                    } = *guard;
+                    let newly = match wave_engine.register_session(
+                        &payload,
+                        cid,
+                        cur_epoch,
+                        spent_leaf_registry,
+                        uss_verifier_store,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let (code, text) = e.http_status();
+                            return HttpResponse::err_json(code, text, &e.to_string());
+                        }
+                    };
+                    let acct = payload.cert.header.owner_account_idx.unwrap_or(0);
+                    let cap = payload.cert.header.max_spend_cap;
+                    let exp = payload.cert.header.epoch_end;
+                    let plan = if newly && !is_p2p {
+                        guard.wave_engine.replicator().map(|rep| {
+                            let wire_bytes = if let Some(key) = guard.wave_engine.p2p_key() {
+                                let seq = guard.wave_engine.next_p2p_seq();
+                                payload.encode_with_p2p_auth(
+                                    guard.wave_engine.local_validator_id,
+                                    seq,
+                                    key,
+                                )
+                            } else {
+                                payload.encode_core()
+                            };
+                            (rep, Arc::new(wire_bytes))
+                        })
+                    } else {
+                        None
+                    };
+                    (newly, acct, cap, exp, plan)
+                };
+
+                if let Some((rep, bytes)) = replicate_plan {
+                    rep.broadcast("/p2p/session", bytes);
+                }
+
+                HttpResponse::ok_json(format!(
+                    "{{\"registered\":true,\"duplicate\":{},\"session_id\":{},\"account_id\":{},\"max_spend_cap\":{},\"expiry_epoch\":{}}}",
+                    !newly_registered, payload.session_id, account_id, max_spend_cap, expiry_epoch,
+                ))
+            }
+
+            ("POST", "/tx/wave") | ("POST", "/p2p/wave") => {
+                let is_p2p = req.path == "/p2p/wave";
+                let raw_bytes: &[u8] = if !req.raw_body.is_empty() {
+                    &req.raw_body
+                } else {
+                    req.body.as_bytes()
+                };
+
+                // 1. Strict bounded binary decode BEFORE acquiring any state lock.
+                let (wave, wave_hash) = match BinaryWave::decode(raw_bytes) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let (code, text) = e.http_status();
+                        return HttpResponse::err_json(code, text, &e.to_string());
+                    }
+                };
+
+                // 2. Brief read/auth phase under state lock: check freeze, chain_id, P2P validator
+                //    auth (mandatory in hardened mode), deduplication, and snapshot session keys.
+                let (sessions_snap, cur_epoch) = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_safety_or_kernel_frozen() {
+                        let (code, text) = WaveError::SafetyFrozen.http_status();
+                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
+                    }
+                    if wave.chain_id != guard.chain_id {
+                        let err = WaveError::ChainIdMismatch {
+                            expected: guard.chain_id,
+                            got: wave.chain_id,
+                        };
+                        let (code, text) = err.http_status();
+                        return HttpResponse::err_json(code, text, &err.to_string());
+                    }
+                    if is_p2p {
+                        let TestnetState {
+                            hardened_mode,
+                            ref mut wave_engine,
+                            ref validator_auth_registry,
+                            ..
+                        } = *guard;
+                        if let Err(e) = wave_engine.verify_inbound_p2p_auth(
+                            hardened_mode,
+                            raw_bytes,
+                            wave.p2p_auth,
+                            false,
+                            validator_auth_registry,
+                        ) {
+                            let (code, text) = e.http_status();
+                            return HttpResponse::err_json(code, text, &e.to_string());
+                        }
+                    }
+                    if guard.wave_engine.is_duplicate_wave(wave.wave_id, &wave_hash) {
+                        return HttpResponse::ok_json(format!(
+                            "{{\"accepted\":true,\"duplicate\":true,\"wave_id\":{},\"wave_hash\":\"{}\",\"tx_count\":{},\"wave_height\":{},\"express_txs\":{},\"state_digest\":\"{}\"}}",
+                            wave.wave_id,
+                            hex_encode_32(&wave_hash),
+                            wave.txs.len(),
+                            guard.wave_engine.wave_height,
+                            guard.express_txs,
+                            hex_encode_32(&guard.wave_engine.canonical_state_digest()),
+                        ));
+                    }
+                    let cur_epoch = guard.tokenomics.current_epoch();
+                    let snap = match guard.wave_engine.snapshot_sessions_for_wave(&wave) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let (code, text) = e.http_status();
+                            return HttpResponse::err_json(code, text, &e.to_string());
+                        }
+                    };
+                    (snap, cur_epoch)
+                };
+
+                // 3. OFF-LOCK multi-core AVX-512IFMA parallel verification of ALL per-tx CW-MACs!
+                if let Err(e) = verify_wave_macs_parallel(&wave, &sessions_snap, cur_epoch) {
+                    let (code, text) = e.http_status();
+                    return HttpResponse::err_json(code, text, &e.to_string());
+                }
+
+                // 4. Atomic staged state validation + 1 group-commit WAL fsync + RAM apply.
+                let (outcome, express_txs_now, replicate_plan) = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_safety_or_kernel_frozen() {
+                        let (code, text) = WaveError::SafetyFrozen.http_status();
+                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
+                    }
+                    let outcome = match guard.wave_engine.apply_verified_wave(
+                        &wave,
+                        wave_hash,
+                        cur_epoch,
+                    ) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            let (code, text) = e.http_status();
+                            return HttpResponse::err_json(code, text, &e.to_string());
+                        }
+                    };
+                    if !outcome.duplicate {
+                        guard.express_txs = guard
+                            .express_txs
+                            .saturating_add(outcome.tx_count as u64);
+                        guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
+                    }
+                    let express_now = guard.express_txs;
+                    let plan = if !outcome.duplicate && !is_p2p {
+                        guard.wave_engine.replicator().map(|rep| {
+                            let wire_bytes = if let Some(key) = guard.wave_engine.p2p_key() {
+                                let seq = guard.wave_engine.next_p2p_seq();
+                                wave.encode_with_p2p_auth(
+                                    guard.wave_engine.local_validator_id,
+                                    seq,
+                                    key,
+                                )
+                            } else {
+                                wave.encode_core()
+                            };
+                            (rep, Arc::new(wire_bytes))
+                        })
+                    } else {
+                        None
+                    };
+                    (outcome, express_now, plan)
+                };
+
+                // 5. Async pipelined broadcast over persistent keep-alive TCP peer pool (OFF lock).
+                if let Some((rep, bytes)) = replicate_plan {
+                    rep.broadcast("/p2p/wave", bytes);
+                }
+
+                HttpResponse::ok_json(format!(
+                    "{{\"accepted\":true,\"duplicate\":{},\"wave_id\":{},\"wave_hash\":\"{}\",\"tx_count\":{},\"wave_height\":{},\"express_txs\":{},\"total_supply_vern\":{},\"total_burned_vern\":{},\"state_digest\":\"{}\"}}",
+                    outcome.duplicate,
+                    outcome.wave_id,
+                    hex_encode_32(&outcome.wave_hash),
+                    outcome.tx_count,
+                    outcome.wave_height,
+                    express_txs_now,
+                    outcome.total_supply_vern,
+                    outcome.total_burned_vern,
+                    hex_encode_32(&outcome.state_digest),
                 ))
             }
 

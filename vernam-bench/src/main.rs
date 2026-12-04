@@ -16,6 +16,7 @@ use vernam_bench::localnet_harness::{
 };
 use vernam_rs::address::Network;
 use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader};
+use vernam_rs::durable_session_l1::{Durable100xConfig, run_durable_100x_bench_in_dir};
 use vernam_rs::field::random_nonzero_field_elem;
 use vernam_rs::it_stream_channel::{
     ItStreamChannel, STREAM_CHECKPOINT_INTERVAL, benchmark_l2_stream_ticks_per_sec_detailed,
@@ -38,6 +39,8 @@ USAGE:
 
 COMMANDS:
   hyper           Run honest multi-track benchmark suite (L1 SIMD, SPDZ, TCP, 2D-RS-DAS, L2 Streams, Track G Durable L1)
+  durable-100x    Run Track H multi-shard SessionDelegatedDurableL1 benchmark (tmpfs + real NVMe btrfs fsync + cold reboot verify)
+                  Options: [--shards S] [--waves W] [--txs-per-wave N] [--sessions K] (alias: durable-1000x)
   wan-sol         Run empirical 100ms cross-continent delay-pipe pipelined TCP proof
   localnet-chaos  Run live 4-node TCP fault-injection chaos + Glass-Break recovery + 2,000-iter parser fuzz suite
   fuzz            Run zero-dependency multi-core continuous mutation fuzzer across all 7 critical Vernam targets
@@ -310,12 +313,105 @@ fn cmd_fuzz(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_durable_100x(args: &[String]) -> Result<(), String> {
+    let mut cfg = Durable100xConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--shards" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --shards".to_string())?;
+                cfg.num_shards = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --shards '{v}': {e}"))?;
+            }
+            "--waves" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --waves".to_string())?;
+                cfg.waves = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --waves '{v}': {e}"))?;
+            }
+            "--txs-per-wave" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --txs-per-wave".to_string())?;
+                cfg.txs_per_wave_per_shard = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --txs-per-wave '{v}': {e}"))?;
+            }
+            "--sessions" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --sessions".to_string())?;
+                cfg.sessions_per_shard = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --sessions '{v}': {e}"))?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown durable-100x option '{other}' (expected --shards, --waves, --txs-per-wave, --sessions)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    println!("========================================================================");
+    println!("  VERNAM (VRNM) v6.2 - TRACK H MULTI-SHARD DURABLE KERNEL L1 BENCHMARK");
+    println!("  Cold WOTS+ Delegation | AVX-512IFMA CW-MAC | Real DurableKernel fsync");
+    println!("========================================================================\n");
+
+    // 1. Run on tmpfs (/dev/shm or /tmp)
+    let tmpfs_base = if std::path::Path::new("/dev/shm").is_dir() {
+        PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let tmpfs_report = run_durable_100x_bench_in_dir("Track H tmpfs Durable L1", &tmpfs_base, cfg)?;
+    println!("{}\n", tmpfs_report.format_summary());
+    if !tmpfs_report.reboot_verified {
+        return Err("Track H tmpfs cold-reboot verification failed!".to_string());
+    }
+
+    // 2. Run on real non-volatile disk (NVMe btrfs under $HOME/.cache/vernam-bench-tmp)
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/areq".to_string());
+    let nvme_base = PathBuf::from(home).join(".cache").join("vernam-bench-tmp");
+    std::fs::create_dir_all(&nvme_base)
+        .map_err(|e| format!("create NVMe bench dir {}: {e}", nvme_base.display()))?;
+    let nvme_report =
+        run_durable_100x_bench_in_dir("Track H Real NVMe fsync Durable L1", &nvme_base, cfg)?;
+    let _ = std::fs::remove_dir(&nvme_base);
+    println!("{}\n", nvme_report.format_summary());
+    if !nvme_report.reboot_verified {
+        return Err("Track H NVMe cold-reboot verification failed!".to_string());
+    }
+
+    println!("========================================================================");
+    println!(
+        "  TRACK H SUMMARY: tmpfs = {:.0} TPS ({:.1}x vs 14,304) | NVMe fsync = {:.0} TPS ({:.1}x vs 12,584)",
+        tmpfs_report.durable_tps,
+        tmpfs_report.durable_tps / 14_304.0,
+        nvme_report.durable_tps,
+        nvme_report.durable_tps / 12_584.0
+    );
+    println!("========================================================================");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
 
     let res = match cmd {
         "hyper" | "--hyper" => cmd_hyper(),
+        "durable-100x" | "durable-1000x" => cmd_durable_100x(&args[1..]),
         "wan-sol" | "--wan-sol" => cmd_wan_sol(),
         "localnet-chaos" => cmd_localnet_chaos(),
         "fuzz" => cmd_fuzz(&args[1..]),

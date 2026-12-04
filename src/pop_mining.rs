@@ -6696,6 +6696,127 @@ impl PopEpochCoordinator {
     }
 }
 
+/// Private unit-test-only wrappers under `--features mainnet` delegating to the
+/// internal `PopAuditor` verification helpers so all PoP cryptographic and
+/// anti-replay unit tests compile and execute under `--features mainnet`
+/// while preserving the `#[cfg(not(feature = "mainnet"))]` production exclusion
+/// of unsigned `pub fn PopAuditor::verify_*` entrypoints (M-11).
+#[cfg(all(test, feature = "mainnet"))]
+impl PopAuditor {
+    fn verify_proof(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            &PopAuditPolicy::default(),
+            None,
+        )
+    }
+
+    fn verify_proof_with_policy(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy, None)
+    }
+
+    fn verify_bilateral_proof(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        replay_registry: &mut PopReplayRegistry,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            Some(replay_registry),
+            &PopAuditPolicy::default(),
+            None,
+        )
+    }
+
+    fn verify_bilateral_proof_with_policy(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        replay_registry: &mut PopReplayRegistry,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            Some(replay_registry),
+            policy,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_beacon_bilateral_proof(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        challenge_beacon_gamma: u128,
+        replay_registry: &mut PopReplayRegistry,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_beacon_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            pairing_schedule,
+            challenge_beacon_gamma,
+            Some(replay_registry),
+            &PopAuditPolicy::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_beacon_bilateral_proof_with_policy(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        challenge_beacon_gamma: u128,
+        replay_registry: &mut PopReplayRegistry,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_beacon_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            pairing_schedule,
+            challenge_beacon_gamma,
+            Some(replay_registry),
+            policy,
+        )
+    }
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================

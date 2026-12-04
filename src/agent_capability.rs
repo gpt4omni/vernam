@@ -2986,7 +2986,7 @@ mod tests {
         let req0 = {
             let mut wallet = DelegatedAgentWallet::open_with_wal(
                 cert_a.clone(),
-                agent_seed.clone(),
+                OtsSecretSeed::from_master_seed(&[0xC2u8; 32]),
                 agent_tree.clone(),
                 &agent_wal_dir,
             )
@@ -3002,7 +3002,7 @@ mod tests {
         let req1 = {
             let mut restarted = DelegatedAgentWallet::open_with_wal(
                 cert_a.clone(),
-                agent_seed.clone(),
+                OtsSecretSeed::from_master_seed(&[0xC2u8; 32]),
                 agent_tree.clone(),
                 &agent_wal_dir,
             )
@@ -3027,9 +3027,12 @@ mod tests {
 
         // --- HIGH-13 #1: Cross-cert agent WOTS+ leaf reuse MUST be rejected as AgentLeafReplay ---
         // A rogue volatile wallet on cert_b starts at leaf 0 (same agent_pubkey as cert_a!).
-        let mut rogue_b_wallet =
-            DelegatedAgentWallet::new(cert_b.clone(), agent_seed.clone(), agent_tree.clone())
-                .unwrap();
+        let mut rogue_b_wallet = DelegatedAgentWallet::new(
+            cert_b.clone(),
+            OtsSecretSeed::from_master_seed(&[0xC2u8; 32]),
+            agent_tree.clone(),
+        )
+        .unwrap();
         let cross_cert_reuse = rogue_b_wallet
             .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 50, [0xB0u8; 32])
             .unwrap();
@@ -3069,9 +3072,12 @@ mod tests {
         .unwrap();
         tracker.register_cert(cert_self.clone()).unwrap();
         // Attempting an agent spend with owner leaf 0 (already burned registering cert_a!) MUST fail!
-        let mut self_wallet =
-            DelegatedAgentWallet::new(cert_self.clone(), owner_seed.clone(), owner_tree.clone())
-                .unwrap();
+        let mut self_wallet = DelegatedAgentWallet::new(
+            cert_self.clone(),
+            OtsSecretSeed::from_master_seed(&[0xC1u8; 32]),
+            owner_tree.clone(),
+        )
+        .unwrap();
         let owner_leaf_as_agent = self_wallet
             .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0xC0u8; 32])
             .unwrap();
