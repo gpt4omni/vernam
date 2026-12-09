@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 
 use crate::address::Network;
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
+use crate::http_fanout::{FanoutLimiter, FirstMatchOutcome, fanout_first_match, fanout_map};
 use crate::ots_sig::SignedTx;
-use crate::p2p_node::{http_get, http_post_json, normalize_addr};
+use crate::p2p_node::{DEFAULT_PEER_TIMEOUT, http_get, http_request, normalize_addr};
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, EquivocationProof, FraudAction, FraudProof,
     HashOtsPublicKey, LightClient, QuorumCertificate, SafetyFreezeStatus, SubjectiveCheckpoint,
@@ -64,6 +65,18 @@ const MAX_HEADERS_PER_SYNC_PAGE: usize = 128;
 
 /// Total wall-clock budget for multi-node upstream fanout and read failover per request (MED-03, M-14).
 const GATEWAY_FANOUT_DEADLINE: Duration = Duration::from_secs(4);
+
+/// Maximum concurrent outbound upstream HTTP requests per gateway broadcast or read-failover call.
+const GATEWAY_FANOUT_MAX_CONCURRENCY: usize = 8;
+
+/// Maximum concurrent upstream header-sync workers per background sync cycle.
+const GATEWAY_HEADER_SYNC_MAX_CONCURRENCY: usize = 8;
+
+/// Subsystem-wide hard cap on concurrent outbound fanout worker threads for gateway RPC calls.
+static GATEWAY_FANOUT_LIMITER: FanoutLimiter = FanoutLimiter::new(64);
+
+/// Subsystem-wide hard cap on concurrent background header-sync worker threads.
+static GATEWAY_HEADER_SYNC_LIMITER: FanoutLimiter = FanoutLimiter::new(8);
 
 fn is_http_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -980,146 +993,170 @@ fn sync_upstream_headers_paginated(
     shutdown: Option<&AtomicBool>,
 ) -> usize {
     let upstreams = lock_recover(state).upstream_nodes.clone();
-    let mut total = 0usize;
-    for node in &upstreams {
-        for _ in 0..MAX_HEADER_SYNC_PAGES_PER_NODE {
-            if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
-                return total;
-            }
-            let (
-                version_before,
-                tip_before,
-                cursor_before,
-                fraud_len_before,
-                checkpoints_before,
-                frozen_before,
-                slashed_before,
-                mut staged_lc,
-                snapshot_reg,
-            ) = {
-                let guard = lock_recover(state);
-                let mut reg = ValidatorAuthRegistry::new();
-                for pk in guard.auth_registry.ots_keys.values() {
-                    reg.register_public_key(pk.clone());
-                }
-                (
-                    guard.state_version,
-                    guard.light_client.tip_height(),
-                    guard.upstream_heights.get(node).copied().unwrap_or(0),
-                    guard.light_client.guard().fraud_log().len(),
-                    guard.light_client.guard().checkpoints().len(),
-                    guard.light_client.is_safety_frozen(),
-                    guard.light_client.guard().slashed_equivocators().len(),
-                    guard.light_client.clone(),
-                    reg,
-                )
-            };
-            // MED-1: Query each upstream from ITS OWN verified cursor so locking height `H` from
-            // `node_A` NEVER blinds the 1-of-N `LightClient` to a conflicting double-signed QC at
-            // height `H` on secondary upstream `node_B`!
-            let path = format!("/p2p/headers?from={}", cursor_before.saturating_add(1));
-            match http_get(node, &path) {
-                Ok((200, body)) => {
-                    // M-14 & C-08: Parse and verify completely outside the global mutex, AND
-                    // NEVER discard `staged_lc` or conflicting `(hdr, qc)` tuples when a
-                    // conflicting QC extracts equivocation proofs or latches Emergency Safety Freeze!
-                    let candidates =
-                        parse_headers_from_json_bounded(&body, MAX_HEADERS_PER_SYNC_PAGE);
-                    let mut accepted_count = 0usize;
-                    let mut max_inspected_h = cursor_before;
-                    let mut replay_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
-                    for (hdr, qc) in candidates {
-                        let hdr_h = hdr.height;
-                        let step_frozen_before = staged_lc.is_safety_frozen();
-                        let step_slashed_before =
-                            staged_lc.guard().slashed_equivocators().len();
-                        let step_fraud_before = staged_lc.guard().fraud_log().len();
-                        let res = staged_lc.verify_and_accept_header(&hdr, &qc, &snapshot_reg);
-                        let step_safety_changed = staged_lc.is_safety_frozen()
-                            != step_frozen_before
-                            || staged_lc.guard().slashed_equivocators().len()
-                                != step_slashed_before
-                            || staged_lc.guard().fraud_log().len() != step_fraud_before;
-                        if res.is_ok() {
-                            accepted_count += 1;
-                            max_inspected_h = max_inspected_h.max(hdr_h);
-                            replay_batch.push((hdr, qc));
-                        } else if step_safety_changed {
-                            // C-08: Retain the conflicting `(hdr, qc)` so fallback replay on
-                            // concurrent `state_version` bumps ALSO latches freeze & fraud proofs!
-                            max_inspected_h = max_inspected_h.max(hdr_h);
-                            replay_batch.push((hdr, qc));
-                        } else if staged_lc
-                            .guard()
-                            .locked_header(hdr_h)
-                            .is_some_and(|locked| locked.header_hash() == hdr.header_hash())
-                        {
-                            // Secondary upstream served the exact same already-locked header.
-                            max_inspected_h = max_inspected_h.max(hdr_h);
-                        }
-                    }
-                    let safety_changed = staged_lc.is_safety_frozen() != frozen_before
-                        || staged_lc.guard().slashed_equivocators().len() != slashed_before
-                        || staged_lc.guard().fraud_log().len() != fraud_len_before;
-                    if accepted_count == 0 && !safety_changed && max_inspected_h <= cursor_before {
-                        break;
-                    }
-                    let (accepted, now_frozen) = {
-                        let mut guard = lock_recover(state);
-                        if max_inspected_h > cursor_before {
-                            let entry = guard.upstream_heights.entry(node.clone()).or_insert(0);
-                            *entry = (*entry).max(max_inspected_h);
-                        }
-                        // M-01 / C-08: Commit `staged_lc` whenever version and pre-I/O invariants
-                        // match, including freeze-only / equivocation-only transitions!
-                        if guard.state_version == version_before
-                            && guard.light_client.tip_height() == tip_before
-                            && guard.light_client.guard().fraud_log().len() == fraud_len_before
-                            && guard.light_client.guard().checkpoints().len() == checkpoints_before
-                            && guard.light_client.is_safety_frozen() == frozen_before
-                            && guard.light_client.guard().slashed_equivocators().len()
-                                == slashed_before
-                        {
-                            if accepted_count > 0 || safety_changed {
-                                guard.light_client = staged_lc;
-                                guard.state_version = guard.state_version.wrapping_add(1);
-                            }
-                            (accepted_count, guard.light_client.is_safety_frozen())
-                        } else {
-                            let fb = guard.light_client.is_safety_frozen();
-                            let sb = guard.light_client.guard().slashed_equivocators().len();
-                            let flb = guard.light_client.guard().fraud_log().len();
-                            let mut n = 0usize;
-                            let st_mut = &mut *guard;
-                            for (hdr, qc) in replay_batch {
-                                if st_mut
-                                    .light_client
-                                    .verify_and_accept_header(&hdr, &qc, &st_mut.auth_registry)
-                                    .is_ok()
-                                {
-                                    n += 1;
-                                }
-                            }
-                            let fallback_safety_changed = st_mut.light_client.is_safety_frozen()
-                                != fb
-                                || st_mut.light_client.guard().slashed_equivocators().len() != sb
-                                || st_mut.light_client.guard().fraud_log().len() != flb;
-                            if n > 0 || fallback_safety_changed {
-                                st_mut.state_version = st_mut.state_version.wrapping_add(1);
-                            }
-                            (n, st_mut.light_client.is_safety_frozen())
-                        }
-                    };
-                    total += accepted;
-                    if now_frozen || max_inspected_h <= cursor_before {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+    if upstreams.is_empty() {
+        return 0;
     }
-    total
+
+    let per_node_counts = fanout_map(
+        &upstreams,
+        GATEWAY_HEADER_SYNC_MAX_CONCURRENCY,
+        &GATEWAY_HEADER_SYNC_LIMITER,
+        None,
+        shutdown,
+        "vernam-gw-hdrsync",
+        |node, _rem| {
+            let mut node_total = 0usize;
+            for _ in 0..MAX_HEADER_SYNC_PAGES_PER_NODE {
+                if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
+                    return node_total;
+                }
+                let (
+                    version_before,
+                    tip_before,
+                    cursor_before,
+                    fraud_len_before,
+                    checkpoints_before,
+                    frozen_before,
+                    slashed_before,
+                    mut staged_lc,
+                    snapshot_reg,
+                ) = {
+                    let guard = lock_recover(state);
+                    let mut reg = ValidatorAuthRegistry::new();
+                    for pk in guard.auth_registry.ots_keys.values() {
+                        reg.register_public_key(pk.clone());
+                    }
+                    (
+                        guard.state_version,
+                        guard.light_client.tip_height(),
+                        guard.upstream_heights.get(node).copied().unwrap_or(0),
+                        guard.light_client.guard().fraud_log().len(),
+                        guard.light_client.guard().checkpoints().len(),
+                        guard.light_client.is_safety_frozen(),
+                        guard.light_client.guard().slashed_equivocators().len(),
+                        guard.light_client.clone(),
+                        reg,
+                    )
+                };
+                // MED-1: Query each upstream from ITS OWN verified cursor so locking height `H` from
+                // `node_A` NEVER blinds the 1-of-N `LightClient` to a conflicting double-signed QC at
+                // height `H` on secondary upstream `node_B`!
+                let path = format!("/p2p/headers?from={}", cursor_before.saturating_add(1));
+                match http_get(node, &path) {
+                    Ok((200, body)) => {
+                        // M-14 & C-08: Parse and verify completely outside the global mutex, AND
+                        // NEVER discard `staged_lc` or conflicting `(hdr, qc)` tuples when a
+                        // conflicting QC extracts equivocation proofs or latches Emergency Safety Freeze!
+                        let candidates =
+                            parse_headers_from_json_bounded(&body, MAX_HEADERS_PER_SYNC_PAGE);
+                        let mut accepted_count = 0usize;
+                        let mut max_inspected_h = cursor_before;
+                        let mut replay_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
+                        for (hdr, qc) in candidates {
+                            let hdr_h = hdr.height;
+                            let step_frozen_before = staged_lc.is_safety_frozen();
+                            let step_slashed_before =
+                                staged_lc.guard().slashed_equivocators().len();
+                            let step_fraud_before = staged_lc.guard().fraud_log().len();
+                            let res = staged_lc.verify_and_accept_header(&hdr, &qc, &snapshot_reg);
+                            let step_safety_changed = staged_lc.is_safety_frozen()
+                                != step_frozen_before
+                                || staged_lc.guard().slashed_equivocators().len()
+                                    != step_slashed_before
+                                || staged_lc.guard().fraud_log().len() != step_fraud_before;
+                            if res.is_ok() {
+                                accepted_count += 1;
+                                max_inspected_h = max_inspected_h.max(hdr_h);
+                                replay_batch.push((hdr, qc));
+                            } else if step_safety_changed {
+                                // C-08: Retain the conflicting `(hdr, qc)` so fallback replay on
+                                // concurrent `state_version` bumps ALSO latches freeze & fraud proofs!
+                                max_inspected_h = max_inspected_h.max(hdr_h);
+                                replay_batch.push((hdr, qc));
+                            } else if staged_lc
+                                .guard()
+                                .locked_header(hdr_h)
+                                .is_some_and(|locked| locked.header_hash() == hdr.header_hash())
+                            {
+                                // Secondary upstream served the exact same already-locked header.
+                                max_inspected_h = max_inspected_h.max(hdr_h);
+                            }
+                        }
+                        let safety_changed = staged_lc.is_safety_frozen() != frozen_before
+                            || staged_lc.guard().slashed_equivocators().len() != slashed_before
+                            || staged_lc.guard().fraud_log().len() != fraud_len_before;
+                        if accepted_count == 0
+                            && !safety_changed
+                            && max_inspected_h <= cursor_before
+                        {
+                            break;
+                        }
+                        let (accepted, now_frozen) = {
+                            let mut guard = lock_recover(state);
+                            if max_inspected_h > cursor_before {
+                                let entry =
+                                    guard.upstream_heights.entry(node.clone()).or_insert(0);
+                                *entry = (*entry).max(max_inspected_h);
+                            }
+                            // M-01 / C-08: Commit `staged_lc` whenever version and pre-I/O invariants
+                            // match, including freeze-only / equivocation-only transitions!
+                            if guard.state_version == version_before
+                                && guard.light_client.tip_height() == tip_before
+                                && guard.light_client.guard().fraud_log().len() == fraud_len_before
+                                && guard.light_client.guard().checkpoints().len()
+                                    == checkpoints_before
+                                && guard.light_client.is_safety_frozen() == frozen_before
+                                && guard.light_client.guard().slashed_equivocators().len()
+                                    == slashed_before
+                            {
+                                if accepted_count > 0 || safety_changed {
+                                    guard.light_client = staged_lc;
+                                    guard.state_version = guard.state_version.wrapping_add(1);
+                                }
+                                (accepted_count, guard.light_client.is_safety_frozen())
+                            } else {
+                                let fb = guard.light_client.is_safety_frozen();
+                                let sb = guard.light_client.guard().slashed_equivocators().len();
+                                let flb = guard.light_client.guard().fraud_log().len();
+                                let mut n = 0usize;
+                                let st_mut = &mut *guard;
+                                for (hdr, qc) in replay_batch {
+                                    if st_mut
+                                        .light_client
+                                        .verify_and_accept_header(&hdr, &qc, &st_mut.auth_registry)
+                                        .is_ok()
+                                    {
+                                        n += 1;
+                                    }
+                                }
+                                let fallback_safety_changed =
+                                    st_mut.light_client.is_safety_frozen() != fb
+                                        || st_mut
+                                            .light_client
+                                            .guard()
+                                            .slashed_equivocators()
+                                            .len()
+                                            != sb
+                                        || st_mut.light_client.guard().fraud_log().len() != flb;
+                                if n > 0 || fallback_safety_changed {
+                                    st_mut.state_version = st_mut.state_version.wrapping_add(1);
+                                }
+                                (n, st_mut.light_client.is_safety_frozen())
+                            }
+                        };
+                        node_total += accepted;
+                        if now_frozen || max_inspected_h <= cursor_before {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            node_total
+        },
+    );
+
+    per_node_counts.into_iter().flatten().sum()
 }
 
 fn multi_broadcast_json_nodes(
@@ -1128,29 +1165,51 @@ fn multi_broadcast_json_nodes(
     signed_json: &str,
 ) -> BroadcastReceipt {
     let deadline = Instant::now() + GATEWAY_FANOUT_DEADLINE;
+    let raw_results = fanout_map(
+        upstream_nodes,
+        GATEWAY_FANOUT_MAX_CONCURRENCY,
+        &GATEWAY_FANOUT_LIMITER,
+        Some(deadline),
+        None,
+        "vernam-gw-bcast",
+        |node, remaining| {
+            let timeout = remaining
+                .map(|rem| DEFAULT_PEER_TIMEOUT.min(rem))
+                .unwrap_or(DEFAULT_PEER_TIMEOUT);
+            match http_request(
+                node,
+                "POST",
+                endpoint,
+                Some(signed_json.as_bytes()),
+                Some("application/json"),
+                timeout,
+            ) {
+                Ok((status, body)) => (node.clone(), status, body),
+                Err(e) => (node.clone(), 502, e),
+            }
+        },
+    );
+
     let mut accepted = 0usize;
     let mut responses = Vec::with_capacity(upstream_nodes.len());
-    for node in upstream_nodes {
-        if Instant::now() >= deadline {
-            responses.push((
-                node.clone(),
-                504,
-                "gateway fanout deadline exceeded".to_string(),
-            ));
-            continue;
-        }
-        match http_post_json(node, endpoint, signed_json) {
-            Ok((status, body)) => {
+    for (node, res_opt) in upstream_nodes.iter().zip(raw_results.into_iter()) {
+        match res_opt {
+            Some((addr, status, body)) => {
                 if (200..300).contains(&status) {
                     accepted += 1;
                 }
-                responses.push((node.clone(), status, body));
+                responses.push((addr, status, body));
             }
-            Err(e) => {
-                responses.push((node.clone(), 502, e));
+            None => {
+                responses.push((
+                    node.clone(),
+                    504,
+                    "gateway fanout deadline exceeded".to_string(),
+                ));
             }
         }
     }
+
     BroadcastReceipt {
         attempted_nodes: upstream_nodes.len(),
         accepted_nodes: accepted,
@@ -1162,30 +1221,56 @@ fn query_first_healthy_nodes(
     upstream_nodes: &[String],
     path: &str,
 ) -> Result<(u16, String), String> {
+    if upstream_nodes.is_empty() {
+        return Err("no upstream P2P nodes configured".to_string());
+    }
+
     // M-14: Enforce aggregate wall-clock deadline across read failover attempts so a long list
     // of dead/slow upstreams cannot tie up worker slots for minutes.
     let deadline = Instant::now() + GATEWAY_FANOUT_DEADLINE;
-    let mut last_err = "no upstream P2P nodes configured".to_string();
-    let mut last_non_200: Option<(u16, String)> = None;
-    for node in upstream_nodes {
-        if Instant::now() >= deadline {
-            last_err = "M-14: gateway read failover deadline exceeded".to_string();
-            break;
-        }
-        match http_get(node, path) {
-            // MED-02: Only treat HTTP 200 as a healthy upstream response; fail over on 429/500/503/etc.
-            Ok((200, body)) => return Ok((200, body)),
-            Ok((status, body)) => {
-                last_err = format!("upstream {node} returned HTTP {status}");
-                last_non_200 = Some((status, body));
+    let path_owned = path.to_string();
+    let outcome = fanout_first_match(
+        upstream_nodes.to_vec(),
+        GATEWAY_FANOUT_MAX_CONCURRENCY,
+        &GATEWAY_FANOUT_LIMITER,
+        Some(deadline),
+        None,
+        "vernam-gw-read",
+        move |node, remaining| {
+            let timeout = remaining
+                .map(|rem| DEFAULT_PEER_TIMEOUT.min(rem))
+                .unwrap_or(DEFAULT_PEER_TIMEOUT);
+            http_request(node, "GET", &path_owned, None, None, timeout)
+        },
+        // MED-02: Only treat HTTP 200 as a healthy upstream response; fail over on 429/500/503/etc.
+        |res| matches!(res, Ok((200, _))),
+    );
+
+    match outcome {
+        FirstMatchOutcome::Matched { value, .. } => value,
+        FirstMatchOutcome::NoMatch { results, timed_out } => {
+            let mut last_err = "no upstream P2P nodes configured".to_string();
+            let mut last_non_200: Option<(u16, String)> = None;
+            for (node, res_opt) in upstream_nodes.iter().zip(results.into_iter()) {
+                if let Some(res) = res_opt {
+                    match res {
+                        Ok((status, body)) => {
+                            last_err = format!("upstream {node} returned HTTP {status}");
+                            last_non_200 = Some((status, body));
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
             }
-            Err(e) => last_err = e,
+            if let Some((status, body)) = last_non_200 {
+                return Ok((status, body));
+            }
+            if timed_out {
+                return Err("M-14: gateway read failover deadline exceeded".to_string());
+            }
+            Err(last_err)
         }
     }
-    if let Some((status, body)) = last_non_200 {
-        return Ok((status, body));
-    }
-    Err(last_err)
 }
 
 fn write_gateway_response(
@@ -2014,7 +2099,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig};
+    use crate::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, http_post_json};
 
     #[test]
     fn test_stateless_rpc_gateway_holds_zero_secrets_and_blocks_custodial_endpoints() {

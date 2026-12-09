@@ -44,6 +44,7 @@ pub mod field;
 pub mod geo_triangulation;
 pub mod glass_break;
 pub mod hardware_signer;
+pub mod http_fanout;
 pub mod hw_entropy;
 pub mod hyper_engine;
 #[cfg(feature = "hyperscale")]

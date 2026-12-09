@@ -29,6 +29,9 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, ct_eq_u128, fill_os_random, mul_mod, random_field_elem, reduce,
     zeroize_slice, zeroize_u128,
 };
+use crate::http_fanout::{
+    FanoutLimiter, FirstMatchOutcome, fanout_first_match, fanout_for_each, fanout_map,
+};
 use crate::ots_sig::{
     AuthTier, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SignedTx,
     SpentLeafRegistry, TxAuthProof, TxDomain, uss_share_enrollment_message, verify_ots_signature,
@@ -109,6 +112,18 @@ pub const MAX_RECENT_EVENTS: usize = 32;
 
 /// Default outbound peer HTTP timeout (2 seconds).
 pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum concurrent outbound peer HTTP requests per `gossip_block_to_peers` fanout.
+const P2P_GOSSIP_MAX_CONCURRENCY: usize = 16;
+
+/// Maximum concurrent outbound peer HTTP requests per `run_announce_and_sync` pass.
+const P2P_SYNC_MAX_CONCURRENCY: usize = 8;
+
+/// Subsystem-wide hard cap on concurrent outbound P2P block-gossip worker threads.
+static P2P_GOSSIP_FANOUT_LIMITER: FanoutLimiter = FanoutLimiter::new(32);
+
+/// Subsystem-wide hard cap on concurrent outbound P2P announce/sync worker threads.
+static P2P_SYNC_FANOUT_LIMITER: FanoutLimiter = FanoutLimiter::new(16);
 
 /// Maximum concurrent inbound HTTP/P2P connections permitted before returning HTTP 503.
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -9586,33 +9601,55 @@ fn run_announce_and_sync(
     // catch-up block sync!
     const PASS1_MAX_WALL_CLOCK: Duration = Duration::from_secs(12);
     let pass1_start = Instant::now();
-    // Pass 1: announce to all seeds and currently healthy peers.
-    for (target, is_seed) in targets {
-        if shutdown.load(Ordering::Acquire) || pass1_start.elapsed() >= PASS1_MAX_WALL_CLOCK {
-            break;
-        }
-        let (is_self_or_blocked, pinned_ip) = {
-            let guard = lock_or_recover(state.as_ref());
-            let norm = normalize_addr(&target).ok();
-            let pinned = norm
-                .as_deref()
-                .and_then(|n| guard.peer_resolved_ips.get(n).copied());
-            (
-                guard.is_self(None, &target) || guard.is_partition_blocked(&target),
-                pinned,
-            )
-        };
-        if is_self_or_blocked {
-            continue;
-        }
+    let pass1_deadline = pass1_start + PASS1_MAX_WALL_CLOCK;
+    // Pre-filter self/partition-blocked targets and snapshot pinned IPs under a short lock
+    // before dispatching Pass 1 announcements concurrently.
+    let prepared_targets: Vec<(String, bool, Option<IpAddr>)> = {
+        let guard = lock_or_recover(state.as_ref());
+        targets
+            .into_iter()
+            .filter_map(|(target, is_seed)| {
+                if guard.is_self(None, &target) || guard.is_partition_blocked(&target) {
+                    return None;
+                }
+                let pinned = normalize_addr(&target)
+                    .ok()
+                    .and_then(|n| guard.peer_resolved_ips.get(&n).copied());
+                Some((target, is_seed, pinned))
+            })
+            .collect()
+    };
 
-        match announce_single_peer_pinned_with_policy(
-            &target,
-            pinned_ip,
-            &announce_body,
-            DEFAULT_PEER_TIMEOUT,
-            hardened,
-        ) {
+    // Pass 1: announce to all seeds and currently healthy peers concurrently under `PASS1_MAX_WALL_CLOCK`.
+    let pass1_results = fanout_map(
+        &prepared_targets,
+        P2P_SYNC_MAX_CONCURRENCY,
+        &P2P_SYNC_FANOUT_LIMITER,
+        Some(pass1_deadline),
+        Some(shutdown.as_ref()),
+        "vernam-p2p-ann",
+        |(target, _is_seed, pinned_ip), remaining| {
+            let timeout = remaining
+                .map(|rem| DEFAULT_PEER_TIMEOUT.min(rem))
+                .unwrap_or(DEFAULT_PEER_TIMEOUT);
+            announce_single_peer_pinned_with_policy(
+                target,
+                *pinned_ip,
+                &announce_body,
+                timeout,
+                hardened,
+            )
+        },
+    );
+
+    for ((target, is_seed, _), res_opt) in prepared_targets
+        .into_iter()
+        .zip(pass1_results.into_iter())
+    {
+        let Some(res) = res_opt else {
+            continue;
+        };
+        match res {
             Ok((returned_peers, connected_ip)) => {
                 // H-09: Verify actual connected IP is not banned before accepting response.
                 {
@@ -9921,7 +9958,96 @@ fn run_announce_and_sync(
         return report;
     }
 
-    for (peer_addr, peer_height) in sync_candidates {
+    let mut remaining_candidates = sync_candidates;
+    while !remaining_candidates.is_empty() && !shutdown.load(Ordering::Acquire) {
+        let (local_h, frozen_now) = {
+            let guard = lock_or_recover(state.as_ref());
+            (guard.height, guard.is_safety_or_kernel_frozen())
+        };
+        if frozen_now {
+            break;
+        }
+        remaining_candidates.retain(|(_, h)| *h > local_h);
+        if remaining_candidates.is_empty() {
+            break;
+        }
+
+        // Select a responsive peer and prefetch the first page (`from = local_h + 1`). When
+        // multiple candidates exist, race up to `P2P_SYNC_MAX_CONCURRENCY` candidates in parallel
+        // so stalled peers are skipped promptly without stalling catch-up sync.
+        let (peer_addr, peer_height, mut prefetched_page): (
+            String,
+            u64,
+            Option<(String, IpAddr)>,
+        ) = if remaining_candidates.len() == 1 {
+            let (addr, height) = remaining_candidates.remove(0);
+            (addr, height, None)
+        } else {
+            let batch_len = remaining_candidates.len().min(P2P_SYNC_MAX_CONCURRENCY);
+            let batch_with_ips: Vec<(String, u64, Option<IpAddr>)> = {
+                let guard = lock_or_recover(state.as_ref());
+                remaining_candidates[..batch_len]
+                    .iter()
+                    .map(|(addr, height)| {
+                        let pinned = normalize_addr(addr)
+                            .ok()
+                            .and_then(|n| guard.peer_resolved_ips.get(&n).copied());
+                        (addr.clone(), *height, pinned)
+                    })
+                    .collect()
+            };
+            let first_target_path = if requires_qc {
+                format!(
+                    "/p2p/blocks_qc?from={}&limit={MAX_BLOCKS_PER_PAGE}",
+                    local_h + 1
+                )
+            } else {
+                format!(
+                    "/p2p/blocks?from={}&limit={MAX_BLOCKS_PER_PAGE}",
+                    local_h + 1
+                )
+            };
+            let deadline = Instant::now() + DEFAULT_PEER_TIMEOUT;
+            let outcome = fanout_first_match(
+                batch_with_ips,
+                P2P_SYNC_MAX_CONCURRENCY,
+                &P2P_SYNC_FANOUT_LIMITER,
+                Some(deadline),
+                Some(Arc::clone(shutdown)),
+                "vernam-p2p-sync",
+                move |(addr, _, pinned_ip), remaining| {
+                    let timeout = remaining
+                        .map(|rem| DEFAULT_PEER_TIMEOUT.min(rem))
+                        .unwrap_or(DEFAULT_PEER_TIMEOUT);
+                    http_request_pinned_ip_with_policy(
+                        addr,
+                        *pinned_ip,
+                        "GET",
+                        &first_target_path,
+                        None,
+                        None,
+                        &[],
+                        timeout,
+                        hardened,
+                    )
+                },
+                |res| matches!(res, Ok((200, _, _))),
+            );
+            match outcome {
+                FirstMatchOutcome::Matched {
+                    index,
+                    value: Ok((200, body, connected_ip)),
+                } => {
+                    let (addr, height) = remaining_candidates.remove(index);
+                    (addr, height, Some((body, connected_ip)))
+                }
+                _ => {
+                    remaining_candidates.drain(..batch_len);
+                    continue;
+                }
+            }
+        };
+
         // Paginated catch-up sync (up to MAX_BLOCKS_PER_PAGE per page, bounded iterations per pass).
         for _page in 0..64 {
             if shutdown.load(Ordering::Acquire) {
@@ -9941,26 +10067,31 @@ fn run_announce_and_sync(
                 // HIGH-13, H-09, H-19 & H-21: Hardened / BFT-committee nodes MUST sync QC-certified
                 // blocks via `GET /p2p/blocks_qc` using the pinned IP, verify untrusted WOTS+ QC
                 // signatures OUTSIDE the global mutex, and NEVER self-ban on local safety freeze!
-                let target_path = format!(
-                    "/p2p/blocks_qc?from={}&limit={MAX_BLOCKS_PER_PAGE}",
-                    local_h + 1
-                );
-                let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
-                    &peer_addr,
-                    pinned_ip,
-                    "GET",
-                    &target_path,
-                    None,
-                    None,
-                    &[],
-                    DEFAULT_PEER_TIMEOUT,
-                    hardened,
-                ) else {
-                    break;
+                let (body, connected_ip) = if let Some(prefetched) = prefetched_page.take() {
+                    prefetched
+                } else {
+                    let target_path = format!(
+                        "/p2p/blocks_qc?from={}&limit={MAX_BLOCKS_PER_PAGE}",
+                        local_h + 1
+                    );
+                    let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
+                        &peer_addr,
+                        pinned_ip,
+                        "GET",
+                        &target_path,
+                        None,
+                        None,
+                        &[],
+                        DEFAULT_PEER_TIMEOUT,
+                        hardened,
+                    ) else {
+                        break;
+                    };
+                    if status != 200 {
+                        break;
+                    }
+                    (body, connected_ip)
                 };
-                if status != 200 {
-                    break;
-                }
                 let Ok(val) = parse_json(&body) else {
                     break;
                 };
@@ -10098,26 +10229,31 @@ fn run_announce_and_sync(
                 continue;
             }
 
-            let target_path = format!(
-                "/p2p/blocks?from={}&limit={MAX_BLOCKS_PER_PAGE}",
-                local_h + 1
-            );
-            let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
-                &peer_addr,
-                pinned_ip,
-                "GET",
-                &target_path,
-                None,
-                None,
-                &[],
-                DEFAULT_PEER_TIMEOUT,
-                hardened,
-            ) else {
-                break;
+            let (body, connected_ip) = if let Some(prefetched) = prefetched_page.take() {
+                prefetched
+            } else {
+                let target_path = format!(
+                    "/p2p/blocks?from={}&limit={MAX_BLOCKS_PER_PAGE}",
+                    local_h + 1
+                );
+                let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
+                    &peer_addr,
+                    pinned_ip,
+                    "GET",
+                    &target_path,
+                    None,
+                    None,
+                    &[],
+                    DEFAULT_PEER_TIMEOUT,
+                    hardened,
+                ) else {
+                    break;
+                };
+                if status != 200 {
+                    break;
+                }
+                (body, connected_ip)
             };
-            if status != 200 {
-                break;
-            }
             let Ok(mut blocks) = parse_blocks_json(&body) else {
                 break;
             };
@@ -10824,31 +10960,36 @@ fn gossip_block_to_peers(
     }
 
     let body = block.to_json();
-    for (addr, pinned_ip, mac_hdr) in targets {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let extra_headers: Vec<(&str, &str)> = match mac_hdr.as_deref() {
-            Some(mac) => vec![
-                ("X-VRNM-Peer-Addr", self_addr.as_str()),
-                ("X-VRNM-Peer-Mac", mac),
-            ],
-            None => Vec::new(),
-        };
-        // M-13: Pin resolved IP from `peer_resolved_ips` when gossiping blocks so DNS rebinding
-        // cannot redirect outbound gossip to banned or private IPs.
-        let _ = http_request_pinned_ip_with_policy(
-            &addr,
-            pinned_ip,
-            "POST",
-            "/p2p/block",
-            Some(body.as_bytes()),
-            Some("application/json"),
-            &extra_headers,
-            DEFAULT_PEER_TIMEOUT,
-            hardened,
-        );
-    }
+    fanout_for_each(
+        &targets,
+        P2P_GOSSIP_MAX_CONCURRENCY,
+        &P2P_GOSSIP_FANOUT_LIMITER,
+        None,
+        Some(shutdown.as_ref()),
+        "vernam-p2p-gossip",
+        |(addr, pinned_ip, mac_hdr), _rem| {
+            let extra_headers: Vec<(&str, &str)> = match mac_hdr.as_deref() {
+                Some(mac) => vec![
+                    ("X-VRNM-Peer-Addr", self_addr.as_str()),
+                    ("X-VRNM-Peer-Mac", mac),
+                ],
+                None => Vec::new(),
+            };
+            // M-13: Pin resolved IP from `peer_resolved_ips` when gossiping blocks so DNS rebinding
+            // cannot redirect outbound gossip to banned or private IPs.
+            let _ = http_request_pinned_ip_with_policy(
+                addr,
+                *pinned_ip,
+                "POST",
+                "/p2p/block",
+                Some(body.as_bytes()),
+                Some("application/json"),
+                &extra_headers,
+                DEFAULT_PEER_TIMEOUT,
+                hardened,
+            );
+        },
+    );
 }
 
 // ============================================================================
