@@ -6584,8 +6584,23 @@ const MAX_MINED_BLOCK_GOSSIP_PEERS: usize = 16;
 #[cfg(not(feature = "mainnet"))]
 const MAX_CONCURRENT_GOSSIP_TASKS: usize = 4;
 
+/// Maximum concurrent peer connections per mined-block gossip fan-out task.
+#[cfg(not(feature = "mainnet"))]
+const TESTNET_MINED_BLOCK_GOSSIP_CONCURRENCY: usize = MAX_MINED_BLOCK_GOSSIP_PEERS;
+
+/// Subsystem-wide hard cap on concurrent outbound mined-block gossip worker threads.
+#[cfg(not(feature = "mainnet"))]
+static TESTNET_GOSSIP_FANOUT_LIMITER: crate::http_fanout::FanoutLimiter =
+    crate::http_fanout::FanoutLimiter::new(32);
+
 #[cfg(not(feature = "mainnet"))]
 static ACTIVE_MINED_BLOCK_GOSSIP_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Return the current number of active background mined-block gossip fan-out tasks.
+#[cfg(not(feature = "mainnet"))]
+pub fn active_mined_block_gossip_tasks() -> usize {
+    ACTIVE_MINED_BLOCK_GOSSIP_TASKS.load(Ordering::Acquire)
+}
 
 /// Zero-external-crate, VPS-ready live Vernam (`VRNM`) Testnet HTTP/1.1 Server + Web Explorer.
 #[cfg(not(feature = "mainnet"))]
@@ -7167,7 +7182,7 @@ impl TestnetServer {
 
     /// Best-effort bounded background gossip push of a newly mined public block
     /// (`POST /p2p/mined_block`) to known external peers with strict SSRF enforcement.
-    fn spawn_mined_block_gossip(
+    pub fn spawn_mined_block_gossip(
         peers: Vec<(String, Option<IpAddr>)>,
         hardened: bool,
         payload_json: String,
@@ -7190,44 +7205,55 @@ impl TestnetServer {
                     }
                 }
                 let _reset = ActiveReset;
-                for (peer_addr, cached_ip) in peers.into_iter().take(MAX_MINED_BLOCK_GOSSIP_PEERS) {
-                    let norm_key = peer_addr.trim().to_ascii_lowercase();
-                    let (host, port) = match parse_peer_host_port(&norm_key) {
-                        Ok(hp) => hp,
-                        Err(_) => continue,
-                    };
-                    if is_ssrf_blocked_host(host) {
-                        continue;
-                    }
-                    let resolved_ip = cached_ip
-                        .or_else(|| {
-                            host.parse::<IpAddr>()
-                                .ok()
-                                .map(crate::p2p_mesh::canonicalize_ip)
-                        })
-                        .or_else(|| crate::p2p_mesh::resolve_peer_ip(&norm_key));
-                    let Some(ip) = resolved_ip else {
-                        continue;
-                    };
-                    if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, hardened) {
-                        continue;
-                    }
-                    let sock = std::net::SocketAddr::new(ip, port);
-                    if let Ok(mut stream) = connect_peer_timeout(&sock, Duration::from_millis(750)) {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
-                        let req = format!(
-                            "POST /p2p/mined_block HTTP/1.1\r\nHost: {norm_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            payload_json.len(),
-                            payload_json
-                        );
-                        if stream.write_all(req.as_bytes()).is_ok() {
-                            let _ = stream.flush();
-                            let mut buf = [0u8; 256];
-                            let _ = stream.read(&mut buf);
+                let target_peers: Vec<(String, Option<IpAddr>)> =
+                    peers.into_iter().take(MAX_MINED_BLOCK_GOSSIP_PEERS).collect();
+                crate::http_fanout::fanout_for_each(
+                    &target_peers,
+                    TESTNET_MINED_BLOCK_GOSSIP_CONCURRENCY,
+                    &TESTNET_GOSSIP_FANOUT_LIMITER,
+                    None,
+                    None,
+                    "vernam-mine-peer",
+                    |(peer_addr, cached_ip), _rem| {
+                        let norm_key = peer_addr.trim().to_ascii_lowercase();
+                        let Ok((host, port)) = parse_peer_host_port(&norm_key) else {
+                            return;
+                        };
+                        if is_ssrf_blocked_host(host) {
+                            return;
                         }
-                    }
-                }
+                        let resolved_ip = (*cached_ip)
+                            .or_else(|| {
+                                host.parse::<IpAddr>()
+                                    .ok()
+                                    .map(crate::p2p_mesh::canonicalize_ip)
+                            })
+                            .or_else(|| crate::p2p_mesh::resolve_peer_ip(&norm_key));
+                        let Some(ip) = resolved_ip else {
+                            return;
+                        };
+                        if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, hardened) {
+                            return;
+                        }
+                        let sock = std::net::SocketAddr::new(ip, port);
+                        if let Ok(mut stream) =
+                            connect_peer_timeout(&sock, Duration::from_millis(750))
+                        {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+                            let req = format!(
+                                "POST /p2p/mined_block HTTP/1.1\r\nHost: {norm_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload_json.len(),
+                                payload_json
+                            );
+                            if stream.write_all(req.as_bytes()).is_ok() {
+                                let _ = stream.flush();
+                                let mut buf = [0u8; 256];
+                                let _ = stream.read(&mut buf);
+                            }
+                        }
+                    },
+                );
             });
         if spawn_res.is_err() {
             ACTIVE_MINED_BLOCK_GOSSIP_TASKS.fetch_sub(1, Ordering::AcqRel);
