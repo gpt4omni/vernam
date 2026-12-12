@@ -3291,6 +3291,14 @@ pub mod live_wave {
                     _ => {}
                 }
             }
+            // Each locally originated session or wave gets at most one outbound
+            // sequence after its WAL append. Genesis and inbound records can only
+            // add gaps, so an intact WAL bounds all sequences used before restart.
+            let next_seq = wal
+                .records_written()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("wave P2P sequence exhausted"))?;
+            self.outbound_p2p_seq.fetch_max(next_seq, Ordering::Relaxed);
             self.wal = Some(wal);
             Ok(replayed_txs)
         }
@@ -4226,6 +4234,48 @@ pub mod live_wave {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn wave_outbound_sequence_advances_past_wal_on_restart() {
+        use super::live_wave::WaveLedgerEngine;
+        use crate::ots_sig::SpentLeafRegistry;
+        use crate::uss_it::UssVerifierKeyStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vrnm_wave_seq_{}_{}",
+            std::process::id(),
+            random_field_elem()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let uss = UssVerifierKeyStore::new(1).unwrap();
+        let enable = |engine: &mut WaveLedgerEngine| {
+            engine
+                .enable_wal(&dir, 2, 0, &mut SpentLeafRegistry::default(), &uss)
+                .unwrap();
+        };
+        {
+            let mut first = WaveLedgerEngine::new();
+            enable(&mut first);
+            first.fund_genesis_account(1, 10).unwrap();
+            first.fund_genesis_account(2, 20).unwrap();
+            assert_eq!(first.next_p2p_seq(), 1);
+        }
+        {
+            let mut restarted = WaveLedgerEngine::new();
+            enable(&mut restarted);
+            assert_eq!(restarted.wal_records_written(), 2);
+            assert_eq!(restarted.next_p2p_seq(), 3);
+        }
+        {
+            let mut active = WaveLedgerEngine::new();
+            for expected in 1..=4 {
+                assert_eq!(active.next_p2p_seq(), expected);
+            }
+            enable(&mut active);
+            assert_eq!(active.next_p2p_seq(), 5);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_wire_frame_roundtrip_single_use_keys_tamper_and_oversize_rejection() {

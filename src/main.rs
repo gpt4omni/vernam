@@ -213,7 +213,7 @@ NETWORK & GATEWAY COMMANDS:
                                         Start a single-share multi-host IT-MPC validator daemon
   testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened] [--validator-keys <path>]
           [--validator-keys-export <path>] [--peer <HOST:PORT> ...]
-          [--validator-id <u64>] [--wave-key-file <path>] [--genesis-alloc <acct:amt,...>]
+          [--validator-id <u64>] [--mining-peer <ID@IP:PORT> ...] [--wave-key-file <path>] [--genesis-alloc <acct:amt,...>]
                                         Start live testnet node + web explorer + batched binary wave engine
   bench-live [--nodes <h1:p1,h2:p2,...>] [--waves 32] [--wave-size 16384] [--sessions 8] [--chain-id 2]
                                         Benchmark live multi-node hardened wave TPS + 4-node convergence
@@ -4915,14 +4915,14 @@ fn validate_testnet_args(args: &[String]) -> Result<(), String> {
     while let Some(arg) = iter.next() {
         let (key, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         let key = if key == "--validator-pubkeys" { "--validator-keys" } else { key };
-        if !matches!(key, "--peer" | "--genesis-alloc") && !seen.insert(key) {
+        if !matches!(key, "--peer" | "--mining-peer" | "--genesis-alloc") && !seen.insert(key) {
             return Err(format!("duplicate testnet argument '{key}'"));
         }
         match key {
             "--hardened" if inline.is_none() => continue,
             "--hardened" => return Err("--hardened does not take a value".to_string()),
             "--bind" | "--data-dir" | "--validator-keys" | "--validator-keys-export"
-            | "--validator-id" | "--wave-key-file" | "--peer" | "--genesis-alloc" => {}
+            | "--validator-id" | "--wave-key-file" | "--peer" | "--mining-peer" | "--genesis-alloc" => {}
             _ => return Err(format!("unknown testnet argument '{key}'")),
         }
         let value = inline.or_else(|| iter.next())
@@ -4980,6 +4980,8 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --validator-id <u64>")?,
         None => 0,
     };
+    let mining_peers = get_all_flags(args, "--mining-peer");
+    let mining_peers = TestnetServer::parse_mining_peers(&mining_peers, validator_id, hardened)?;
     let mut wave_peers = Vec::new();
     for raw in get_all_flags(args, "--peer") {
         for part in raw.split(',') {
@@ -5029,6 +5031,7 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         } else {
             guard.wave_engine.local_validator_id = validator_id;
         }
+        guard.set_mining_peers(&mining_peers)?;
         if !wave_peers.is_empty() {
             guard.set_wave_peers(wave_peers.clone());
         }
@@ -5061,6 +5064,7 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(in-memory - pass --data-dir or VRNM_DATA_DIR to persist)".to_string())
     );
+    println!("  Configured mining peers: {}", mining_peers.len());
     println!(
         "  Wave P2P Peers        : {}",
         if wave_peers.is_empty() {

@@ -125,3 +125,24 @@ vrnm wallet broadcast --in signed_tx.json --node "$VRNM_NODE"
   > Vernam's information-theoretic security depends on **strict single-use** of every OTP page, USS polynomial slot, and Carter-Wegman MAC key. Rolling back a disk snapshot or restoring a backup containing previously burned pads causes **two-time pad reuse**, which catastrophically leaks plaintext XORs and MAC keys.
   >
   > Exclude OTP pad books and WAL burn logs from VM snapshots and automated restore jobs. If a node disk fails, provision **fresh OTP pads** and re-sync the chain instead of restoring old pad state.
+
+## Persistent peers for the testnet HTTP daemon
+
+Build the default-feature binary with `cargo build --locked --offline --release -p vernam-rs --bin vernam-rs`. These flags apply to `testnet`. The separate `node` command uses seed discovery.
+
+Give each daemon its own data directory, a unique registered validator ID and a reachable advertised address. Use the same validator public-key registry on all hosts. On a four-node network, configure each node with the other three IDs. This example shows node 0 with documentation IPs. Replace them with the actual addresses.
+
+```bash
+VRNM_ADVERTISE=192.0.2.10:8080 vrnm testnet --hardened \
+  --bind 0.0.0.0:8080 --data-dir /var/lib/vernam \
+  --validator-keys /etc/vernam/validators.json --validator-id 0 \
+  --mining-peer 1@192.0.2.11:8080 --mining-peer 2@192.0.2.12:8080 \
+  --mining-peer 3@192.0.2.13:8080 \
+  --wave-key-file /etc/vernam/wave-peer.key \
+  --peer 10.0.0.11:8080 --peer 10.0.0.12:8080 --peer 10.0.0.13:8080
+```
+
+* Include these arguments in the service definition so they survive a restart. Restrict inbound access to intended peers and clients. Allow peer HTTP requests for the advertised IP in your proxy configuration if applicable.
+* `--mining-peer ID@IP:PORT` accepts literal addresses and enforces hardened address restrictions. Each configured peer is probed for its chain and node ID before appearing as verified. Public announcements remain temporary. Nodes retain up to 256 recent public mining proofs in `mining_history.bin`, starting with blocks accepted after upgrade. A lagging node requests up to eight missing proofs per configured peer per cycle and validates each through the normal block handler. This cannot resolve forks or recover older history.
+* `--peer` is a separate transport for live wave batches and session registrations. Use an encrypted private network such as WireGuard. Provision the same confidential wave key on the hosts before startup and limit file access to the service. Generating a new key independently on every node will prevent replication. Keep the local wave WAL intact across restarts. Wave delivery is best effort and has no history download.
+* Check `/p2p/peers` for one local entry and three distinct remote IDs and `/metrics` for `vernam_peers_verified 3`. Compare `/p2p/tip` heights and hashes, `/mine/work` challenges, and `/status` supplies and wave digests on all four hosts. A peer count alone cannot demonstrate convergence. A proof is available via `GET /p2p/mined_block/<zero-based-height>` while cached.
