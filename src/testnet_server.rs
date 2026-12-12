@@ -9,6 +9,9 @@
 //! - 21M-Cap Proof-of-Pad Tokenomics & 80/20 Pad-Burn Engine (`crate::tokenomics::TokenomicsEngine`)
 //! - Proof-of-Personhood Web-of-Trust Registry (`crate::bft::WebOfTrustRegistry`)
 
+mod mesh;
+mod mining_history;
+
 #[cfg(not(feature = "mainnet"))]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -1907,6 +1910,9 @@ pub struct TestnetState {
     sender_nonces: BTreeMap<u32, u64>,
     /// External P2P nodes discovered via `POST /p2p/announce`: `normalized_addr -> ExternalPeerRecord` (M-23).
     external_peers: BTreeMap<String, ExternalPeerRecord>,
+    /// Operator-configured peers persist across failed probes. Public announcements cannot add to this set.
+    mining_peers: BTreeSet<String>,
+    mining_history: mining_history::MiningHistory,
     /// Optional crash-safe on-disk Carter-Wegman authenticated snapshot/WAL store.
     store: Option<CrashSafeChainStore>,
     /// Authoritative Ring 2 sealed [`vernam_persist::DurableKernel`] backing guard (`CRIT-01`).
@@ -2548,6 +2554,8 @@ impl TestnetState {
             recent_events,
             sender_nonces: restored_sender_nonces,
             external_peers: BTreeMap::new(),
+            mining_peers: BTreeSet::new(),
+            mining_history: mining_history::MiningHistory::default(),
             store,
             durable_kernel,
             restored_blocks_base: blocks_finalized,
@@ -2629,6 +2637,7 @@ impl TestnetState {
             state.persist_snapshot();
         }
 
+        state.restore_mining_history();
         Ok(state)
     }
 
@@ -6680,7 +6689,7 @@ impl TestnetServer {
     ) -> usize {
         let candidates: Vec<String> = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut due: Vec<(bool, u64, String)> = guard
+            let mut due: Vec<(bool, bool, u64, String)> = guard
                 .external_peers
                 .iter()
                 .filter_map(|(addr, rec)| {
@@ -6690,7 +6699,8 @@ impl TestnetServer {
                     {
                         return None;
                     }
-                    let needs_probe = !rec.verified_healthy
+                    let configured = guard.mining_peers.contains(addr);
+                    let needs_probe = configured || !rec.verified_healthy
                         || now_secs.saturating_sub(rec.last_probe_secs) >= PEER_HEALTH_STALE_SECS;
                     if !needs_probe {
                         return None;
@@ -6702,14 +6712,14 @@ impl TestnetServer {
                             return None;
                         }
                     }
-                    // Sort unverified peers first (`false < true`), then oldest probe timestamp.
-                    Some((rec.verified_healthy, rec.last_probe_secs, addr.clone()))
+                    // Keep configured peers ahead of a backlog of public announcements.
+                    Some((!configured, rec.verified_healthy, rec.last_probe_secs, addr.clone()))
                 })
                 .collect();
-            due.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            due.sort();
             due.into_iter()
                 .take(PEER_HEALTH_MAX_PER_CYCLE)
-                .map(|(_, _, addr)| addr)
+                .map(|(_, _, _, addr)| addr)
                 .collect()
         };
         let mut probed = 0usize;
@@ -7091,6 +7101,13 @@ impl TestnetServer {
             }
         }
         let target_sock = std::net::SocketAddr::new(ip, port);
+        let configured = {
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.mining_peers.contains(&norm_key)
+        };
+        if configured {
+            return Self::probe_mining_peer(state, &norm_key, target_sock, hardened);
+        }
         let reachable = match connect_peer_timeout(&target_sock, Duration::from_millis(750)) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
@@ -7527,38 +7544,23 @@ impl TestnetServer {
                         return HttpResponse::err_json(500, "Internal Server Error", &e);
                     }
 
-                    // Collect peer targets (verified first, then announced) for bounded gossip.
-                    let mut peers: Vec<(bool, String, Option<IpAddr>)> = guard
-                        .external_peers
-                        .iter()
-                        .map(|(a, rec)| (!rec.verified_healthy, a.clone(), rec.resolved_ip))
+                    let mut peers: Vec<_> = guard.external_peers.iter()
+                        .map(|(addr, rec)| (
+                            !guard.mining_peers.contains(addr),
+                            !rec.verified_healthy,
+                            addr.clone(),
+                            rec.resolved_ip,
+                        ))
                         .collect();
-                    peers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    let gossip_peers: Vec<(String, Option<IpAddr>)> = peers
-                        .into_iter()
+                    peers.sort();
+                    let gossip_peers = peers.into_iter()
                         .take(MAX_MINED_BLOCK_GOSSIP_PEERS)
-                        .map(|(_, a, ip)| (a, ip))
+                        .map(|(_, _, addr, ip)| (addr, ip))
                         .collect();
-                    let gossip_payload = format!(
-                        concat!(
-                            "{{",
-                            "\"height\":{},",
-                            "\"challenge_hex\":\"{}\",",
-                            "\"prev_work_hash\":\"{}\",",
-                            "\"payout_address\":\"{}\",",
-                            "\"nonce\":{},",
-                            "\"required_diff\":{},",
-                            "\"solve_timestamp_secs\":{}",
-                            "}}"
-                        ),
-                        height,
-                        hex_encode(&expected_chal),
-                        hex_encode(&expected_prev),
-                        json_escape(&payout_str),
-                        nonce,
-                        required_diff,
-                        solve_ts,
+                    let gossip_payload = mining_history::proof_json(
+                        height, &expected_chal, &expected_prev, &payout_str, nonce, required_diff, solve_ts,
                     );
+                    guard.remember_mined_proof(gossip_payload.clone());
                     let resp = HttpResponse::ok_json(format!(
                         concat!(
                             "{{",
@@ -7771,6 +7773,9 @@ impl TestnetServer {
                     }
                     return HttpResponse::err_json(500, "Internal Server Error", &e);
                 }
+                guard.remember_mined_proof(mining_history::proof_json(
+                    height, &expected_chal, &prev_hash, &payout_str, nonce, local_diff, solve_ts,
+                ));
                 HttpResponse::ok_json(format!(
                     "{{\"accepted\":true,\"duplicate\":false,\"height\":{},\"next_height\":{},\"work_hash\":\"{}\",\"payout_vern\":{},\"new_balance_vern\":{}}}",
                     height,
@@ -7779,6 +7784,22 @@ impl TestnetServer {
                     reward_vern,
                     new_bal,
                 ))
+            }
+
+            ("GET", "/p2p/tip") => {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.mining_tip_response()
+            }
+            ("GET", path) if path.starts_with("/p2p/mined_block/") => {
+                let Some(height) = path.strip_prefix("/p2p/mined_block/")
+                    .and_then(|s| s.parse::<u64>().ok()) else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid block height");
+                };
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.mined_proof(height) {
+                    Some(body) => HttpResponse::ok_json(body),
+                    None => HttpResponse::err_json(404, "Not Found", "mining proof unavailable"),
+                }
             }
 
             ("GET", "/p2p/peers") => {
@@ -7861,8 +7882,9 @@ impl TestnetServer {
                     // M-3: Evict expired unverified probation peers before checking global/subnet caps
                     // so dead unauthenticated announcements can NEVER permanently exhaust `external_peers`.
                     let now_ts = now_unix_secs();
-                    guard.external_peers.retain(|_, rec| {
-                        rec.verified_healthy
+                    let TestnetState { mining_peers, external_peers, .. } = &mut *guard;
+                    external_peers.retain(|addr, rec| {
+                        mining_peers.contains(addr) || rec.verified_healthy
                             || now_ts.saturating_sub(rec.announced_at_secs) < UNVERIFIED_PEER_TTL_SECS
                     });
                     if guard.external_peers.len() >= MAX_EXTERNAL_PEERS {
