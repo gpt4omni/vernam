@@ -14373,12 +14373,12 @@ mod tests {
             .unwrap();
             st.register_pairwise_peer_key(evil_peer, pairwise_m.clone())
                 .unwrap();
-        }
-        // Commit an honest block at height 1 via faucet so height == 1.
-        let (st_f, _) =
-            http_post_json(&addr, "/faucet", r#"{"account_id":5,"amount":1000}"#).unwrap();
-        assert_eq!(st_f, 200);
 
+            // Seed height 1 locally. The HTTP faucet would enqueue a broadcast
+            // to the two placeholder peers, making this test dial outside the host.
+            let seed_block = st.commit_faucet(5, 1000).unwrap();
+            assert_eq!(seed_block.height, 1);
+        }
         // Evil peer 99 creates a conflicting block at height 1 sealed with its own pairwise key,
         // omits X-VRNM-Peer-Mac, and spoofs `X-VRNM-Peer-Addr: <honest_peer>`!
         let fake_tx = P2pTx {
