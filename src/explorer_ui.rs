@@ -584,8 +584,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
   .supply-bar-fill {
     height: 100%;
-    width: 4.8%;
-    min-width: 4px;
+    width: 0;
     border-radius: 999px;
     background: linear-gradient(90deg, var(--emerald), var(--cyan));
     transition: width 0.45s ease;
@@ -650,7 +649,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
   button:hover { filter: brightness(1.07); }
   button:active { transform: scale(0.985); }
-  button:disabled { opacity: 0.55; cursor: wait; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
 
   .btn-emerald { background: linear-gradient(135deg, #10b981, #059669); color: #03111c; }
   .btn-cyan { background: linear-gradient(135deg, #22d3ee, #0284c7); color: #03111c; }
@@ -830,14 +829,14 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div>
         <div class="brand-title">
           <h1>Vernam (VRNM) Testnet v6.2</h1>
-          <span class="version-tag">v6.2.0 HARDENED &bull; LWMA-1 PUBLIC MINING &bull; OTP + IT-MPC + QKD</span>
+          <span class="version-tag" id="node-mode">v6.2.0 &bull; CONNECTING</span>
         </div>
         <p class="brand-sub">Information-Theoretically Secure Ledger &bull; Carter-Wegman BFT &bull; Sharded Shamir Privacy &bull; Permissionless CPU Mining + PoP Mesh</p>
       </div>
     </div>
     <div class="banner-pills">
       <span class="badge-otp">100% OTP &bull; Immune to Quantum &amp; P=NP</span>
-      <span class="conn-pill" id="conn-pill"><span class="dot"></span><span id="conn-label">LIVE</span></span>
+      <span class="conn-pill offline" id="conn-pill"><span class="dot"></span><span id="conn-label">CONNECTING</span></span>
     </div>
   </header>
 
@@ -871,9 +870,9 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="kpi-sub" id="k-bft-sub">2-Phase OTP+CW BFT</div>
     </div>
     <div class="card kpi-card" style="--accent: var(--emerald);">
-      <div class="kpi-label">Express Txs (VRNM-Fast)</div>
+      <div class="kpi-label" id="k-tx-label">Express Txs (VRNM-Fast)</div>
       <div class="kpi-val c-emerald" id="k-express">0</div>
-      <div class="kpi-sub" id="k-tps">Live TPS: 0.0/s</div>
+      <div class="kpi-sub" id="k-tps">Live TPS: --</div>
     </div>
     <div class="card kpi-card" style="--accent: var(--violet);">
       <div class="kpi-label">Shielded Txs (VRNM-Private)</div>
@@ -916,7 +915,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <input id="reg-count" type="number" value="8" min="1" max="64">
       </div>
       <div>
-        <button class="btn-cyan" id="btn-reg-keys">Register Account Auth Keys (POST /account/register)</button>
+        <button class="btn-cyan" id="btn-reg-keys" disabled>Register Account Auth Keys (POST /account/register)</button>
       </div>
       <div>
         <button class="btn-amber" id="btn-clear-keys">Zero &amp; Wipe Session Keys</button>
@@ -965,7 +964,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
           <h2>Public LWMA-1 Mining &amp; Proof-of-Pad (PoP)</h2>
           <p class="desc" style="margin-bottom:0;">Permissionless SHA3-256 CPU mining via <code>GET /mine/work</code> &rarr; <code>POST /mine/submit</code>, plus validator PoP auditing via <code>POST /pop/commit</code> &rarr; <code>POST /pop/submit</code>.</p>
         </div>
-        <span class="mini-pill emerald" id="pub-mine-status">MINING ACTIVE</span>
+          <span class="mini-pill amber" id="pub-mine-status">CHECKING</span>
       </div>
 
       <div class="pop-notice">
@@ -977,14 +976,14 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
           <span class="cmd-label">Run Permissionless CPU Miner (<code>/mine/work</code> &rarr; <code>/mine/submit</code>)</span>
           <button class="copy-btn" data-copy-target="cmd-pop-miner">Copy</button>
         </div>
-        <pre class="cmd-code" id="cmd-pop-miner">vrnm miner --cores 4 --payout vrnm1... --node "$VRNM_NODE"</pre>
+        <pre class="cmd-code" id="cmd-pop-miner">Loading...</pre>
       </div>
 
       <div class="audit-grid">
         <div class="audit-item">
           <div class="audit-top">
             <span class="audit-name">Public Mining Height</span>
-            <span class="status-badge status-ok" id="aud-pub-mine">LIVE</span>
+            <span class="status-badge status-warn" id="aud-pub-mine">PENDING</span>
           </div>
           <div class="audit-val" id="pub-mine-height">#0 (GET /mine/work)</div>
         </div>
@@ -1046,13 +1045,13 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
   <section class="ops-grid">
     <div class="card">
       <h2>Testnet Faucet</h2>
-      <p class="desc">Drips Express <code>VRNM-Fast</code> via real 2-phase BFT + mints Shielded Shamir shares via <code>POST /faucet</code>.</p>
+      <p class="desc" id="faucet-desc">Register your account keys before the first drip. Express sends cost 10,000 vern and Shielded sends cost 250,000 Express vern. Each drip via <code>POST /faucet</code> provides up to 100,000 Express vern.</p>
       <div class="row-3">
         <div><label for="f-acct">Account ID (0-63)</label><input id="f-acct" type="number" value="1" min="0" max="63"></div>
-        <div><label for="f-exp">Express Amt</label><input id="f-exp" type="number" value="1000" min="0"></div>
-        <div><label for="f-sh">Shielded Amt</label><input id="f-sh" type="number" value="500" min="0" max="65535"></div>
+        <div><label for="f-exp">Express (vern)</label><input id="f-exp" type="number" value="100000" min="0" max="100000"></div>
+        <div><label for="f-sh">Shielded (vern)</label><input id="f-sh" type="number" value="500" min="0" max="10000"></div>
       </div>
-      <button class="btn-emerald" id="btn-faucet">Mint / Drip Testnet VRNM</button>
+      <button class="btn-emerald" id="btn-faucet" disabled>Mint / Drip Testnet VRNM</button>
       <div class="out-box" id="f-out">Ready.</div>
     </div>
 
@@ -1064,7 +1063,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div><label for="e-to">Recipient ID</label><input id="e-to" type="number" value="2" min="0" max="63"></div>
         <div><label for="e-amt">Amount</label><input id="e-amt" type="number" value="50" min="1"></div>
       </div>
-      <button class="btn-cyan" id="btn-express">Sign &amp; Send Express BFT Tx</button>
+      <button class="btn-cyan" id="btn-express" disabled>Sign &amp; Send Express BFT Tx</button>
       <div class="out-box" id="e-out">Requires a registered session CW-MAC key for Sender ID.</div>
     </div>
 
@@ -1079,7 +1078,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div><label for="s-bkt">Recipient Bucket (0-3)</label><input id="s-bkt" type="number" value="0" min="0" max="3"></div>
         <div><label for="s-slot">Recipient Slot (0-15)</label><input id="s-slot" type="number" value="2" min="0" max="15"></div>
       </div>
-      <button class="btn-violet" id="btn-shielded">Sign &amp; Send Blinded Shielded Tx</button>
+      <button class="btn-violet" id="btn-shielded" disabled>Sign &amp; Send Blinded Shielded Tx</button>
       <div class="out-box" id="s-out">Target Account #2 (Bucket 0, Slot 2) &mdash; requires registered CW-MAC key for Sender ID.</div>
     </div>
   </section>
@@ -1104,7 +1103,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
           <button class="btn-cyan" id="btn-inspect-bal">Inspect Public Balance</button>
         </div>
         <div>
-          <button class="btn-violet" id="btn-unlock-bal">Unlock Private Balance (POST /balance/private)</button>
+          <button class="btn-violet" id="btn-unlock-bal" disabled>Unlock Private Balance (POST /balance/private)</button>
         </div>
       </div>
 
@@ -1140,7 +1139,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
           <span id="b-shares-status" class="c-muted">RAW SHAMIR SHARES: REDACTED (1 Share / Host in Multi-Host Mode)</span>
         </div>
       </div>
-      <div class="out-box" id="bal-out">Public GET /balance/&lt;id&gt; loaded. Use "Unlock Private Balance" with a registered one-time CW-MAC key (domain=3) to authenticate as the account owner.</div>
+      <div class="out-box" id="bal-out">Loading public balance...</div>
     </div>
 
     <div class="card">
@@ -1162,7 +1161,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
       <div class="cmd-block">
         <div class="cmd-head">
-          <span class="cmd-label">2. Create Wallet &amp; Claim Faucet</span>
+          <span class="cmd-label">2. Create Wallet &amp; Claim Faucet (local devnet only)</span>
           <button class="copy-btn" data-copy-target="cmd-wallet">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-wallet">Loading...</pre>
@@ -1170,7 +1169,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
       <div class="cmd-block">
         <div class="cmd-head">
-          <span class="cmd-label">3. Run CW-MAC Signed Shielded IT-MPC Transfer</span>
+          <span class="cmd-label">3. Run CW-MAC Signed Shielded IT-MPC Transfer (local devnet only)</span>
           <button class="copy-btn" data-copy-target="cmd-shielded">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-shielded">Loading...</pre>
@@ -1220,10 +1219,69 @@ const AUTH_DOMAIN_REGISTER = 4;
 
 const sessionAuthKeys = {};
 
-let prevExpress = 0;
-let prevTime = Date.now();
+let previousSample = null;
 let latestStatus = null;
 let unlockedPrivateCache = null;
+let statusRequest = 0;
+let balanceRequest = 0;
+let selectionVersion = 0;
+let keyVersion = 0;
+
+function readInteger(id) {
+  const input = document.getElementById(id);
+  const value = input.valueAsNumber;
+  if (!Number.isSafeInteger(value) || !input.validity.valid) {
+    const label = input.labels[0].textContent;
+    throw new Error(`Enter a whole number in range for ${label}.`);
+  }
+  return value;
+}
+
+function isFrozen(s) {
+  return s.safety_frozen === true || s.public_mining_enabled === false;
+}
+
+function canUseSessionKeys() {
+  return latestStatus?.hardened_mode === false && !isFrozen(latestStatus);
+}
+
+function updateOperationMode(s) {
+  const gateway = s.mode === 'stateless-rpc-gateway';
+  const p2p = s.node_id != null;
+  const frozen = isFrozen(s);
+  const devnet = s.hardened_mode === false;
+  const canSign = canUseSessionKeys();
+  const canDrip = (s.allow_dev_faucet ?? devnet) && !frozen;
+  const mode = gateway ? 'RPC GATEWAY' : p2p ? 'P2P NODE' : devnet ? 'LOCAL DEVNET' : 'HARDENED TESTNET';
+  document.getElementById('node-mode').textContent = 'v6.2.0 • ' + mode + (frozen ? ' • SAFETY FROZEN' : '');
+  const disabled = frozen ? 'Actions paused during safety freeze.' : 'CW-MAC actions require a local devnet. This node supports public balance queries.';
+  for (const [id, out] of [['btn-reg-keys', 'reg-out'], ['btn-express', 'e-out'], ['btn-shielded', 's-out'], ['btn-unlock-bal', null]]) {
+    const btn = document.getElementById(id);
+    btn.disabled = !canSign;
+    btn.title = canSign ? '' : disabled;
+    if (out) setOut(out, canSign ? 'Ready.' : disabled, '');
+  }
+  document.getElementById('btn-faucet').disabled = !canDrip;
+  setOut('f-out', canDrip ? 'Ready.' : 'The testnet faucet is disabled on this node.', '');
+  document.getElementById('f-sh').disabled = p2p;
+  if (p2p) {
+    document.getElementById('f-sh').value = '0';
+    document.getElementById('faucet-desc').textContent = 'The P2P devnet faucet supports Express balances only.';
+  }
+  const maxAccount = (s.max_accounts ?? 4294967296) - 1;
+  for (const id of ['i-acct', 'f-acct', 'reg-acct', 'e-from', 'e-to', 's-from']) {
+    const input = document.getElementById(id);
+    input.max = maxAccount;
+    if (id.endsWith('-acct')) input.labels[0].textContent = `Account ID (0-${maxAccount})`;
+  }
+  for (const [id, label, size] of [['s-bkt', 'Recipient Bucket', s.num_buckets], ['s-slot', 'Recipient Slot', s.bucket_size]]) {
+    if (!size) continue;
+    const input = document.getElementById(id);
+    input.max = size - 1;
+    input.labels[0].textContent = `${label} (0-${size - 1})`;
+  }
+  if (canSign) updateShieldedHint();
+}
 
 function parseFieldScalar(val) {
   if (typeof val === 'bigint') return ((val % PRIME_P) + PRIME_P) % PRIME_P;
@@ -1293,12 +1351,13 @@ function updateSessionKeySummary() {
 }
 
 async function registerAccountAuthKeys() {
-  const acctId = Math.max(0, Math.min(63, parseInt(document.getElementById('reg-acct').value, 10) || 0));
-  const count = Math.max(1, Math.min(64, parseInt(document.getElementById('reg-count').value, 10) || 8));
   const btn = document.getElementById('btn-reg-keys');
   btn.disabled = true;
+  const version = keyVersion;
   let authKey = null;
   try {
+    const acctId = readInteger('reg-acct');
+    const count = readInteger('reg-count');
     if (!sessionAuthKeys[acctId]) sessionAuthKeys[acctId] = [];
     const payload = { account_id: acctId, count };
     let usedRefillAuth = false;
@@ -1313,6 +1372,7 @@ async function registerAccountAuthKeys() {
     }
 
     const res = await api('/account/register', 'POST', payload);
+    if (version !== keyVersion) return;
     const returnedKeys = Array.isArray(res.keys) ? res.keys : [];
     for (const k of returnedKeys) {
       const padId = Number(k.pad_id);
@@ -1328,18 +1388,18 @@ async function registerAccountAuthKeys() {
     );
   } catch (err) {
     burnKeyMaterial(authKey);
-    setOut('reg-out', 'Key registration failed: ' + err.message, 'err');
+    if (version === keyVersion) setOut('reg-out', 'Key registration failed: ' + err.message, 'err');
   } finally {
-    btn.disabled = false;
+    btn.disabled = !canUseSessionKeys();
   }
 }
 
 function clearSessionAuthKeys() {
+  keyVersion++;
   for (const acct of Object.keys(sessionAuthKeys)) {
     for (const k of sessionAuthKeys[acct] || []) burnKeyMaterial(k);
     delete sessionAuthKeys[acct];
   }
-  unlockedPrivateCache = null;
   updateSessionKeySummary();
   setOut('reg-out', 'All in-memory session CW-MAC keys zeroed and wiped.', '');
   loadBalance(true);
@@ -1404,24 +1464,26 @@ async function api(path, method = 'GET', body = null) {
   }
   const res = await fetch(path, opts);
   const text = await res.text();
-  let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { raw: text }; }
+  let data;
+  try { data = JSON.parse(text); } catch (_) {
+    if (res.ok) throw new Error('Invalid JSON from ' + path);
+  }
   if (!res.ok) {
-    const err = new Error(data.error || ('HTTP ' + res.status));
+    const err = new Error(data?.error || ('HTTP ' + res.status));
     err.status = res.status;
     throw err;
   }
+  if (!data || typeof data !== 'object') throw new Error('Unexpected response from ' + path);
   return data;
 }
 
 function updateSupplyBar(circulatingVern, totalMintedVern) {
   const circ = Number(circulatingVern || 0);
-  const minted = Number(totalMintedVern || circ);
-  const pct = Math.max(0, Math.min(100, (circ / INITIAL_EMISSION_REF_VERN) * 100));
-  document.getElementById('supply-bar-fill').style.width = Math.max(pct, 1.5).toFixed(2) + '%';
-  document.getElementById('supply-pct').textContent = pct.toFixed(3) + '%';
-  document.getElementById('supply-circ').textContent = 'Circulating: ' + fmtShortVrnm(circ);
-  document.getElementById('supply-minted').textContent = 'Minted: ' + fmtShortVrnm(minted);
+  const pct = (circ / INITIAL_EMISSION_REF_VERN) * 100;
+  document.getElementById('supply-bar-fill').style.width = Math.min(100, pct).toFixed(2) + '%';
+  document.getElementById('supply-pct').textContent = circulatingVern == null ? '--' : pct.toFixed(3) + '%';
+  document.getElementById('supply-circ').textContent = 'Circulating: ' + (circulatingVern == null ? '--' : fmtShortVrnm(circ));
+  document.getElementById('supply-minted').textContent = 'Minted: ' + (totalMintedVern == null ? '--' : fmtShortVrnm(totalMintedVern));
 }
 
 function classifyEvent(ev) {
@@ -1489,7 +1551,12 @@ async function refreshPeers() {
       );
       if (!dup) list.push(p);
     }
-    if (list.length > 0) {
+    // Testnet and P2P nodes both advertise themselves first. A gateway proxies an upstream list.
+    if (Array.isArray(data) && list.length && latestStatus?.mode !== 'stateless-rpc-gateway') {
+      list[0].is_self = true;
+    }
+    const localOnly = list.length === 1 && list[0].is_self && latestStatus?.validators?.length;
+    if (list.length > 0 && !localOnly) {
       renderPeersFromList(list, 'P2P MESH (' + list.length + ' NODES)', 'emerald');
       return;
     }
@@ -1508,61 +1575,70 @@ async function refreshPeers() {
       status: v.online ? (v.status || 'ACTIVE') : 'OFFLINE',
       is_self: v.id === 0
     }));
-    renderPeersFromList(fallback, 'SINGLE-NODE MODE (V0..V3)', 'amber');
+    renderPeersFromList(fallback, 'LOCAL VALIDATORS (' + fallback.length + ')', 'amber');
+  } else {
+    renderPeersFromList([], 'MESH UNAVAILABLE', 'amber');
   }
 }
 
+function renderMining(s, work) {
+  const enabled = s?.public_mining_enabled == null ? null : !isFrozen(s) && (work?.mining_enabled ?? true);
+  const pill = document.getElementById('pub-mine-status');
+  pill.textContent = enabled == null ? 'UNAVAILABLE' : enabled ? 'MINING ACTIVE' : 'SAFETY FROZEN';
+  pill.className = 'mini-pill ' + (enabled ? 'emerald' : 'amber');
+  setAuditBadge('aud-pub-mine', enabled, 'LIVE', 'FROZEN');
+  const height = work?.height ?? s?.public_mining_height;
+  const epoch = work?.epoch ?? s?.tokenomics_epoch;
+  const reward = work?.reward_vern ?? s?.public_mining_reward_vern;
+  document.getElementById('pub-mine-height').textContent = height == null ? '--' : `#${height} (Epoch ${epoch ?? '--'})`;
+  document.getElementById('pub-mine-diff').textContent = 'diff: ' + (work?.network_difficulty ?? s?.public_mining_difficulty ?? '--');
+  document.getElementById('pub-mine-reward').textContent = reward == null ? '--' : (reward / VERN_PER_VRNM).toFixed(4) + ' VRNM / block';
+  setAuditBadge('aud-commit', s?.hardened_mode == null ? null : true, 'ACTIVE');
+}
+
 async function refreshStatus() {
+  const request = ++statusRequest;
   try {
     const s = await api('/status');
+    if (request !== statusRequest) return;
+    if (s.blocks_finalized == null && s.height == null && s.verified_tip_height == null) {
+      throw new Error('Unknown node status');
+    }
+    const modeFields = ['mode', 'node_id', 'hardened_mode', 'allow_dev_faucet', 'safety_frozen', 'public_mining_enabled', 'max_accounts', 'num_buckets', 'bucket_size'];
+    const modeChanged = !latestStatus || modeFields.some(k => s[k] !== latestStatus[k]);
     latestStatus = s;
+    if (modeChanged) {
+      updateOperationMode(s);
+      initQuickConnect();
+    }
     setConn(true);
 
     const now = Date.now();
-    const dt = Math.max((now - prevTime) / 1000, 0.25);
-    const tps = Math.max(0, (Number(s.express_txs || 0) - prevExpress) / dt);
-    prevExpress = Number(s.express_txs || 0);
-    prevTime = now;
-
-    document.getElementById('k-blocks').textContent = s.blocks_finalized ?? 0;
-    document.getElementById('k-express').textContent = s.express_txs ?? 0;
-    document.getElementById('k-tps').textContent = 'Live TPS: ' + tps.toFixed(1) + '/s';
-    document.getElementById('k-shielded').textContent = s.shielded_txs ?? 0;
-    document.getElementById('k-beaver').textContent = 'Beaver Pool: ' + (s.beaver_pool_remaining ?? '--');
-    document.getElementById('k-epoch').textContent = s.pss_epoch ?? 1;
-    document.getElementById('k-pop-epoch').textContent = 'PoP Epoch: ' + (s.tokenomics_epoch ?? 0);
-
-    const qberPct = Number(s.last_qber || 0) * 100;
-    document.getElementById('k-qber').textContent = qberPct.toFixed(3) + '%';
-    setAuditBadge('aud-qber', qberPct < 11.0, 'PASS', 'ALERT');
-    document.getElementById('aud-qber-val').textContent = 'Live QBER: ' + qberPct.toFixed(3) + '% (< 11%)';
-
-    document.getElementById('k-burned').textContent = (Number(s.total_burned_vern || 0) / VERN_PER_VRNM).toFixed(4);
-    updateSupplyBar(s.circulating_supply_vern, s.total_minted_vern);
-
-    try {
-      const mw = await api('/mine/work');
-      const mEnabled = mw.mining_enabled !== false;
-      const pill = document.getElementById('pub-mine-status');
-      if (pill) {
-        pill.textContent = mEnabled ? 'MINING ACTIVE' : 'SAFETY FROZEN';
-        pill.className = 'mini-pill ' + (mEnabled ? 'emerald' : 'amber');
-      }
-      setAuditBadge('aud-pub-mine', mEnabled, 'LIVE', 'FROZEN');
-      const hEl = document.getElementById('pub-mine-height');
-      if (hEl) hEl.textContent = '#' + (mw.height ?? s.public_mining_height ?? 0) + ' (Epoch ' + (mw.epoch ?? s.tokenomics_epoch ?? 0) + ')';
-      const dEl = document.getElementById('pub-mine-diff');
-      if (dEl) dEl.textContent = 'diff: ' + (mw.network_difficulty ?? s.network_difficulty ?? '--');
-      const rEl = document.getElementById('pub-mine-reward');
-      if (rEl) rEl.textContent = (Number(mw.reward_vern ?? s.public_mining_reward_vern ?? 0) / VERN_PER_VRNM).toFixed(4) + ' VRNM / block';
-    } catch (_) {
-      const hEl = document.getElementById('pub-mine-height');
-      if (hEl) hEl.textContent = '#' + (s.public_mining_height ?? 0) + ' (Epoch ' + (s.tokenomics_epoch ?? 0) + ')';
-      const dEl = document.getElementById('pub-mine-diff');
-      if (dEl) dEl.textContent = 'diff: ' + (s.public_mining_difficulty ?? s.network_difficulty ?? '--');
-      const rEl = document.getElementById('pub-mine-reward');
-      if (rEl) rEl.textContent = (Number(s.public_mining_reward_vern ?? 0) / VERN_PER_VRNM).toFixed(4) + ' VRNM / block';
+    const count = s.express_txs ?? s.tx_count;
+    let tps = '--';
+    if (!modeChanged && previousSample && count >= previousSample.count && now > previousSample.time) {
+      tps = ((count - previousSample.count) * 1000 / (now - previousSample.time)).toFixed(1) + '/s';
     }
+    previousSample = count == null ? null : { count, time: now };
+
+    document.getElementById('k-blocks').textContent = s.blocks_finalized ?? s.height ?? s.verified_tip_height;
+    document.getElementById('k-bft-sub').textContent = s.verified_tip_height != null ? 'Verified gateway tip' : s.height != null ? 'P2P tip' : '2-Phase OTP+CW BFT';
+    document.getElementById('k-tx-label').textContent = s.tx_count != null ? 'Transactions' : 'Express Txs (VRNM-Fast)';
+    document.getElementById('k-express').textContent = count ?? '--';
+    document.getElementById('k-tps').textContent = 'Live TPS: ' + tps;
+    document.getElementById('k-shielded').textContent = s.shielded_txs ?? '--';
+    document.getElementById('k-beaver').textContent = 'Beaver Pool: ' + (s.beaver_pool_remaining ?? '--');
+    document.getElementById('k-epoch').textContent = s.pss_epoch ?? '--';
+    document.getElementById('k-pop-epoch').textContent = 'PoP Epoch: ' + (s.tokenomics_epoch ?? '--');
+
+    const qberPct = s.last_qber == null ? null : s.last_qber * 100;
+    document.getElementById('k-qber').textContent = qberPct == null ? '--' : qberPct.toFixed(3) + '%';
+    setAuditBadge('aud-qber', qberPct == null ? null : qberPct < 11.0, 'PASS', 'ALERT');
+    document.getElementById('aud-qber-val').textContent = qberPct == null ? '--' : 'Live QBER: ' + qberPct.toFixed(3) + '% (target < 11%)';
+
+    document.getElementById('k-burned').textContent = s.total_burned_vern == null ? '--' : (s.total_burned_vern / VERN_PER_VRNM).toFixed(8);
+    updateSupplyBar(s.circulating_supply_vern, s.total_minted_vern);
+    renderMining(s);
 
     const evs = (s.recent_events || []).slice().reverse();
     document.getElementById('ev-count-pill').textContent = evs.length + ' EVENTS';
@@ -1573,7 +1649,15 @@ async function refreshStatus() {
           return `<div class="event-row"><span class="ev-tag ${cls}">${tag}</span><span>${esc(e)}</span></div>`;
         }).join('')
       : '<div class="event-row"><span class="ev-tag">IDLE</span><span>No network events yet.</span></div>';
+    if (s.public_mining_enabled != null) {
+      const work = await api('/mine/work').catch(() => null);
+      if (request === statusRequest) renderMining(s, work);
+    }
   } catch (err) {
+    if (request !== statusRequest) return;
+    previousSample = null;
+    document.getElementById('k-tps').textContent = 'Live TPS: --';
+    renderMining(null);
     setConn(false);
   }
 }
@@ -1596,31 +1680,50 @@ function renderRedactedShielded(id) {
   sharesStatus.textContent = 'RAW SHAMIR SHARES: REDACTED (1 Share / Host in Multi-Host Mode)';
 }
 
-async function loadBalance(resetPrivate = false) {
-  const id = Math.max(0, parseInt(document.getElementById('i-acct').value, 10) || 0);
-  if (resetPrivate && unlockedPrivateCache && unlockedPrivateCache.account_id !== id) {
-    unlockedPrivateCache = null;
+function resetBalance() {
+  selectionVersion++;
+  balanceRequest++;
+  unlockedPrivateCache = null;
+  renderRedactedShielded(null);
+  for (const id of ['b-exp', 'b-ep', 'b-loc', 'insp-loc']) {
+    document.getElementById(id).textContent = '--';
   }
+  setOut('bal-out', 'Select a valid account to inspect its public balance.', '');
+}
+
+function renderPublicBalance(id, b) {
+  document.getElementById('b-exp').textContent = b.express_balance ?? b.balance ?? '--';
+  const epoch = b.epoch ?? b.pss_epoch;
+  document.getElementById('b-ep').textContent = epoch == null ? '--' : '#' + epoch;
+  const size = latestStatus?.bucket_size;
+  const bkt = b.bucket_id ?? (size ? Math.floor(id / size) : null);
+  const slot = b.slot_in_bucket ?? (size ? id % size : null);
+  document.getElementById('b-loc').textContent = bkt == null ? '--' : `B${bkt} / S${slot}`;
+  document.getElementById('insp-loc').textContent = bkt == null ? `Account #${id}` : `Bucket ${bkt} • Slot ${slot}`;
+  renderRedactedShielded(id);
+}
+
+async function loadBalance(resetPrivate = false) {
+  if (resetPrivate) resetBalance();
+  const request = ++balanceRequest;
   try {
+    const id = readInteger('i-acct');
     const b = await api('/balance/' + id);
-    document.getElementById('b-exp').textContent = b.express_balance;
-    document.getElementById('b-ep').textContent = '#' + (b.epoch ?? b.pss_epoch ?? 0);
-    const bkt = b.bucket_id != null ? b.bucket_id : Math.floor(id / 16);
-    const slot = b.slot_in_bucket != null ? b.slot_in_bucket : (id % 16);
-    document.getElementById('b-loc').textContent = 'B' + bkt + ' / S' + slot;
-    document.getElementById('insp-loc').textContent = 'Bucket ' + bkt + ' \u2022 Slot ' + slot;
-    renderRedactedShielded(id);
+    if (request !== balanceRequest) return;
+    renderPublicBalance(id, b);
+    if (!unlockedPrivateCache) setOut('bal-out', `Public balance loaded for Acct #${id}.`, '');
   } catch (err) {
-    setOut('bal-out', 'Public balance query failed: ' + err.message, 'err');
+    if (request === balanceRequest) setOut('bal-out', 'Public balance query failed: ' + err.message, 'err');
   }
 }
 
 async function unlockPrivateBalance() {
-  const id = Math.max(0, parseInt(document.getElementById('i-acct').value, 10) || 0);
+  const selection = selectionVersion;
   const btn = document.getElementById('btn-unlock-bal');
   btn.disabled = true;
   let key = null;
   try {
+    const id = readInteger('i-acct');
     key = consumeOneTimeAuthKey(id);
     const tagHex = computeAuthTagHex(AUTH_DOMAIN_BALANCE, id, 0, 0, 0, key.pad_id, key.r, key.s);
     const padId = key.pad_id;
@@ -1633,40 +1736,38 @@ async function unlockPrivateBalance() {
       auth_pad_id: padId,
       auth_tag: tagHex
     });
+    if (selection !== selectionVersion) return;
+    if (res.account_id !== id || res.shielded_balance == null) throw new Error('Invalid private balance response.');
     unlockedPrivateCache = {
       account_id: id,
       shielded_balance: res.shielded_balance
     };
-    if (res.express_balance != null) {
-      document.getElementById('b-exp').textContent = res.express_balance;
-    }
-    if (res.epoch != null || res.pss_epoch != null) {
-      document.getElementById('b-ep').textContent = '#' + (res.epoch ?? res.pss_epoch);
-    }
-    renderRedactedShielded(id);
+    balanceRequest++;
+    renderPublicBalance(id, res);
     setOut(
       'bal-out',
-      `Unlocked private balance for Acct #${id}: Shielded=${res.shielded_balance} (CW-MAC pad #${padId} burned).`,
+      `Unlocked private balance for Acct #${id} (CW-MAC pad #${padId} burned).`,
       'ok'
     );
   } catch (err) {
     burnKeyMaterial(key);
-    setOut('bal-out', 'Private balance unlock failed: ' + err.message, 'err');
+    if (selection === selectionVersion) setOut('bal-out', 'Private balance unlock failed: ' + err.message, 'err');
   } finally {
-    btn.disabled = false;
+    btn.disabled = !canUseSessionKeys();
   }
 }
 
 async function doFaucet() {
   try {
-    const res = await api('/faucet', 'POST', {
-      account_id: parseInt(document.getElementById('f-acct').value, 10) || 0,
-      express: parseInt(document.getElementById('f-exp').value, 10) || 0,
-      shielded: parseInt(document.getElementById('f-sh').value, 10) || 0
-    });
+    const account_id = readInteger('f-acct');
+    const express = readInteger('f-exp');
+    const shielded = readInteger('f-sh');
+    if (!express && !shielded) throw new Error('Select a positive amount to credit.');
+    const res = await api('/faucet', 'POST', { account_id, express, shielded });
     setOut(
       'f-out',
-      `Credited Acct #${res.account_id} | Express=${res.express_balance} (+${res.express_credited ?? 0}), Shielded +${res.shielded_credited ?? 0} (use POST /balance/private to inspect)`,
+      `Credited Acct #${res.account_id} | Express=${res.express_balance ?? res.balance} (+${res.express_credited ?? res.amount})` +
+        (res.shielded_credited == null ? '' : `, Shielded +${res.shielded_credited}`),
       'ok'
     );
     document.getElementById('i-acct').value = res.account_id;
@@ -1681,9 +1782,10 @@ async function doFaucet() {
 async function doExpress() {
   let key = null;
   try {
-    const sender = parseInt(document.getElementById('e-from').value, 10) || 0;
-    const recipient = parseInt(document.getElementById('e-to').value, 10) || 0;
-    const amount = parseInt(document.getElementById('e-amt').value, 10) || 0;
+    const sender = readInteger('e-from');
+    const recipient = readInteger('e-to');
+    const amount = readInteger('e-amt');
+    if (sender === recipient) throw new Error('Express sender and recipient must differ.');
     key = consumeOneTimeAuthKey(sender);
     const tagHex = computeAuthTagHex(AUTH_DOMAIN_EXPRESS, sender, recipient, amount, 0, key.pad_id, key.r, key.s);
     const padId = key.pad_id;
@@ -1711,19 +1813,24 @@ async function doExpress() {
 }
 
 function updateShieldedHint() {
-  const bkt = parseInt(document.getElementById('s-bkt').value, 10) || 0;
-  const slot = parseInt(document.getElementById('s-slot').value, 10) || 0;
-  const target = bkt * 16 + slot;
-  setOut('s-out', `Target Account #${target} (Bucket ${bkt}, Slot ${slot}) \u2014 requires registered CW-MAC key for Sender ID.`, '');
+  if (!canUseSessionKeys()) return;
+  try {
+    const bkt = readInteger('s-bkt');
+    const slot = readInteger('s-slot');
+    const target = bkt * (latestStatus?.bucket_size ?? 16) + slot;
+    setOut('s-out', `Target Account #${target} (Bucket ${bkt}, Slot ${slot}) \u2014 requires registered CW-MAC key for Sender ID.`, '');
+  } catch (err) {
+    setOut('s-out', err.message, 'err');
+  }
 }
 
 async function doShielded() {
   let key = null;
   try {
-    const sender = parseInt(document.getElementById('s-from').value, 10) || 0;
-    const recipient_bucket = parseInt(document.getElementById('s-bkt').value, 10) || 0;
-    const recipient_slot = parseInt(document.getElementById('s-slot').value, 10) || 0;
-    const amount = parseInt(document.getElementById('s-amt').value, 10) || 0;
+    const sender = readInteger('s-from');
+    const recipient_bucket = readInteger('s-bkt');
+    const recipient_slot = readInteger('s-slot');
+    const amount = readInteger('s-amt');
     key = consumeOneTimeAuthKey(sender);
     const tagHex = computeAuthTagHex(
       AUTH_DOMAIN_SHIELDED,
@@ -1768,39 +1875,43 @@ function initQuickConnect() {
     ? window.location.origin
     : (proto + '//' + defaultSeed);
   const rawHost = window.location.host || defaultSeed;
-  const seedHostPort = rawHost.includes(':')
-    ? rawHost
-    : rawHost + (window.location.protocol === 'https:' ? ':443' : ':80');
   const tlsProto = 'https:';
+  const bin = './target/release/vernam-rs';
+  const node = proto === 'https:'
+    ? '# Configure a local HTTP-to-TLS tunnel to this node first.\nexport VRNM_NODE="${VRNM_TUNNEL:?Set VRNM_TUNNEL to the local HTTP endpoint}"'
+    : `export VRNM_NODE="${origin}"`;
+  const local = proto === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  const demo = local && latestStatus?.hardened_mode === false ? origin : 'http:' + '//127.0.0.1:8080';
 
   document.getElementById('qc-origin-pill').textContent = rawHost;
-
   document.getElementById('cmd-pop-miner').textContent =
-    `export VRNM_NODE="${origin}"\n` +
-    `vrnm miner --cores 1 --node "$VRNM_NODE"`;
+    `${node}\n${bin} miner --cores 1 --payout "\${VRNM_PAYOUT:?Set VRNM_PAYOUT to your wallet address}" --node "$VRNM_NODE"`;
 
   document.getElementById('cmd-install').textContent =
     `git clone ${tlsProto}//github.com/gpt4omni/vernam.git\n` +
-    `cd vernam && cargo build --release --offline\n` +
-    `export VRNM_NODE="${origin}"\n` +
-    `./target/release/vernam-rs wallet status --node "$VRNM_NODE"`;
+    `cd vernam && cargo build --release --offline\n${node}\n` +
+    `${bin} wallet status --node "$VRNM_NODE"`;
 
+  const wallet = `${bin} wallet`;
+  const pass = '--passphrase-file "${VRNM_PASS_FILE:?Set VRNM_PASS_FILE to your mode 0600 passphrase file}"';
   document.getElementById('cmd-wallet').textContent =
-    `export VRNM_NODE="${origin}"\n` +
-    `vrnm wallet create --name alice --node "$VRNM_NODE"\n` +
-    `vrnm wallet faucet --name alice --node "$VRNM_NODE"\n` +
-    `vrnm wallet balance --name alice --node "$VRNM_NODE"`;
+    `# Use a fresh local devnet. Start in another terminal with ${bin} testnet\n` +
+    `export VRNM_DEV="${demo}"\n` +
+    `${wallet} create --name alice --node "$VRNM_DEV" ${pass} &&\n` +
+    `for drip in 1 2 3; do\n  ${wallet} faucet --name alice --express 100000 --shielded 500 --node "$VRNM_DEV" ${pass} || break\ndone\n` +
+    `${wallet} balance --name alice --node "$VRNM_DEV" ${pass}`;
 
   document.getElementById('cmd-shielded').textContent =
-    `vrnm wallet create --name bob --node "$VRNM_NODE"\n` +
-    `vrnm wallet send-private --from alice --to bob --amount 25 --node "$VRNM_NODE"\n` +
-    `vrnm wallet balance --name bob --node "$VRNM_NODE"`;
+    `export VRNM_DEV="${demo}"\n` +
+    `${wallet} create --name bob --node "$VRNM_DEV" ${pass} &&\n` +
+    `${wallet} send-private --from alice --to bob --amount 25 --node "$VRNM_DEV" ${pass} &&\n` +
+    `${wallet} balance --name bob --node "$VRNM_DEV" ${pass}`;
 
   document.getElementById('cmd-node').textContent =
-    `# Join decentralized P2P mesh:\n` +
-    `vrnm node --bind 0.0.0.0:8080 --advertise <YOUR_IP>:8080 --seed ${seedHostPort}\n` +
-    `# Or run interactive PoP miner (POST /pop/commit -> POST /pop/submit):\n` +
-    `vrnm miner --cores 1 --node "$VRNM_NODE"`;
+    `# Join a P2P mesh using the network's validator public keys and P2P seed.\n` +
+    `${bin} node --bind 0.0.0.0:8080 --advertise "\${VRNM_ADVERTISE:?Set public IP:port}" --seed "\${VRNM_SEED:?Set P2P host:port}" --data-dir ./node-data --validator-keys "\${VRNM_VALIDATOR_KEYS_FILE:?Set validator public key file}"\n` +
+    `# Or run an interactive validator PoP miner (POST /pop/commit -> POST /pop/submit).\n${node}\n` +
+    `${bin} miner --cores 1 --validator-keystore "\${VRNM_KEYSTORE:?Set validator keystore path}" --node "$VRNM_NODE"`;
 }
 
 async function copySnippet(elId, btn) {
@@ -1845,6 +1956,7 @@ function bindExplorerEvents() {
   on('s-bkt', 'input', () => updateShieldedHint());
   on('s-slot', 'input', () => updateShieldedHint());
   on('btn-shielded', 'click', () => doShielded());
+  on('i-acct', 'input', resetBalance);
   on('i-acct', 'change', () => loadBalance(true));
   on('btn-inspect-bal', 'click', () => loadBalance(true));
   on('btn-unlock-bal', 'click', () => unlockPrivateBalance());
@@ -1948,11 +2060,13 @@ mod tests {
     fn test_explorer_pop_remote_mining_and_inspect_first_cli() {
         assert!(VERNAM_EXPLORER_HTML.contains("POST /pop/commit"));
         assert!(VERNAM_EXPLORER_HTML.contains("POST /pop/submit"));
-        assert!(VERNAM_EXPLORER_HTML.contains("vrnm miner"));
+        assert!(VERNAM_EXPLORER_HTML.contains("miner --cores 1 --payout"));
+        assert!(VERNAM_EXPLORER_HTML.contains("miner --cores 1 --validator-keystore"));
         assert!(VERNAM_EXPLORER_HTML.contains("window.location.origin"));
-        assert!(VERNAM_EXPLORER_HTML.contains("vrnm wallet create"));
-        assert!(VERNAM_EXPLORER_HTML.contains("vrnm wallet send-private"));
-        assert!(VERNAM_EXPLORER_HTML.contains("vrnm node --bind 0.0.0.0:8080 --advertise"));
+        assert!(VERNAM_EXPLORER_HTML.contains("./target/release/vernam-rs"));
+        assert!(VERNAM_EXPLORER_HTML.contains("${wallet} create"));
+        assert!(VERNAM_EXPLORER_HTML.contains("${wallet} send-private"));
+        assert!(VERNAM_EXPLORER_HTML.contains("${bin} node --bind 0.0.0.0:8080 --advertise"));
         assert!(VERNAM_EXPLORER_HTML.contains("setInterval(tick, 3000)"));
         assert!(
             !VERNAM_EXPLORER_HTML.contains("88.216.62.115"),
