@@ -1,9 +1,10 @@
-//! Vernam (VRNM) v6.1 Optional Kit CLI (`vernam-kit`).
+//! Vernam (VRNM) Optional Kit CLI (`vernam-kit`).
 //!
 //! Hosts sovereign asset manifests, 6-axis subnet initialization/verification,
 //! capability-safe custom Micro-VM benchmarks, live x402 V2 + MCP agent payment demos,
 //! and multi-core netted stream mesh benchmarks outside the core `vernam-rs` L1 binary.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -18,51 +19,94 @@ use vernam_rs::keccak::Sha3_256;
 
 fn print_help() {
     println!(
-        r#"Vernam (VRNM) v6.1 Sovereign Subnet & Agent Kit CLI (`vernam-kit`)
+        r#"Vernam (VRNM) v{} Sovereign Subnet & Agent Kit CLI (`vernam-kit`)
 
 USAGE:
   vernam-kit [COMMAND] [OPTIONS]
 
+  Mainnet is the default and requires --creator. Use --network testnet for local examples.
+
 COMMANDS:
   asset create    [--symbol SYM] [--name NAME] [--supply N] [--decimals 8]
                   [--policy fixed|fixed-cap|mintable|tail] [--burn-bps BPS]
-                  [--privacy express|vault|spdz] [--creator <vrnm1...|hex>]
+                  [--privacy express|vault|spdz] [--creator <vrnm1...|tvrnm1...|hex>]
                   [--nonce 0] [--network mainnet|testnet] [--out path.json]
                                         Generate & validate a deterministic post-quantum VernamAsset manifest
-  asset verify    <manifest.json>       Parse & validate a VernamAsset JSON manifest offline
+  asset verify    [--file] <manifest.json>  Parse & validate a VernamAsset JSON manifest offline
   subnet init     [--preset ai-agent-swarm|private-stablecoin|compute-market|institutional-bft|minimal-cash]
-                  [--name NAME] [--x402] [--mcp] [--custom-stf <cmd>]
-                  [--network mainnet|testnet] [--creator <vrnm1...|hex>]
+                  [--name NAME] [--x402] [--mcp] [--custom-stf <cmd>] (1-64 printable ASCII characters)
+                  [--network mainnet|testnet] [--creator <vrnm1...|tvrnm1...|hex>]
                   [--nonce 0] [--out subnet.json]
                                         Generate & validate a 6-axis VernamSubnetManifest JSON preset
-  subnet verify   <manifest.json>       Parse & validate a VernamSubnetManifest JSON file offline
-  vm-bench                              Benchmark v6.1 ASI-speed capability-safe custom-code Micro-VM
-  x402-demo                             Run live localhost TCP x402 V2 HTTP 402 + MCP JSON-RPC 2.0 paid-tool demo
-  trillion-bench                        Run honest multi-core lock-free L1+L2 netted stream mesh benchmark
-  help                                  Show this help message
-"#
+  subnet verify   [--file] <manifest.json>  Parse & validate a VernamSubnetManifest JSON file offline
+  help                                  Show this help message"#,
+        env!("CARGO_PKG_VERSION")
     );
+    #[cfg(not(feature = "mainnet"))]
+    {
+        println!("  vm-bench                              Benchmark the custom-code Micro-VM");
+        println!(
+            "  x402-demo                             Run a localhost x402 V2 + MCP paid-tool demo"
+        );
+    }
+    #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
+    println!("  trillion-bench                        Benchmark the multi-core netted stream mesh");
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
-}
+type Options<'a> = BTreeMap<&'a str, &'a str>;
 
-fn get_flag(args: &[String], flag: &str) -> Option<String> {
-    for i in 0..args.len() {
-        if args[i] == flag {
-            return args.get(i + 1).cloned();
-        }
-        if let Some(v) = args[i].strip_prefix(&format!("{flag}=")) {
-            return Some(v.to_string());
+/// Parse each option once, before deriving defaults or touching an output file.
+fn manifest_options<'a>(
+    args: &'a [String],
+    values: &[&str],
+    switches: &[&str],
+) -> Result<Options<'a>, String> {
+    const COMMON: &[&str] = &["--network", "--creator", "--name", "--nonce", "--out"];
+    let mut options = Options::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (arg, None),
+        };
+        let value = if switches.contains(&key) {
+            if inline.is_some() {
+                return Err(format!("{key} does not take a value"));
+            }
+            ""
+        } else if COMMON.contains(&key) || values.contains(&key) {
+            inline
+                .or_else(|| args.next().filter(|v| !v.starts_with("--") && *v != "-h"))
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("missing value for {key}"))?
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        };
+        if options.insert(key, value).is_some() {
+            return Err(format!("duplicate option '{key}'"));
         }
     }
-    None
+    Ok(options)
 }
 
-fn parse_network_flag(args: &[String]) -> Result<Network, String> {
-    match get_flag(args, "--network")
-        .unwrap_or_else(|| "mainnet".to_string())
+fn manifest_path<'a>(args: &'a [String], kind: &str) -> Result<&'a str, String> {
+    let path = match args {
+        [path] if !path.starts_with("--") => Some(path.as_str()),
+        [arg] => arg.strip_prefix("--file="),
+        [flag, path] if flag == "--" || (flag == "--file" && !path.starts_with("--")) => {
+            Some(path.as_str())
+        }
+        _ => None,
+    };
+    path.filter(|p| !p.is_empty())
+        .ok_or_else(|| format!("usage: vernam-kit {kind} verify [--file] <manifest.json>"))
+}
+
+fn parse_network_flag(options: &Options<'_>) -> Result<Network, String> {
+    match options
+        .get("--network")
+        .copied()
+        .unwrap_or("mainnet")
         .to_ascii_lowercase()
         .as_str()
     {
@@ -125,33 +169,8 @@ const UNIX_O_NOFOLLOW: i32 = {
 };
 
 fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddress, String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("vrnm1") || trimmed.starts_with("tvrnm1") {
-        let (net, addr) =
-            VernamAddress::from_bech32m(trimmed).map_err(|e| format!("invalid address: {e}"))?;
-        if net != expected_network {
-            return Err(format!(
-                "H-16: address '{trimmed}' belongs to {:?}, expected {:?}",
-                net, expected_network
-            ));
-        }
-        if addr == VernamAddress::ZERO {
-            return Err("L-02: all-zero address (VernamAddress::ZERO) is forbidden".to_string());
-        }
-        return Ok(addr);
-    }
-    let hex_str = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    if hex_str.len() != 64 {
-        return Err(format!(
-            "invalid address '{trimmed}' (expected vrnm1.../tvrnm1... or 64-char hex)"
-        ));
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&hex_str[2 * i..2 * i + 2], 16)
-            .map_err(|_| format!("invalid hex byte in address '{trimmed}'"))?;
-    }
-    let addr = VernamAddress::from_bytes(out);
+    let addr = VernamAddress::parse_for_network(raw, expected_network)
+        .map_err(|e| format!("invalid --creator address: {e}"))?;
     if addr == VernamAddress::ZERO {
         return Err("L-02: all-zero address (VernamAddress::ZERO) is forbidden".to_string());
     }
@@ -159,15 +178,15 @@ fn parse_address_arg(raw: &str, expected_network: Network) -> Result<VernamAddre
 }
 
 fn resolve_creator_arg(
-    rest: &[String],
+    options: &Options<'_>,
     network: Network,
     testnet_domain: &[u8],
     testnet_label: &str,
 ) -> Result<VernamAddress, String> {
-    match get_flag(rest, "--creator") {
-        Some(raw) => parse_address_arg(&raw, network),
+    match options.get("--creator") {
+        Some(raw) => parse_address_arg(raw, network),
         None if network == Network::Mainnet => Err(
-            "L-02: --creator <vrnm1...|hex> is required on mainnet (refusing to derive an unspendable deterministic address; pass --creator or --network testnet)"
+            "L-02: --creator <vrnm1...|tvrnm1...|hex> is required on mainnet (refusing to derive an unspendable deterministic address; pass --creator or --network testnet)"
                 .to_string(),
         ),
         None => Ok(derive_deterministic_cli_addr(testnet_domain, testnet_label)),
@@ -235,7 +254,10 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u
         .metadata()
         .map_err(|e| format!("failed to fstat '{}': {e}", path.display()))?;
     if !fmeta.file_type().is_file() {
-        return Err(format!("'{}' is not a regular file after open", path.display()));
+        return Err(format!(
+            "'{}' is not a regular file after open",
+            path.display()
+        ));
     }
     if fmeta.len() > max_bytes {
         return Err(format!(
@@ -324,41 +346,68 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
+    if matches!(sub, "create" | "verify")
+        && matches!(rest, [flag] if flag == "--help" || flag == "-h")
+    {
+        print_help();
+        return Ok(());
+    }
+
     match sub {
         "create" => {
-            let network = parse_network_flag(rest)?;
-            let symbol = get_flag(rest, "--symbol")
-                .unwrap_or_else(|| "VRNMT".to_string())
+            let options = manifest_options(
+                rest,
+                &[
+                    "--symbol",
+                    "--supply",
+                    "--decimals",
+                    "--burn-bps",
+                    "--policy",
+                    "--privacy",
+                ],
+                &[],
+            )?;
+            let network = parse_network_flag(&options)?;
+            let symbol = options
+                .get("--symbol")
+                .copied()
+                .unwrap_or("VRNMT")
                 .to_ascii_uppercase();
-            let name = get_flag(rest, "--name")
+            let name = options
+                .get("--name")
+                .copied()
+                .map(str::to_owned)
                 .unwrap_or_else(|| format!("{symbol} Sovereign Asset"));
-            let supply: u64 = match get_flag(rest, "--supply") {
+            let supply: u64 = match options.get("--supply") {
                 Some(s) => s
                     .parse()
                     .map_err(|_| format!("invalid --supply '{s}' (expected positive u64)"))?,
                 None => 1_000_000_000,
             };
-            let decimals: u8 = match get_flag(rest, "--decimals") {
+            let decimals: u8 = match options.get("--decimals") {
                 Some(s) => s
                     .parse()
                     .map_err(|_| format!("invalid --decimals '{s}' (expected 0..=18)"))?,
                 None => 8,
             };
-            let burn_bps: u16 = match get_flag(rest, "--burn-bps") {
-                Some(s) => s
-                    .parse()
-                    .map_err(|_| format!("invalid --burn-bps '{s}' (expected 0..={MAX_BURN_BPS})"))?,
+            let burn_bps: u16 = match options.get("--burn-bps") {
+                Some(s) => s.parse().map_err(|_| {
+                    format!("invalid --burn-bps '{s}' (expected 0..={MAX_BURN_BPS})")
+                })?,
                 None => 0,
             };
-            let creator_nonce: u64 = match get_flag(rest, "--nonce") {
+            let creator_nonce: u64 = match options.get("--nonce") {
                 Some(s) => s
                     .parse()
                     .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
                 None => 0,
             };
-            let creator = resolve_creator_arg(rest, network, b"VRNM-CLI-ASSET-CREATOR-V1", &symbol)?;
-            let policy_str = get_flag(rest, "--policy")
-                .unwrap_or_else(|| "fixed".to_string())
+            let creator =
+                resolve_creator_arg(&options, network, b"VRNM-CLI-ASSET-CREATOR-V1", &symbol)?;
+            let policy_str = options
+                .get("--policy")
+                .copied()
+                .unwrap_or("fixed")
                 .to_ascii_lowercase();
             let supply_policy = match policy_str.as_str() {
                 "fixed" | "fixed-cap" => AssetSupplyPolicy::FixedCap {
@@ -379,8 +428,10 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
                     ));
                 }
             };
-            let privacy_str = get_flag(rest, "--privacy")
-                .unwrap_or_else(|| "express".to_string())
+            let privacy_str = options
+                .get("--privacy")
+                .copied()
+                .unwrap_or("express")
                 .to_ascii_lowercase();
             let privacy_mode = match privacy_str.as_str() {
                 "express" => AssetPrivacyMode::ExpressPublic,
@@ -421,16 +472,22 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
                 return Err("internal error: AssetManifest JSON roundtrip mismatch".to_string());
             }
 
-            if let Some(out_path) = get_flag(rest, "--out") {
-                let out_p = Path::new(&out_path);
+            if let Some(out_path) = options.get("--out") {
+                let out_p = Path::new(out_path);
                 write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
                     .map_err(|e| format!("failed to write asset manifest to '{out_path}': {e}"))?;
             }
 
-            println!("VernamAsset v6.1 Manifest Created (Post-Quantum SHA3-256 WOTS+ Native Token)");
+            println!(
+                "VernamAsset v{} Manifest Created (Post-Quantum SHA3-256 WOTS+ Native Token)",
+                env!("CARGO_PKG_VERSION")
+            );
             println!("  AssetId:           {asset_id}");
             println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
-            println!("  Symbol / Name:     {} ({})", manifest.symbol, manifest.name);
+            println!(
+                "  Symbol / Name:     {} ({})",
+                manifest.symbol, manifest.name
+            );
             println!("  Decimals:          {}", manifest.decimals);
             println!("  SupplyPolicy:      {:?}", manifest.supply_policy);
             println!("  PrivacyMode:       {}", manifest.privacy_mode.as_str());
@@ -441,12 +498,9 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
                 manifest.controls.can_pause,
                 manifest.controls.allowlist_only
             );
-            println!(
-                "  100% Trustless:    {} (no pause, no allowlist, no discretionary minter)",
-                manifest.is_100pct_trustless()
-            );
+            println!("  100% Trustless:    {}", manifest.is_100pct_trustless());
             println!("  CanonicalWire:     {} bytes", canonical_bytes.len());
-            if let Some(out_path) = get_flag(rest, "--out") {
+            if let Some(out_path) = options.get("--out") {
                 println!("  WrittenTo:         {out_path}");
             }
             println!("  CanonicalJSON:");
@@ -454,17 +508,16 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "verify" => {
-            let file_path = get_flag(rest, "--file")
-                .or_else(|| rest.first().cloned())
-                .ok_or_else(|| "usage: vernam-kit asset verify <manifest.json>".to_string())?;
+            let file_path = manifest_path(rest, "asset")?;
             let bytes =
-                read_bounded_regular_file(Path::new(&file_path), MAX_ASSET_JSON_BYTES as u64)?
+                read_bounded_regular_file(Path::new(file_path), MAX_ASSET_JSON_BYTES as u64)?
                     .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
             let raw = String::from_utf8(bytes)
                 .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
             let manifest = AssetManifest::from_json(&raw).map_err(|e| e.to_string())?;
             manifest.validate().map_err(|e| e.to_string())?;
             let asset_id = manifest.derive_asset_id().map_err(|e| e.to_string())?;
+            let manifest_hash = manifest.manifest_hash().map_err(|e| e.to_string())?;
             let wire = manifest.to_canonical_bytes().map_err(|e| e.to_string())?;
             let decoded = AssetManifest::from_canonical_bytes(&wire).map_err(|e| e.to_string())?;
             if decoded != manifest {
@@ -473,38 +526,49 @@ fn cmd_asset(args: &[String]) -> Result<(), String> {
             println!("VernamAsset Manifest VERIFIED");
             println!("  File:              {file_path}");
             println!("  AssetId:           {asset_id}");
-            println!("  Symbol / Name:     {} ({})", manifest.symbol, manifest.name);
+            println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
+            println!(
+                "  Symbol / Name:     {} ({})",
+                manifest.symbol, manifest.name
+            );
             println!("  SupplyPolicy:      {:?}", manifest.supply_policy);
             println!("  PrivacyMode:       {}", manifest.privacy_mode.as_str());
             println!("  100% Trustless:    {}", manifest.is_100pct_trustless());
             println!("  CanonicalWire:     {} bytes", wire.len());
             Ok(())
         }
-        _ => {
-            println!("Usage:");
-            println!("  vernam-kit asset create [--symbol SYM] [--name NAME] [--supply N] [--decimals 8]");
-            println!("                          [--policy fixed|fixed-cap|mintable|tail] [--burn-bps BPS]");
-            println!("                          [--privacy express|vault|spdz] [--creator <addr>] [--out path.json]");
-            println!("  vernam-kit asset verify <manifest.json>");
+        "help" | "-h" | "--help" => {
+            print_help();
             Ok(())
         }
+        other => Err(format!("unknown asset subcommand '{other}'")),
     }
 }
 
 fn cmd_subnet(args: &[String]) -> Result<(), String> {
     use vernam_subnet_kit::sovereign_subnet::{
-        ExecutionEngine, MAX_ADAPTER_ID_LEN, MAX_SUBNET_JSON_BYTES, SubnetPreset,
-        VernamSubnetManifest,
+        ExecutionEngine, MAX_SUBNET_JSON_BYTES, SubnetPreset, VernamSubnetManifest,
     };
 
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
+    if matches!(sub, "init" | "verify")
+        && matches!(rest, [flag] if flag == "--help" || flag == "-h")
+    {
+        print_help();
+        return Ok(());
+    }
+
     match sub {
         "init" => {
-            let network = parse_network_flag(rest)?;
-            let preset_str = get_flag(rest, "--preset")
-                .unwrap_or_else(|| "ai-agent-swarm".to_string())
+            let options =
+                manifest_options(rest, &["--preset", "--custom-stf"], &["--x402", "--mcp"])?;
+            let network = parse_network_flag(&options)?;
+            let preset_str = options
+                .get("--preset")
+                .copied()
+                .unwrap_or("ai-agent-swarm")
                 .to_ascii_lowercase();
             let (preset, default_name) = match preset_str.as_str() {
                 "ai-agent-swarm" => (SubnetPreset::AiAgentSwarm, "vernam-ai-agent-swarm"),
@@ -520,24 +584,25 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
                     ));
                 }
             };
-            let name = get_flag(rest, "--name").unwrap_or_else(|| default_name.to_string());
-            let creator_nonce: u64 = match get_flag(rest, "--nonce") {
+            let name = options.get("--name").copied().unwrap_or(default_name);
+            let creator_nonce: u64 = match options.get("--nonce") {
                 Some(s) => s
                     .parse()
                     .map_err(|_| format!("invalid --nonce '{s}' (expected u64)"))?,
                 None => 0,
             };
-            let creator = resolve_creator_arg(rest, network, b"VRNM-CLI-SUBNET-CREATOR-V1", &name)?;
+            let creator =
+                resolve_creator_arg(&options, network, b"VRNM-CLI-SUBNET-CREATOR-V1", name)?;
 
             let mut manifest =
-                preset.build_manifest(&name, network.chain_id(), creator, creator_nonce);
-            if has_flag(rest, "--x402") {
+                preset.build_manifest(name, network.chain_id(), creator, creator_nonce);
+            if options.contains_key("--x402") {
                 manifest.agent_connectors.x402_enabled = true;
             }
-            if has_flag(rest, "--mcp") {
+            if options.contains_key("--mcp") {
                 manifest.agent_connectors.mcp_tool_server = true;
             }
-            if let Some(custom_cmd) = get_flag(rest, "--custom-stf") {
+            if let Some(custom_cmd) = options.get("--custom-stf") {
                 let trimmed = custom_cmd.trim();
                 if trimmed.is_empty() {
                     return Err("--custom-stf command cannot be empty".to_string());
@@ -546,16 +611,8 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
                 stf_h.update(b"VRNM-CLI-CUSTOM-STF-V1");
                 stf_h.update(trimmed.as_bytes());
                 let deterministic_hash = stf_h.finalize();
-                let adapter_id: String = trimmed
-                    .chars()
-                    .filter(|c| (0x20..=0x7E).contains(&(*c as u32)))
-                    .take(MAX_ADAPTER_ID_LEN)
-                    .collect();
-                if adapter_id.is_empty() {
-                    return Err("--custom-stf must contain printable ASCII characters".to_string());
-                }
                 manifest = manifest.with_execution(ExecutionEngine::CustomStfAdapter {
-                    adapter_id,
+                    adapter_id: trimmed.to_owned(),
                     max_step_ms: 5_000,
                     max_payload_bytes: 65_536,
                     deterministic_hash,
@@ -574,13 +631,16 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
                 );
             }
 
-            if let Some(out_path) = get_flag(rest, "--out") {
-                let out_p = Path::new(&out_path);
+            if let Some(out_path) = options.get("--out") {
+                let out_p = Path::new(out_path);
                 write_file_atomic_0600(out_p, format!("{json}\n").as_bytes())
                     .map_err(|e| format!("failed to write subnet manifest to '{out_path}': {e}"))?;
             }
 
-            println!("VernamSubnetManifest v6.1 Initialized (6-Axis Sovereign Subnet)");
+            println!(
+                "VernamSubnetManifest v{} Initialized (6-Axis Sovereign Subnet)",
+                env!("CARGO_PKG_VERSION")
+            );
             println!("  SubnetId:          {subnet_id}");
             println!("  ManifestHash:      {}", cli_hex_32(&manifest_hash));
             println!("  Preset / Name:     {preset_str} / {}", manifest.name);
@@ -602,7 +662,7 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
                 manifest.exit_maturity_secs
             );
             println!("  CanonicalWire:     {} bytes", canonical_bytes.len());
-            if let Some(out_path) = get_flag(rest, "--out") {
+            if let Some(out_path) = options.get("--out") {
                 println!("  WrittenTo:         {out_path}");
             }
             println!("  CanonicalJSON:");
@@ -610,11 +670,9 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "verify" => {
-            let file_path = get_flag(rest, "--file")
-                .or_else(|| rest.first().cloned())
-                .ok_or_else(|| "usage: vernam-kit subnet verify <manifest.json>".to_string())?;
+            let file_path = manifest_path(rest, "subnet")?;
             let bytes =
-                read_bounded_regular_file(Path::new(&file_path), MAX_SUBNET_JSON_BYTES as u64)?
+                read_bounded_regular_file(Path::new(file_path), MAX_SUBNET_JSON_BYTES as u64)?
                     .ok_or_else(|| format!("failed to read '{file_path}': file not found"))?;
             let raw = String::from_utf8(bytes)
                 .map_err(|e| format!("failed to decode '{file_path}' as UTF-8: {e}"))?;
@@ -657,13 +715,11 @@ fn cmd_subnet(args: &[String]) -> Result<(), String> {
             println!("  CanonicalWire:     {} bytes", wire.len());
             Ok(())
         }
-        _ => {
-            println!("Usage:");
-            println!("  vernam-kit subnet init [--preset ai-agent-swarm|private-stablecoin|compute-market|institutional-bft|minimal-cash]");
-            println!("                         [--name NAME] [--x402] [--mcp] [--custom-stf <cmd>] [--out subnet.json]");
-            println!("  vernam-kit subnet verify <manifest.json>");
+        "help" | "-h" | "--help" => {
+            print_help();
             Ok(())
         }
+        other => Err(format!("unknown subnet subcommand '{other}'")),
     }
 }
 
@@ -684,7 +740,10 @@ fn cmd_x402_demo() -> Result<(), String> {
 
     let t0 = Instant::now();
     println!("==============================================================================");
-    println!("Vernam v6.1 Live x402 V2 (HTTP 402) + MCP JSON-RPC 2.0 Paid-Tool Agent Demo");
+    println!(
+        "Vernam v{} Live x402 V2 (HTTP 402) + MCP JSON-RPC 2.0 Paid-Tool Agent Demo",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("==============================================================================");
 
     let network = Network::Testnet;
@@ -888,7 +947,10 @@ fn cmd_vm_bench() -> Result<(), String> {
         VmSubnetEngine,
     };
 
-    println!("=== Vernam (VRNM) v6.1 ASI-Speed Capability-Safe Custom-Code Micro-VM ===");
+    println!(
+        "=== Vernam (VRNM) v{} ASI-Speed Capability-Safe Custom-Code Micro-VM ===",
+        env!("CARGO_PKG_VERSION")
+    );
     if VmOp::has_external_call_opcode() {
         return Err("ISA violation: external call opcode present".to_string());
     }
@@ -985,7 +1047,9 @@ fn cmd_vm_bench() -> Result<(), String> {
         return Err("capability cap breach failed to roll back KV state atomically".to_string());
     }
 
-    println!("  Zero-Reentrancy ISA  : PASS (has_external_call_opcode=false, 0 floats, #![forbid(unsafe_code)])");
+    println!(
+        "  Zero-Reentrancy ISA  : PASS (has_external_call_opcode=false, 0 floats, #![forbid(unsafe_code)])"
+    );
     println!(
         "  Compile+Deploy Speed : {:.2} us/op ({} iters, single-pass text -> verified bytecode + SHA3-256 id)",
         avg_deploy_us, compile_iters
@@ -994,7 +1058,9 @@ fn cmd_vm_bench() -> Result<(), String> {
         "  Single-Core Exec TPS : {:.0} execs/sec ({:.1} ns/exec, {} iters, zero-alloc VmScratchpad)",
         execs_per_sec, ns_per_exec, exec_iters
     );
-    println!("  Capability Rollback  : PASS (over-cap 1000 > 500 rejected, KV key 99 rolled back cleanly)");
+    println!(
+        "  Capability Rollback  : PASS (over-cap 1000 > 500 rejected, KV key 99 rolled back cleanly)"
+    );
     Ok(())
 }
 
@@ -1002,7 +1068,10 @@ fn cmd_vm_bench() -> Result<(), String> {
 fn cmd_trillion_bench() -> Result<(), String> {
     use vernam_subnet_kit::trillion_stream_mesh::{MultiCoreMeshConfig, MultiCoreStreamMesh};
 
-    println!("=== Vernam (VRNM) v6.1 Multi-Core Lock-Free L1+L2 Netted Stream Mesh ===");
+    println!(
+        "=== Vernam (VRNM) v{} Multi-Core Lock-Free L1+L2 Netted Stream Mesh ===",
+        env!("CARGO_PKG_VERSION")
+    );
     let cfg = MultiCoreMeshConfig {
         num_workers: 0,
         channels_per_worker: 1,
@@ -1043,8 +1112,7 @@ fn cmd_trillion_bench() -> Result<(), String> {
         );
         println!(
             "  Steady-State Ticks   : {} ticks/sec (pre-provisioned pads tick-only | measured L1 settle={} dual-WOTS+ L1 tx/sec)",
-            rep.measured_local_tps,
-            rep.measured_l1_settlement_tps
+            rep.measured_local_tps, rep.measured_l1_settlement_tps
         );
         println!(
             "  1 Trillion TPS Fleet : {} machines (honest full-lifecycle E2E; steady-state tick-only={}) | L1 open+close (2 tx/ch) @ {}:1 = {} L1 TPS ({:.3}%) | @ 1,000,000:1 = {} L1 TPS ({:.3}% of ref 1.024B L1 target)",
@@ -1083,11 +1151,10 @@ fn main() {
         "x402-demo" => Err("H-17: `x402-demo` is disabled in mainnet builds".to_string()),
         #[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
         "trillion-bench" => cmd_trillion_bench(),
-        #[cfg(not(all(feature = "bench-sim", not(feature = "mainnet"))))]
-        "trillion-bench" => Err(
-            "H-17: `trillion-bench` is disabled in mainnet builds (requires feature `bench-sim` without `mainnet`)"
-                .to_string(),
-        ),
+        #[cfg(feature = "mainnet")]
+        "trillion-bench" => Err("H-17: `trillion-bench` is disabled in mainnet builds".to_string()),
+        #[cfg(not(any(feature = "bench-sim", feature = "mainnet")))]
+        "trillion-bench" => Err("`trillion-bench` requires the `bench-sim` feature".to_string()),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
@@ -1124,7 +1191,7 @@ mod tests {
         assert_eq!(parsed, VernamAddress::from_bytes([0x11u8; 32]));
 
         // Mainnet without --creator fails closed (refuses unspendable deterministic fallback).
-        let empty: Vec<String> = Vec::new();
+        let empty = Options::new();
         assert!(resolve_creator_arg(&empty, Network::Mainnet, b"DOM", "TEST").is_err());
 
         // Testnet without --creator succeeds deterministically with non-zero address.
@@ -1132,7 +1199,7 @@ mod tests {
         assert_ne!(dev_creator, VernamAddress::ZERO);
 
         // Mainnet with explicit valid --creator succeeds.
-        let args = vec!["--creator".to_string(), non_zero_hex];
+        let args = Options::from([("--creator", non_zero_hex.as_str())]);
         let main_creator = resolve_creator_arg(&args, Network::Mainnet, b"DOM", "TEST").unwrap();
         assert_eq!(main_creator, VernamAddress::from_bytes([0x11u8; 32]));
     }
