@@ -41,6 +41,8 @@ use crate::entropy_beacon::{BeaconConfig, OtpChannelKey, VernamBeacon};
 #[cfg(not(feature = "mainnet"))]
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 #[cfg(not(feature = "mainnet"))]
+use crate::p2p_node::connect_peer_timeout;
+#[cfg(not(feature = "mainnet"))]
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
     zeroize_slice, zeroize_u128,
@@ -829,7 +831,7 @@ const MAX_JSON_DEPTH: usize = 32;
 #[cfg(not(feature = "mainnet"))]
 #[derive(Debug, Clone)]
 pub struct TestnetConfig {
-    /// TCP bind address (defaults to `VRNM_BIND` env var or `"0.0.0.0:8080"`).
+    /// TCP bind address (defaults to `VRNM_BIND` env var or `"127.0.0.1:8080"`).
     pub bind_addr: String,
     /// Number of Shielded-lane anonymity buckets (default `4`, giving 64 accounts of size 16).
     pub num_buckets: usize,
@@ -4448,6 +4450,8 @@ impl TestnetState {
                 "\"max_accounts\":{},",
                 "\"persistence_enabled\":{},",
                 "\"hardened_mode\":{},",
+                "\"allow_dev_faucet\":{},",
+                "\"safety_frozen\":{},",
                 "\"wave_height\":{},",
                 "\"wave_txs_committed\":{},",
                 "\"wave_sessions_active\":{},",
@@ -4483,6 +4487,8 @@ impl TestnetState {
             self.config.max_accounts,
             self.store.is_some(),
             self.hardened_mode,
+            self.allow_dev_faucet,
+            !public_mining_enabled,
             self.wave_engine.wave_height,
             self.wave_engine.wave_txs_committed,
             self.wave_engine.active_sessions_count(),
@@ -6123,6 +6129,7 @@ fn has_disallowed_header_value_bytes(val: &str) -> bool {
 #[cfg(not(feature = "mainnet"))]
 enum HttpReadError {
     CleanEof,
+    RateLimited,
     PayloadTooLarge(String),
     BadRequest(String),
 }
@@ -6148,6 +6155,7 @@ fn read_http_request_buffered(
     raw: &mut Vec<u8>,
     first_byte_timeout: Duration,
     allow_clean_eof: bool,
+    followup_limit: Option<(&Mutex<IpRateLimiter>, IpAddr)>,
 ) -> Result<HttpRequest, HttpReadError> {
     let mut chunk = vec![0u8; 65_536];
     let mut deadline: Option<Instant> = if raw.is_empty() {
@@ -6222,6 +6230,14 @@ fn read_http_request_buffered(
         raw.extend_from_slice(&chunk[..n]);
     };
 
+    // The first request was charged on accept. Charge subsequent requests only
+    // after their headers arrive, before reading a potentially large body.
+    if let Some((limiter, ip)) = followup_limit
+        && !limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(ip)
+    {
+        return Err(HttpReadError::RateLimited);
+    }
+
     let deadline = deadline.unwrap_or_else(|| Instant::now() + HTTP_READ_DEADLINE);
     let header_bytes = &raw[..header_end];
     if header_bytes.contains(&0) {
@@ -6292,6 +6308,7 @@ fn read_http_request_buffered(
     let mut origin: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
     let mut keep_alive = false;
+    let mut close = false;
     for line in lines {
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
@@ -6373,9 +6390,10 @@ fn read_http_request_buffered(
             }
             sec_fetch_site = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("connection") {
-            keep_alive = val
-                .split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"));
+            for token in val.split(',').map(str::trim) {
+                keep_alive |= token.eq_ignore_ascii_case("keep-alive");
+                close |= token.eq_ignore_ascii_case("close");
+            }
         }
     }
     if version == "HTTP/1.1" && host.as_deref().is_none_or(|h| h.is_empty()) {
@@ -6461,7 +6479,7 @@ fn read_http_request_buffered(
         host,
         origin,
         sec_fetch_site,
-        keep_alive,
+        keep_alive: keep_alive && !close,
     })
 }
 
@@ -6584,6 +6602,7 @@ pub struct TestnetServer {
     active_conns: Arc<AtomicUsize>,
     per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>>,
     shutdown: Arc<AtomicBool>,
+    probe_stop: Arc<AtomicBool>,
     probe_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -6597,11 +6616,14 @@ impl Drop for TestnetServer {
 #[cfg(not(feature = "mainnet"))]
 impl TestnetServer {
     /// Bind a new [`TestnetServer`] on `config.bind_addr` and initialize all live Vernam engines.
-    pub fn bind(config: TestnetConfig) -> io::Result<Self> {
-        let bind_addr = config.bind_addr.clone();
+    pub fn bind(mut config: TestnetConfig) -> io::Result<Self> {
+        // Do not initialize or replay durable state when the port is already in use.
+        let listener = TcpListener::bind(&config.bind_addr)?;
+        if config.bind_addr.ends_with(":0") {
+            config.bind_addr = listener.local_addr()?.to_string();
+        }
         let state = TestnetState::new(config)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let listener = TcpListener::bind(&bind_addr)?;
         Ok(Self {
             listener,
             state: Arc::new(Mutex::new(state)),
@@ -6609,13 +6631,13 @@ impl TestnetServer {
             active_conns: Arc::new(AtomicUsize::new(0)),
             per_ip_conns: Arc::new(Mutex::new(HashMap::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
+            probe_stop: Arc::new(AtomicBool::new(false)),
             probe_thread: Mutex::new(None),
         })
     }
 
     /// Start the background peer health probe loop and serve HTTP/1.1 connections indefinitely.
     pub fn start(&self) {
-        self.start_peer_health_probe_loop();
         self.serve_forever();
     }
 
@@ -6632,17 +6654,19 @@ impl TestnetServer {
         if slot.is_some() {
             return;
         }
-        self.shutdown.store(false, Ordering::Release);
+        self.probe_stop.store(false, Ordering::Release);
+        let stop = Arc::clone(&self.probe_stop);
         let state = Arc::clone(&self.state);
         let shutdown = Arc::clone(&self.shutdown);
         let sleep_slice = Duration::from_millis(50);
         if let Ok(handle) = thread::Builder::new()
             .name("vernam-peer-probe".to_string())
             .spawn(move || {
-                while !shutdown.load(Ordering::Acquire) {
+                let stopping = || stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire);
+                while !stopping() {
                     let _ = Self::run_peer_health_probe_cycle(&state, now_unix_secs());
                     let mut waited = Duration::ZERO;
-                    while waited < interval && !shutdown.load(Ordering::Acquire) {
+                    while waited < interval && !stopping() {
                         let step = (interval - waited).min(sleep_slice);
                         thread::sleep(step);
                         waited += step;
@@ -6656,13 +6680,9 @@ impl TestnetServer {
 
     /// Signal the background peer health probe thread to stop and join it cleanly.
     pub fn stop_peer_health_probe_loop(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self
-            .probe_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        let mut slot = self.probe_thread.lock().unwrap_or_else(|e| e.into_inner());
+        self.probe_stop.store(true, Ordering::Release);
+        if let Some(handle) = slot.take() {
             let _ = handle.join();
         }
     }
@@ -6810,7 +6830,12 @@ impl TestnetServer {
                     let rate_limiter = Arc::clone(&self.rate_limiter);
                     thread::spawn(move || {
                         let _guard = slot_guard;
-                        Self::handle_connection_with_limiter(&state, Some(&rate_limiter), &mut tcp);
+                        Self::handle_connection(
+                            &state,
+                            &rate_limiter,
+                            &mut tcp,
+                            MAX_HTTP_KEEPALIVE_REQUESTS,
+                        );
                     });
                 }
                 Err(_) => continue,
@@ -6861,7 +6886,12 @@ impl TestnetServer {
                     let rate_limiter = Arc::clone(&self.rate_limiter);
                     thread::spawn(move || {
                         let _guard = slot_guard;
-                        Self::handle_connection_with_limiter(&state, Some(&rate_limiter), &mut tcp);
+                        Self::handle_connection(
+                            &state,
+                            &rate_limiter,
+                            &mut tcp,
+                            MAX_HTTP_KEEPALIVE_REQUESTS,
+                        );
                     });
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -6876,18 +6906,18 @@ impl TestnetServer {
     /// Accept and serve exactly `count` HTTP/1.1 requests synchronously, then exit cleanly.
     /// Ideal for deterministic integration and unit tests.
     pub fn serve_n_requests(&self, count: usize) {
-        let mut served = 0;
-        for stream in self.listener.incoming() {
-            if served >= count {
-                break;
-            }
-            if let Ok(mut tcp) = stream {
+        let mut remaining = count;
+        while remaining > 0 {
+            if let Ok((mut tcp, _)) = self.listener.accept() {
                 if self.check_rate_limit(&mut tcp) {
-                    Self::handle_connection(&self.state, &mut tcp);
-                }
-                served += 1;
-                if served >= count {
-                    break;
+                    remaining -= Self::handle_connection(
+                        &self.state,
+                        &self.rate_limiter,
+                        &mut tcp,
+                        remaining.min(MAX_HTTP_KEEPALIVE_REQUESTS),
+                    );
+                } else {
+                    remaining -= 1;
                 }
             }
         }
@@ -6941,39 +6971,20 @@ impl TestnetServer {
         Ok(())
     }
 
-    fn handle_connection(state: &Arc<Mutex<TestnetState>>, stream: &mut TcpStream) {
-        Self::handle_connection_with_limiter(state, None, stream);
-    }
-
-    fn handle_connection_with_limiter(
+    fn handle_connection(
         state: &Arc<Mutex<TestnetState>>,
-        rate_limiter: Option<&Arc<Mutex<IpRateLimiter>>>,
+        rate_limiter: &Mutex<IpRateLimiter>,
         stream: &mut TcpStream,
-    ) {
+        request_limit: usize,
+    ) -> usize {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
         let local_addr = stream.local_addr().ok();
         let peer_ip = stream.peer_addr().ok().map(|sa| sa.ip());
         let mut read_buf = Vec::with_capacity(4096);
 
-        for req_idx in 0..MAX_HTTP_KEEPALIVE_REQUESTS {
-            if req_idx > 0
-                && let (Some(rl), Some(ip)) = (rate_limiter, peer_ip)
-            {
-                let allowed = rl.lock().unwrap_or_else(|e| e.into_inner()).allow(ip);
-                if !allowed {
-                    let resp = HttpResponse::err_json(
-                        429,
-                        "Too Many Requests",
-                        "per-IP rate limit exceeded",
-                    )
-                    .to_http_bytes_with_keep_alive(false);
-                    let _ = stream.write_all(&resp);
-                    let _ = stream.flush();
-                    break;
-                }
-            }
-
+        let mut served = 0;
+        for req_idx in 0..request_limit {
             let first_timeout = if req_idx == 0 {
                 HTTP_READ_DEADLINE
             } else {
@@ -6984,9 +6995,10 @@ impl TestnetServer {
                 &mut read_buf,
                 first_timeout,
                 req_idx > 0,
+                peer_ip.filter(|_| req_idx > 0).map(|ip| (rate_limiter, ip)),
             ) {
                 Ok(req) => {
-                    let wants_ka = req.keep_alive && (req_idx + 1 < MAX_HTTP_KEEPALIVE_REQUESTS);
+                    let wants_ka = req.keep_alive && (req_idx + 1 < request_limit);
                     let resp = if let Some(ref h) = req.host
                         && let Err(msg) = Self::validate_http_host(local_addr, h)
                     {
@@ -6997,6 +7009,10 @@ impl TestnetServer {
                     (resp, wants_ka)
                 }
                 Err(HttpReadError::CleanEof) => break,
+                Err(HttpReadError::RateLimited) => (
+                    HttpResponse::err_json(429, "Too Many Requests", "per-IP rate limit exceeded"),
+                    false,
+                ),
                 Err(HttpReadError::PayloadTooLarge(err)) => (
                     HttpResponse::err_json(413, "Payload Too Large", &err),
                     false,
@@ -7005,6 +7021,7 @@ impl TestnetServer {
                     (HttpResponse::err_json(400, "Bad Request", &err), false)
                 }
             };
+            served += 1;
             let bytes = response.to_http_bytes_with_keep_alive(keep_alive);
             if stream.write_all(&bytes).is_err() {
                 break;
@@ -7014,6 +7031,7 @@ impl TestnetServer {
                 break;
             }
         }
+        served
     }
 
     fn peers_json(guard: &TestnetState) -> String {
@@ -7024,9 +7042,10 @@ impl TestnetServer {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| guard.config.bind_addr.clone());
         let adv_esc = json_escape(&adv);
+        let node_id = guard.wave_engine.local_validator_id;
         let mut arr = String::from("[");
         arr.push_str(&format!(
-            "{{\"node_id\":0,\"addr\":\"{adv_esc}\",\"height\":{height},\"pop_score\":100,\"qber\":{qber:.6},\"healthy\":true}}"
+            "{{\"node_id\":{node_id},\"addr\":\"{adv_esc}\",\"height\":{height},\"pop_score\":100,\"qber\":{qber:.6},\"healthy\":true}}"
         ));
         // M-23: NEVER advertise unprobed announced peers as `"healthy": true`!
         for (addr, peer) in &guard.external_peers {
@@ -7087,7 +7106,7 @@ impl TestnetServer {
             }
         }
         let target_sock = std::net::SocketAddr::new(ip, port);
-        let reachable = match TcpStream::connect_timeout(&target_sock, Duration::from_millis(750)) {
+        let reachable = match connect_peer_timeout(&target_sock, Duration::from_millis(750)) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
@@ -7201,7 +7220,7 @@ impl TestnetServer {
                         }
                         let sock = std::net::SocketAddr::new(ip, port);
                         if let Ok(mut stream) =
-                            TcpStream::connect_timeout(&sock, Duration::from_millis(750))
+                            connect_peer_timeout(&sock, Duration::from_millis(750))
                         {
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
@@ -17471,6 +17490,9 @@ mod tests {
 
         let ready_ok = TestnetServer::route_request(&state, &HttpRequest::get("/ready"));
         assert_eq!(ready_ok.status_code, 200);
+        let status = TestnetServer::route_request(&state, &HttpRequest::get("/status"));
+        assert!(status.body.contains("\"allow_dev_faucet\":true"));
+        assert!(status.body.contains("\"safety_frozen\":false"));
         assert!(ready_ok.body.contains("\"status\":\"ready\""));
 
         let metrics = TestnetServer::route_request(&state, &HttpRequest::get("/metrics"));
@@ -17505,6 +17527,8 @@ mod tests {
         );
         let ready_frozen = TestnetServer::route_request(&state, &HttpRequest::get("/ready"));
         assert_eq!(ready_frozen.status_code, 503);
+        let status = TestnetServer::route_request(&state, &HttpRequest::get("/status"));
+        assert!(status.body.contains("\"safety_frozen\":true"));
         let metrics_frozen = TestnetServer::route_request(&state, &HttpRequest::get("/metrics"));
         assert!(metrics_frozen.body.contains("vernam_safety_frozen 1"));
     }

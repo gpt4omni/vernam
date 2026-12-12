@@ -408,12 +408,15 @@ fn http_monitor_loop(
                                 }
                             }
                         }
-                        let _slot = SlotGuard {
+                        let slot = SlotGuard {
                             workers: workers_ref,
                             per_ip: per_ip_ref,
                             ip: peer_ip,
                         };
                         handle_http_monitor_request(&mut stream, validator_id, &metrics_ref);
+                        // A client can reconnect as soon as it sees EOF. Release both
+                        // counters first so the finished request cannot cost it a slot.
+                        drop(slot);
                         let _ = stream.shutdown(Shutdown::Both);
                     });
                 if spawn_res.is_err() {
@@ -5247,58 +5250,61 @@ mod tests {
             d.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir_h11);
+    }
 
-        // 4. L-03: HttpMonitorServer rejects >2 concurrent sockets from same IP (429) AND
-        //    rejects non-GET/HEAD methods (405)!
-        {
-            let mut mon = HttpMonitorServer::spawn(
-                0,
-                "127.0.0.1:0".parse().unwrap(),
-                Arc::new(Mutex::new(ValidatorDaemonMetrics {
-                    validator_id: 0,
-                    mpc_addr: "127.0.0.1:0".to_string(),
-                    current_epoch: 0,
-                    pss_epoch: 1,
-                    blocks_finalized: 0,
-                    shielded_txs_processed: 0,
-                    last_beacon_gamma: None,
-                    last_assigned_counterparty: None,
-                    bilateral_pop_passes: 0,
-                    anti_replay_tracked_pads: 0,
-                })),
-            )
+    #[test]
+    fn monitor_releases_completed_request_before_reconnect_and_caps_active_requests() {
+        let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
+            validator_id: 0,
+            mpc_addr: "127.0.0.1:0".to_string(),
+            current_epoch: 0,
+            pss_epoch: 1,
+            blocks_finalized: 0,
+            shielded_txs_processed: 0,
+            last_beacon_gamma: None,
+            last_assigned_counterparty: None,
+            bilateral_pop_passes: 0,
+            anti_replay_tracked_pads: 0,
+        }));
+        let mut mon =
+            HttpMonitorServer::spawn(0, "127.0.0.1:0".parse().unwrap(), Arc::clone(&metrics))
+                .unwrap();
+        let addr = mon.listen_addr();
+        let connect = || {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+        };
+        let response = |mut stream: TcpStream| {
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        let mut post = connect();
+        post.write_all(b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
-            let maddr = mon.listen_addr();
-            // POST must return 405 Method Not Allowed.
-            {
-                let mut s = TcpStream::connect(maddr).unwrap();
-                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                s.write_all(b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    .unwrap();
-                let mut resp = String::new();
-                let _ = s.read_to_string(&mut resp);
-                assert!(
-                    resp.starts_with("HTTP/1.1 405"),
-                    "L-03: monitor must reject POST with 405, got: {resp}"
-                );
-            }
-            // Hold 2 idle connections from 127.0.0.1 -> 3rd connection from same IP gets 429!
-            // Connect all 3 back-to-back without sleeping so the 500ms read timeout on hold1/hold2
-            // never expires before accept() processes s3 under parallel test load.
-            let _hold1 = TcpStream::connect(maddr).unwrap();
-            let _hold2 = TcpStream::connect(maddr).unwrap();
-            let mut s3 = TcpStream::connect(maddr).unwrap();
-            s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut resp3 = String::new();
-            let _ = s3.read_to_string(&mut resp3);
-            assert!(
-                resp3.starts_with("HTTP/1.1 429"),
-                "L-03: 3rd concurrent connection from same IP must get 429, got: {resp3}"
-            );
-            drop(_hold1);
-            drop(_hold2);
-            mon.stop();
+        assert!(response(post).starts_with("HTTP/1.1 405"));
+
+        // Both requests must be admitted immediately after the POST's EOF.
+        // Hold the snapshot lock so both workers stay busy without relying on
+        // idle connections surviving the monitor's 500 ms read timeout.
+        let lock = metrics.lock().unwrap();
+        let mut clients = [connect(), connect()];
+        for client in &mut clients {
+            client
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
         }
+        let rejected = response(connect());
+        drop(lock);
+        assert!(rejected.starts_with("HTTP/1.1 429"), "{rejected}");
+        for client in clients {
+            let accepted = response(client);
+            assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        }
+        mon.stop();
     }
 
     #[test]

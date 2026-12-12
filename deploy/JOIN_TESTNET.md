@@ -6,7 +6,7 @@ Vernam (`VRNM`) runs a **zero-dependency, 100% information-theoretically secure*
 
 ## Prerequisites (Build `vrnm` in ~15 Seconds, Offline)
 
-Vernam has **zero external crates** (`std` only) and compiles cleanly on any Linux/macOS host or small VPS (1 vCPU, 512 MB RAM, Rust >= 1.85):
+Vernam has **zero external crates** (`std` only) and compiles cleanly on any Linux/macOS host or small VPS (1 vCPU, 512 MB RAM, Rust >= 1.94):
 
 ```bash
 git clone https://github.com/gpt4omni/vernam.git
@@ -27,6 +27,7 @@ Hardened non-loopback `vrnm node` instances require an explicit operator validat
 # Start P2P seed validator #0 (bound to loopback behind TLS reverse proxy or private mesh IP)
 vrnm node \
   --id 0 \
+  --data-dir "$HOME/.vernam/node-0" \
   --validator-keys /etc/vernam/validators.json \
   --bind 127.0.0.1:8080 \
   --advertise <YOUR_NODE_ADDRESS>:8080
@@ -54,6 +55,7 @@ Operators join an existing mesh by supplying their shared `--validator-keys` fil
 # Validator #1 joins via Seed Node #0
 vrnm node \
   --id 1 \
+  --data-dir "$HOME/.vernam/node-1" \
   --validator-keys /etc/vernam/validators.json \
   --bind 127.0.0.1:8080 \
   --advertise <NODE_1_ADDRESS>:8080 \
@@ -66,6 +68,7 @@ A third operator can connect ONLY via Validator #1 and still discover Seed Node 
 # Validator #2 joins ONLY via Node #1 - automatically discovers Node #0!
 vrnm node \
   --id 2 \
+  --data-dir "$HOME/.vernam/node-2" \
   --validator-keys /etc/vernam/validators.json \
   --bind 127.0.0.1:8080 \
   --advertise <NODE_2_ADDRESS>:8080 \

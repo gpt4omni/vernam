@@ -11078,6 +11078,20 @@ fn http_request_with_headers(
     )
 }
 
+/// Keep peer callbacks, probes and gossip local in unit tests. Fixtures use
+/// documentation addresses to exercise real admission checks, but those peers
+/// must behave as unreachable without sending traffic outside the machine.
+pub(crate) fn connect_peer_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    #[cfg(test)]
+    if !canonicalize_ip(addr.ip()).is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "unit tests only connect to loopback peers",
+        ));
+    }
+    TcpStream::connect_timeout(addr, timeout)
+}
+
 /// H-09: Perform an outbound HTTP/1.1 request dialing ONLY the exact pinned `SocketAddr` (when
 /// `pinned_ip` is supplied) or the FIRST validated `SocketAddr` (never silently failing over from
 /// a decoy A-record #1 to an unvetted/banned attacker A-record #2), returning `(status, body,
@@ -11111,7 +11125,7 @@ fn http_request_pinned_ip_with_policy(
             .ok_or_else(|| "no resolved socket addresses".to_string())?
     };
 
-    let mut stream = TcpStream::connect_timeout(&target_sa, timeout)
+    let mut stream = connect_peer_timeout(&target_sa, timeout)
         .map_err(|e| format!("connect to {target_sa} failed: {e}"))?;
     let connected_ip = stream
         .peer_addr()
@@ -12391,6 +12405,19 @@ fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_test_peer_connections_stay_on_loopback() {
+        let timeout = Duration::from_secs(1);
+        for addr in ["198.51.100.55:9999", "[2001:db8::1]:9999", "[::ffff:192.0.2.1]:9999"] {
+            let err = connect_peer_timeout(&addr.parse().unwrap(), timeout).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable);
+            assert_eq!(err.to_string(), "unit tests only connect to loopback peers");
+        }
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = connect_peer_timeout(&local.local_addr().unwrap(), timeout).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), local.local_addr().unwrap());
+    }
 
     fn spawn_node_with_key(
         node_id: u64,
@@ -14514,12 +14541,12 @@ mod tests {
             .unwrap();
             st.register_pairwise_peer_key(evil_peer, pairwise_m.clone())
                 .unwrap();
-        }
-        // Commit an honest block at height 1 via faucet so height == 1.
-        let (st_f, _) =
-            http_post_json(&addr, "/faucet", r#"{"account_id":5,"amount":1000}"#).unwrap();
-        assert_eq!(st_f, 200);
 
+            // Seed height 1 locally. The HTTP faucet would enqueue a broadcast
+            // to the two placeholder peers, making this test dial outside the host.
+            let seed_block = st.commit_faucet(5, 1000).unwrap();
+            assert_eq!(seed_block.height, 1);
+        }
         // Evil peer 99 creates a conflicting block at height 1 sealed with its own pairwise key,
         // omits X-VRNM-Peer-Mac, and spoofs `X-VRNM-Peer-Addr: <honest_peer>`!
         let fake_tx = P2pTx {

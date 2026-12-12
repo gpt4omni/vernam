@@ -24,6 +24,8 @@ services:
       - "${VRNM_PORT:-127.0.0.1:8080}:8080"
     environment:
       VRNM_BIND: "0.0.0.0:8080"
+      # Caddy preserves the original Host header. Allow only the configured domain.
+      VRNM_P2P_ALLOWED_HOSTS: "${VRNM_DOMAIN:-localhost}"
       VRNM_DATA_DIR: "/var/lib/vernam"
     volumes:
       - vernam-data:/var/lib/vernam
