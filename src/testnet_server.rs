@@ -41,6 +41,8 @@ use crate::entropy_beacon::{BeaconConfig, OtpChannelKey, VernamBeacon};
 #[cfg(not(feature = "mainnet"))]
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 #[cfg(not(feature = "mainnet"))]
+use crate::p2p_node::connect_peer_timeout;
+#[cfg(not(feature = "mainnet"))]
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
     zeroize_slice, zeroize_u128,
@@ -7089,7 +7091,7 @@ impl TestnetServer {
             }
         }
         let target_sock = std::net::SocketAddr::new(ip, port);
-        let reachable = match TcpStream::connect_timeout(&target_sock, Duration::from_millis(750)) {
+        let reachable = match connect_peer_timeout(&target_sock, Duration::from_millis(750)) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
@@ -7194,9 +7196,7 @@ impl TestnetServer {
                         continue;
                     }
                     let sock = std::net::SocketAddr::new(ip, port);
-                    if let Ok(mut stream) =
-                        TcpStream::connect_timeout(&sock, Duration::from_millis(750))
-                    {
+                    if let Ok(mut stream) = connect_peer_timeout(&sock, Duration::from_millis(750)) {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
                         let req = format!(
