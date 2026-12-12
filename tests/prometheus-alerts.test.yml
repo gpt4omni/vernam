@@ -1,0 +1,34 @@
+# Run with promtool test rules tests/prometheus-alerts.test.yml
+rule_files:
+  - ../deploy/prometheus-alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="vernam",instance="full"}'
+        values: '1x44'
+      - series: 'up{job="vernam",instance="testnet"}'
+        values: '1x44'
+      - series: 'up{job="vernam",instance="minimal"}'
+        values: '1x44'
+      - series: 'vernam_peers_total{job="vernam",instance="full"}'
+        values: '2x44'
+      - series: 'vernam_peers_verified{job="vernam",instance="testnet"}'
+        values: '0x44'
+      - series: 'vernam_boot_sync_pending{job="vernam",instance="full"}'
+        values: '0x44'
+      - series: 'vernam_boot_sync_pending{job="vernam",instance="minimal"}'
+        values: '1x44'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="VernamLowPeerCount",alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="VernamLowPeerCount",alertstate="firing",component="p2p",instance="full",job="vernam",severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="VernamLowPeerCount",alertstate="firing",component="p2p",instance="testnet",job="vernam",severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="VernamBootSyncStuck",alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="VernamBootSyncStuck",alertstate="firing",component="sync",instance="minimal",job="vernam",severity="warning"}'
+            value: 1

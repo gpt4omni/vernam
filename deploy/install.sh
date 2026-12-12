@@ -57,7 +57,7 @@ check_rust() {
         warn "Rust / Cargo toolchain not found in PATH."
         cat >&2 <<'EOF'
 
-Vernam (edition 2024) requires Rust >= 1.85.
+Vernam (edition 2024) requires Rust >= 1.94.
 Install Rust via your OS package manager or the official installer at https://rustup.rs,
 then ensure cargo is on your PATH and re-run:
 
@@ -72,8 +72,8 @@ EOF
     minor_ver="$(printf '%s' "${rustc_ver}" | cut -d. -f2)"
 
     if [[ "${major_ver}" =~ ^[0-9]+$ ]] && [[ "${minor_ver}" =~ ^[0-9]+$ ]]; then
-        if (( major_ver < 1 || (major_ver == 1 && minor_ver < 85) )); then
-            err "Rust ${rustc_ver} detected, but Vernam (edition 2024) requires Rust >= 1.85. Run: rustup update stable"
+        if (( major_ver < 1 || (major_ver == 1 && minor_ver < 94) )); then
+            err "Rust ${rustc_ver} detected, but Vernam (edition 2024) requires Rust >= 1.94. Run: rustup update stable"
         fi
     fi
 

@@ -82,9 +82,9 @@ scrape_configs:
 Load `deploy/prometheus-alerts.yml` in Prometheus `rule_files` and route alerts to Alertmanager:
 
 - `VernamSafetyFrozen` (critical): `vernam_safety_frozen == 1` triggers immediately.
-- `VernamChainStalled` (critical): no block height progress for `5m`.
-- `VernamLowPeerCount` (warning): fewer than `3` verified peers for `5m`.
-- `VernamBootSyncStuck` (warning): `vernam_boot_sync_complete == 0` for `10m`.
+- `VernamChainStalled` (critical): a five-minute window with no height change persists for `5m`.
+- `VernamLowPeerCount` (warning): fewer than `3` tracked P2P peers or verified testnet peers for `5m`. The minimal node has no peer metric.
+- `VernamBootSyncStuck` (warning): `vernam_boot_sync_pending == 1` for `10m`.
 - `VernamNodeDown` (critical): scrape target unreachable for `1m`.
 
 ## 6. Emergency Safety Freeze and Glass-Break Recovery

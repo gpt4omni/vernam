@@ -13,7 +13,7 @@ groups:
           description: "DurableKernel or LightClient latched SafetyFreezeState::Frozen. Finality is halted. Do not delete MANIFEST files; follow docs/MAINNET_RUNBOOK.md Glass-Break recovery."
 
       - alert: VernamChainStalled
-        expr: increase(vernam_block_height[5m]) == 0 and up{job="vernam"} == 1
+        expr: changes(vernam_block_height[5m]) == 0 and up{job="vernam"} == 1
         for: 5m
         labels:
           severity: critical
@@ -23,17 +23,17 @@ groups:
           description: "vernam_block_height has not advanced in 5 minutes while the node process is up. Check BFT quorum liveness, peer connectivity, and safety freeze status."
 
       - alert: VernamLowPeerCount
-        expr: vernam_peer_count < 3 and up{job="vernam"} == 1
+        expr: (vernam_peers_total or vernam_peers_verified) < 3 and up{job="vernam"} == 1
         for: 5m
         labels:
           severity: warning
           component: p2p
         annotations:
           summary: "Vernam node has low peer count ({{ $value }}) on {{ $labels.instance }}"
-          description: "Verified peer count has remained below 3 for 5 minutes. Inspect sentry firewall rules, WireGuard links, and NTP clock offset."
+          description: "Peer count has remained below 3 for 5 minutes. Inspect sentry firewall rules, WireGuard links, and NTP clock offset."
 
       - alert: VernamBootSyncStuck
-        expr: vernam_boot_sync_complete == 0 and up{job="vernam"} == 1
+        expr: vernam_boot_sync_pending == 1 and up{job="vernam"} == 1
         for: 10m
         labels:
           severity: warning
