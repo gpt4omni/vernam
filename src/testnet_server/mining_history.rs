@@ -42,6 +42,8 @@ struct Proof {
     height: u64,
     prev: [u8; 32],
     hash: [u8; 32],
+    payout: String,
+    timestamp: u64,
     body: String,
 }
 
@@ -75,6 +77,8 @@ impl Proof {
             height,
             prev,
             hash,
+            payout,
+            timestamp: ts,
             body: canonical,
         })
     }
@@ -165,6 +169,21 @@ impl TestnetState {
                     self.public_mining_height,
                     &self.prev_work_hash,
                 ) {
+                    // Only restore metadata from a validated suffix ending at the committed
+                    // tip. Never apply balances, difficulty samples or blocks a second time.
+                    self.recent_public_miners.clear();
+                    let start = history
+                        .0
+                        .len()
+                        .saturating_sub(super::PUBLIC_MINING_ANTI_CARTEL_WINDOW);
+                    for proof in history.0.iter().skip(start) {
+                        self.last_public_mining_ts =
+                            self.last_public_mining_ts.max(proof.timestamp);
+                        self.record_recent_public_miner(
+                            proof.payout.to_ascii_lowercase(),
+                            proof.timestamp,
+                        );
+                    }
                     self.mining_history = history;
                 } else {
                     self.last_persist_error =
@@ -272,6 +291,12 @@ mod tests {
             assert_eq!(restored.mined_proof(1), None);
             assert_eq!(restored.public_mining_height, 1);
             assert_eq!(restored.prev_work_hash, proof.hash);
+            assert_eq!(restored.last_public_mining_ts, proof.timestamp);
+            assert_eq!(restored.recent_public_miners.len(), 1);
+            assert_eq!(
+                restored.recent_public_miners[0],
+                (proof.payout.to_ascii_lowercase(), proof.timestamp)
+            );
             restored.prev_work_hash = [0; 32];
             assert_eq!(restored.mined_proof(0), None);
         }
