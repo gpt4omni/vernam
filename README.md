@@ -59,13 +59,13 @@ cargo build --workspace --release --offline
 `v6.1.0` Sovereign Assets, Subnets, Micro-VM, `x402`/MCP & Hyperscale CLI commands:
 
 ```bash
-./target/release/vernam-kit asset create --name "AgentUSD" --symbol AUSD --decimals 6 --supply 1000000000 --policy fixed-cap --out ausd.json
+./target/release/vernam-kit asset create --network testnet --name "AgentUSD" --symbol AUSD --decimals 6 --supply 1000000000 --policy fixed-cap --out ausd.json
 ./target/release/vernam-kit asset verify ausd.json
-./target/release/vernam-kit subnet init --name "ai-swarm" --preset ai-agent-swarm --x402 --mcp --out swarm.json
+./target/release/vernam-kit subnet init --network testnet --name "ai-swarm" --preset ai-agent-swarm --x402 --mcp --out swarm.json
 ./target/release/vernam-kit subnet verify swarm.json
 ./target/release/vernam-kit x402-demo
 ./target/release/vernam-kit vm-bench
-./target/release/vernam-kit trillion-bench
+cargo run --release --offline -p vernam-subnet-kit --features bench-sim -- trillion-bench
 ./target/release/vernam-rs hyperscale-demo
 ```
 
