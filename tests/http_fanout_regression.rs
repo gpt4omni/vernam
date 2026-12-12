@@ -344,7 +344,7 @@ fn test_p2p_gossip_one_stalled_peer_and_eight_healthy_peers_no_hol_stall() {
     }
 }
 
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
 #[test]
 fn test_testnet_mined_block_gossip_with_stalled_peers_completes_under_1500ms() {
     use vernam_rs::testnet_server::{TestnetServer, active_mined_block_gossip_tasks};

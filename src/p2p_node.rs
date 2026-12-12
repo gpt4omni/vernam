@@ -11016,6 +11016,16 @@ pub fn discover_network_peers(seed_url: &str) -> Result<Vec<PeerInfo>, String> {
     parse_peers_json(&body)
 }
 
+/// Fetch one bounded response from an operator-configured literal peer.
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
+pub(crate) fn fetch_mining_peer(addr: SocketAddr, path: &str, hardened: bool) -> Option<String> {
+    let (status, body, _) = http_request_pinned_ip_with_policy(
+        &addr.to_string(), Some(addr.ip()), "GET", path, None, None, &[],
+        Duration::from_secs(1), hardened,
+    ).ok()?;
+    (status == 200 && body.len() <= 1024).then_some(body)
+}
+
 /// Perform a synchronous HTTP/1.1 GET request to a Vernam P2P node.
 pub fn http_get(addr: &str, target: &str) -> Result<(u16, String), String> {
     http_request(addr, "GET", target, None, None, DEFAULT_PEER_TIMEOUT)
