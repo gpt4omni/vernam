@@ -254,9 +254,11 @@ mod tests {
             data_dir: Some(dir.clone()),
             ..TestnetConfig::default()
         };
-        let proof = solved(0, [0; 32], now_unix_secs());
+        let proof;
         {
             let state = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).unwrap()));
+            // Creating durable state can outlast the initial solve window on a slow builder.
+            proof = solved(0, [0; 32], now_unix_secs());
             let resp = TestnetServer::route_request(
                 &state,
                 &HttpRequest::post_json("/p2p/mined_block", &proof.body),
