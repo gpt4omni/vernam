@@ -82,13 +82,16 @@ use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
 #[cfg(test)]
 use vernam_rs::pop_mining::{DEFAULT_CHALLENGE_SLOT_COUNT, PopAuditor};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::pop_mining::{
     AuthenticatedBeaconPopSubmission, AuthenticatedPopCommitment, AuthenticatedPopSubmission,
-    BeaconPairingSchedule, BilateralDeliveryReceipt, PeerReceiptKey, PopChallenge, PopCommitment,
-    PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof, PopReplayRegistry,
-    PopTransportProvenance,
+    BeaconPairingSchedule, PeerReceiptKey, PopChallenge, PopEpochCoordinator,
+    PopPreBeaconCommitWindow, PopReplayRegistry,
 };
+#[cfg(all(any(feature = "bench-sim", test), not(feature = "mainnet")))]
+use vernam_rs::pop_mining::PopMiner;
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
+use vernam_rs::pop_mining::{BilateralDeliveryReceipt, PopCommitment, PopProof, PopTransportProvenance};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::pop_mining::{PopAuditPolicy, audit_pad_entropy_extended};
 #[cfg(not(feature = "mainnet"))]
@@ -119,12 +122,14 @@ use vernam_rs::state_validity::{
 use vernam_rs::storage::{
     run_prod_l1_durable_kernel_bench, run_prod_l1_durable_kernel_bench_in_dir,
 };
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
 use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 use vernam_rs::testnet_server::devnet_genesis_validator_pubkeys;
 #[cfg(not(feature = "mainnet"))]
-use vernam_rs::wire_json::{parse_hex_u128, parse_json_u64_array};
+use vernam_rs::wire_json::parse_hex_u128;
+#[cfg(all(not(feature = "mainnet"), feature = "bench-sim"))]
+use vernam_rs::wire_json::parse_json_u64_array;
 use vernam_rs::wire_json::{
     compute_public_mining_pow_digest, format_validator_pubkeys_json,
     is_devnet_genesis_validator_pubkey, load_checkpoints_file, load_validator_pubkeys_file,
@@ -960,14 +965,14 @@ fn resolve_server_validator_keys(
             "C-13: {server_name} --hardened/mainnet requires explicit validator public keys via --validator-keys <path> (or --validator-pubkeys / VRNM_VALIDATOR_KEYS_FILE); refusing to boot with empty or devnet-default ValidatorAuthRegistry"
         ));
     } else {
-        #[cfg(feature = "mainnet")]
+        #[cfg(any(feature = "mainnet", not(feature = "testnet-http")))]
         {
             let _ = committee_size;
             return Err(format!(
-                "M-24: {server_name} cannot derive devnet genesis validator keys in mainnet builds"
+                "M-24: {server_name} requires explicit validator keys outside testnet builds"
             ));
         }
-        #[cfg(not(feature = "mainnet"))]
+        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
         {
             let n = committee_size.max(1);
             (devnet_genesis_validator_pubkeys(n), false)
@@ -981,7 +986,7 @@ fn resolve_server_validator_keys(
     Ok((keys, is_explicit))
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 fn cmd_validator_keys_export(args: &[String]) -> Result<(), String> {
     let count: usize = match get_flag(args, "--validators") {
         Some(s) => s.parse().map_err(|_| "invalid --validators <usize>")?,
@@ -1083,7 +1088,7 @@ fn extract_host_from_host_port(host_port: &str) -> &str {
 /// - Pre-DNS rejects external hosts and verifies ALL resolved socket addresses are loopback when
 ///   `require_loopback` is true.
 /// - Enforces an overall wall-clock response deadline and 16 MiB size cap.
-#[cfg(any(not(feature = "mainnet"), test))]
+#[cfg(any(test, all(not(feature = "mainnet"), feature = "bench-sim")))]
 fn http_post_json_checked(
     base_url: &str,
     path: &str,
@@ -2930,7 +2935,7 @@ fn parse_registered_auth_keys(body: &str) -> Result<Vec<(u64, u128, u128)>, Stri
     Ok(keys)
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str>) -> String {
     let mut digests_json = String::from("[");
     for (i, d) in commit.page_digests.iter().enumerate() {
@@ -2970,7 +2975,7 @@ fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str
     )
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn format_pop_submit_json(
     proof: &PopProof,
     receipt: &BilateralDeliveryReceipt,
@@ -3150,7 +3155,7 @@ fn grind_public_mine_multithreaded(
 
 /// Grind a valid LWMA-1 `difficulty_nonce` across `cores` OS threads using `sha3_256`.
 /// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), feature = "bench-sim"))]
 fn grind_difficulty_multithreaded(
     challenge_r: u128,
     pad_commitment: [u8; 32],
@@ -4026,7 +4031,7 @@ fn resolve_pop_miner_transport(args: &[String]) -> Result<PopMinerTransport, Str
     )
 }
 
-#[cfg(feature = "mainnet")]
+#[cfg(any(feature = "mainnet", not(feature = "bench-sim")))]
 #[allow(clippy::too_many_arguments)]
 fn submit_remote_pop_round(
     _rpc: &WalletRpcClient,
@@ -4049,13 +4054,13 @@ fn submit_remote_pop_round(
             ))
         }
         PopMinerTransport::DevSimulatedBb84 => Err(
-            "HIGH-17: software-simulated BB84 is disabled in mainnet builds".to_string(),
+            "HIGH-17: software-simulated BB84 requires a non-mainnet build with `bench-sim`".to_string(),
         ),
     }
 }
 
 /// Execute a real interactive remote Proof-of-Pad round against a Vernam node (`CRIT-05`, `HIGH-17`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), feature = "bench-sim"))]
 #[allow(clippy::too_many_arguments)]
 fn submit_remote_pop_round(
     rpc: &WalletRpcClient,
@@ -4077,20 +4082,9 @@ fn submit_remote_pop_round(
             ));
         }
         PopMinerTransport::DevSimulatedBb84 => {
-            #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
-            {
-                let b = PopMiner::mine_pad_batch(validator_id, pages, triples)
-                    .map_err(|e| format!("local simulated BB84 PoP mine failed: {e}"))?;
-                (b, PopTransportProvenance::SimulatedDevnet)
-            }
-            #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
-            {
-                let _ = (validator_id, pages, triples);
-                return Err(
-                    "HIGH-15: software-simulated BB84 PoP mining is compiled out under --features mainnet; supply hardware ETSI-014/QRNG pads"
-                        .to_string(),
-                );
-            }
+            let b = PopMiner::mine_pad_batch(validator_id, pages, triples)
+                .map_err(|e| format!("local simulated BB84 PoP mine failed: {e}"))?;
+            (b, PopTransportProvenance::SimulatedDevnet)
         }
     };
     let qber = batch.qkd_telemetry.qber;
@@ -4908,7 +4902,7 @@ fn cmd_hw_entropy() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
 fn validate_testnet_args(args: &[String]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut iter = args.iter().map(String::as_str);
@@ -4938,7 +4932,7 @@ fn validate_testnet_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
 fn cmd_testnet(args: &[String]) -> Result<(), String> {
     use std::net::{SocketAddr, ToSocketAddrs};
     if matches!(args, [arg] if arg == "-h" || arg == "--help") {
@@ -5083,7 +5077,7 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
 fn cmd_bench_live(args: &[String]) -> Result<(), String> {
     use std::sync::Arc;
     use std::thread;
@@ -7773,26 +7767,26 @@ fn main() {
         }
         "gateway" => cmd_gateway(rest),
         "security-check" => cmd_security_check(),
-        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+        #[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
         "testnet" => cmd_testnet(rest),
-        #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
+        #[cfg(not(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet"))))]
         "testnet" => Err(
-            "H-17: `testnet` server is disabled in mainnet builds (requires feature `testnet-http` without `mainnet`)"
+            "H-17: `testnet` server is disabled (requires both `testnet-http` and `bench-sim` without `mainnet`)"
                 .to_string(),
         ),
-        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+        #[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
         "bench-live" => cmd_bench_live(rest),
-        #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
+        #[cfg(not(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet"))))]
         "bench-live" => Err(
-            "H-17: `bench-live` is disabled in mainnet builds (requires feature `testnet-http` without `mainnet`)"
+            "H-17: `bench-live` is disabled (requires both `testnet-http` and `bench-sim` without `mainnet`)"
                 .to_string(),
         ),
         "validator" => cmd_validator(rest),
-        #[cfg(not(feature = "mainnet"))]
+        #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
         "validator-keys-export" => cmd_validator_keys_export(rest),
-        #[cfg(feature = "mainnet")]
+        #[cfg(any(feature = "mainnet", not(feature = "testnet-http")))]
         "validator-keys-export" => Err(
-            "H-17: `validator-keys-export` exports deterministic devnet genesis keys and is disabled in mainnet builds"
+            "H-17: `validator-keys-export` requires a non-mainnet build with `testnet-http` for devnet genesis keys"
                 .to_string(),
         ),
         "node" => cmd_node(rest),
@@ -7829,7 +7823,7 @@ fn main() {
 mod cli_tests {
     use super::*;
 
-    #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+    #[cfg(all(feature = "testnet-http", feature = "bench-sim", not(feature = "mainnet")))]
     #[test]
     fn testnet_cli_checks_arguments_before_startup() {
         let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();

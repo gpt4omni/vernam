@@ -8,59 +8,64 @@
 //! - Live BB84 + Decoy-State QKD Channel (`crate::qkd::Bb84Channel`)
 //! - 21M-Cap Proof-of-Pad Tokenomics & 80/20 Pad-Burn Engine (`crate::tokenomics::TokenomicsEngine`)
 //! - Proof-of-Personhood Web-of-Trust Registry (`crate::bft::WebOfTrustRegistry`)
+//!
+//! The HTTP server depends on the simulated BB84 channel. Keep its implementation
+//! gated like that channel, even when only the shared wire helpers are needed.
 
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 mod mesh;
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 mod mining_history;
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::fmt;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::path::PathBuf;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::sync::{Arc, Mutex};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::thread;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::time::{Duration, Instant};
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::address::{Network, VernamAddress};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::bft::{BftCluster, BftConfig, BftError, BinaryTx, BlockCertificate, WebOfTrustRegistry};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::entropy_beacon::{BeaconConfig, OtpChannelKey, VernamBeacon};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::p2p_node::connect_peer_timeout;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
     zeroize_slice, zeroize_u128,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::keccak::ct_eq_32;
 use crate::keccak::sha3_256;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::ots_sig::{
     OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
     uss_share_enrollment_message, verify_ots_signature,
 };
 #[cfg(all(test, not(feature = "mainnet")))]
 use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, EntropyAuditStats,
     MAX_POP_BEAVER_TRIPLES, MAX_POP_PAD_PAGES, PeerReceiptKey, PopAuditPolicy, PopAuditor,
@@ -68,16 +73,16 @@ use crate::pop_mining::{
     PopVerificationReceipt, QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root,
     sha3_page_digest, sha3_triple_digest, verify_pop_difficulty,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_NUM_VALIDATORS,
     DEFAULT_THRESHOLD, ShardedPrivateLedger,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::qkd::{Bb84Channel, OsEntropySource, QkdKeyProvider};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof,
     FinalityGuard, FraudProof, ValidatorAuthRegistry, ValidatorVoteSig, VotePhase,
@@ -85,27 +90,27 @@ use crate::safety_finality::{
 use crate::safety_finality::{
     HashOtsPublicKey, HashOtsValidatorKey, SubjectiveCheckpoint, domain_digest_256,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::storage::{
     CrashSafeChainStore, PersistedAuthCommitment, PersistedChainSnapshot,
     PersistedEquivocationRecord, PersistedExpressAccount, PersistedFinalityCheckpoint,
     PersistedShieldedSlot, PersistedSpentNullifier, PersistedValidatorVault,
     SNAPSHOT_FORMAT_VERSION,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::p2p_mesh::{
     BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD, PeerBanManager,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::tokenomics::{
     EpochContribution, FeeLane, NetworkDifficultyController, SlashingOffense, TokenomicsEngine,
     VERN_PER_VRNM, ValidatorStatus, max_cumulative_supply_at_epoch, smooth_epoch_reward,
 };
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::wire_transport::WireLinkKey;
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::wire_transport::live_wave::{
     BinaryWave, HTTP_KEEPALIVE_IDLE_TIMEOUT, MAX_HTTP_KEEPALIVE_REQUESTS, MAX_SESSION_REG_BYTES,
     MAX_WAVE_BODY_BYTES, SessionRegisterPayload, WaveError, WaveLedgerEngine, hex_encode_32,
@@ -169,52 +174,52 @@ pub fn compute_public_mining_pow_digest(
 
 /// Dedicated treasury account ID in the Express BFT ledger used to fund faucet payouts
 /// through real 2-phase BFT consensus without colliding with user account IDs `0..max_accounts`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const TREASURY_ACCOUNT_ID: u32 = u32::MAX;
 
 /// Genesis liquid supply minted inside `TokenomicsEngine` (`1_000_000 VRNM` in `vern`),
 /// strictly bounded within the hard 21,000,000 VRNM supply cap (`MAX_SUPPLY`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const GENESIS_FAUCET_TREASURY_VERN: u64 = 1_000_000 * VERN_PER_VRNM;
 
 /// Initial Express-lane balance pre-funded into [`TREASURY_ACCOUNT_ID`] at genesis,
 /// strictly backed by [`GENESIS_FAUCET_TREASURY_VERN`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const TREASURY_INITIAL_BALANCE: u64 = GENESIS_FAUCET_TREASURY_VERN;
 
 /// Domain separation constant for `POST /tx/express` sender ownership authentication.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_EXPRESS: u64 = 1;
 
 /// Domain separation constant for `POST /tx/shielded` sender ownership authentication.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_SHIELDED: u64 = 2;
 
 /// Domain separation constant for `POST /balance/private` owner balance disclosure.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_BALANCE: u64 = 3;
 
 /// Domain separation constant for authenticated generated-batch key refill via `POST /account/register`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_REGISTER: u64 = 4;
 
 /// Explicit alias for generated-batch `POST /account/register` refill domain (`CRIT-04`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_REGISTER_GENERATED: u64 = AUTH_DOMAIN_REGISTER;
 
 /// Distinct domain separation constant for explicit `(pad_id, r, s)` `POST /account/register`
 /// refills (`CRIT-04`), disjoint from `AUTH_DOMAIN_REGISTER_GENERATED (4)` and `AUTH_DOMAIN_P2P_TX (5)`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const AUTH_DOMAIN_REGISTER_EXPLICIT: u64 = 6;
 
 /// Minimum on-chain Bech32m address balance required to enroll a new account via unauthenticated
 /// `POST /uss/share` Path A (`HIGH-10`: defeats zero-cost 4,096-account permanent global DoS).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MIN_USS_ENROLL_BALANCE_VERN: u64 = 1_000;
 
 /// Compute the 128-bit `(arg2, arg3)` SHA3-256 binding digest over `(account_id, new_pad_id, r, s)`
 /// authenticated inside `AccountAuthKeyBook::refill_explicit` (`CRIT-04`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub fn compute_explicit_register_binding(
     account_id: u32,
     new_pad_id: u64,
@@ -234,47 +239,47 @@ pub fn compute_explicit_register_binding(
 }
 
 /// Maximum active single-use Carter-Wegman authentication keys retained per account.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MAX_AUTH_KEYS_PER_ACCOUNT: usize = 256;
 
 /// Maximum keys generated in a single `POST /account/register` request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MAX_REGISTER_BATCH_COUNT: usize = 64;
 
 /// Maximum pad pages accepted in a single remote `POST /pop/commit` request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_REMOTE_POP_PAD_PAGES: usize = 1024;
 
 /// Maximum Beaver triples accepted in a single remote `POST /pop/commit` request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_REMOTE_POP_BEAVER_TRIPLES: usize = 4096;
 
 /// Maximum number of recent explorer events retained in [`TestnetState::recent_events`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MAX_RECENT_EVENTS: usize = 20;
 
 /// Maximum Express payout per `/faucet` request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MAX_FAUCET_EXPRESS: u64 = 100_000;
 
 /// Maximum Shielded payout per `/faucet` request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const MAX_FAUCET_SHIELDED: u64 = 10_000;
 
 /// Maximum concurrent inbound HTTP connections before returning HTTP 503.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_CONCURRENT_CONNS: usize = 64;
 
 /// Maximum simultaneous in-flight TCP connections permitted from a single IP address (`H-6`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_CONNS_PER_IP: usize = 8;
 
 /// Maximum external P2P peer entries retained from `POST /p2p/announce`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_EXTERNAL_PEERS: usize = 64;
 
 /// Probation TTL (seconds) after which unverified `POST /p2p/announce` peers are evicted (`M-3`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const UNVERIFIED_PEER_TTL_SECS: u64 = 120;
 
 /// Maximum peers permitted from any single non-loopback IPv4 `/24` (or IPv6 `/48`) subnet
@@ -282,7 +287,7 @@ const UNVERIFIED_PEER_TTL_SECS: u64 = 120;
 pub const MAX_PEERS_PER_SUBNET: usize = 4;
 
 /// Maximum peer address string length accepted by `POST /p2p/announce`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_PEER_ADDR_LEN: usize = 128;
 
 /// Maximum distinct client IPs tracked by [`IpRateLimiter`] before oldest-entry eviction.
@@ -292,7 +297,7 @@ pub const MAX_TRACKED_IPS: usize = 4096;
 pub const DEFAULT_RATE_LIMIT_PER_SEC: u32 = 120;
 
 /// Overall wall-clock deadline for reading a single HTTP request (Slowloris defense).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Default WOTS+ Merkle tree height for deterministic devnet genesis validator keys (128 leaves).
@@ -331,7 +336,7 @@ fn devnet_genesis_validator_key_inner(validator_id: u64) -> HashOtsValidatorKey 
 
 /// Derive a deterministic devnet genesis [`HashOtsValidatorKey`] for `validator_id` (C-13).
 /// Compiled out under `--features mainnet` (`H-13`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub fn devnet_genesis_validator_key(validator_id: u64) -> HashOtsValidatorKey {
     devnet_genesis_validator_key_inner(validator_id)
 }
@@ -792,35 +797,35 @@ pub fn load_checkpoints_file(path: &Path) -> Result<Vec<SubjectiveCheckpoint>, S
 }
 
 /// Socket write timeout for HTTP responses.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default initial Beaver triple pool size for the Shielded IT-MPC lane.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const INITIAL_BEAVER_POOL_SIZE: usize = 512;
 
 /// Pre-provisioned pairwise OTP link slots per directed validator link in the Express BFT cluster.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const DEFAULT_BFT_SLOTS_PER_LINK: usize = 1_536;
 
 /// Pre-provisioned single-use Carter-Wegman block sealing heights in the Express BFT cluster.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const DEFAULT_BFT_MAX_HEIGHTS: u64 = 512;
 
 /// Pre-provisioned view-change slots per height in the Express BFT cluster.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const DEFAULT_BFT_MAX_VIEWS: u64 = 4;
 
 /// Maximum accepted HTTP request header size (16 KiB).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum accepted HTTP header count per request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_HTTP_HEADERS: usize = 64;
 
 /// Maximum accepted HTTP request body size (64 KiB).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Maximum nesting depth permitted when scanning JSON objects.
@@ -831,7 +836,7 @@ const MAX_JSON_DEPTH: usize = 32;
 // ============================================================================
 
 /// Configuration for the live Vernam (`VRNM`) testnet HTTP node.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone)]
 pub struct TestnetConfig {
     /// TCP bind address (defaults to `VRNM_BIND` env var or `"127.0.0.1:8080"`).
@@ -848,7 +853,7 @@ pub struct TestnetConfig {
     pub enforce_mining_anti_cartel: bool,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl Default for TestnetConfig {
     fn default() -> Self {
         let bind_addr =
@@ -868,7 +873,7 @@ impl Default for TestnetConfig {
 }
 
 /// Receipt returned by [`TestnetState::faucet`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaucetReceipt {
     pub account_id: u32,
@@ -881,7 +886,7 @@ pub struct FaucetReceipt {
 }
 
 /// Receipt returned by [`TestnetState::express_transfer`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpressTxReceipt {
     pub sender: u32,
@@ -897,7 +902,7 @@ pub struct ExpressTxReceipt {
 }
 
 /// Receipt returned by [`TestnetState::shielded_transfer`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShieldedTxReceipt {
     pub sender: usize,
@@ -910,7 +915,7 @@ pub struct ShieldedTxReceipt {
 }
 
 /// Balance & validator Shamir share snapshot returned by [`TestnetState::account_balance`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountBalanceSnapshot {
     pub account_id: u32,
@@ -926,7 +931,7 @@ pub struct AccountBalanceSnapshot {
 }
 
 /// Receipt returned by [`TestnetState::refresh_epoch`].
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpochRefreshReceipt {
     pub pss_epoch: u64,
@@ -943,7 +948,7 @@ pub struct EpochRefreshReceipt {
 /// Owner-authenticated private balance snapshot returned by `POST /balance/private`.
 ///
 /// Never exposes the 4 raw validator Shamir shares together.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateBalanceSnapshot {
     pub account_id: u32,
@@ -956,7 +961,7 @@ pub struct PrivateBalanceSnapshot {
 
 /// Error returned by authenticated transfer or balance operations distinguishing
 /// `401 Unauthorized` (authentication failure) from `400 Bad Request` (ledger/validation error).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticatedOpError {
     Unauthorized(String),
@@ -969,7 +974,7 @@ pub enum AuthenticatedOpError {
 
 /// Compute the canonical 128-bit Carter-Wegman authentication tag over `F_(2^127 - 1)`
 /// binding `(domain, account_id, arg1, arg2, arg3, pad_id)` under one-time key `(r, s)`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub fn compute_account_auth_tag(
     domain: u64,
     account_id: u32,
@@ -993,20 +998,20 @@ pub fn compute_account_auth_tag(
 /// Single-use Carter-Wegman authentication key `(r, s)` over `F_(2^127 - 1)`.
 ///
 /// Volatile-zeroized on `Drop` and redacted in `Debug`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 struct OneTimeAccountAuthKey {
     r: u128,
     s: u128,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl fmt::Debug for OneTimeAccountAuthKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OneTimeAccountAuthKey([REDACTED])")
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl Drop for OneTimeAccountAuthKey {
     fn drop(&mut self) {
         zeroize_u128(&mut self.r);
@@ -1014,7 +1019,7 @@ impl Drop for OneTimeAccountAuthKey {
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug)]
 struct AccountAuthEntry {
     active_keys: BTreeMap<u64, OneTimeAccountAuthKey>,
@@ -1022,7 +1027,7 @@ struct AccountAuthEntry {
     next_pad_id: u64,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl AccountAuthEntry {
     fn new() -> Self {
         Self {
@@ -1041,13 +1046,13 @@ impl AccountAuthEntry {
 ///   recorded in `burned_pad_ids` so no `pad_id` can ever be reused or replayed.
 /// - Registration lock: once an `account_id` is registered, unauthenticated re-registration
 ///   is rejected (`409 Conflict`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Default)]
 pub struct AccountAuthKeyBook {
     accounts: BTreeMap<u32, AccountAuthEntry>,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl AccountAuthKeyBook {
     /// Returns `true` if `account_id` has already been registered.
     pub fn is_registered(&self, account_id: u32) -> bool {
@@ -1394,7 +1399,7 @@ impl AccountAuthKeyBook {
 // ============================================================================
 
 /// Metadata tracked for an external peer announced to [`TestnetServer`] (M-23, H-29).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone)]
 pub struct ExternalPeerRecord {
     pub node_id: u64,
@@ -1417,12 +1422,12 @@ pub struct ExternalPeerRecord {
 /// Keyed SHA3-256 settlement authenticator binding already-authorized `TestnetState`
 /// Express/faucet transactions to `BftCluster::propose_and_finalize_authenticated_batch`
 /// (`HIGH-14`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 struct KeyedBftSettlementAuth {
     secret_key: [u8; 32],
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl KeyedBftSettlementAuth {
     fn new_random() -> Self {
         let mut secret_key = [0u8; 32];
@@ -1458,14 +1463,14 @@ impl KeyedBftSettlementAuth {
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl Drop for KeyedBftSettlementAuth {
     fn drop(&mut self) {
         zeroize_slice(&mut self.secret_key);
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl crate::safety_finality::TxAuthVerifier for KeyedBftSettlementAuth {
     fn verify_tx_auth(
         &self,
@@ -1494,7 +1499,7 @@ impl crate::safety_finality::TxAuthVerifier for KeyedBftSettlementAuth {
 
 /// H-22: Staged verified HTTP PoP submission held until epoch quorum so batch directed-Sattolo
 /// collision attribution executes before mutating `pop_replay_registry` or `tokenomics`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Clone)]
 struct StagedHttpPopSubmission {
     validator_id: u64,
@@ -1505,7 +1510,7 @@ struct StagedHttpPopSubmission {
     verified_receipt: PopVerificationReceipt,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl StagedHttpPopSubmission {
     fn encode_to(&self, out: &mut Vec<u8>) {
         let put_qkd = |buf: &mut Vec<u8>, q: &QkdTelemetry| {
@@ -1829,7 +1834,7 @@ impl StagedHttpPopSubmission {
 }
 
 /// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`, `M-16`, `M-17`, `H-13`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 struct TestnetRollbackCheckpoint {
     snapshot: PersistedChainSnapshot,
     aux_bytes: Vec<u8>,
@@ -1850,7 +1855,7 @@ struct TestnetRollbackCheckpoint {
 
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
 /// engines inside an `Arc<Mutex<TestnetState>>`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub struct TestnetState {
     pub config: TestnetConfig,
     /// Live 4-validator 2-phase BFT Express Lane cluster (`V0..V3`).
@@ -1988,7 +1993,7 @@ pub struct TestnetState {
     pub last_persist_error: Option<String>,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl TestnetState {
     /// Initialize a fresh live Vernam testnet node state from `config`.
     pub fn new(config: TestnetConfig) -> Result<Self, String> {
@@ -4511,7 +4516,7 @@ impl TestnetState {
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn validator_status_str(status: ValidatorStatus) -> &'static str {
     match status {
         ValidatorStatus::Active => "Active",
@@ -4969,7 +4974,7 @@ pub fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Parse an even-length hex byte string (accepting optional `"0x"` prefix).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     let trimmed = s.trim();
     let hex = trimmed
@@ -5131,7 +5136,7 @@ impl IpRateLimiter {
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeerSubnetKey {
     V4([u8; 3]),
@@ -5139,7 +5144,7 @@ enum PeerSubnetKey {
     Host(String),
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn parse_peer_host_port(addr: &str) -> Result<(&str, u16), &'static str> {
     if addr.is_empty()
         || addr.len() > MAX_PEER_ADDR_LEN
@@ -5170,7 +5175,7 @@ fn parse_peer_host_port(addr: &str) -> Result<(&str, u16), &'static str> {
     Ok((host, port))
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn is_ssrf_blocked_v4(v4: Ipv4Addr) -> bool {
     v4.is_link_local()
         || v4.is_multicast()
@@ -5179,7 +5184,7 @@ fn is_ssrf_blocked_v4(v4: Ipv4Addr) -> bool {
         || v4.octets() == [169, 254, 169, 254]
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn is_ssrf_blocked_host(host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return match ip {
@@ -5238,7 +5243,7 @@ pub fn pop_http_commit_sign_bytes(
 
 /// Canonical wire tag for `PopTransportProvenance` bound into both `VRNM_HTTP_POP_SUBMIT_V4`
 /// (`H-15`) and `VRNM_POP_RECEIPT_V3`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub const fn pop_provenance_wire_tag(provenance: PopTransportProvenance) -> u8 {
     match provenance {
         PopTransportProvenance::SimulatedDevnet => 0,
@@ -5336,7 +5341,7 @@ pub fn pop_http_submit_sign_bytes(
 /// `POST /pop/submit` cryptographically verifies counterparty attestation and attributes
 /// tampered `counterparty_mac` exclusively to the malicious counterparty (slashing them 50%
 /// instead of framing the honest provider!).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub fn pop_http_receipt_sign_bytes(
     peer_receipt: &BilateralDeliveryReceipt,
     provenance: PopTransportProvenance,
@@ -5384,7 +5389,7 @@ pub fn pop_http_receipt_sign_bytes(
     out
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn parse_pop_provenance_str(raw: &str) -> Result<PopTransportProvenance, &'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tier1_etsi_qkd" | "tier1" => Ok(PopTransportProvenance::Tier1EtsiQkd),
@@ -5399,7 +5404,7 @@ fn parse_pop_provenance_str(raw: &str) -> Result<PopTransportProvenance, &'stati
 /// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, preferring the
 /// permanently stored `resolved_ip` (H-29) so `peer_ip_cache` TTL expiry or eviction can never
 /// downgrade a peer to a raw hostname string.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn peer_subnet_key_with_ip(addr: &str, resolved_ip: Option<IpAddr>) -> Option<PeerSubnetKey> {
     let (host, _) = parse_peer_host_port(addr).ok()?;
     let ip_opt = resolved_ip
@@ -5437,7 +5442,7 @@ fn peer_subnet_key_with_ip(addr: &str, resolved_ip: Option<IpAddr>) -> Option<Pe
 // ============================================================================
 
 /// Parsed HTTP/1.1 request.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,
@@ -5452,7 +5457,7 @@ pub struct HttpRequest {
     pub keep_alive: bool,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl HttpRequest {
     /// Construct a JSON POST request (helper for programmatic/test callers).
     pub fn post_json(path: impl Into<String>, body: impl Into<String>) -> Self {
@@ -5504,7 +5509,7 @@ impl HttpRequest {
 }
 
 /// Serialized HTTP/1.1 response.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status_code: u16,
@@ -5513,7 +5518,7 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl HttpResponse {
     fn json(status_code: u16, status_text: &'static str, body: String) -> Self {
         Self {
@@ -5636,7 +5641,7 @@ impl HttpResponse {
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5645,7 +5650,7 @@ fn now_unix_secs() -> u64 {
 }
 
 /// Compute a canonical 32-byte commitment binding `chain.snap` to `aux_state.bin` (M-19).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn compute_snapshot_aux_commitment(
     snapshot_epoch: u64,
     snap: &PersistedChainSnapshot,
@@ -5665,7 +5670,7 @@ fn compute_snapshot_aux_commitment(
     )
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 struct DecodedTestnetAuxState {
     bound_snapshot_epoch: u64,
     bound_blocks_finalized: u64,
@@ -5696,7 +5701,7 @@ struct DecodedTestnetAuxState {
     prev_work_hash: [u8; 32],
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
@@ -5989,7 +5994,7 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
     })
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -6002,7 +6007,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Run a 4-validator unbiasable threshold entropy beacon round for `epoch` and return `gamma`.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn run_testnet_beacon_round(epoch: u64) -> Result<u128, String> {
     let cfg = BeaconConfig::bft(4).map_err(|e| format!("{e}"))?;
     let mut nodes: Vec<VernamBeacon> = (0..4u32)
@@ -6064,7 +6069,7 @@ fn run_testnet_beacon_round(epoch: u64) -> Result<u128, String> {
 
 /// Enforce optional `VRNM_API_TOKEN` bearer authentication on mutating/admin endpoints.
 /// When `VRNM_API_TOKEN` is unset or empty, requests remain open for local devnets/tests.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn check_api_auth(req: &HttpRequest) -> Result<(), HttpResponse> {
     let Ok(expected) = std::env::var("VRNM_API_TOKEN") else {
         return Ok(());
@@ -6096,12 +6101,12 @@ fn check_api_auth(req: &HttpRequest) -> Result<(), HttpResponse> {
     Ok(())
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn is_valid_http_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
@@ -6129,13 +6134,13 @@ fn is_valid_http_header_name(name: &str) -> bool {
         })
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn has_disallowed_header_value_bytes(val: &str) -> bool {
     val.bytes()
         .any(|b| b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 enum HttpReadError {
     CleanEof,
     RateLimited,
@@ -6143,13 +6148,13 @@ enum HttpReadError {
     BadRequest(String),
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[inline]
 fn is_wave_binary_path(path: &str) -> bool {
     matches!(path, "/tx/wave" | "/p2p/wave")
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 #[inline]
 fn is_session_register_path(path: &str) -> bool {
     matches!(path, "/session/register" | "/p2p/session")
@@ -6158,7 +6163,7 @@ fn is_session_register_path(path: &str) -> bool {
 /// Read and parse a single HTTP/1.1 request from `stream` with an overall wall-clock deadline,
 /// persistent keep-alive buffer preservation, route-aware binary body limits (`HTTP 413`),
 /// and strict request-smuggling / control-byte / header-count hardening.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn read_http_request_buffered(
     stream: &mut TcpStream,
     raw: &mut Vec<u8>,
@@ -6492,14 +6497,14 @@ fn read_http_request_buffered(
     })
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 struct ConnSlotGuard {
     active: Arc<AtomicUsize>,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip: Option<IpAddr>,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl Drop for ConnSlotGuard {
     fn drop(&mut self) {
         if let Some(ip) = self.ip {
@@ -6518,7 +6523,7 @@ impl Drop for ConnSlotGuard {
 /// Acquire both a per-IP active connection slot (`<= MAX_CONNS_PER_IP`, `H-6`) AND a global
 /// active connection slot (`<= MAX_CONCURRENT_CONNS`), returning `Err(true)` on per-IP saturation
 /// and `Err(false)` on global saturation.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 fn try_acquire_conn_slot(
     active: &Arc<AtomicUsize>,
     per_ip: &Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -6565,30 +6570,30 @@ fn try_acquire_conn_slot(
 }
 
 /// Default wake cadence for the background external peer health probe loop (`10s`).
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const PEER_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Maximum number of peers probed per background health-check cycle.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const PEER_HEALTH_MAX_PER_CYCLE: usize = 8;
 
 /// Age in seconds after which a verified peer is re-probed to confirm live health.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const PEER_HEALTH_STALE_SECS: u64 = 30;
 
 /// Maximum peers targeted per mined block gossip fan-out.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_MINED_BLOCK_GOSSIP_PEERS: usize = 16;
 
 /// Maximum concurrent background gossip fan-out tasks.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 const MAX_CONCURRENT_GOSSIP_TASKS: usize = 4;
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 static ACTIVE_MINED_BLOCK_GOSSIP_TASKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Zero-external-crate, VPS-ready live Vernam (`VRNM`) Testnet HTTP/1.1 Server + Web Explorer.
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub struct TestnetServer {
     listener: TcpListener,
     state: Arc<Mutex<TestnetState>>,
@@ -6600,14 +6605,14 @@ pub struct TestnetServer {
     probe_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl Drop for TestnetServer {
     fn drop(&mut self) {
         self.stop_peer_health_probe_loop();
     }
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 impl TestnetServer {
     /// Bind a new [`TestnetServer`] on `config.bind_addr` and initialize all live Vernam engines.
     pub fn bind(mut config: TestnetConfig) -> io::Result<Self> {

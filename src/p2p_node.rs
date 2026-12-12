@@ -10876,7 +10876,7 @@ pub fn discover_network_peers(seed_url: &str) -> Result<Vec<PeerInfo>, String> {
 }
 
 /// Fetch one bounded response from an operator-configured literal peer.
-#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 pub(crate) fn fetch_mining_peer(addr: SocketAddr, path: &str, hardened: bool) -> Option<String> {
     let (status, body, _) = http_request_pinned_ip_with_policy(
         &addr.to_string(), Some(addr.ip()), "GET", path, None, None, &[],
