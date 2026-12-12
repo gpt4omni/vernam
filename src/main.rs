@@ -211,7 +211,8 @@ NETWORK & GATEWAY COMMANDS:
                                         Start an independent decentralized P2P validator node
   validator [--id 0] [--committee 4] [--bind 127.0.0.1:9100] [--http 127.0.0.1:9200] [--peers 1=ip:port,...] [--max-epochs N]
                                         Start a single-share multi-host IT-MPC validator daemon
-  testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened] [--peer <HOST:PORT> ...]
+  testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened] [--validator-keys <path>]
+          [--validator-keys-export <path>] [--peer <HOST:PORT> ...]
           [--validator-id <u64>] [--wave-key-file <path>] [--genesis-alloc <acct:amt,...>]
                                         Start live testnet node + web explorer + batched binary wave engine
   bench-live [--nodes <h1:p1,h2:p2,...>] [--waves 32] [--wave-size 16384] [--sessions 8] [--chain-id 2]
@@ -4908,8 +4909,43 @@ fn cmd_hw_entropy() -> Result<(), String> {
 }
 
 #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+fn validate_testnet_args(args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        let (key, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let key = if key == "--validator-pubkeys" { "--validator-keys" } else { key };
+        if !matches!(key, "--peer" | "--genesis-alloc") && !seen.insert(key) {
+            return Err(format!("duplicate testnet argument '{key}'"));
+        }
+        match key {
+            "--hardened" if inline.is_none() => continue,
+            "--hardened" => return Err("--hardened does not take a value".to_string()),
+            "--bind" | "--data-dir" | "--validator-keys" | "--validator-keys-export"
+            | "--validator-id" | "--wave-key-file" | "--peer" | "--genesis-alloc" => {}
+            _ => return Err(format!("unknown testnet argument '{key}'")),
+        }
+        let value = inline.or_else(|| iter.next())
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("--") && *v != "-h")
+            .ok_or_else(|| format!("missing value for {key}"))?;
+        if key == "--peer" {
+            for addr in value.split(',') {
+                vernam_rs::p2p_node::parse_host_port(addr.trim())
+                    .map_err(|e| format!("invalid --peer: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 fn cmd_testnet(args: &[String]) -> Result<(), String> {
     use std::net::{SocketAddr, ToSocketAddrs};
+    if matches!(args, [arg] if arg == "-h" || arg == "--help") {
+        print_help();
+        return Ok(());
+    }
+    validate_testnet_args(args)?;
     let mut cfg = TestnetConfig::default();
     if let Some(bind) = get_flag(args, "--bind") {
         cfg.bind_addr = bind;
@@ -4940,8 +4976,6 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    let (validator_keys, explicit_keys) =
-        resolve_server_validator_keys(args, hardened, 4, "vrnm testnet")?;
     let validator_id: u64 = match get_flag(args, "--validator-id") {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --validator-id <u64>")?,
         None => 0,
@@ -4955,6 +4989,14 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    let mut genesis_allocs: Vec<(u32, u64)> = Vec::new();
+    for raw in get_all_flags(args, "--genesis-alloc") {
+        let parsed = vernam_rs::wire_transport::live_wave::parse_genesis_allocs(&raw)?;
+        genesis_allocs.extend(parsed);
+    }
+
+    let (validator_keys, explicit_keys) =
+        resolve_server_validator_keys(args, hardened, 4, "vrnm testnet")?;
     let wave_key = if let Some(path) = get_flag(args, "--wave-key-file") {
         Some(vernam_rs::wire_transport::live_wave::load_or_create_wave_key(
             Path::new(&path),
@@ -4971,12 +5013,6 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let mut genesis_allocs: Vec<(u32, u64)> = Vec::new();
-    for raw in get_all_flags(args, "--genesis-alloc") {
-        let parsed = vernam_rs::wire_transport::live_wave::parse_genesis_allocs(&raw)?;
-        genesis_allocs.extend(parsed);
-    }
-
     let server = TestnetServer::bind(cfg.clone())
         .map_err(|e| format!("failed to bind testnet server on {}: {e}", cfg.bind_addr))?;
     {
@@ -4990,6 +5026,8 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         }
         if let Some(wk) = wave_key {
             guard.set_wave_p2p_auth(validator_id, wk);
+        } else {
+            guard.wave_engine.local_validator_id = validator_id;
         }
         if !wave_peers.is_empty() {
             guard.set_wave_peers(wave_peers.clone());
@@ -7786,6 +7824,31 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
+    #[test]
+    fn testnet_cli_checks_arguments_before_startup() {
+        let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for invalid in [
+            "--bind",
+            "--data-dir --hardened",
+            "--validator-keys=",
+            "--validator-keys file --validator-pubkeys alternate",
+            "--hardened=false",
+            "--hardend",
+            "--peer missing-port",
+            "--peer localhost:9000,",
+            "--bind a:10 --bind=b:20",
+        ] {
+            assert!(validate_testnet_args(&args(invalid)).is_err(), "{invalid}");
+        }
+        validate_testnet_args(&args(
+            "--peer [::1]:8080 --peer=localhost:8081,localhost:8082 --hardened \
+             --validator-pubkeys keys.json --genesis-alloc 1:20 --genesis-alloc=2:20",
+        ))
+        .unwrap();
+        cmd_testnet(&args("--help")).unwrap();
+    }
 
     #[test]
     fn test_repeat_send_auto_nonce_produces_unique_tx_hashes() {
