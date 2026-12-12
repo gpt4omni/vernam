@@ -274,14 +274,14 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"));
-        }
         self.skip_ws();
         let b = self
             .peek()
             .ok_or_else(|| format!("unexpected EOF at offset {}", self.pos))?;
         match b {
+            b'{' | b'[' if depth >= MAX_JSON_DEPTH => Err(format!(
+                "JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"
+            )),
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
             b'"' => self.parse_string().map(JsonValue::Str),
@@ -369,6 +369,13 @@ impl<'a> JsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|e| format!("unicode escape UTF-8 error: {e}"))?;
+        // from_str_radix accepts a leading '+', which JSON escapes cannot contain.
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid hex in unicode escape at offset {}",
+                self.pos
+            ));
+        }
         let val = u16::from_str_radix(s, 16)
             .map_err(|e| format!("invalid hex in unicode escape: {e}"))?;
         self.pos += 4;
@@ -615,17 +622,14 @@ pub fn verify_genesis_bytes(raw: &[u8]) -> Result<GenesisSummary, NodeError> {
             "testnet chain_id=2 requires address_hrp 'tvrnm', got '{address_hrp}'"
         )));
     }
-    if let Some(JsonValue::Str(net)) = obj.get("network") {
-        match net.as_str() {
-            "mainnet" if chain_id != 1 || address_hrp != "vrnm" => {
-                return Err(NodeError::GenesisInvalid(
-                    "network='mainnet' requires chain_id=1 and address_hrp='vrnm'".to_string(),
-                ));
-            }
-            "testnet" if chain_id != 2 || address_hrp != "tvrnm" => {
-                return Err(NodeError::GenesisInvalid(
-                    "network='testnet' requires chain_id=2 and address_hrp='tvrnm'".to_string(),
-                ));
+    if obj.contains_key("network") {
+        let network = require_str(obj, "network")?;
+        match (chain_id, network) {
+            (1, "mainnet") | (2, "testnet") => {}
+            (1 | 2, _) | (_, "mainnet" | "testnet" | "") => {
+                return Err(NodeError::GenesisInvalid(format!(
+                    "network '{network}' does not match chain_id={chain_id}"
+                )));
             }
             _ => {}
         }
@@ -952,7 +956,7 @@ pub struct MinimalNodeServer {
 }
 
 impl MinimalNodeServer {
-    /// Open or initialize the Ring-2 [`DurableKernel`] (fail-closed) and bind TCP listener.
+    /// Bind the TCP listener before opening or initializing the Ring-2 [`DurableKernel`].
     pub fn bind_and_open(cfg: &ServeConfig) -> Result<Self, NodeError> {
         let (chain_id, committee_root, genesis_sha256) = if let Some(ref gpath) = cfg.genesis_path {
             let summary = verify_genesis_file(gpath)?;
@@ -967,6 +971,11 @@ impl MinimalNodeServer {
             (1u64, h.finalize(), None)
         };
 
+        // A failed bind must not initialize a fresh data directory for this chain.
+        let listener = TcpListener::bind(&cfg.bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+
         let mut manifest_seed = load_or_create_manifest_seed(&cfg.data_dir)?;
         let boot_nonce = read_os_random_32(b"VRNM-MINIMAL-BOOT-NONCE-V1")?;
         let dk_res = DurableKernel::open_or_genesis(
@@ -979,10 +988,6 @@ impl MinimalNodeServer {
         );
         volatile_zero_bytes(&mut manifest_seed);
         let dk = dk_res?;
-
-        let listener = TcpListener::bind(&cfg.bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener.local_addr()?;
 
         Ok(Self {
             listener,
@@ -1122,7 +1127,16 @@ fn handle_http_connection(
     let mut chunk = [0u8; 1024];
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                let _ = write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"incomplete HTTP headers\"}\n",
+                    &[],
+                );
+                return;
+            }
             Ok(n) => {
                 if req_buf.len() + n > MAX_HTTP_REQUEST_BYTES {
                     let _ = write_http_response(
@@ -1184,12 +1198,12 @@ fn handle_http_connection(
         );
         return;
     };
-    if parts.next().is_none() {
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
         let _ = write_http_response(
             stream,
             "400 Bad Request",
             "application/json",
-            "{\"error\":\"missing HTTP version\"}\n",
+            "{\"error\":\"invalid HTTP request line\"}\n",
             &[],
         );
         return;
@@ -1299,12 +1313,19 @@ mod tests {
     }
 
     fn http_get(addr: SocketAddr, path: &str) -> (u16, String, String) {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        http_request(addr, &req)
+    }
+
+    fn http_request(addr: SocketAddr, req: &str) -> (u16, String, String) {
         let mut stream = TcpStream::connect(addr).expect("connect test server");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set timeout");
-        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).expect("write request");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("finish request");
         let mut resp = String::new();
         stream.read_to_string(&mut resp).expect("read response");
         let (headers, body) = resp
@@ -1405,6 +1426,82 @@ mod tests {
             verify_genesis_bytes(&oversized),
             Err(NodeError::GenesisTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn test_genesis_json_limits_apply_to_empty_containers_and_escapes() {
+        let nested = |n| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(
+            JsonParser::new(&nested(MAX_JSON_DEPTH))
+                .parse_root()
+                .is_ok()
+        );
+        assert!(
+            JsonParser::new(&nested(MAX_JSON_DEPTH + 1))
+                .parse_root()
+                .is_err()
+        );
+        assert!(JsonParser::new(r#""\u0041""#).parse_root().is_ok());
+        assert!(JsonParser::new(r#""\u+041""#).parse_root().is_err());
+    }
+
+    #[test]
+    fn test_network_name_matches_chain_when_present() {
+        for name in ["mainnet", "testnet"] {
+            let path = workspace_root().join(format!("genesis/{name}.json"));
+            let json = fs::read_to_string(path).expect("read genesis");
+            for replacement in ["false", "null", r#""typo""#] {
+                let changed = json.replace(&format!("\"{name}\""), replacement);
+                assert!(matches!(
+                    verify_genesis_bytes(changed.as_bytes()),
+                    Err(NodeError::GenesisInvalid(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_failed_bind_does_not_initialize_a_store() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve address");
+        let dir = temp_data_dir("bind_failure");
+        let cfg = ServeConfig {
+            bind_addr: occupied.local_addr().expect("occupied address").to_string(),
+            data_dir: dir.clone(),
+            genesis_path: None,
+        };
+        assert!(matches!(
+            MinimalNodeServer::bind_and_open(&cfg),
+            Err(NodeError::Io(e)) if e.kind() == ErrorKind::AddrInUse
+        ));
+        let untouched = fs::read_dir(&dir).expect("list data dir").next().is_none();
+        fs::remove_dir_all(dir).expect("remove data dir");
+        assert!(untouched, "failed bind should not create kernel files");
+    }
+
+    #[test]
+    fn test_health_checks_require_a_complete_http_request() {
+        let dir = temp_data_dir("health_requests");
+        let server = MinimalNodeServer::bind_and_open(&ServeConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            data_dir: dir.clone(),
+            genesis_path: None,
+        })
+        .expect("open server");
+        let addr = server.local_addr();
+        let shutdown = server.shutdown_flag();
+        let handle = thread::spawn(move || server.serve_until_shutdown().expect("serve"));
+        let codes = [
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\n",
+            "GET /healthz invalid\r\n\r\n",
+            "GET /ready HTTP/1.1 extra\r\n\r\n",
+            "GET /healthz HTTP/1.0\r\n\r\n",
+            "POST /healthz HTTP/1.1\r\n\r\n",
+        ]
+        .map(|req| http_request(addr, req).0);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("shutdown");
+        fs::remove_dir_all(dir).expect("remove data dir");
+        assert_eq!(codes, [400, 400, 400, 200, 405]);
     }
 
     #[test]
