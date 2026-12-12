@@ -54,7 +54,8 @@ validate_abs_safe_dir() {
 }
 
 validate_config() {
-    if [[ ! "${VRNM_BIND}" =~ ^[0-9A-Za-z.\[\]:-]+:[0-9]{1,5}$ ]]; then
+    local bind_re='^([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$'
+    if [[ ! "${VRNM_BIND}" =~ ${bind_re} ]]; then
         err "Invalid VRNM_BIND='${VRNM_BIND}': must match host:port (e.g., 127.0.0.1:8080)."
     fi
     if [[ ! "${VRNM_PORT}" =~ ^[0-9]{1,5}$ ]] || (( 10#${VRNM_PORT} < 1 || 10#${VRNM_PORT} > 65535 )); then
@@ -124,8 +125,8 @@ ensure_rust() {
         warn "Rust / Cargo toolchain not found. This script does NOT execute unverified remote curl|sh installers."
         cat >&2 <<'EOF'
 
-Please install Rust >= 1.85 (edition 2024) manually first - e.g. via your OS
-package manager (`apt install rustc cargo` if >= 1.85) or a verified rustup
+Please install Rust >= 1.94 (edition 2024) manually first - e.g. via your OS
+package manager (`apt install rustc cargo` if >= 1.94) or a verified rustup
 installer from https://rustup.rs - then re-run:
 
   sudo bash deploy/vps-setup.sh
@@ -137,16 +138,9 @@ EOF
     rustc_ver="$(rustc --version | awk '{print $2}')"
     major_ver="$(printf '%s' "${rustc_ver}" | cut -d. -f1)"
     minor_ver="$(printf '%s' "${rustc_ver}" | cut -d. -f2)"
-    if [[ "${major_ver}" =~ ^[0-9]+$ ]] && [[ "${minor_ver}" =~ ^[0-9]+$ ]]; then
-        if (( major_ver < 1 || (major_ver == 1 && minor_ver < 85) )); then
-            if command -v rustup >/dev/null 2>&1; then
-                log "Updating Rust (${rustc_ver} < 1.85 required for edition 2024)..."
-                rustup update stable
-                rustup default stable
-            else
-                err "Rust ${rustc_ver} is too old for edition 2024 (requires >= 1.85). Please upgrade Rust."
-            fi
-        fi
+    if [[ ! "${major_ver}" =~ ^[0-9]+$ || ! "${minor_ver}" =~ ^[0-9]+$ ]] ||
+        (( major_ver < 1 || (major_ver == 1 && minor_ver < 94) )); then
+        err "Vernam requires Rust >= 1.94. Select a supported toolchain before installing (found ${rustc_ver})."
     fi
 
     log "Using $(rustc --version) / $(cargo --version)"
@@ -355,21 +349,32 @@ configure_firewall() {
     # M-29: NEVER expose plaintext HTTP port 8080 publicly via UFW!
     if command -v ufw >/dev/null 2>&1; then
         if run_root ufw status 2>/dev/null | grep -qi "Status: active"; then
-            log "UFW is active; keeping plaintext port ${VRNM_PORT}/tcp CLOSED externally (terminate TLS on 443/tcp via Caddy)."
+            log "UFW is active; leaving firewall rules unchanged (terminate TLS on 443/tcp via Caddy)."
         else
             log "UFW installed but inactive; skipping firewall rule."
         fi
     fi
 }
 
+probe_url() {
+    local host="${VRNM_BIND%:*}"
+    case "${host}" in
+        0.0.0.0) host=127.0.0.1 ;;
+        '[::]') host='[::1]' ;;
+    esac
+    printf 'http://%s:%s' "${host}" "${VRNM_PORT}"
+}
+
 wait_for_health() {
-    local health_url="http://127.0.0.1:${VRNM_PORT}/health"
+    local health_url
+    health_url="$(probe_url)/health"
     log "Waiting for node health check at ${health_url}..."
 
     local i
     for (( i = 1; i <= 30; i++ )); do
-        if curl -fsS --max-time 2 "${health_url}" >/dev/null 2>&1; then
-            log "Vernam node is healthy on loopback!"
+        if run_root systemctl is-active --quiet "${VRNM_SERVICE}" &&
+            curl --noproxy '*' -fsS --max-time 2 "${health_url}" >/dev/null 2>&1; then
+            log "Vernam node is healthy at ${health_url}!"
             return
         fi
         sleep 1
@@ -381,15 +386,16 @@ wait_for_health() {
 }
 
 print_summary() {
-    local local_url="http://127.0.0.1:${VRNM_PORT}"
+    local local_url
+    local_url="$(probe_url)"
 
     cat <<EOF
 
 ====================================================================
-  Vernam (VRNM) Hardened Node is LIVE (Loopback-Bound)
+  Vernam (VRNM) Hardened Node is LIVE
 ====================================================================
 
-  Loopback URL  : ${local_url}
+  Probe URL     : ${local_url}
   Health Check  : ${local_url}/health
   Data Dir      : ${VRNM_DATA_DIR} (mode 0700, owner ${VRNM_USER})
   Validator Keys: ${VRNM_VALIDATOR_KEYS}
@@ -407,7 +413,7 @@ print_summary() {
          vrnm wallet status --node "\$VRNM_NODE"
 
   SECURITY NOTE:
-    - Plaintext port ${VRNM_PORT}/tcp is bound to loopback and NOT opened on UFW.
+    - HTTP is bound to ${VRNM_BIND}. This installer added no UFW rules.
     - NEVER restore an old snapshot/backup of burned OTP/OTS/USS WAL files!
 ====================================================================
 EOF
@@ -419,13 +425,15 @@ main() {
     install_system_packages
     ensure_rust
     resolve_source_dir
+    check_validator_keys
     build_and_install_binary
     configure_user_and_dirs
-    check_validator_keys
     install_systemd_service
     configure_firewall
     wait_for_health
     print_summary
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

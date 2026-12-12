@@ -27,7 +27,7 @@ sudo bash deploy/vps-setup.sh
 
 What `vps-setup.sh` does (idempotently):
 1. Installs `build-essential`, `curl`, and `git` if missing.
-2. Verifies an existing Rust >= 1.85 toolchain (refuses unverified remote `curl|sh` installers).
+2. Verifies an existing Rust >= 1.94 toolchain (refuses unverified remote `curl|sh` installers).
 3. Compiles `cargo build --release --offline --no-default-features --features mainnet,simd` and installs `/usr/local/bin/vrnm` (plus `/usr/local/bin/vernam-rs`).
 4. Creates a dedicated non-login system user `vernam` and `/var/lib/vernam` (`0700`).
 5. Verifies `/etc/vernam/validators.json` exists and installs the hardened `vernam-testnet.service` (`ProtectSystem=strict`, `ReadWritePaths=${VRNM_DATA_DIR}`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectHome=true`, `UMask=0077`) bound to `127.0.0.1:8080` by default.

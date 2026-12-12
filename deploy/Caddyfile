@@ -25,6 +25,9 @@
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-For {remote_host}
 		health_uri /health
+		health_headers {
+			Host localhost
+		}
 		health_interval 15s
 		health_timeout 3s
 		transport http {
