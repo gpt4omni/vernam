@@ -21,7 +21,7 @@
 //!    - Shards execute and commit in parallel across CPU cores via `std::thread::scope` (zero
 //!      external runtime crates).
 //!    - Every wave writes an immutable (`create_new`) CW-MAC-authenticated shard state snapshot
-//!      (`session_state_{seq}.bin` + `sync_all` + dir `sync_all`) and cryptographically anchors its
+//!      (`session_state_{seq}.bin` + `sync_all`, next to the kernel's own files) and anchors its
 //!      `wave_state_root` (committing the snapshot BLAKE3 digest and an AVX-512IFMA `F_(2^127 - 1)`
 //!      polynomial commitment over all wave transactions) inside a real `vernam_persist::DurableKernel`
 //!      commit gated by a real 3-of-4 BFT committee WOTS+ `VerifiedQuorumCert<PhaseHeaderFinality>`,
@@ -85,6 +85,19 @@ const PAD_PAGE_LEN: usize = 136;
 const SHARD_STATE_MAGIC: [u8; 8] = *b"VRNMSL1S";
 /// Version 2 replaced SHA3-256 with BLAKE3 in the pads, snapshot digest, and state root.
 const SHARD_STATE_FORMAT_VERSION: u16 = 2;
+/// Directory of the shard's `DurableKernel`, which also holds the shard state snapshots.
+///
+/// `DurableKernel` syncs this directory after writing its own payloads and before it renames
+/// `MANIFEST.current`. That also makes the snapshot's directory entry durable before anything can
+/// refer to it, so a wave needs no directory sync of its own.
+const KERNEL_DIR: &str = "kernel";
+
+/// Path of the shard state snapshot for `seq`.
+fn snapshot_path(shard_dir: &Path, seq: u64) -> PathBuf {
+    shard_dir
+        .join(KERNEL_DIR)
+        .join(format!("session_state_{seq}.bin"))
+}
 
 const SESSION_PAD_PAGE: Domain = Domain::new("Vernam durable session pad page V2");
 const WAVE_POLY_CHALLENGE: Domain = Domain::new("Vernam durable wave polynomial challenge V2");
@@ -890,7 +903,7 @@ impl SessionDelegatedShard {
         }
         let dir = storage_dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let kernel_dir = dir.join("kernel");
+        let kernel_dir = dir.join(KERNEL_DIR);
 
         let mut balances = Vec::with_capacity(genesis_accounts.len());
         let mut account_pubkeys = Vec::with_capacity(genesis_accounts.len());
@@ -980,7 +993,7 @@ impl SessionDelegatedShard {
         committee: Option<ShardCommittee>,
     ) -> Result<Self, DurableSessionError> {
         let dir = storage_dir.as_ref().to_path_buf();
-        let kernel_dir = dir.join("kernel");
+        let kernel_dir = dir.join(KERNEL_DIR);
         let kernel = DurableKernel::open_existing(&kernel_dir, chain_id, manifest_seed, boot_nonce)?;
         if kernel.header().shard_id() != shard_id {
             return Err(DurableSessionError::ShardIdMismatch {
@@ -994,8 +1007,7 @@ impl SessionDelegatedShard {
         let snapshot_seed = derive_snapshot_mac_seed(&manifest_seed, shard_id);
         let snapshot_mac_key = RotatingManifestKey::new(snapshot_seed);
 
-        let snap_path = dir.join(format!("session_state_{committed_seq}.bin"));
-        let raw = fs::read(&snap_path)?;
+        let raw = fs::read(snapshot_path(&dir, committed_seq))?;
         let decoded = decode_and_verify_snapshot(
             &raw,
             chain_id,
@@ -1035,7 +1047,7 @@ impl SessionDelegatedShard {
         }
 
         // Prune any uncommitted orphan session_state_{k}.bin strictly above committed_seq.
-        cleanup_orphan_session_snapshots(&dir, committed_seq)?;
+        cleanup_orphan_session_snapshots(&kernel_dir, committed_seq)?;
 
         Ok(Self {
             chain_id,
@@ -1601,10 +1613,10 @@ impl SessionDelegatedShard {
             .collect();
 
         // Step 1 (Durability): Serialize immutable CW-MAC-authenticated `session_state_{new_seq}.bin`,
-        // compute its BLAKE3 digest and deterministic `wave_state_root`, write with `create_new`,
-        // and `sync_all()` + parent dir `sync_all()` BEFORE `DurableKernel` advances `MANIFEST.current`!
+        // compute its BLAKE3 digest and deterministic `wave_state_root`, and write with `create_new`.
+        // Step 2 makes it durable BEFORE `DurableKernel` advances `MANIFEST.current`!
         let balances_copy = self.scratch.work_balances.clone();
-        let wave_state_root = compute_snapshot_body_digest_and_write(
+        let (wave_state_root, snapshot) = compute_snapshot_body_digest_and_write(
             &self.storage_dir,
             chain_id,
             shard_id,
@@ -1652,33 +1664,44 @@ impl SessionDelegatedShard {
             epoch_barrier: None,
         };
 
-        let commit_res = (|| -> Result<[u8; 32], DurableSessionError> {
-            let candidate = self.kernel.preview_candidate_header(&proposal)?;
-            let header_digest = candidate.compute_header_hash();
-            proposal.proposed_header_hash = header_digest;
-            proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
+        let commit_res = std::thread::scope(|scope| -> Result<[u8; 32], DurableSessionError> {
+            // The snapshot reaches the disk while the committee signs. Nothing signed here leaves
+            // this process, and the kernel commits only after both have succeeded.
+            let snapshot_sync = scope.spawn(move || snapshot.sync_all());
+            let signed = (|| {
+                let candidate = self.kernel.preview_candidate_header(&proposal)?;
+                let header_digest = candidate.compute_header_hash();
+                proposal.proposed_header_hash = header_digest;
+                proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
 
-            let qc = self
-                .committee
-                .as_mut()
-                .expect("checked committee is_some")
-                .sign_and_mint_finality_qc(
-                    chain_id,
-                    shard_id,
-                    self.kernel.header().epoch(),
-                    new_height,
-                    0,
-                    header_digest,
-                )?;
-            let committed_header = self.kernel.commit_wave(&proposal, &qc)?;
+                self.committee
+                    .as_mut()
+                    .expect("checked committee is_some")
+                    .sign_and_mint_finality_qc(
+                        chain_id,
+                        shard_id,
+                        self.kernel.header().epoch(),
+                        new_height,
+                        0,
+                        header_digest,
+                    )
+            })();
+            snapshot_sync
+                .join()
+                .map_err(|_| DurableSessionError::Io("snapshot sync thread panicked".into()))??;
+            let committed_header = self.kernel.commit_wave(&proposal, &signed?)?;
             Ok(committed_header.compute_header_hash())
-        })();
+        });
 
         let kernel_header_hash = match commit_res {
             Ok(h) => h,
             Err(err) => {
                 // Clean up uncommitted snapshot file and staged markers (zero RAM mutation!).
-                let _ = fs::remove_file(self.storage_dir.join(format!("session_state_{new_seq}.bin")));
+                // A halted kernel may already have moved `MANIFEST.current` to `new_seq`, so its
+                // snapshot stays: reopening needs it, or removes it as an orphan.
+                if !self.kernel.is_io_halted() {
+                    let _ = fs::remove_file(snapshot_path(&self.storage_dir, new_seq));
+                }
                 for &sid in &self.scratch.staged_touched_sessions {
                     self.scratch.staged_session_seen[sid as usize] = false;
                 }
@@ -1728,7 +1751,7 @@ impl SessionDelegatedShard {
         balances: &[u64],
         staged_overrides: Option<&[(u32, u64, u64)]>,
     ) -> Result<[u8; 32], DurableSessionError> {
-        compute_snapshot_body_digest_and_write(
+        let (wave_state_root, snapshot) = compute_snapshot_body_digest_and_write(
             &self.storage_dir,
             self.chain_id,
             self.shard_id,
@@ -1747,7 +1770,13 @@ impl SessionDelegatedShard {
             staged_overrides,
             &self.snapshot_mac_key,
             &mut self.scratch.snap_buf,
-        )
+        )?;
+        snapshot.sync_all()?;
+        // Genesis has no kernel commit after it, so sync the snapshot's directory entry here, and
+        // the entry of the kernel directory itself.
+        File::open(self.storage_dir.join(KERNEL_DIR))?.sync_all()?;
+        File::open(&self.storage_dir)?.sync_all()?;
+        Ok(wave_state_root)
     }
 }
 
@@ -2126,8 +2155,10 @@ fn compute_wave_state_root(
 
 /// Serialize full shard state (balances, pubkeys, used WOTS+ leaves, active sessions + nonces +
 /// spent caps) into `buf`, compute deterministic `wave_state_root`, authenticate with a fresh
-/// salted rotating `OneTimeCwKey` MAC, write immutably via `create_new(true)`, and `sync_all()`
-/// both file and parent directory!
+/// salted rotating `OneTimeCwKey` MAC, and write immutably via `create_new(true)`.
+///
+/// The returned file is NOT durable yet: the caller must `sync_all()` it before `DurableKernel`
+/// commits `seq`.
 #[allow(clippy::too_many_arguments)]
 fn compute_snapshot_body_digest_and_write(
     dir: &Path,
@@ -2148,7 +2179,7 @@ fn compute_snapshot_body_digest_and_write(
     staged_overrides: Option<&[(u32, u64, u64)]>,
     mac_key: &RotatingManifestKey,
     buf: &mut Vec<u8>,
-) -> Result<[u8; 32], DurableSessionError> {
+) -> Result<([u8; 32], File), DurableSessionError> {
     buf.clear();
     let mut mac_salt = [0u8; 16];
     fill_os_random(&mut mac_salt);
@@ -2238,17 +2269,12 @@ fn compute_snapshot_body_digest_and_write(
         .map_err(|_| DurableSessionError::SnapshotMacVerificationFailed)?;
     buf.extend_from_slice(&mac);
 
-    let snap_path = dir.join(format!("session_state_{seq}.bin"));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&snap_path)?;
-        f.write_all(buf)?;
-        f.sync_all()?;
-    }
-    File::open(dir)?.sync_all()?;
-    Ok(wave_state_root)
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(snapshot_path(dir, seq))?;
+    file.write_all(buf)?;
+    Ok((wave_state_root, file))
 }
 
 struct DecodedSnapshot {
@@ -3444,7 +3470,7 @@ mod tests {
         }
 
         // Flip 1 bit in persisted `session_state_1.bin` on disk -> cold reboot MUST fail closed!
-        let snap_path = dir.join("session_state_1.bin");
+        let snap_path = snapshot_path(&dir, 1);
         let mut bytes = fs::read(&snap_path).unwrap();
         bytes[140] ^= 0x01;
         fs::write(&snap_path, &bytes).unwrap();
@@ -3461,5 +3487,124 @@ mod tests {
         .expect("tampered snapshot must fail closed");
         assert_eq!(err, DurableSessionError::SnapshotMacVerificationFailed);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One shard with a registered session, and a function that signs its next payments.
+    fn shard_with_session(
+        dir: &Path,
+    ) -> (SessionDelegatedShard, impl Fn(u64) -> SessionTx + use<>) {
+        let (chain_id, shard_id) = (0x5652_4E4D, 0u16);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 3).unwrap();
+        let bob = PqSignerKey::from_seed([0xB2u8; 32], 2).unwrap();
+        let committee = ShardCommittee::derive_for_shard(chain_id, shard_id, 3).unwrap();
+        let secret = SessionSecretKey::derive_from_seed(&[0xEEu8; 32], chain_id, shard_id, 0, 0);
+        let payload = SessionDelegationPayload {
+            version: SESSION_CERT_VERSION,
+            chain_id,
+            shard_id,
+            account_id: 0,
+            session_id: 0,
+            start_epoch: 1,
+            expiry_epoch: 10,
+            max_spend_cap_vern: 50_000_000,
+            nonce_floor: 1,
+            nonce_ceil: 10_000,
+            cw_mac_key_commitment: secret.compute_commitment(chain_id, shard_id, 0, 0, 1, 10),
+        };
+        let cert = SessionDelegationCert::sign(&alice, 0, payload).unwrap();
+        let mut shard = SessionDelegatedShard::create_genesis(
+            dir,
+            chain_id,
+            shard_id,
+            committee,
+            [0x42u8; 32],
+            1,
+            &[
+                (alice.public_key(), 100_000_000),
+                (bob.public_key(), 10_000_000),
+            ],
+        )
+        .unwrap();
+        shard.register_session(&cert, secret.duplicate()).unwrap();
+        let pay = move |nonce| {
+            secret
+                .sign_tx(chain_id, shard_id, 0, 0, 1, 2_500, MIN_BASE_FEE_VERN, nonce)
+                .unwrap()
+        };
+        (shard, pay)
+    }
+
+    fn reopen(dir: &Path) -> Result<SessionDelegatedShard, DurableSessionError> {
+        SessionDelegatedShard::reopen_existing(
+            dir,
+            0x5652_4E4D,
+            0,
+            [0x42u8; 32],
+            [0xEEu8; 32],
+            None,
+        )
+    }
+
+    #[test]
+    fn failure_after_the_commit_point_keeps_the_snapshot_needed_to_reopen() {
+        let dir = std::env::temp_dir().join(format!("vernam_after_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+
+        // A directory in place of `MANIFEST.anchor` fails the step right after `MANIFEST.current`
+        // has moved to wave 2, so wave 2 is committed although the call reports an error.
+        let anchor = dir.join(KERNEL_DIR).join("MANIFEST.anchor");
+        let saved = fs::read(&anchor).unwrap();
+        fs::remove_file(&anchor).unwrap();
+        fs::create_dir(&anchor).unwrap();
+        assert!(shard.commit_session_wave(&[pay(2)]).is_err());
+        drop(shard);
+
+        fs::remove_dir(&anchor).unwrap();
+        fs::write(&anchor, saved).unwrap();
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 2);
+        assert_eq!(shard.balances[1], 10_000_000 + 2 * 2_500);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failure_before_the_commit_point_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("vernam_before_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+
+        // A leftover payload file stops the kernel before it touches `MANIFEST.current`.
+        let blocker = dir.join(KERNEL_DIR).join("delta_2.bin");
+        fs::write(&blocker, b"in the way").unwrap();
+        assert!(shard.commit_session_wave(&[pay(2)]).is_err());
+        assert!(!blocker.exists() && !snapshot_path(&dir, 2).exists());
+        assert_eq!(shard.balances[1], 10_000_000 + 2_500);
+
+        shard.commit_session_wave(&[pay(2)]).unwrap();
+        drop(shard);
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 2);
+        assert_eq!(shard.balances[1], 10_000_000 + 2 * 2_500);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_snapshot_of_a_crashed_wave_is_ignored_and_removed() {
+        let dir = std::env::temp_dir().join(format!("vernam_crashed_wave_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+        drop(shard);
+
+        // Power loss can leave a torn snapshot behind, but never one the manifest refers to.
+        fs::write(snapshot_path(&dir, 2), b"torn").unwrap();
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 1);
+        assert!(!snapshot_path(&dir, 2).exists());
+        assert!(snapshot_path(&dir, 1).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

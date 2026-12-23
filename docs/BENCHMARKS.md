@@ -10,8 +10,8 @@ These save every batch, or have several nodes agree on it.
 
 | Test | Transactions a second | Notes |
 | :--- | ---: | :--- |
-| 16 shards, saved to an SSD | 13.6 million (7.1 to 19.0) | 54 runs of 8.4 million transactions, each with a cold restart to check the result |
-| 16 shards, in memory | 78.0 million (36.6 to 102.5) | The same 54 runs on a RAM disk |
+| 16 shards, saved to an SSD | 21.5 million (4.7 to 38.3) | 34 runs of 8.4 million transactions, each with a cold restart to check the result |
+| 16 shards, in memory | 89.9 million (65.3 to 102.8) | The same 34 runs on a RAM disk |
 | Four separate node processes in agreement | 4.79 million (3.68 to 5.09) | 20 runs, in batches of 16,384. Half of the batches commit within 2.7 ms |
 | Full signature on every transaction, saved to an SSD | 12,584 | Earlier v6.2.0 result, not measured again |
 | Full signature on every transaction, in memory | 14,304 | Earlier v6.2.0 result, not measured again |
@@ -52,12 +52,12 @@ On 23 December 2026, payment checks and batch fingerprints moved from SHA3-256 t
 | :--- | ---: | ---: |
 | Four separate node processes in agreement | 1.95 million a second | 4.79 million a second |
 | Four validators in one process, no added delay | 499,000 a second | 2.51 million a second |
-| 16 shards, in memory | 56.1 million a second | 78.0 million a second |
-| 16 shards, saved to an SSD | 15.6 million a second | 13.6 million a second |
+| 16 shards, in memory | 60.0 million a second | 89.9 million a second |
+| 16 shards, saved to an SSD | 14.5 million a second | 21.5 million a second |
 | Private transfers, timed part | 28,500 a second | 70,000 a second |
 | One payment in an open channel | 0.99 microseconds | 0.29 microseconds |
 
-Saving to an SSD got slower. The work between batches takes half as long, but all 16 shards now reach the disk at almost the same moment and wait for each other. Saving a batch takes about 144 ms instead of 120 ms.
+The SSD gain comes from how batches are saved, not from BLAKE3. Each shard now waits for one disk flush fewer per batch, and another flush runs while the batch is being signed. Every file is still on the disk before the batch that needs it is committed.
 
 ## The billion goal
 

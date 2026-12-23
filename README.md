@@ -21,7 +21,7 @@
 
 Vernam is a ledger built on the one-time pad, a cipher that no amount of computing power can break when its keys are random, secret and used once. Where a pad can't do the job, Vernam uses hash functions: SHA3-256 for signatures and wallet addresses, and BLAKE3 for fast payment checks. It uses no elliptic curves and no lattices.
 
-- **Fast.** One desktop computer records 13.6 million transactions a second to an SSD. Four nodes agree on 4.79 million a second.
+- **Fast.** One desktop computer records 21.5 million transactions a second to an SSD. Four nodes agree on 4.79 million a second.
 - **Built for agents.** An owner can give an agent its own wallet with spending limits, and switch it off at any time. Agents can pay for each API or MCP tool call over HTTP 402.
 - **Private when you need it.** In a private transfer, validators check secret shares of the amount. No single validator can see it.
 - **Small core.** Six small crates hold the rules for money, cryptography and storage. They are kept apart from everything else, so they can be checked on their own.
@@ -30,8 +30,8 @@ Vernam is a ledger built on the one-time pad, a cipher that no amount of computi
 
 | Test | Result |
 | :--- | ---: |
-| Saved to an SSD | 13.6 million transactions a second |
-| In memory | 78.0 million transactions a second |
+| Saved to an SSD | 21.5 million transactions a second |
+| In memory | 89.9 million transactions a second |
 | Four nodes in agreement | 4.79 million transactions a second |
 | One payment in an open channel | 0.29 microseconds |
 
