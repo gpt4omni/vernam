@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vernam (VRNM) Live Testnet Explorer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<style>
+:root { color-scheme: dark; --ink: #eee; --quiet: #a3a3a3; --line: #333; --gutter: clamp(20px, 3vw, 48px); }
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+html { background: #000; scroll-behavior: smooth; }
+body {
+  position: relative;
+  overflow-x: clip;
+  background: #000;
+  color: var(--ink);
+  font: 400 18px/1.45 Jost, Futura, "Century Gothic", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+canvas { position: absolute; top: 0; left: 0; image-rendering: pixelated; }
+#art { touch-action: pan-y; }
+
+header {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  padding: max(20px, env(safe-area-inset-top)) var(--gutter) 0;
+  pointer-events: none;
+}
+header a, header button { pointer-events: auto; }
+header nav { display: flex; gap: 28px; margin-left: auto; }
+header nav a { display: inline-flex; align-items: center; min-height: 44px; color: var(--quiet); font-size: 16px; text-decoration: none; }
+header button { font-size: 16px; color: var(--quiet); text-decoration: none; }
+.brand { display: inline-flex; align-items: center; gap: 12px; min-height: 44px; font-size: 24px; font-weight: 500; text-decoration: none; }
+
+.hero, .cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 25rem);
+  gap: 24px 40px;
+  padding: 0 var(--gutter);
+}
+.hero { position: relative; overflow: hidden; align-items: end; min-height: max(92vh, 400px); min-height: max(92svh, 400px); padding-bottom: 32px; }
+.hero h1, .hero .about { position: relative; }
+.cols { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); padding-top: clamp(64px, 8vw, 128px); }
+.picture { position: relative; overflow: hidden; height: clamp(200px, 30vw, 52vh); }
+.picture + .cols { padding-top: clamp(40px, 5vw, 80px); }
+
+h1, h2 { font-weight: 400; line-height: 1.04; letter-spacing: -0.02em; text-wrap: balance; }
+h1 { width: fit-content; font-size: clamp(44px, 5.6vw, 92px); letter-spacing: -0.03em; }
+h2 { max-width: 10em; margin-bottom: 20px; font-size: clamp(34px, 3.7vw, 60px); }
+p { max-width: 25rem; text-wrap: pretty; }
+.note { color: var(--quiet); font-size: 15px; }
+p + p { margin-top: 10px; }
+
+a { color: inherit; text-underline-offset: 6px; text-decoration-thickness: 1px; }
+button {
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-decoration: underline 1px #6a6a6a;
+  text-underline-offset: 6px;
+  cursor: pointer;
+}
+button.solid { padding: 0 26px; background: var(--ink); color: #000; font-weight: 500; text-decoration: none; }
+a:hover, button:hover { color: #fff; text-decoration-color: #fff; }
+button.solid:hover { background: #fff; color: #000; }
+button:disabled { color: #757575; text-decoration-color: #444; cursor: default; }
+button.solid:disabled { background: #222; color: #8c8c8c; }
+a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+::selection { background: #eee; color: #000; }
+
+.links { display: flex; flex-wrap: wrap; gap: 0 24px; margin: 6px 0 8px; }
+.links a { display: inline-flex; align-items: center; min-height: 44px; text-decoration-color: #6a6a6a; }
+
+.figures > div { display: flex; flex-direction: column-reverse; gap: 6px; padding: 20px 0; border-top: 1px solid var(--line); }
+.figures > div:first-child { border-top: 0; padding-top: 0; }
+.figures dd { font-size: clamp(44px, 5.6vw, 92px); line-height: 1; letter-spacing: -0.03em; overflow-wrap: anywhere; }
+.figures dt { color: var(--quiet); }
+
+.rows { padding: 0; list-style: none; }
+.rows > li, .rows > div { display: flex; justify-content: space-between; align-items: baseline; gap: 24px; padding: 14px 0; border-top: 1px solid var(--line); }
+.rows > :first-child { border-top: 0; padding-top: 0; }
+.rows li > :last-child, .rows dt { color: var(--quiet); }
+.rows button { min-height: 0; margin: -10px 0 -10px 12px; padding: 10px 0; }
+.rows li > :last-child, .rows dd { flex-shrink: 0; text-align: right; }
+
+.fields { display: flex; flex-wrap: wrap; align-items: end; gap: 20px 28px; }
+.fields + .rows, #send-form { margin-top: 28px; }
+label { display: block; color: var(--quiet); font-size: 16px; }
+input {
+  width: 6ch;
+  padding: 0 0 2px;
+  border: 0;
+  border-bottom: 1px solid #757575;
+  border-radius: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: clamp(34px, 3.7vw, 52px);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  appearance: textfield;
+}
+input::-webkit-inner-spin-button { display: none; }
+input:focus { border-color: #fff; }
+.out { min-height: 2.9em; margin-top: 16px; max-width: 34rem; color: var(--quiet); }
+.out.ok { color: var(--ink); }
+.out.err { color: #ffb3a8; }
+.keys { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; color: var(--quiet); font-size: 16px; }
+.keys button { font-size: 16px; color: var(--quiet); }
+
+table { width: 100%; border-collapse: collapse; }
+th { padding: 0 24px 10px 0; color: var(--quiet); font-weight: 400; font-size: 16px; text-align: left; }
+td { padding: 14px 24px 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+th:last-child, td:last-child { padding-right: 0; text-align: right; }
+td small { color: var(--quiet); font-size: 15px; }
+
+.command { margin-top: 28px; }
+.command > div { display: flex; justify-content: space-between; align-items: center; gap: 20px; border-top: 1px solid var(--line); color: var(--quiet); font-size: 16px; }
+.command button { font-size: 16px; }
+pre { overflow-x: auto; scrollbar-width: thin; scrollbar-color: #444 transparent; padding: 6px 0 20px; font: 14px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+details { margin: 0 var(--gutter); border-top: 1px solid var(--line); }
+summary { padding: 18px 0; font-size: 24px; line-height: 1.2; cursor: pointer; list-style-position: outside; }
+summary::marker { content: ""; }
+summary::after { content: "+"; float: right; color: var(--quiet); }
+details[open] > summary::after { content: "\2212"; }
+details > :last-child { padding-bottom: 32px; }
+details .rows { max-width: 44rem; }
+.folds { margin-top: clamp(64px, 8vw, 128px); }
+.folds .command { margin-top: 0; }
+.folds .command:first-of-type > div { border-top: 0; }
+footer { padding: 28px var(--gutter) max(32px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); margin-top: 0; }
+footer p { max-width: 40rem; }
+
+@media (max-width: 760px) {
+  body { font-size: 17px; }
+  .hero, .cols { grid-template-columns: minmax(0, 1fr); }
+  .hero { grid-template-rows: minmax(330px, 1fr) auto; gap: 14px; padding-bottom: 20px; }
+  .cols { gap: 28px; }
+  .links { gap: 0 20px; }
+}
+@media (max-width: 560px) {
+  header nav { display: none; }
+  header button { margin-left: auto; }
+  th:nth-child(2), td:nth-child(2) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><svg viewBox="48 88 416 347" width="36" height="30" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M48 88L148 88L356 434.67L256 434.67zM464 88L364 88L156 434.67L256 434.67z"/></svg>Vernam</a>
+  <nav aria-label="On this page">
+    <a id="nav-send" href="#send">Send</a>
+    <a id="nav-mine" href="#mine">Mine</a>
+    <a href="#nodes">Nodes</a>
+  </nav>
+  <button id="motion" type="button" hidden>Pause motion</button>
+</header>
+
+<main>
+  <section class="hero" aria-label="Latest block">
+    <canvas id="art" aria-hidden="true"></canvas>
+    <h1><span id="k-label">Connecting</span> <span id="k-blocks"></span></h1>
+    <div class="about">
+      <p id="conn-label" role="status">Looking for the node.</p>
+      <p class="links"><a id="go-send" href="#send">Send a test payment</a> <a id="go-mine" href="#mine">Mine</a></p>
+      <p class="note">This is a test network. Its coins have no value. Vernam has had no independent audit.</p>
+    </div>
+  </section>
+
+  <div class="picture"><canvas id="comet" aria-hidden="true"></canvas></div>
+
+  <section class="cols" aria-labelledby="now-title">
+    <div>
+      <h2 id="now-title">Right now.</h2>
+      <p id="node-mode"></p>
+    </div>
+    <dl class="figures">
+      <div id="row-express"><dt>Transactions<span id="k-tps"></span></dt><dd id="k-express">…</dd></div>
+      <div id="row-shielded"><dt>Private transfers</dt><dd id="k-shielded">…</dd></div>
+      <div id="row-burned"><dt>VRNM burned in fees</dt><dd id="k-burned">…</dd></div>
+    </dl>
+  </section>
+
+  <section class="cols" id="latest" aria-labelledby="latest-title">
+    <h2 id="latest-title">Latest.</h2>
+    <ul class="rows" id="event-list"><li><span>Waiting for the node.</span></li></ul>
+  </section>
+
+  <section class="cols" id="send" aria-labelledby="send-title">
+    <div>
+      <h2 id="send-title">Send a test payment.</h2>
+      <p id="send-note">Pick an account, get some free coins, and send them to another account.</p>
+      <p class="note" id="fee-note">Amounts are in vern. 100 million vern make 1 VRNM. A payment costs 10,000 vern, and a private one costs 250,000.</p>
+    </div>
+    <div>
+      <div class="fields">
+        <div><label for="i-acct" id="acct-label">Your account</label><input id="i-acct" type="number" inputmode="numeric" value="1" min="0" max="63"></div>
+        <button id="btn-faucet" type="button" disabled>Get test coins</button>
+      </div>
+      <dl class="rows">
+        <div><dt>Public balance</dt><dd id="b-exp"></dd></div>
+        <div id="row-private"><dt>Private balance</dt><dd><span id="b-sh">Hidden</span> <button id="btn-unlock-bal" type="button" disabled>Show</button></dd></div>
+      </dl>
+      <div id="send-form">
+        <div class="fields">
+          <div><label for="e-to">To account</label><input id="e-to" type="number" inputmode="numeric" value="2" min="0" max="63"></div>
+          <div><label for="e-amt">Amount</label><input id="e-amt" type="number" inputmode="numeric" value="50" min="1"></div>
+          <button id="btn-express" class="solid" type="button" disabled>Send</button>
+          <button id="btn-shielded" type="button" disabled>Send privately</button>
+        </div>
+      </div>
+      <p class="out" id="send-out" role="status"></p>
+      <div class="keys" id="row-keys" hidden><span id="auth-keys-pill"></span><button id="btn-clear-keys" type="button">Forget keys</button></div>
+    </div>
+  </section>
+
+  <section class="cols" id="mine" aria-labelledby="mine-title">
+    <div>
+      <h2 id="mine-title">Mine on any computer.</h2>
+      <p>Each block you find pays the reward to your address.</p>
+    </div>
+    <div>
+      <dl class="rows">
+        <div><dt>Mining</dt><dd id="pub-mine-status">Checking</dd></div>
+        <div><dt>Reward for each block</dt><dd id="pub-mine-reward"></dd></div>
+        <div><dt>Blocks mined</dt><dd id="pub-mine-height"></dd></div>
+        <div><dt>Difficulty</dt><dd id="pub-mine-diff"></dd></div>
+      </dl>
+      <div class="command">
+        <div><span>Start mining</span><button class="copy-btn" type="button" data-copy-target="cmd-pop-miner">Copy</button></div>
+        <pre id="cmd-pop-miner" tabindex="0"></pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="cols" id="nodes" aria-labelledby="nodes-title">
+    <div>
+      <h2 id="nodes-title">Nodes.</h2>
+      <p id="mesh-mode-pill"></p>
+    </div>
+    <table>
+      <thead><tr><th scope="col">Node</th><th scope="col">Address</th><th scope="col">Block</th><th scope="col">Status</th></tr></thead>
+      <tbody id="peer-tbody"></tbody>
+    </table>
+  </section>
+
+  <div class="folds">
+    <details>
+      <summary>Commands</summary>
+      <div>
+        <div class="command"><div><span>Download and build Vernam</span><button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button></div><pre id="cmd-install" tabindex="0"></pre></div>
+        <div class="command"><div><span>Join a network, or mine as a validator</span><button class="copy-btn" type="button" data-copy-target="cmd-node">Copy</button></div><pre id="cmd-node" tabindex="0"></pre></div>
+        <div class="command"><div><span>Create a wallet and get test coins, on your own test node</span><button class="copy-btn" type="button" data-copy-target="cmd-wallet">Copy</button></div><pre id="cmd-wallet" tabindex="0"></pre></div>
+        <div class="command"><div><span>Send a private transfer, on your own test node</span><button class="copy-btn" type="button" data-copy-target="cmd-shielded">Copy</button></div><pre id="cmd-shielded" tabindex="0"></pre></div>
+      </div>
+    </details>
+    <details>
+      <summary>Technical details</summary>
+      <dl class="rows">
+        <div><dt>Coins in circulation</dt><dd id="t-circ"></dd></div>
+        <div><dt>Coins created so far</dt><dd id="t-minted"></dd></div>
+        <div><dt>Secret share epoch</dt><dd id="t-epoch"></dd></div>
+        <div><dt>Mining epoch</dt><dd id="t-mine-epoch"></dd></div>
+        <div><dt>Private transfer setup left</dt><dd id="t-pool"></dd></div>
+        <div><dt>Quantum key error rate, simulated (must stay under 11%)</dt><dd id="t-qber"></dd></div>
+      </dl>
+    </details>
+  </div>
+</main>
+
+<footer><p class="note">Vernam is research software under the MIT License. Don't use it for real value. VRNM is not for sale.</p></footer>
