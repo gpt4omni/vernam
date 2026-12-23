@@ -21,7 +21,7 @@
 
 Vernam is a ledger built on the one-time pad, a cipher that no amount of computing power can break when its keys are random, secret and used once. Where a pad can't do the job, Vernam uses hash functions: SHA3-256 for signatures and wallet addresses, and BLAKE3 for fast payment checks. It uses no elliptic curves and no lattices.
 
-- **Fast.** One desktop computer records 21.5 million transactions a second to an SSD. Four nodes agree on 4.79 million a second.
+- **Fast.** One desktop computer records 21.5 million transactions a second to an SSD. With logs in memory, four nodes agree on 531 million payments a second when senders sign them in groups, and on 5.55 million when every payment is signed on its own.
 - **Built for agents.** An owner can give an agent its own wallet with spending limits, and switch it off at any time. Agents can pay for each API or MCP tool call over HTTP 402.
 - **Private when you need it.** In a private transfer, validators check secret shares of the amount. No single validator can see it.
 - **Small core.** Six small crates hold the rules for money, cryptography and storage. They are kept apart from everything else, so they can be checked on their own.
@@ -32,10 +32,12 @@ Vernam is a ledger built on the one-time pad, a cipher that no amount of computi
 | :--- | ---: |
 | Saved to an SSD | 21.5 million transactions a second |
 | In memory | 89.9 million transactions a second |
-| Four nodes in agreement | 4.79 million transactions a second |
+| Four nodes in agreement, 2,048 payments signed at once | 531 million payments a second |
+| Four nodes in agreement, random amounts and recipients | 202 million payments a second |
+| Four nodes in agreement, every payment signed on its own | 5.55 million payments a second |
 | One payment in an open channel | 0.29 microseconds |
 
-These are the middle results of repeated runs on 23 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay.
+These are the middle results of repeated runs on 23 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay. The four-node rows come from the new [payment lanes](docs/PAYMENT_LANES.md), with logs kept in memory. The live test node does not use them yet.
 
 The full design has 4,096 shards at 250,000 transactions a second each, which is 1.024 billion in total. That is a goal. It has not run as a live network.
 

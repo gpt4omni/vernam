@@ -222,6 +222,9 @@ NETWORK & GATEWAY COMMANDS:
                                         Start live testnet node + web explorer + batched binary wave engine
   bench-live [--nodes <h1:p1,h2:p2,...>] [--waves 32] [--wave-size 16384] [--sessions 8] [--chain-id 2]
                                         Benchmark live multi-node hardened wave TPS + 4-node convergence
+  lanes bench [--payments 64] [--senders 8] [--run 2048] [--amounts small|mixed]
+                                        Benchmark four node processes with one payment lane each
+  lanes node | lanes keygen             Run a payment lane node, or make the link keys of a cluster
   miner   --payout <vrnm1...> [--cores 4] [--node <url>] [--rounds 0] [--interval 0]
                                         Permissionless public LWMA-1 SHA3-256 CPU miner (no keystore required!)
           [--validator-keystore <path>] [--id 0] [--pages 16] [--triples 32] [--interval 15]
@@ -7781,6 +7784,10 @@ fn main() {
             "H-17: `bench-live` is disabled (requires both `testnet-http` and `bench-sim` without `mainnet`)"
                 .to_string(),
         ),
+        #[cfg(not(feature = "mainnet"))]
+        "lanes" => vernam_rs::payment_lanes::cli::run(rest),
+        #[cfg(feature = "mainnet")]
+        "lanes" => Err("`lanes` is not part of mainnet builds yet".to_string()),
         "validator" => cmd_validator(rest),
         #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
         "validator-keys-export" => cmd_validator_keys_export(rest),

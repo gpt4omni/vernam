@@ -24,6 +24,8 @@ const OUT_LEN: usize = 32;
 const GROUP_CHUNKS: usize = 64;
 /// Widest number of blocks compressed side by side.
 const MAX_LANES: usize = 16;
+/// Longest message that shares lanes with others in [`Domain::hash_many`].
+const MANY_MAX_LEN: usize = 32 * CHUNK_LEN;
 /// Most groups that can wait at once for a `2^64 - 1` byte input.
 const MAX_DEPTH: usize = 48;
 
@@ -431,6 +433,145 @@ impl Backend {
     }
 }
 
+/// One chunk or parent block for [`Backend::run_jobs`].
+struct Job<'a> {
+    data: &'a [u8],
+    counter: u64,
+    /// [`ROOT`] if this is the last step of its message.
+    flags: u32,
+    parent: bool,
+    /// Where the result goes.
+    out: u32,
+}
+
+/// Up to `N` unrelated chunks or parents that are hashed side by side.
+struct Lanes<'a, const N: usize> {
+    /// Chaining values, one row for each word.
+    cv: [[u32; N]; 8],
+    /// The same chaining values, one after the other.
+    done: [Cv; N],
+    /// All ones for a lane that starts something new, so its chaining value is the key.
+    fresh: [u32; N],
+    /// Equally many blocks for every lane.
+    blocks: [&'a [Block]; N],
+    /// Counter (low and high half), block length, and flags of each lane.
+    tail: [[u32; N]; 4],
+}
+
+impl Backend {
+    /// Run all `jobs` and write their results to `out`. Lanes are refilled one by one, so jobs of
+    /// different lengths keep all of them busy.
+    fn run_jobs(self, key: &[u32; 8], jobs: &[Job<'_>], out: &mut [Cv]) {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => run_lanes::<16>(jobs, out, |lanes| {
+                // SAFETY: `Avx512` is only constructed after `avx512f` was detected.
+                unsafe { x86::step16(key, lanes) }
+            }),
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => run_lanes::<8>(jobs, out, |lanes| {
+                // SAFETY: `Avx2` is only constructed after `avx2` was detected.
+                unsafe { x86::step8(key, lanes) }
+            }),
+            Self::Portable => {
+                let _ = (key, jobs, out);
+                unreachable!("portable code hashes one message at a time")
+            }
+        }
+    }
+}
+
+/// Blocks for lanes without work.
+static IDLE: [Block; CHUNK_LEN / BLOCK_LEN] = [[0u8; BLOCK_LEN]; CHUNK_LEN / BLOCK_LEN];
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[inline(always)]
+fn run_lanes<const N: usize>(jobs: &[Job<'_>], out: &mut [Cv], step: impl Fn(&mut Lanes<'_, N>)) {
+    const NONE: usize = usize::MAX;
+    // Last blocks that are not full are copied here, zero-padded.
+    let mut padded = [[0u8; BLOCK_LEN]; N];
+    let (mut cv, mut done) = ([[0u32; N]; 8], [[0u8; OUT_LEN]; N]);
+    let mut tail = [[0u32; N]; 4];
+    let mut fresh = [0u32; N];
+    let mut rest: [&[u8]; N] = [&[]; N];
+    let mut job_of = [NONE; N];
+    let mut next = 0;
+    loop {
+        // Give idle lanes new work, and find out how many blocks all lanes can do without a stop.
+        let mut steps = CHUNK_LEN / BLOCK_LEN;
+        let mut busy = false;
+        for lane in 0..N {
+            if job_of[lane] == NONE {
+                let Some(job) = jobs.get(next) else { continue };
+                job_of[lane] = next;
+                next += 1;
+                rest[lane] = job.data;
+                fresh[lane] = u32::MAX;
+                tail[0][lane] = job.counter as u32;
+                tail[1][lane] = (job.counter >> 32) as u32;
+                tail[3][lane] = DERIVE_KEY_MATERIAL | if job.parent { PARENT } else { CHUNK_START };
+            }
+            busy = true;
+            steps = steps.min((rest[lane].len().max(1) - 1) / BLOCK_LEN);
+        }
+        if !busy {
+            break;
+        }
+        // With `steps == 0`, at least one lane is at its last block. Do one block in every lane.
+        let ending = steps == 0;
+        let steps = steps.max(1);
+        let mut last = [false; N];
+        for lane in 0..N {
+            if job_of[lane] == NONE {
+                continue;
+            }
+            let left = rest[lane].len();
+            last[lane] = ending && left <= BLOCK_LEN;
+            tail[2][lane] = BLOCK_LEN as u32;
+            if last[lane] {
+                let job = &jobs[job_of[lane]];
+                tail[2][lane] = left as u32;
+                tail[3][lane] |= job.flags | if job.parent { 0 } else { CHUNK_END };
+                if left < BLOCK_LEN {
+                    padded[lane][..left].copy_from_slice(rest[lane]);
+                    padded[lane][left..].fill(0);
+                }
+            }
+        }
+        let blocks = core::array::from_fn(|lane| {
+            if job_of[lane] == NONE {
+                &IDLE[..steps]
+            } else if last[lane] && rest[lane].len() < BLOCK_LEN {
+                core::slice::from_ref(&padded[lane])
+            } else {
+                &rest[lane].as_chunks().0[..steps]
+            }
+        });
+        let mut lanes = Lanes {
+            cv,
+            done,
+            fresh,
+            blocks,
+            tail,
+        };
+        step(&mut lanes);
+        (cv, done) = (lanes.cv, lanes.done);
+        fresh = [0; N];
+        for lane in 0..N {
+            if last[lane] {
+                out[jobs[job_of[lane]].out as usize] = done[lane];
+                job_of[lane] = NONE;
+            } else if job_of[lane] != NONE {
+                rest[lane] = &rest[lane][steps * BLOCK_LEN..];
+                tail[3][lane] &= !CHUNK_START;
+            }
+        }
+    }
+    wipe(&mut padded, [0u8; BLOCK_LEN]);
+    wipe(&mut cv, [0u32; N]);
+    wipe(&mut done, [0u8; OUT_LEN]);
+}
+
 /// Hash all of `data` (1 byte up to [`GROUP_CHUNKS`] chunks) and combine neighbours until at most
 /// `stop` chaining values are left at the front of the returned array.
 fn reduce_group(
@@ -545,6 +686,101 @@ impl Domain {
         self.node(backend, data).root_digest(backend)
     }
 
+    /// Digests of many separate messages, equal to calling [`Self::hash`] on each. Up to 16 messages,
+    /// or chunks of longer ones, are hashed side by side, which makes short messages much faster.
+    pub fn hash_many(&self, messages: &[&[u8]], out: &mut Vec<[u8; OUT_LEN]>) {
+        self.hash_many_with(Backend::detect(), messages, out);
+    }
+
+    fn hash_many_with(&self, backend: Backend, messages: &[&[u8]], out: &mut Vec<[u8; OUT_LEN]>) {
+        out.clear();
+        out.resize(messages.len(), [0u8; OUT_LEN]);
+        if backend == Backend::Portable {
+            for (message, digest) in messages.iter().zip(out) {
+                *digest = self.node(backend, message).root_digest(backend);
+            }
+            return;
+        }
+        // Messages of one chunk are finished at once. Longer ones leave a row of chaining values.
+        let mut jobs = Vec::with_capacity(messages.len() * 2);
+        let mut long = Vec::new();
+        for (at, message) in messages.iter().enumerate() {
+            if message.len() <= CHUNK_LEN {
+                jobs.push(Job {
+                    data: message,
+                    counter: 0,
+                    flags: ROOT,
+                    parent: false,
+                    out: at as u32,
+                });
+            } else if message.len() <= MANY_MAX_LEN {
+                long.push(at);
+            } else {
+                // Long enough to fill all lanes by itself.
+                out[at] = self.tree(backend, message).root_digest(backend);
+            }
+        }
+        backend.run_jobs(&self.key, &jobs, out);
+        if long.is_empty() {
+            return;
+        }
+
+        jobs.clear();
+        // (index of the message, its first chaining value, number of them)
+        let mut rows = Vec::with_capacity(long.len());
+        for &at in &long {
+            rows.push((at, jobs.len(), messages[at].len().div_ceil(CHUNK_LEN)));
+            for (counter, chunk) in messages[at].chunks(CHUNK_LEN).enumerate() {
+                jobs.push(Job {
+                    data: chunk,
+                    counter: counter as u64,
+                    flags: 0,
+                    parent: false,
+                    out: jobs.len() as u32,
+                });
+            }
+        }
+        let mut cvs = vec![[0u8; OUT_LEN]; jobs.len()];
+        backend.run_jobs(&self.key, &jobs, &mut cvs);
+        // Join neighbours in all rows at once until every row has one value left, its root.
+        while !rows.is_empty() {
+            let mut next = Vec::new();
+            let mut parents = Vec::with_capacity(cvs.len() / 2);
+            let mut odd = Vec::new();
+            let mut made = 0;
+            for &(at, first, len) in &rows {
+                for pair in cvs[first..first + len - len % 2].as_chunks::<2>().0 {
+                    parents.push(Job {
+                        data: pair.as_flattened(),
+                        counter: 0,
+                        flags: if len == 2 { ROOT } else { 0 },
+                        parent: true,
+                        out: (made + parents.len()) as u32,
+                    });
+                }
+                next.push((at, made + parents.len() - len / 2, len.div_ceil(2)));
+                if len % 2 == 1 {
+                    // An odd value at the end moves up unchanged.
+                    odd.push((made + parents.len(), cvs[first + len - 1]));
+                    made += 1;
+                }
+            }
+            let mut joined = vec![[0u8; OUT_LEN]; made + parents.len()];
+            backend.run_jobs(&self.key, &parents, &mut joined);
+            for (at, cv) in odd {
+                joined[at] = cv;
+            }
+            rows = next;
+            rows.retain(|&(at, first, len)| {
+                if len == 1 {
+                    out[at] = joined[first];
+                }
+                len > 1
+            });
+            cvs = joined;
+        }
+    }
+
     /// 32-byte digest of a message that holds a secret key. The message is wiped afterwards.
     #[inline]
     pub fn hash_secret<const N: usize>(&self, msg: &mut [u8; N]) -> [u8; OUT_LEN] {
@@ -601,7 +837,7 @@ impl Domain {
 /// AVX-512F and AVX2 versions of the compression function, one input per 32-bit lane.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{BLOCK_LEN, Block, CHUNK_END, CHUNK_START, Cv, IV, MAX_LANES, Node, ROOT};
+    use super::{BLOCK_LEN, Block, CHUNK_END, CHUNK_START, Cv, IV, Lanes, MAX_LANES, Node, ROOT};
     use core::arch::x86_64::*;
 
     /// Seven rounds over the state `$v` and message `$m`, using the given lane operations.
@@ -789,8 +1025,8 @@ mod x86 {
                 iv(3),
                 $counter.0,
                 $counter.1,
-                $set($len),
-                $set($flags),
+                $len,
+                $flags,
             ];
             permute_lanes!(v, m, $add, $xor, $r16, $r12, $r8, $r7);
             v
@@ -1029,24 +1265,13 @@ mod x86 {
                 *row = load512(&lane[block]);
             }
             let flags = flags_of(block, blocks, first_chunk, flags);
-            let v = compress16!(h, transpose16(rows), counter, BLOCK_LEN as u32, flags);
+            let len = set512(BLOCK_LEN as u32);
+            let v = compress16!(h, transpose16(rows), counter, len, set512(flags));
             for i in 0..8 {
                 h[i] = _mm512_xor_si512(v[i], v[i + 8]);
             }
         }
-        let mut low = [set256(0); 8];
-        let mut high = low;
-        for i in 0..8 {
-            low[i] = _mm512_castsi512_si256(h[i]);
-            high[i] = _mm512_extracti64x4_epi64::<1>(h[i]);
-        }
-        let (out_low, out_high) = out.split_at_mut(8);
-        for (cv, row) in out_low.iter_mut().zip(transpose8(low)) {
-            store256(cv, row);
-        }
-        for (cv, row) in out_high.iter_mut().zip(transpose8(high)) {
-            store256(cv, row);
-        }
+        store_cvs16(h, out);
     }
 
     /// Hash 8 equally long inputs.
@@ -1073,12 +1298,96 @@ mod x86 {
             }
             let m = join(transpose8(left), transpose8(right));
             let flags = flags_of(block, blocks, first_chunk, flags);
-            let v = compress8!(h, m, counter, BLOCK_LEN as u32, flags);
+            let v = compress8!(h, m, counter, set256(BLOCK_LEN as u32), set256(flags));
             for i in 0..8 {
                 h[i] = _mm256_xor_si256(v[i], v[i + 8]);
             }
         }
         for (cv, row) in out.iter_mut().zip(transpose8(h)) {
+            store256(cv, row);
+        }
+    }
+
+    /// Compress the blocks of 16 unrelated lanes.
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn step16(key: &[u32; 8], lanes: &mut Lanes<'_, 16>) {
+        // SAFETY: the row is 64 readable bytes and the load has no alignment requirement.
+        let load = |row: &[u32; 16]| unsafe { _mm512_loadu_si512(row.as_ptr().cast()) };
+        let fresh = load(&lanes.fresh);
+        let fresh = _mm512_test_epi32_mask(fresh, fresh);
+        let mut h = [set512(0); 8];
+        for ((h, row), word) in h.iter_mut().zip(&lanes.cv).zip(key) {
+            *h = _mm512_mask_set1_epi32(load(row), fresh, *word as i32);
+        }
+        let counter = (load(&lanes.tail[0]), load(&lanes.tail[1]));
+        let (len, mut flags) = (load(&lanes.tail[2]), load(&lanes.tail[3]));
+        for block in 0..lanes.blocks[0].len() {
+            let mut rows = [set512(0); 16];
+            for (row, blocks) in rows.iter_mut().zip(&lanes.blocks) {
+                *row = load512(&blocks[block]);
+            }
+            let v = compress16!(h, transpose16(rows), counter, len, flags);
+            for i in 0..8 {
+                h[i] = _mm512_xor_si512(v[i], v[i + 8]);
+            }
+            flags = _mm512_andnot_si512(set512(CHUNK_START), flags);
+        }
+        for (row, h) in lanes.cv.iter_mut().zip(h) {
+            // SAFETY: the row is 64 writable bytes and the store has no alignment requirement.
+            unsafe { _mm512_storeu_si512(row.as_mut_ptr().cast(), h) };
+        }
+        store_cvs16(h, &mut lanes.done);
+    }
+
+    /// Write the chaining values of 16 lanes one after the other.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn store_cvs16(h: [__m512i; 8], out: &mut [Cv; 16]) {
+        let mut low = [set256(0); 8];
+        let mut high = low;
+        for i in 0..8 {
+            low[i] = _mm512_castsi512_si256(h[i]);
+            high[i] = _mm512_extracti64x4_epi64::<1>(h[i]);
+        }
+        let (out_low, out_high) = out.split_at_mut(8);
+        for (cv, row) in out_low.iter_mut().zip(transpose8(low)) {
+            store256(cv, row);
+        }
+        for (cv, row) in out_high.iter_mut().zip(transpose8(high)) {
+            store256(cv, row);
+        }
+    }
+
+    /// Compress the blocks of 8 unrelated lanes.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn step8(key: &[u32; 8], lanes: &mut Lanes<'_, 8>) {
+        // SAFETY: the row is 32 readable bytes and the load has no alignment requirement.
+        let load = |row: &[u32; 8]| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) };
+        let fresh = load(&lanes.fresh);
+        let mut h = [set256(0); 8];
+        for ((h, row), word) in h.iter_mut().zip(&lanes.cv).zip(key) {
+            *h = _mm256_blendv_epi8(load(row), set256(*word), fresh);
+        }
+        let counter = (load(&lanes.tail[0]), load(&lanes.tail[1]));
+        let (len, mut flags) = (load(&lanes.tail[2]), load(&lanes.tail[3]));
+        for block in 0..lanes.blocks[0].len() {
+            let mut left = [set256(0); 8];
+            let mut right = left;
+            for i in 0..8 {
+                (left[i], right[i]) = load_halves(&lanes.blocks[i][block]);
+            }
+            let m = join(transpose8(left), transpose8(right));
+            let v = compress8!(h, m, counter, len, flags);
+            for i in 0..8 {
+                h[i] = _mm256_xor_si256(v[i], v[i + 8]);
+            }
+            flags = _mm256_andnot_si256(set256(CHUNK_START), flags);
+        }
+        for (row, h) in lanes.cv.iter_mut().zip(h) {
+            // SAFETY: the row is 32 writable bytes and the store has no alignment requirement.
+            unsafe { _mm256_storeu_si256(row.as_mut_ptr().cast(), h) };
+        }
+        for (cv, row) in lanes.done.iter_mut().zip(transpose8(h)) {
             store256(cv, row);
         }
     }
@@ -1096,7 +1405,7 @@ mod x86 {
         for (m, word) in m.iter_mut().zip(&node.block) {
             *m = set512(*word);
         }
-        let mut v = compress16!(h, m, counter, node.len, node.flags | ROOT);
+        let mut v = compress16!(h, m, counter, set512(node.len), set512(node.flags | ROOT));
         for i in 0..8 {
             v[i] = _mm512_xor_si512(v[i], v[i + 8]);
             v[i + 8] = _mm512_xor_si512(v[i + 8], h[i]);
@@ -1120,7 +1429,7 @@ mod x86 {
         for (m, word) in m.iter_mut().zip(&node.block) {
             *m = set256(*word);
         }
-        let v = compress8!(h, m, counter, node.len, node.flags | ROOT);
+        let v = compress8!(h, m, counter, set256(node.len), set256(node.flags | ROOT));
         let mut left = [set256(0); 8];
         let mut right = left;
         for i in 0..8 {
@@ -1322,6 +1631,43 @@ mod tests {
                     assert_eq!(out, want, "{len} bytes in, {out_len} out, {backend:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn many_messages_at_once_match_one_at_a_time() {
+        let data = official_input(80 * CHUNK_LEN);
+        let edges = (0..=130).chain([1023, 1024, 1025, 2048, 2049, 3072, 5000, 6176, 32_767]);
+        let mut lens: Vec<usize> = edges.chain([32_768, 32_769, 70_000]).collect();
+        let mut state = 7u64;
+        for _ in 0..300 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            lens.push((state >> 33) as usize % [90, 1100, 9000, 40_000][state as usize >> 5 & 3]);
+        }
+        for backend in backends() {
+            let mut out = Vec::new();
+            // Fewer messages than lanes, exactly as many, and a long mix in both orders.
+            for count in [0, 1, 7, 8, 15, 16, 17, lens.len()] {
+                let forward = lens[lens.len() - count..]
+                    .iter()
+                    .map(|&len| &data[len % 97..][..len]);
+                let messages: Vec<&[u8]> = forward.collect();
+                for messages in [messages.clone(), messages.into_iter().rev().collect()] {
+                    OFFICIAL.hash_many_with(backend, &messages, &mut out);
+                    assert_eq!(out.len(), messages.len());
+                    for (message, digest) in messages.iter().zip(&out) {
+                        assert_eq!(*digest, OFFICIAL.hash(message), "{} bytes", message.len());
+                    }
+                }
+            }
+        }
+        for &(len, want) in VECTORS {
+            let message = official_input(len);
+            let mut out = Vec::new();
+            OFFICIAL.hash_many(&[&message, b"other", &message], &mut out);
+            assert_eq!((hex(&out[0]).as_str(), hex(&out[2]).as_str()), (want, want));
         }
     }
 

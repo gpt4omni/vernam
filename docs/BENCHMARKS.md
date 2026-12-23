@@ -6,17 +6,37 @@ Unless a row says otherwise, it shows the middle result of five runs on 23 Decem
 
 ## The whole path
 
-These save every batch, or have several nodes agree on it.
+These save every batch to a log, on an SSD or in memory.
 
 | Test | Transactions a second | Notes |
 | :--- | ---: | :--- |
 | 16 shards, saved to an SSD | 21.5 million (4.7 to 38.3) | 34 runs of 8.4 million transactions, each with a cold restart to check the result |
 | 16 shards, in memory | 89.9 million (65.3 to 102.8) | The same 34 runs on a RAM disk |
-| Four separate node processes in agreement | 4.79 million (3.68 to 5.09) | 20 runs, in batches of 16,384. Half of the batches commit within 2.7 ms |
+| One node accepts and copies to three others | 4.79 million (3.68 to 5.09) | 20 runs, in batches of 16,384. Half of the batches commit within 2.7 ms. Logs in memory |
 | Full signature on every transaction, saved to an SSD | 12,584 | Earlier v6.2.0 result, not measured again |
 | Full signature on every transaction, in memory | 14,304 | Earlier v6.2.0 result, not measured again |
 
+The third row is how the live test node works today. All four nodes run in one process, and there is no vote between them. Earlier versions of this page and the README called it four separate processes in agreement, which was wrong.
+
 In the first three rows, each account signs once to open a session. After that, every payment carries a one-time MAC, which is much cheaper to check than a signature. The last two rows show the cost of checking a full signature every time.
+
+## Payment lanes
+
+Four separate processes, each leading one [lane](PAYMENT_LANES.md). Three of four nodes vote for every batch, and every node checks and logs all of it. The clock stops when all four have applied every payment and report the same state.
+
+| Payments | Payments a second | Half are final within |
+| :--- | ---: | ---: |
+| 2,048 signed at once, small equal amounts | 531 million (345 to 555) | 5.0 ms |
+| The same, tuned for low delay | 445 million (268 to 475) | 0.7 ms |
+| 2,048 signed at once, random amounts, 65,536 recipients | 202 million (151 to 210) | 6.6 ms |
+| 16 signed at once | 59.6 million (41.3 to 65.6) | 11 ms |
+| Every payment signed on its own | 5.55 million (4.20 to 6.20) | 14 ms |
+
+These are 18 runs each, with logs kept in memory. The path the live test node uses today ran in turns with them and reached 5.80 million a second (4.06 to 6.24).
+
+- **The gain comes from signing payments together.** A payment then takes 3 to 6 bytes instead of 44. A sender that signs every payment on its own gains nothing.
+- **On a disk it is slower.** With all four logs on one SATA SSD, the first row reached 28.5 million (12.6 to 30.7, 5 runs). The four logs then write about 350 MB a second to the same disk. After several runs in a row the disk itself slowed down, and one run fell to 2.8 million. In a real cluster every node has its own disk.
+- The client signs everything before the clock starts.
 
 ## Agreement between nodes
 
@@ -50,7 +70,7 @@ On 23 December 2026, payment checks and batch fingerprints moved from SHA3-256 t
 
 | Test | SHA3-256 | BLAKE3 |
 | :--- | ---: | ---: |
-| Four separate node processes in agreement | 1.95 million a second | 4.79 million a second |
+| One node accepts and copies to three others | 1.95 million a second | 4.79 million a second |
 | Four validators in one process, no added delay | 499,000 a second | 2.51 million a second |
 | 16 shards, in memory | 60.0 million a second | 89.9 million a second |
 | 16 shards, saved to an SSD | 14.5 million a second | 21.5 million a second |
@@ -71,7 +91,12 @@ cargo build --workspace --release --offline
 # 16 shards, in memory and on disk
 ./target/release/vernam-bench durable-1000x
 
-# Four node processes in agreement
+# Payment lanes: four node processes in agreement
+./target/release/vernam-rs lanes bench --amounts small --recipients senders --payments 384
+./target/release/vernam-rs lanes bench --amounts small --recipients senders --request-kb 128 --in-flight 2
+./target/release/vernam-rs lanes bench
+
+# One node that accepts and copies to three others
 ./target/release/vernam-rs bench-live
 
 # Agreement, parts on their own, and payment channels

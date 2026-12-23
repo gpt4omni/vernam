@@ -63,6 +63,7 @@ pub mod ots_sig;
 pub mod ots_wal;
 pub mod p2p_mesh;
 pub mod p2p_node;
+pub mod payment_lanes;
 pub mod pipelined_tcp_cluster;
 pub mod pop_mining;
 pub mod privacy_mpc;
