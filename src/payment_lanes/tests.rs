@@ -1,12 +1,12 @@
 //! Whole clusters of real nodes over local TCP.
 
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::batch::{BatchHasher, BatchHeader};
-use super::net::{Hello, Peer, VoteMsg, dial, send_votes};
+use super::net::{Hello, Peer, VoteMsg, accept, dial, send_votes};
 use super::quorum::{Digest, Vote};
 use super::run::{SenderKeys, TAG_LEN, run_digest, session_key_root};
 use super::*;
@@ -951,6 +951,41 @@ fn nodes_that_were_away_catch_up() {
     assert_eq!(client.receive().unwrap().status, ReplyStatus::Applied);
     cluster.start(1);
     cluster.settle(total + 1);
+}
+
+/// A node that fell behind hangs up and fetches what it missed elsewhere. The lane's node has to
+/// notice at once, or its next batch goes nowhere.
+#[test]
+fn a_node_that_hangs_up_is_called_again_at_once() {
+    let (cluster, _people) = cluster("hang_up", 4, 1, &[3]);
+    let listener = TcpListener::bind(cluster.addresses[3]).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let secret = cluster.configs[3].link_secrets[0];
+    // Take the next call about batches of lane 0, and then never read from it.
+    let answer = |what: &str| {
+        let mut taken = None;
+        let start = Instant::now();
+        wait(what, || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return false;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let Ok(hello) = Hello::read(&mut stream) else {
+                return false;
+            };
+            if (hello.role, hello.from) == (Role::Batches, 0) {
+                taken = accept(stream, &hello, &secret, CHAIN, 0).ok();
+            }
+            taken.is_some()
+        });
+        (taken.unwrap(), start.elapsed())
+    };
+
+    let (quiet, _) = answer("the first call");
+    std::thread::sleep(Duration::from_millis(300));
+    quiet.stream.shutdown(Shutdown::Both).unwrap();
+    let (_again, waited) = answer("a second call");
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
 }
 
 /// Pass almost all money on from account to account, so that most batches depend on another lane.
