@@ -16,7 +16,7 @@ These save every batch to a log, on an SSD or in memory.
 | Full signature on every transaction, saved to an SSD | 12,584 | Earlier v6.2.0 result, not measured again |
 | Full signature on every transaction, in memory | 14,304 | Earlier v6.2.0 result, not measured again |
 
-The third row is how the live test node works today. All four nodes run in one process, and there is no vote between them. Earlier versions of this page and the README called it four separate processes in agreement, which was wrong.
+The third row is the old payment path of the test node, which has been removed. All four nodes ran in one process, without a vote between them. Earlier versions of this page and the README called it four separate processes in agreement, which was wrong. The test node now uses payment lanes.
 
 In the first three rows, each account signs once to open a session. After that, every payment carries a one-time MAC, which is much cheaper to check than a signature. The last two rows show the cost of checking a full signature every time.
 
@@ -32,7 +32,7 @@ Four separate processes, each leading one [lane](PAYMENT_LANES.md). Three of fou
 | 16 signed at once | 59.6 million (41.3 to 65.6) | 11 ms |
 | Every payment signed on its own | 5.55 million (4.20 to 6.20) | 14 ms |
 
-These are 18 runs each, with logs kept in memory. The path the live test node uses today ran in turns with them and reached 5.80 million a second (4.06 to 6.24).
+These are 18 runs each, with logs kept in memory. The old payment path ran in turns with them and reached 5.80 million a second (4.06 to 6.24).
 
 - **The gain comes from signing payments together.** A payment then takes 3 to 6 bytes instead of 44. A sender that signs every payment on its own gains nothing.
 - **On a disk it is slower.** With all four logs on one SATA SSD, the first row reached 28.5 million (12.6 to 30.7, 5 runs). The four logs then write about 350 MB a second to the same disk. After several runs in a row the disk itself slowed down, and one run fell to 2.8 million. In a real cluster every node has its own disk.
@@ -95,9 +95,6 @@ cargo build --workspace --release --offline
 ./target/release/vernam-rs lanes bench --amounts small --recipients senders --payments 384
 ./target/release/vernam-rs lanes bench --amounts small --recipients senders --request-kb 128 --in-flight 2
 ./target/release/vernam-rs lanes bench
-
-# One node that accepts and copies to three others
-./target/release/vernam-rs bench-live
 
 # Agreement, parts on their own, and payment channels
 ./target/release/vernam-bench hyper

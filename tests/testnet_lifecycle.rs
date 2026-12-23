@@ -40,7 +40,7 @@ fn ephemeral_port_and_probe_lifecycle_are_independent_of_shutdown() {
         addr.to_string()
     );
     let state = server.state();
-    state.lock().unwrap().wave_engine.local_validator_id = 3;
+    state.lock().unwrap().validator_id = 3;
     let peers = TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"));
     assert!(peers.body.starts_with(r#"[{"node_id":3,"#));
     let shutdown = server.shutdown_handle();

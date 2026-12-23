@@ -323,8 +323,35 @@ struct Shared {
     next_stream: AtomicU64,
     /// How far each other node has applied each lane.
     progress: Mutex<Vec<Vec<u64>>>,
+    started: Instant,
+    /// When each other node last reported its progress, in milliseconds after `started`.
+    heard: Vec<AtomicU64>,
     credited: (Mutex<()>, Condvar),
     key_log: Mutex<std::fs::File>,
+}
+
+/// How long after its last message a node counts as online. Nodes send one every [`TICK`].
+const ONLINE: Duration = Duration::from_secs(2);
+
+/// Numbers of one lane, for people and monitoring.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneCounts {
+    pub batches: u64,
+    pub payments: u64,
+    /// Runs whose money is reserved because too few nodes could confirm them.
+    pub held_runs: u64,
+    pub sessions: u64,
+    pub fees_burned: u64,
+    pub fees_to_nodes: u64,
+}
+
+/// Numbers of a node, for people and monitoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneStatus {
+    /// Whether this node hears from each node. Always true for itself.
+    pub online: Vec<bool>,
+    pub lanes: Vec<LaneCounts>,
+    pub supply: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -410,6 +437,16 @@ impl LaneNode {
     pub fn balance(&self, account: u16) -> i64 {
         let _books = self.shared.books();
         self.shared.ledger.balance(account)
+    }
+
+    /// Which nodes are online, and what each lane has done.
+    pub fn status(&self) -> LaneStatus {
+        self.shared.status()
+    }
+
+    /// Stop taking part without waiting for the threads to end. Dropping the node waits for them.
+    pub fn stop(&self) {
+        self.shared.halt();
     }
 
     /// Digest of all balances, sessions, and lane histories.

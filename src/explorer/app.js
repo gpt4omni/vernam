@@ -130,7 +130,7 @@ function updateOperationMode(s) {
   for (const id of ['mine', 'nav-mine', 'go-mine']) $(id).hidden = s.public_mining_enabled == null;
   $('latest').hidden = s.recent_events == null;
 
-  const maxAccount = (s.max_accounts ?? 4294967296) - 1;
+  const maxAccount = (balancesInLanes() ? 65536 : s.max_accounts ?? 4294967296) - 1;
   $('i-acct').max = maxAccount;
   $('e-to').max = maxAccount;
 }
@@ -279,6 +279,7 @@ function plainEvent(e) {
   if ((m = e.match(/^APPLY Block #(\d+) from node (\S+)/))) return [`block ${m[1]} arrived from node ${m[2]}`];
   if ((m = e.match(/^PEER DISCOVERED: (.+)/))) return ['found another node', m[1]];
   if ((m = e.match(/^PEER BANNED .*?: (.+)/))) return ['blocked a misbehaving node', m[1]];
+  if ((m = e.match(/^LANES STOPPED: (.+)/))) return ['this node stopped taking payments', m[1]];
   if (e.startsWith('P2P PEER JOINED')) return ['a new node joined'];
   if (e.startsWith('EPOCH REFRESH')) return ['validators renewed their secret shares'];
   if (e.startsWith('GENESIS')) return ['the test network started'];
@@ -324,7 +325,8 @@ async function refreshStatus() {
     setConn(true);
 
     const now = Date.now();
-    const count = s.express_txs ?? s.tx_count;
+    const direct = s.express_txs ?? s.tx_count;
+    const count = s.lanes ? (direct ?? 0) + s.lanes.payments : direct;
     let tps = null;
     if (!modeChanged && previousSample && count >= previousSample.count && now > previousSample.time) {
       tps = (count - previousSample.count) * 1000 / (now - previousSample.time);
@@ -348,6 +350,7 @@ async function refreshStatus() {
     setText('t-qber', s.last_qber == null ? 'Not reported' : (s.last_qber * 100).toFixed(2) + '%');
 
     renderEvents(s.recent_events);
+    renderLanes(s.lanes);
     window.vernamPicture?.block(height, tps ?? 0);
     renderMining(s);
     if (s.public_mining_enabled != null) {
@@ -361,6 +364,30 @@ async function refreshStatus() {
     renderMining(null);
     setConn(false);
   }
+}
+
+/* Payment lanes */
+
+// On a network, the accounts that wallets pay from are in the lanes.
+function balancesInLanes() {
+  return latestStatus?.lanes != null && !canUseSessionKeys();
+}
+
+function renderLanes(lanes) {
+  $('lanes').hidden = !lanes;
+  if (!lanes) return;
+  const nodes = lanes.lanes.length;
+  const needed = Math.floor((nodes + Math.floor((nodes - 1) / 3)) / 2) + 1;
+  setText('lanes-note', lanes.running
+    ? `Each node leads one lane, and all lanes run at the same time. A payment counts once ${needed} of ${nodes} nodes agree.`
+    : `This node has stopped taking part: ${lanes.stopped}.`);
+  const html = lanes.lanes.map((lane, id) => {
+    const state = !lanes.running ? 'Stopped' : !lanes.online[id] ? 'Waits for its node' : 'Open';
+    return `<tr><td>Node ${id}${id === lanes.node ? ' <small>this node</small>' : ''}</td><td>${esc(fmt(lane.batches))}</td>` +
+      `<td>${esc(fmt(lane.payments))}</td><td>${state}</td></tr>`;
+  }).join('');
+  const el = $('lane-tbody');
+  if (el.innerHTML !== html) el.innerHTML = html;
 }
 
 /* Nodes */
@@ -432,7 +459,7 @@ function resetBalance() {
 }
 
 function renderPublicBalance(id, b) {
-  setText('b-exp', fmt(b.express_balance ?? b.balance) + ' vern');
+  setText('b-exp', fmt(b.balance_vern ?? b.express_balance ?? b.balance) + ' vern');
   renderPrivateBalance(id);
 }
 
@@ -441,7 +468,7 @@ async function loadBalance(resetPrivate = false) {
   const request = ++balanceRequest;
   try {
     const id = readInteger('i-acct');
-    const b = await api('/balance/' + id);
+    const b = await api((balancesInLanes() ? '/lanes/account/' : '/balance/') + id);
     if (request === balanceRequest) renderPublicBalance(id, b);
   } catch (err) {
     if (request === balanceRequest) setText('b-exp', 'Not available');

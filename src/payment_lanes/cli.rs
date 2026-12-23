@@ -28,6 +28,8 @@ const USAGE: &str = "usage:
   vernam-rs lanes node --node <index> --bind <host:port> --peers <host:port,...> \\
       --link-keys <file> --genesis <file> --data-dir <dir> [--chain-id <id>]
       (the genesis file has one \"account owner-address amount\" line per account)
+  vernam-rs lanes pay --account <number> --to <account:amount,...> --nodes <host:port,...> [--fee 0] \\
+      [--name <wallet>] [--passphrase-file <file>]
   vernam-rs lanes bench [--payments <millions>] [--senders <n>] [--run <payments>] \\
       [--amounts small|mixed] [--recipients senders|all] [--in-flight <n>] [--request-kb <n>] [--data-dir <dir>]";
 
@@ -82,7 +84,7 @@ fn secret_from_hex(line: &str) -> Option<[u8; 32]> {
 }
 
 /// Sessions expire by the day. All nodes count the same days, because they use UTC.
-fn today() -> u64 {
+pub(crate) fn today() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |time| time.as_secs() / 86_400)
 }
@@ -118,9 +120,28 @@ fn keygen(args: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// Read `account:amount,account:amount`.
+pub fn read_payments(list: &str) -> Res<Vec<(u16, u64)>> {
+    list.split(',')
+        .map(|item| {
+            let (account, amount) = item.trim().split_once(':')?;
+            Some((
+                account.parse().ok()?,
+                amount.parse().ok().filter(|&amount| amount > 0)?,
+            ))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| "write payments as account:amount, separated by commas".into())
+}
+
+/// Read a list of node addresses, separated by commas.
+pub fn read_nodes(list: &str) -> Res<Vec<SocketAddr>> {
+    list.split(',').map(resolve).collect()
+}
+
 /// Read `account owner amount` lines.
-fn read_genesis(path: &str) -> Res<Vec<GenesisAccount>> {
-    let all = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+pub(crate) fn read_genesis(path: &Path) -> Res<Vec<GenesisAccount>> {
+    let all = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let lines = all
         .lines()
         .map(str::trim)
@@ -146,7 +167,7 @@ fn read_genesis(path: &str) -> Res<Vec<GenesisAccount>> {
         .collect()
 }
 
-fn resolve(address: &str) -> Res<SocketAddr> {
+pub(crate) fn resolve(address: &str) -> Res<SocketAddr> {
     let mut found = address
         .trim()
         .to_socket_addrs()
@@ -156,15 +177,21 @@ fn resolve(address: &str) -> Res<SocketAddr> {
         .ok_or_else(|| format!("{address}: no address found"))
 }
 
+/// Read a file made by `lanes keygen`.
+pub(crate) fn read_link_keys(path: &Path) -> Res<Vec<[u8; 32]>> {
+    let mut keys = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let secrets: Option<Vec<[u8; 32]>> = keys.lines().map(secret_from_hex).collect();
+    keys.clear();
+    secrets.ok_or_else(|| format!("{} is not a link key file", path.display()))
+}
+
 fn node(args: &[String]) -> Res<()> {
-    let keys = std::fs::read_to_string(required(args, "--link-keys")?).map_err(text)?;
-    let link_secrets: Option<Vec<[u8; 32]>> = keys.lines().map(secret_from_hex).collect();
     let config = LaneConfig {
         chain_id: number(args, "--chain-id", Network::Testnet.chain_id() as usize)? as u64,
         node: number(args, "--node", usize::MAX)?,
-        link_secrets: link_secrets.ok_or("the link key file is damaged")?,
+        link_secrets: read_link_keys(Path::new(required(args, "--link-keys")?))?,
         data_dir: PathBuf::from(required(args, "--data-dir")?),
-        genesis: read_genesis(required(args, "--genesis")?)?,
+        genesis: read_genesis(Path::new(required(args, "--genesis")?))?,
         epoch: today(),
     };
     let listener = TcpListener::bind(required(args, "--bind")?).map_err(text)?;
@@ -178,7 +205,7 @@ fn node(args: &[String]) -> Res<()> {
             .map_err(text)?,
         list => list.to_owned(),
     };
-    let peers: Vec<SocketAddr> = peers.split(',').map(resolve).collect::<Res<_>>()?;
+    let peers = read_nodes(&peers)?;
     let node = LaneNode::start(config, listener, peers).map_err(text)?;
     println!("running");
     if flag(args, "--peers") == Some("-") {

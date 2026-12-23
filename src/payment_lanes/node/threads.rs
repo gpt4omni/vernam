@@ -161,7 +161,12 @@ impl Shared {
                     VoteMsg::Ready { lane, seq, vote } => {
                         self.vote_arrived(from, lane, seq, vote, true)
                     }
-                    VoteMsg::Progress(lanes) => lock(&self.progress)[from] = lanes,
+                    VoteMsg::Progress(lanes) => {
+                        let now = self.started.elapsed().as_millis() as u64;
+                        // Zero means never.
+                        self.heard[from].store(now.max(1), Ordering::Relaxed);
+                        lock(&self.progress)[from] = lanes;
+                    }
                     VoteMsg::Ask { lane, seq, count } => self.answer_ask(from, lane, seq, count),
                 }
             }

@@ -15,6 +15,8 @@
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 mod mesh;
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
+mod lanes;
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 mod mining_history;
 
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
@@ -108,14 +110,17 @@ use crate::tokenomics::{
 };
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
+
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
-use crate::wire_transport::WireLinkKey;
+pub use lanes::{LaneSettings, LaneView};
+
+/// Maximum HTTP requests served on one keep-alive connection.
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
-use crate::wire_transport::live_wave::{
-    BinaryWave, HTTP_KEEPALIVE_IDLE_TIMEOUT, MAX_HTTP_KEEPALIVE_REQUESTS, MAX_SESSION_REG_BYTES,
-    MAX_WAVE_BODY_BYTES, SessionRegisterPayload, WaveError, WaveLedgerEngine, hex_encode_32,
-    verify_wave_macs_parallel,
-};
+const MAX_HTTP_KEEPALIVE_REQUESTS: usize = 10_000;
+
+/// Idle read timeout between requests on a keep-alive HTTP connection.
+#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
+const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default per-block public LWMA-1 CPU mining reward (`10 VRNM = 1_000_000_000 vern`),
 /// always capped against the remaining `smooth_epoch_reward(epoch)` budget and cumulative cap.
@@ -1986,9 +1991,10 @@ pub struct TestnetState {
     started_at: Instant,
     /// Peer misbehavior & backoff tracker respected by the background peer health probe loop.
     peer_ban_manager: PeerBanManager,
-    /// High-throughput authenticated binary wave engine with WOTS+-delegated sessions,
-    /// parallel AVX-512IFMA MAC verification, group-commit WAL, and keep-alive P2P replicator.
-    pub wave_engine: WaveLedgerEngine,
+    /// Number of this node in its network. It is also the payment lane it leads.
+    pub validator_id: u64,
+    /// The payment lanes, if this node runs them.
+    pub lanes: Option<LaneView>,
     /// Most recent storage persistence error, if any (H-21: never silently swallow errors).
     pub last_persist_error: Option<String>,
 }
@@ -2597,31 +2603,13 @@ impl TestnetState {
                 DEFAULT_BAN_DURATION_SECS,
                 true,
             ),
-            wave_engine: WaveLedgerEngine::new(),
+            validator_id: 0,
+            lanes: None,
             last_persist_error: None,
         };
 
-        if let Some(ref dir) = state.config.data_dir.clone() {
-            let cur_epoch = state.tokenomics.current_epoch();
-            let cid = state.chain_id;
-            match state.wave_engine.enable_wal(
-                dir,
-                cid,
-                cur_epoch,
-                &mut state.spent_leaf_registry,
-                &state.uss_verifier_store,
-            ) {
-                Ok(replayed_txs) => {
-                    if replayed_txs > 0 {
-                        state.express_txs = state.express_txs.max(replayed_txs);
-                        state.blocks_finalized =
-                            state.blocks_finalized.max(state.wave_engine.wave_height);
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("failed to open/replay wave group-commit WAL: {e}"));
-                }
-            }
+        if let Some(dir) = &state.config.data_dir {
+            lanes::refuse_old_payments(dir)?;
         }
 
         if restored_flag {
@@ -2871,25 +2859,6 @@ impl TestnetState {
         for k in keys {
             q.push_back(k);
         }
-    }
-
-    /// Configure this node's validator ID and pairwise `WireLinkKey` for authenticated
-    /// `/p2p/wave` and `/p2p/session` replication in hardened mode.
-    pub fn set_wave_p2p_auth(&mut self, local_validator_id: u64, key: WireLinkKey) {
-        self.wave_engine.set_p2p_auth(local_validator_id, key);
-    }
-
-    /// Configure static operator peers (`--peer host:port`) for persistent keep-alive P2P wave
-    /// and session replication.
-    pub fn set_wave_peers(&mut self, peers: Vec<String>) {
-        self.wave_engine.set_configured_peers(peers);
-    }
-
-    /// Fund a deterministic genesis account inside the wave ledger at node startup (bounded by `MAX_SUPPLY`).
-    pub fn fund_wave_genesis_account(&mut self, account_id: u32, amount: u64) -> Result<(), String> {
-        self.wave_engine
-            .fund_genesis_account(account_id, amount)
-            .map_err(|e| e.to_string())
     }
 
     /// Enable hardened production decentralization mode on this node state (`H-31`, `L-06`):
@@ -4362,18 +4331,10 @@ impl TestnetState {
                 "# HELP vernam_uptime_seconds Node process uptime in seconds.\n",
                 "# TYPE vernam_uptime_seconds counter\n",
                 "vernam_uptime_seconds {}\n",
-                "# HELP vernam_express_txs Total settled Express transactions including committed waves.\n",
+                "# HELP vernam_express_txs Total settled Express transactions.\n",
                 "# TYPE vernam_express_txs counter\n",
                 "vernam_express_txs {}\n",
-                "# HELP vernam_wave_height Total committed authenticated binary waves.\n",
-                "# TYPE vernam_wave_height counter\n",
-                "vernam_wave_height {}\n",
-                "# HELP vernam_wave_txs_committed Total transactions committed via authenticated binary waves.\n",
-                "# TYPE vernam_wave_txs_committed counter\n",
-                "vernam_wave_txs_committed {}\n",
-                "# HELP vernam_wave_sessions_active Active WOTS+-delegated wave sessions.\n",
-                "# TYPE vernam_wave_sessions_active gauge\n",
-                "vernam_wave_sessions_active {}\n",
+                "{}",
             ),
             self.blocks_finalized,
             self.public_mining_height,
@@ -4389,9 +4350,7 @@ impl TestnetState {
             hardened,
             uptime_secs,
             self.express_txs,
-            self.wave_engine.wave_height,
-            self.wave_engine.wave_txs_committed,
-            self.wave_engine.active_sessions_count(),
+            self.lanes.as_ref().map(LaneView::metrics).unwrap_or_default(),
         )
     }
 
@@ -4466,13 +4425,7 @@ impl TestnetState {
                 "\"hardened_mode\":{},",
                 "\"allow_dev_faucet\":{},",
                 "\"safety_frozen\":{},",
-                "\"wave_height\":{},",
-                "\"wave_txs_committed\":{},",
-                "\"wave_sessions_active\":{},",
-                "\"wave_total_supply_vern\":{},",
-                "\"wave_conserved_supply_vern\":{},",
-                "\"wave_total_burned_vern\":{},",
-                "\"wave_state_digest\":\"{}\",",
+                "\"lanes\":{},",
                 "\"validators\":{},",
                 "\"recent_events\":{}",
                 "}}"
@@ -4503,13 +4456,7 @@ impl TestnetState {
             self.hardened_mode,
             self.allow_dev_faucet,
             !public_mining_enabled,
-            self.wave_engine.wave_height,
-            self.wave_engine.wave_txs_committed,
-            self.wave_engine.active_sessions_count(),
-            self.wave_engine.total_supply,
-            self.wave_engine.sum_conserved_supply(),
-            self.wave_engine.total_burned,
-            hex_encode_32(&self.wave_engine.canonical_state_digest()),
+            self.lanes.as_ref().map_or_else(|| "null".to_owned(), LaneView::json),
             validators_json,
             events_json,
         )
@@ -5448,7 +5395,6 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub body: String,
-    pub raw_body: Vec<u8>,
     pub auth_header: Option<String>,
     pub content_type: Option<String>,
     pub host: Option<String>,
@@ -5465,25 +5411,8 @@ impl HttpRequest {
             method: "POST".to_string(),
             path: path.into(),
             body: body.into(),
-            raw_body: Vec::new(),
             auth_header: None,
             content_type: Some("application/json".to_string()),
-            host: None,
-            origin: None,
-            sec_fetch_site: None,
-            keep_alive: false,
-        }
-    }
-
-    /// Construct a binary POST request (`application/octet-stream`) for wave/session routes.
-    pub fn post_binary(path: impl Into<String>, raw_body: Vec<u8>) -> Self {
-        Self {
-            method: "POST".to_string(),
-            path: path.into(),
-            body: String::new(),
-            raw_body,
-            auth_header: None,
-            content_type: Some("application/octet-stream".to_string()),
             host: None,
             origin: None,
             sec_fetch_site: None,
@@ -5497,7 +5426,6 @@ impl HttpRequest {
             method: "GET".to_string(),
             path: path.into(),
             body: String::new(),
-            raw_body: Vec::new(),
             auth_header: None,
             content_type: None,
             host: None,
@@ -6148,18 +6076,6 @@ enum HttpReadError {
     BadRequest(String),
 }
 
-#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
-#[inline]
-fn is_wave_binary_path(path: &str) -> bool {
-    matches!(path, "/tx/wave" | "/p2p/wave")
-}
-
-#[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
-#[inline]
-fn is_session_register_path(path: &str) -> bool {
-    matches!(path, "/session/register" | "/p2p/session")
-}
-
 /// Read and parse a single HTTP/1.1 request from `stream` with an overall wall-clock deadline,
 /// persistent keep-alive buffer preservation, route-aware binary body limits (`HTTP 413`),
 /// and strict request-smuggling / control-byte / header-count hardening.
@@ -6425,16 +6341,9 @@ fn read_http_request_buffered(
             "Transfer-Encoding request header is not supported".to_string(),
         ));
     }
-    let max_body = if is_wave_binary_path(&path) {
-        MAX_WAVE_BODY_BYTES
-    } else if is_session_register_path(&path) {
-        MAX_SESSION_REG_BYTES
-    } else {
-        MAX_HTTP_BODY_BYTES
-    };
-    if content_length > max_body {
+    if content_length > MAX_HTTP_BODY_BYTES {
         return Err(HttpReadError::PayloadTooLarge(format!(
-            "HTTP body {content_length} bytes exceeds maximum allowed size {max_body} bytes"
+            "HTTP body {content_length} bytes exceeds maximum allowed size {MAX_HTTP_BODY_BYTES} bytes"
         )));
     }
 
@@ -6466,28 +6375,14 @@ fn read_http_request_buffered(
     let body_bytes = raw[body_start..total_needed].to_vec();
     raw.drain(..total_needed);
 
-    let is_binary_ct = content_type
-        .as_deref()
-        .and_then(|ct| ct.split(';').next())
-        .map(|m| m.trim().to_ascii_lowercase())
-        .is_some_and(|m| m == "application/octet-stream" || m == "application/vnd.vernam.wave");
-
-    let (body, raw_body) = if (is_wave_binary_path(&path) || is_session_register_path(&path))
-        && is_binary_ct
-    {
-        (String::new(), body_bytes)
-    } else {
-        let s = String::from_utf8(body_bytes).map_err(|_| {
-            HttpReadError::BadRequest("HTTP request body is not valid UTF-8".to_string())
-        })?;
-        (s, Vec::new())
-    };
+    let body = String::from_utf8(body_bytes).map_err(|_| {
+        HttpReadError::BadRequest("HTTP request body is not valid UTF-8".to_string())
+    })?;
 
     Ok(HttpRequest {
         method,
         path,
         body,
-        raw_body,
         auth_header,
         content_type,
         host,
@@ -6603,6 +6498,7 @@ pub struct TestnetServer {
     shutdown: Arc<AtomicBool>,
     probe_stop: Arc<AtomicBool>,
     probe_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    lane_watch: Mutex<Option<lanes::LaneWatch>>,
 }
 
 #[cfg(all(not(feature = "mainnet"), any(feature = "bench-sim", test)))]
@@ -6632,6 +6528,7 @@ impl TestnetServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             probe_stop: Arc::new(AtomicBool::new(false)),
             probe_thread: Mutex::new(None),
+            lane_watch: Mutex::new(None),
         })
     }
 
@@ -7042,7 +6939,7 @@ impl TestnetServer {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| guard.config.bind_addr.clone());
         let adv_esc = json_escape(&adv);
-        let node_id = guard.wave_engine.local_validator_id;
+        let node_id = guard.validator_id;
         let mut arr = String::from("[");
         arr.push_str(&format!(
             "{{\"node_id\":{node_id},\"addr\":\"{adv_esc}\",\"height\":{height},\"pop_score\":100,\"qber\":{qber:.6},\"healthy\":true}}"
@@ -7279,18 +7176,13 @@ impl TestnetServer {
             .map(|m| m.trim().to_ascii_lowercase());
         let allowed_ct = match ct_media.as_deref() {
             Some("application/json") => true,
-            Some("application/octet-stream") | Some("application/vnd.vernam.wave")
-                if is_wave_binary_path(&req.path) || is_session_register_path(&req.path) =>
-            {
-                true
-            }
             _ => false,
         };
         if !allowed_ct {
             return Some(HttpResponse::err_json(
                 415,
                 "Unsupported Media Type",
-                "POST requests require Content-Type: application/json (or application/octet-stream for wave/session routes)",
+                "POST requests require Content-Type: application/json",
             ));
         }
         None
@@ -10576,6 +10468,16 @@ impl TestnetServer {
                 ))
             }
 
+            ("GET", path) if path.starts_with("/lanes/account/") => {
+                let account = path["/lanes/account/".len()..].parse::<u16>();
+                // The balance is read after the state lock is released, because it waits for the lanes.
+                let view = state.lock().unwrap_or_else(|e| e.into_inner()).lanes.clone();
+                match (view, account) {
+                    (None, _) => HttpResponse::err_json(404, "Not Found", "this node runs no payment lanes"),
+                    (_, Err(_)) => HttpResponse::err_json(400, "Bad Request", "accounts are numbers from 0 to 65535"),
+                    (Some(view), Ok(account)) => HttpResponse::ok_json(view.account_json(account)),
+                }
+            }
             ("GET", "/finality/status") => {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::ok_json(format!(
@@ -11723,294 +11625,6 @@ impl TestnetServer {
                     height,
                     slash_amt,
                     guard.persisted_equivocations.len(),
-                ))
-            }
-
-            ("POST", "/session/register") | ("POST", "/p2p/session") => {
-                let is_p2p = req.path == "/p2p/session";
-                let raw_bytes: Vec<u8> = if !req.raw_body.is_empty() {
-                    req.raw_body.clone()
-                } else {
-                    // Optional JSON convenience form: {"session_id":u32,"cw_mac_key_seed_hex":"...","cert_hex":"..."}
-                    let Some(session_id_u64) = parse_json_u64(&req.body, "session_id") else {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "missing binary VRSR payload or JSON field 'session_id'",
-                        );
-                    };
-                    let Ok(session_id) = u32::try_from(session_id_u64) else {
-                        return HttpResponse::err_json(400, "Bad Request", "session_id out of u32 range");
-                    };
-                    let Some(seed_hex) = parse_json_str(&req.body, "cw_mac_key_seed_hex") else {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "missing string field 'cw_mac_key_seed_hex'",
-                        );
-                    };
-                    let Some(cw_mac_key_seed) = parse_hex_32(&seed_hex) else {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "invalid 32-byte hex 'cw_mac_key_seed_hex'",
-                        );
-                    };
-                    let Some(cert_hex) = parse_json_str(&req.body, "cert_hex") else {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "missing string field 'cert_hex'",
-                        );
-                    };
-                    let Some(cert_bytes) = decode_hex_bytes(&cert_hex) else {
-                        return HttpResponse::err_json(400, "Bad Request", "invalid hex 'cert_hex'");
-                    };
-                    let cert = match crate::ots_session::SessionDelegationCert::from_bytes(&cert_bytes) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return HttpResponse::err_json(
-                                400,
-                                "Bad Request",
-                                &format!("invalid SessionDelegationCert: {e}"),
-                            );
-                        }
-                    };
-                    SessionRegisterPayload {
-                        session_id,
-                        cw_mac_key_seed,
-                        cert,
-                        p2p_auth: None,
-                    }
-                    .encode_core()
-                };
-
-                let payload = match SessionRegisterPayload::decode(&raw_bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let (code, text) = e.http_status();
-                        return HttpResponse::err_json(code, text, &e.to_string());
-                    }
-                };
-
-                let (newly_registered, account_id, max_spend_cap, expiry_epoch, replicate_plan) = {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_safety_or_kernel_frozen() {
-                        let (code, text) = WaveError::SafetyFrozen.http_status();
-                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
-                    }
-                    if is_p2p {
-                        let TestnetState {
-                            hardened_mode,
-                            ref mut wave_engine,
-                            ref validator_auth_registry,
-                            ..
-                        } = *guard;
-                        if let Err(e) = wave_engine.verify_inbound_p2p_auth(
-                            hardened_mode,
-                            &raw_bytes,
-                            payload.p2p_auth,
-                            true,
-                            validator_auth_registry,
-                        ) {
-                            let (code, text) = e.http_status();
-                            return HttpResponse::err_json(code, text, &e.to_string());
-                        }
-                    }
-                    let cid = guard.chain_id;
-                    let cur_epoch = guard.tokenomics.current_epoch();
-                    let TestnetState {
-                        ref mut wave_engine,
-                        ref mut spent_leaf_registry,
-                        ref uss_verifier_store,
-                        ..
-                    } = *guard;
-                    let newly = match wave_engine.register_session(
-                        &payload,
-                        cid,
-                        cur_epoch,
-                        spent_leaf_registry,
-                        uss_verifier_store,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let (code, text) = e.http_status();
-                            return HttpResponse::err_json(code, text, &e.to_string());
-                        }
-                    };
-                    let acct = payload.cert.header.owner_account_idx.unwrap_or(0);
-                    let cap = payload.cert.header.max_spend_cap;
-                    let exp = payload.cert.header.epoch_end;
-                    let plan = if newly && !is_p2p {
-                        guard.wave_engine.replicator().map(|rep| {
-                            let wire_bytes = if let Some(key) = guard.wave_engine.p2p_key() {
-                                let seq = guard.wave_engine.next_p2p_seq();
-                                payload.encode_with_p2p_auth(
-                                    guard.wave_engine.local_validator_id,
-                                    seq,
-                                    key,
-                                )
-                            } else {
-                                payload.encode_core()
-                            };
-                            (rep, Arc::new(wire_bytes))
-                        })
-                    } else {
-                        None
-                    };
-                    (newly, acct, cap, exp, plan)
-                };
-
-                if let Some((rep, bytes)) = replicate_plan {
-                    rep.broadcast("/p2p/session", bytes);
-                }
-
-                HttpResponse::ok_json(format!(
-                    "{{\"registered\":true,\"duplicate\":{},\"session_id\":{},\"account_id\":{},\"max_spend_cap\":{},\"expiry_epoch\":{}}}",
-                    !newly_registered, payload.session_id, account_id, max_spend_cap, expiry_epoch,
-                ))
-            }
-
-            ("POST", "/tx/wave") | ("POST", "/p2p/wave") => {
-                let is_p2p = req.path == "/p2p/wave";
-                let raw_bytes: &[u8] = if !req.raw_body.is_empty() {
-                    &req.raw_body
-                } else {
-                    req.body.as_bytes()
-                };
-
-                // 1. Strict bounded binary decode BEFORE acquiring any state lock.
-                let (wave, wave_hash) = match BinaryWave::decode(raw_bytes) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let (code, text) = e.http_status();
-                        return HttpResponse::err_json(code, text, &e.to_string());
-                    }
-                };
-
-                // 2. Brief read/auth phase under state lock: check freeze, chain_id, P2P validator
-                //    auth (mandatory in hardened mode), deduplication, and snapshot session keys.
-                let (sessions_snap, cur_epoch) = {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_safety_or_kernel_frozen() {
-                        let (code, text) = WaveError::SafetyFrozen.http_status();
-                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
-                    }
-                    if wave.chain_id != guard.chain_id {
-                        let err = WaveError::ChainIdMismatch {
-                            expected: guard.chain_id,
-                            got: wave.chain_id,
-                        };
-                        let (code, text) = err.http_status();
-                        return HttpResponse::err_json(code, text, &err.to_string());
-                    }
-                    if is_p2p {
-                        let TestnetState {
-                            hardened_mode,
-                            ref mut wave_engine,
-                            ref validator_auth_registry,
-                            ..
-                        } = *guard;
-                        if let Err(e) = wave_engine.verify_inbound_p2p_auth(
-                            hardened_mode,
-                            raw_bytes,
-                            wave.p2p_auth,
-                            false,
-                            validator_auth_registry,
-                        ) {
-                            let (code, text) = e.http_status();
-                            return HttpResponse::err_json(code, text, &e.to_string());
-                        }
-                    }
-                    if guard.wave_engine.is_duplicate_wave(wave.wave_id, &wave_hash) {
-                        return HttpResponse::ok_json(format!(
-                            "{{\"accepted\":true,\"duplicate\":true,\"wave_id\":{},\"wave_hash\":\"{}\",\"tx_count\":{},\"wave_height\":{},\"express_txs\":{},\"state_digest\":\"{}\"}}",
-                            wave.wave_id,
-                            hex_encode_32(&wave_hash),
-                            wave.txs.len(),
-                            guard.wave_engine.wave_height,
-                            guard.express_txs,
-                            hex_encode_32(&guard.wave_engine.canonical_state_digest()),
-                        ));
-                    }
-                    let cur_epoch = guard.tokenomics.current_epoch();
-                    let snap = match guard.wave_engine.snapshot_sessions_for_wave(&wave) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let (code, text) = e.http_status();
-                            return HttpResponse::err_json(code, text, &e.to_string());
-                        }
-                    };
-                    (snap, cur_epoch)
-                };
-
-                // 3. OFF-LOCK multi-core AVX-512IFMA parallel verification of ALL per-tx CW-MACs!
-                if let Err(e) = verify_wave_macs_parallel(&wave, &sessions_snap, cur_epoch) {
-                    let (code, text) = e.http_status();
-                    return HttpResponse::err_json(code, text, &e.to_string());
-                }
-
-                // 4. Atomic staged state validation + 1 group-commit WAL fsync + RAM apply.
-                let (outcome, express_txs_now, replicate_plan) = {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_safety_or_kernel_frozen() {
-                        let (code, text) = WaveError::SafetyFrozen.http_status();
-                        return HttpResponse::err_json(code, text, &WaveError::SafetyFrozen.to_string());
-                    }
-                    let outcome = match guard.wave_engine.apply_verified_wave(
-                        &wave,
-                        wave_hash,
-                        cur_epoch,
-                    ) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            let (code, text) = e.http_status();
-                            return HttpResponse::err_json(code, text, &e.to_string());
-                        }
-                    };
-                    if !outcome.duplicate {
-                        guard.express_txs = guard
-                            .express_txs
-                            .saturating_add(outcome.tx_count as u64);
-                        guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
-                    }
-                    let express_now = guard.express_txs;
-                    let plan = if !outcome.duplicate && !is_p2p {
-                        guard.wave_engine.replicator().map(|rep| {
-                            let wire_bytes = if let Some(key) = guard.wave_engine.p2p_key() {
-                                let seq = guard.wave_engine.next_p2p_seq();
-                                wave.encode_with_p2p_auth(
-                                    guard.wave_engine.local_validator_id,
-                                    seq,
-                                    key,
-                                )
-                            } else {
-                                wave.encode_core()
-                            };
-                            (rep, Arc::new(wire_bytes))
-                        })
-                    } else {
-                        None
-                    };
-                    (outcome, express_now, plan)
-                };
-
-                // 5. Async pipelined broadcast over persistent keep-alive TCP peer pool (OFF lock).
-                if let Some((rep, bytes)) = replicate_plan {
-                    rep.broadcast("/p2p/wave", bytes);
-                }
-
-                HttpResponse::ok_json(format!(
-                    "{{\"accepted\":true,\"duplicate\":{},\"wave_id\":{},\"wave_hash\":\"{}\",\"tx_count\":{},\"wave_height\":{},\"express_txs\":{},\"total_supply_vern\":{},\"total_burned_vern\":{},\"state_digest\":\"{}\"}}",
-                    outcome.duplicate,
-                    outcome.wave_id,
-                    hex_encode_32(&outcome.wave_hash),
-                    outcome.tx_count,
-                    outcome.wave_height,
-                    express_txs_now,
-                    outcome.total_supply_vern,
-                    outcome.total_burned_vern,
-                    hex_encode_32(&outcome.state_digest),
                 ))
             }
 

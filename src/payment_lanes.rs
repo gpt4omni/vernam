@@ -39,13 +39,15 @@ pub mod ledger;
 pub mod log;
 mod net;
 mod node;
+#[cfg(not(feature = "mainnet"))]
+pub mod pay;
 pub mod quorum;
 pub mod run;
 #[cfg(test)]
 mod tests;
 
 pub use net::Role;
-pub use node::{LaneClient, LaneNode, Receipt, Reply, ReplyStatus};
+pub use node::{LaneClient, LaneCounts, LaneNode, LaneStatus, Receipt, Reply, ReplyStatus};
 
 use std::fmt;
 use std::io;

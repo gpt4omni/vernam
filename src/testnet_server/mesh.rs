@@ -1,5 +1,5 @@
 //! Persistent operator roster and bounded catch-up for testnet public mining.
-//! The roster is independent of untrusted announcements and the wave transport.
+//! The roster is independent of untrusted announcements and of the payment lanes.
 use super::*;
 use crate::p2p_node::{fetch_mining_peer, is_ssrf_blocked_ip_with_policy};
 
@@ -54,7 +54,7 @@ impl TestnetState {
         if !self.external_peers.is_empty() {
             return Err("install mining peers before accepting announcements".into());
         }
-        let local_id = self.wave_engine.local_validator_id;
+        let local_id = self.validator_id;
         validate_roster(peers, local_id, self.hardened_mode)?;
         let advertised = std::env::var("VRNM_ADVERTISE")
             .ok()
@@ -100,7 +100,7 @@ impl TestnetState {
         HttpResponse::ok_json(format!(
             r#"{{"chain_id":{},"node_id":{},"blocks_finalized":{},"public_mining_height":{},"prev_work_hash":"{}"}}"#,
             self.chain_id,
-            self.wave_engine.local_validator_id,
+            self.validator_id,
             self.blocks_finalized,
             self.public_mining_height,
             hex_encode(&self.prev_work_hash)
@@ -243,7 +243,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        server.state.lock().unwrap().wave_engine.local_validator_id = id;
+        server.state.lock().unwrap().validator_id = id;
         server
     }
 
@@ -263,13 +263,13 @@ mod tests {
         }
         let stop = target.shutdown_handle();
         let thread = thread::spawn(move || target.serve_until_shutdown().unwrap());
-        source.lock().unwrap().wave_engine.local_validator_id = 3;
+        source.lock().unwrap().validator_id = 3;
         assert!(!TestnetServer::probe_external_peer_health(&state, &key));
         {
             let g = state.lock().unwrap();
             assert!(!g.external_peers[&key].verified_healthy);
         }
-        source.lock().unwrap().wave_engine.local_validator_id = 2;
+        source.lock().unwrap().validator_id = 2;
         let payout = VernamAddress::from_bytes([31; 32]).to_bech32m(Network::Testnet);
         for height in 0..2 {
             let work = source.lock().unwrap().public_mining_work_json();

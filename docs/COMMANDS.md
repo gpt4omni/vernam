@@ -90,7 +90,7 @@ RUSTFLAGS="-D warnings" VRNM_STRICT_SPEC_CONSTANTS=1 VRNM_STRICT_DASHES=1 cargo 
 ./target/release/vernam-rs lanes bench
 ```
 
-To run the nodes yourself, see [Payment lanes](PAYMENT_LANES.md).
+To run the nodes yourself, or to pay from a wallet, see [Payment lanes](PAYMENT_LANES.md).
 
 ## Mainnet build
 
