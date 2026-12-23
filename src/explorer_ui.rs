@@ -825,7 +825,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
   <!-- Top Status Banner -->
   <header class="banner">
     <div class="brand">
-      <div class="logo" aria-label="Vernam VRNM"><svg viewBox="0 0 512 512" width="50" height="50" role="img" aria-label="Vernam Coin Seal"><circle cx="256" cy="256" r="248" fill="#000000"/><path d="M 126 136 L 182 136 L 256 318 L 330 136 L 386 136 L 282 392 L 230 392 Z" fill="#FFFFFF"/><rect x="116" y="196" width="280" height="28" fill="#FFFFFF"/><rect x="142" y="254" width="228" height="28" fill="#FFFFFF"/></svg></div>
+      <div class="logo" aria-label="Vernam VRNM"><svg viewBox="0 0 512 512" width="50" height="50" role="img" aria-label="Vernam"><circle cx="256" cy="256" r="248" fill="#000000"/><path fill="#FFFFFF" fill-rule="evenodd" d="M100 138H175L331 398H256ZM412 138H337L181 398H256Z"/></svg></div>
       <div>
         <div class="brand-title">
           <h1>Vernam (VRNM) Testnet v6.2</h1>
