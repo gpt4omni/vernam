@@ -161,7 +161,12 @@ impl Shared {
                     VoteMsg::Ready { lane, seq, vote } => {
                         self.vote_arrived(from, lane, seq, vote, true)
                     }
-                    VoteMsg::Progress(lanes) => lock(&self.progress)[from] = lanes,
+                    VoteMsg::Progress(lanes) => {
+                        let now = self.started.elapsed().as_millis() as u64;
+                        // Zero means never.
+                        self.heard[from].store(now.max(1), Ordering::Relaxed);
+                        lock(&self.progress)[from] = lanes;
+                    }
                     VoteMsg::Ask { lane, seq, count } => self.answer_ask(from, lane, seq, count),
                 }
             }
@@ -220,7 +225,32 @@ impl Shared {
         }
     }
 
-    pub(super) fn send_batches(&self, conn: Peer, mut seq: u64) -> Result<(), LaneError> {
+    /// Send batches from `seq` on until something goes wrong or the other node hangs up.
+    pub(super) fn send_batches(&self, conn: Peer, seq: u64) -> Result<(), LaneError> {
+        let lane = &self.lanes[self.me];
+        let (stream, mut listening) = (conn.stream.try_clone()?, conn.stream.try_clone()?);
+        let hung_up = AtomicBool::new(false);
+        // The other node never says anything here, so reading ends only when it hangs up, which it
+        // does to fetch a batch elsewhere. Without reading, the next batch would be lost, or a send
+        // that already waits would go on waiting for half a minute.
+        let listen = || {
+            let _ = read_start(&mut listening, &mut [0], || self.stopped());
+            hung_up.store(true, Ordering::Relaxed);
+            let _ = listening.shutdown(Shutdown::Both);
+            drop(lock(&lane.book));
+            lane.moved.notify_all();
+        };
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .name(format!("lane{}-end", self.me))
+                .spawn_scoped(scope, listen)?;
+            let sent = self.send_from(conn, seq, &hung_up);
+            let _ = stream.shutdown(Shutdown::Both);
+            sent
+        })
+    }
+
+    fn send_from(&self, conn: Peer, mut seq: u64, hung_up: &AtomicBool) -> Result<(), LaneError> {
         let Peer {
             mut stream,
             mut send,
@@ -232,7 +262,7 @@ impl Shared {
             while lane.log.next_seq() <= seq
                 || (seq >= book.next && !book.slots.get(&seq).is_some_and(|s| s.batch.is_some()))
             {
-                if self.stopped() {
+                if self.stopped() || hung_up.load(Ordering::Relaxed) {
                     return Err(LaneError::Stopped);
                 }
                 book = lane

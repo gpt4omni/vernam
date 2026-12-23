@@ -138,11 +138,13 @@ VRNM_ADVERTISE=192.0.2.10:8080 vrnm testnet --hardened \
   --validator-keys /etc/vernam/validators.json --validator-id 0 \
   --mining-peer 1@192.0.2.11:8080 --mining-peer 2@192.0.2.12:8080 \
   --mining-peer 3@192.0.2.13:8080 \
-  --wave-key-file /etc/vernam/wave-peer.key \
-  --peer 10.0.0.11:8080 --peer 10.0.0.12:8080 --peer 10.0.0.13:8080
+  --lanes-bind 10.0.0.10:9400 \
+  --lanes-peers 10.0.0.10:9400,10.0.0.11:9400,10.0.0.12:9400,10.0.0.13:9400 \
+  --lanes-keys /etc/vernam/lanes.keys --lanes-genesis /etc/vernam/lanes.genesis
 ```
 
 * Include these arguments in the service definition so they survive a restart. Restrict inbound access to intended peers and clients. Allow peer HTTP requests for the advertised IP in your proxy configuration if applicable.
 * `--mining-peer ID@IP:PORT` accepts literal addresses and enforces hardened address restrictions. Each configured peer is probed for its chain and node ID before appearing as verified. Public announcements remain temporary. Nodes retain up to 256 recent public mining proofs in `mining_history.bin`, starting with blocks accepted after upgrade. A lagging node requests up to eight missing proofs per configured peer per cycle and validates each through the normal block handler. This cannot resolve forks or recover older history.
-* `--peer` is a separate transport for live wave batches and session registrations. Use an encrypted private network such as WireGuard. Provision the same confidential wave key on the hosts before startup and limit file access to the service. Generating a new key independently on every node will prevent replication. Keep the local wave WAL intact across restarts. Wave delivery is best effort and has no history download.
-* Check `/p2p/peers` for one local entry and three distinct remote IDs and `/metrics` for `vernam_peers_verified 3`. Compare `/p2p/tip` heights and hashes, `/mine/work` challenges, and `/status` supplies and wave digests on all four hosts. A peer count alone cannot demonstrate convergence. A proof is available via `GET /p2p/mined_block/<zero-based-height>` while cached.
+* The `--lanes-*` settings let the nodes agree on payments. Make the keys once with `vrnm lanes keygen --nodes 4 --out ./lane-keys`, and give each node only its own file as `/etc/vernam/lanes.keys`. The genesis file must be the same on every node. Use an encrypted private network such as WireGuard for the lane addresses, and don't open port 9400 to the internet. If one node is down, the others go on, and it catches up when it returns. See [Payment lanes](../docs/PAYMENT_LANES.md).
+* Never restore an old copy of the `lanes` folder in the data directory. The node would forget votes it already gave.
+* Check `/p2p/peers` for one local entry and three distinct remote IDs and `/metrics` for `vernam_peers_verified 3`. Compare `/p2p/tip` heights and hashes, `/mine/work` challenges, and the supplies and the `state_digest` of the lanes in `/status` on all four hosts. `vernam_lane_nodes_online` in `/metrics` should be 4. A peer count alone cannot demonstrate convergence. A proof is available via `GET /p2p/mined_block/<zero-based-height>` while cached.

@@ -1,6 +1,6 @@
 # Payment lanes
 
-Payment lanes let several nodes agree on payments side by side. The code is in `src/payment_lanes`. It is new, it has had no outside review, and the live test node (`vernam-rs testnet`) does not use it yet.
+Payment lanes let several nodes agree on payments side by side. The code is in `src/payment_lanes`. It is new and has had no outside review. The test node (`vernam-rs testnet`) uses it for payments between nodes.
 
 ## The idea
 
@@ -30,6 +30,7 @@ With four nodes, one of them may be dishonest or switched off:
 - **Accounts belong to whoever opens them first.** Only accounts in the genesis list have a fixed owner. Open your account before anyone pays you.
 - **Session keys need a private connection.** A client gives each node its own key without encryption. Use a private network or a tunnel.
 - **Client connections are not limited.** Keep the port behind a firewall or a proxy.
+- **Old backups are dangerous.** Never restore an old copy of a node's lane files. The node would forget votes it already gave, and then it counts as the one dishonest node.
 - **Logs keep growing.** There are no snapshots yet, and a node reads its whole log when it starts.
 - **Fees are only counted.** 20% is burned. The rest is kept apart for the nodes, but not paid out.
 - There are 65,536 accounts, and up to 16 nodes.
@@ -54,7 +55,28 @@ The genesis file has one line for each account, with its number, its owner's add
 ./target/release/vernam-rs lanes node --node 0 --bind 10.0.0.1:9400 --peers 10.0.0.1:9400,10.0.0.2:9400,10.0.0.3:9400,10.0.0.4:9400 --link-keys ./node0.keys --genesis ./genesis.txt --data-dir ./lanes
 ```
 
-There is no wallet command for lanes yet. Programs use `LaneClient` from the Rust library.
+## Run it in a test node
+
+A test node leads a lane when it gets these settings. Its lane is the one with its `--validator-id`.
+
+| Setting | What it is |
+| :--- | :--- |
+| `--lanes-bind` | A private address for the other nodes and for wallets. The node refuses a public one, because session keys are sent without encryption |
+| `--lanes-peers` | The lane addresses of all nodes, in the order of their IDs |
+| `--lanes-keys` | This node's file from `lanes keygen` |
+| `--lanes-genesis` | The accounts that have coins from the start. Without it there are none. It must be the same on every node |
+
+The web page, `/status` and `/metrics` show what the lanes do. `/lanes/account/7` shows the balance of account 7. Lane coins are separate from mined coins.
+
+A node that can't write its log stops, so run it with a service manager that starts it again. A node that is frozen for safety stops its lane but keeps showing its data.
+
+## Pay from a wallet
+
+```bash
+./target/release/vernam-rs lanes pay --name alice --passphrase-file ./alice.pass --account 5 --to 7:100,8:250 --nodes 10.0.0.1:9400,10.0.0.2:9400,10.0.0.3:9400,10.0.0.4:9400
+```
+
+This pays 100 vern to account 7 and 250 to account 8. The command returns once three of four nodes agree. Each use takes one of the wallet's one-time signatures. For many payments, programs keep a session open with `LaneClient` from the Rust library.
 
 ## How it was tested
 
@@ -62,4 +84,6 @@ There is no wallet command for lanes yet. Programs use `LaneClient` from the Rus
 - Real clusters run with a dishonest node that sends different batches to different nodes, makes up payments, overdraws accounts, holds its clock back, withholds its votes, or sends rubbish.
 - Real node processes are killed in the middle of traffic, one at a time and all at once.
 - Random traffic with restarts must end with the same balances as a simple list.
+- Four hardened test nodes get two payments that spend the same money, sent to all four at the same moment. Exactly one goes through.
+- A node with a full disk stops, the others go on, and it catches up later.
 - Ten checks were removed from the code on purpose, one at a time. Each time, at least one test failed.

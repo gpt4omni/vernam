@@ -13,7 +13,8 @@ pub const VERNAM_EXPLORER_HTML: &str =
 
 /// The whole explorer page: markup, styles, code, artwork and font in one document.
 ///
-/// Reads `GET /status`, `/p2p/peers`, `/mine/work` and `/balance/<id>` every three seconds.
+/// Reads `GET /status`, `/p2p/peers`, `/mine/work` and `/balance/<id>` every three seconds. On a
+/// network with payment lanes, balances come from `/lanes/account/<id>` instead.
 /// On a local test node it can also claim one-time keys and test coins, send public and private
 /// payments, and show the owner's private balance. Payments, private balance reads and key refills
 /// are each signed with a one-time Carter-Wegman MAC key that is wiped straight after.
@@ -76,6 +77,7 @@ mod tests {
             "/tx/shielded",
             "/balance/",
             "/balance/private",
+            "/lanes/account/",
             "/pop/commit",
             "/pop/submit",
         ];

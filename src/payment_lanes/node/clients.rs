@@ -189,6 +189,28 @@ impl Shared {
             .sum()
     }
 
+    pub(super) fn status(&self) -> LaneStatus {
+        let now = self.started.elapsed().as_millis() as u64;
+        let online = self.heard.iter().enumerate().map(|(node, heard)| {
+            let heard = heard.load(Ordering::Relaxed);
+            node == self.me || heard != 0 && now.saturating_sub(heard) < ONLINE.as_millis() as u64
+        });
+        let books = self.books();
+        let lanes = books.iter().map(|book| LaneCounts {
+            batches: book.next,
+            payments: book.payments,
+            held_runs: book.held.values().map(|held| held.runs.len() as u64).sum(),
+            sessions: book.sessions.len() as u64,
+            fees_burned: book.fees_burned,
+            fees_to_nodes: book.fees_to_nodes,
+        });
+        LaneStatus {
+            online: online.collect(),
+            lanes: lanes.collect(),
+            supply: self.ledger.supply(),
+        }
+    }
+
     /// All books at once, for a consistent view. Everything else locks one book at a time.
     pub(super) fn books(&self) -> Vec<MutexGuard<'_, Book>> {
         self.lanes.iter().map(|lane| lock(&lane.book)).collect()

@@ -95,6 +95,8 @@ impl Shared {
             streams: Mutex::new(HashMap::new()),
             next_stream: AtomicU64::new(0),
             progress: Mutex::new(vec![Vec::new(); nodes]),
+            started: Instant::now(),
+            heard: (0..nodes).map(|_| AtomicU64::new(0)).collect(),
             credited: (Mutex::new(()), Condvar::new()),
             key_log: Mutex::new(key_log),
         };

@@ -37,7 +37,7 @@ Vernam is a ledger built on the one-time pad, a cipher that no amount of computi
 | Four nodes in agreement, every payment signed on its own | 5.55 million payments a second |
 | One payment in an open channel | 0.29 microseconds |
 
-These are the middle results of repeated runs on 23 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay. The four-node rows come from the new [payment lanes](docs/PAYMENT_LANES.md), with logs kept in memory. The live test node does not use them yet.
+These are the middle results of repeated runs on 23 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay. The four-node rows come from the new [payment lanes](docs/PAYMENT_LANES.md), with logs kept in memory.
 
 The full design has 4,096 shards at 250,000 transactions a second each, which is 1.024 billion in total. That is a goal. It has not run as a live network.
 
