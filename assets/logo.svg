@@ -1,11 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Vernam Coin Seal - Double-Stroke Currency V">
-  <!-- Pure Flat Black Coin Disc -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Vernam">
+  <!-- Black coin disc, so the mark reads on light and dark pages -->
   <circle cx="256" cy="256" r="248" fill="#000000"/>
 
-  <!-- Bold Flat White Geometric Currency V -->
-  <path d="M 126 136 L 182 136 L 256 318 L 330 136 L 386 136 L 282 392 L 230 392 Z" fill="#FFFFFF"/>
-
-  <!-- Twin Horizontal Currency Bars -->
-  <rect x="116" y="196" width="280" height="28" fill="#FFFFFF"/>
-  <rect x="142" y="254" width="228" height="28" fill="#FFFFFF"/>
+  <!-- Crossing: two bars, message and key, form a V. The even-odd fill cancels them where they overlap, like XOR -->
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M100 138H175L331 398H256ZM412 138H337L181 398H256Z"/>
 </svg>
