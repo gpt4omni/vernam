@@ -38,6 +38,17 @@ These are 18 runs each, with logs kept in memory. The old payment path ran in tu
 - **On a disk it is slower.** With all four logs on one SATA SSD, the first row reached 28.5 million (12.6 to 30.7, 5 runs). The four logs then write about 350 MB a second to the same disk. After several runs in a row the disk itself slowed down, and one run fell to 2.8 million. In a real cluster every node has its own disk.
 - The client signs everything before the clock starts.
 
+### On real servers
+
+The numbers above come from one fast computer. We also ran the lanes between four small rented servers with one processor core each. One of them is 34 ms away from the other three, all logs go to disk, and the program that sends the payments shares the same core.
+
+| Payments | Result |
+| :--- | ---: |
+| 33 million, 2,048 signed at once, small equal amounts | 2.9 million a second (2.4 to 4.2, 8 runs) |
+| One payment at a time | Final in about 45 ms (middle) |
+
+On three of the servers, one safe write to the disk takes 14 ms, which is most of the wait for a single payment. At full load, some payments waited 2 seconds.
+
 ## Agreement between nodes
 
 Four validators run in one process and talk over local TCP. Nothing is saved to disk.
