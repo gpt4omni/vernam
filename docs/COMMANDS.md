@@ -83,6 +83,15 @@ The strict test run used before a release:
 RUSTFLAGS="-D warnings" VRNM_STRICT_SPEC_CONSTANTS=1 VRNM_STRICT_DASHES=1 cargo test --workspace --release
 ```
 
+## Payment lanes
+
+```bash
+# Four node processes that agree on payments, on this computer
+./target/release/vernam-rs lanes bench
+```
+
+To run the nodes yourself, see [Payment lanes](PAYMENT_LANES.md).
+
 ## Mainnet build
 
 `--features mainnet` leaves out the test node and the demos. The test node only accepts connections from your own computer unless you start it with `--hardened` and your own validator keys. See [Deploy on a server](../deploy/DEPLOY_VPS.md) and the [mainnet runbook](MAINNET_RUNBOOK.md).
