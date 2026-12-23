@@ -10,7 +10,7 @@
 //!    - Supports two honest, side-by-side cryptographic execution lanes with anti-DCE
 //!      `std::hint::black_box`:
 //!      - **Full `ItStreamChannel` Lane**: every tick executes real `ItStreamChannel::emit_tick`
-//!        and `ItStreamChannel::accept_tick` (`SHA3-256` reverse hashchain + `GF(2^127-1)`
+//!        and `ItStreamChannel::accept_tick` (`BLAKE3` reverse hashchain + `GF(2^127-1)`
 //!        Carter-Wegman MAC + monotonic sequence/cumulative checks + immediate one-time pad burn
 //!        + periodic payer-only WOTS+ Merkle checkpoints).
 //!      - **Pure-IT `FastCwStreamLane`**: every tick executes real `vernam_primitives::cw_mac`
@@ -2688,7 +2688,7 @@ impl<const MAX_PENDING: usize, const MAX_NULLIFIERS: usize>
 /// Execution lane measured by [`MultiCoreStreamMesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamLaneKind {
-    /// Full [`ItStreamChannel`] (`SHA3-256` reverse hashchain + `GF(2^127-1)` CW-MAC + pad burn +
+    /// Full [`ItStreamChannel`] (`BLAKE3` reverse hashchain + `GF(2^127-1)` CW-MAC + pad burn +
     /// periodic payer-only WOTS+ Merkle checkpoints).
     FullItStreamChannel,
     /// Pure-IT [`FastCwStreamLane`] (`vernam_primitives::cw_mac` over `GF(2^127-1)` with monic
@@ -2699,7 +2699,7 @@ pub enum StreamLaneKind {
 impl StreamLaneKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::FullItStreamChannel => "Full ItStreamChannel (SHA3-256 + CW-MAC + pad burn + WOTS+)",
+            Self::FullItStreamChannel => "Full ItStreamChannel (BLAKE3 + CW-MAC + pad burn + WOTS+)",
             Self::FastCwPureIt => "Pure-IT FastCwStreamLane (CW-MAC + monic sentinel + pad burn + WOTS+)",
         }
     }
@@ -3109,7 +3109,7 @@ impl MultiCoreStreamMesh {
         self.total_channels
     }
 
-    /// Execute the full [`ItStreamChannel`] multi-core mesh (`SHA3-256` hashchain + `GF(2^127-1)`
+    /// Execute the full [`ItStreamChannel`] multi-core mesh (`BLAKE3` hashchain + `GF(2^127-1)`
     /// CW-MAC + pad burn + WOTS+ checkpoints) and settle every channel through
     /// [`NettedL1SettlementHub`] (`SubnetAssetTurnstile`) with 100% balance conservation.
     pub fn run_full_it_channel_mesh(&self) -> Result<TrillionMeshReport, TrillionMeshError> {

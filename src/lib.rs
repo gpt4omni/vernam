@@ -24,6 +24,7 @@ pub mod agent_capability;
 #[cfg(feature = "agi")]
 pub mod agi_runtime;
 pub mod bft;
+pub mod blake3;
 pub mod client_shield;
 pub mod cold_wallet;
 pub mod ct_hardening;

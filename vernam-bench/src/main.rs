@@ -121,7 +121,7 @@ fn cmd_hyper() -> Result<(), String> {
         channel_open_us
     );
     println!(
-        "    ItStreamChannel 1T Full Tick         : {:>12.1} ns/tick ({:.2}M ticks/s; real SHA3-256 + CW-MAC + pad burn)",
+        "    ItStreamChannel 1T Full Tick         : {:>12.1} ns/tick ({:.2}M ticks/s; real BLAKE3 + CW-MAC + pad burn)",
         tick_ns,
         full_tick_tps / 1e6
     );

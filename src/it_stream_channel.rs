@@ -15,7 +15,7 @@
 //!    - Aligned `#[repr(C, align(64))] ChannelTickBatch` (8 ticks/batch) plugs straight into
 //!      `vrnm bench --hyper` and verifies via AVX-512IFMA (`SpdzField8x`) at billions of ticks/sec.
 //! 2. **Zero-Tape Minicrypt Tier (`HashchainTick`)**:
-//!    - PayWord-style reverse `SHA3-256` hashchain (`SHA3^k(tip_k) == anchor`), requiring zero
+//!    - PayWord-style reverse `BLAKE3` hashchain (`BLAKE3^k(tip_k) == anchor`), requiring zero
 //!      pre-shared OTP tape for unbounded long-running streams under post-quantum hash preimage
 //!      resistance.
 //! 3. **100% Stale-State Cheater Slashing (`ChannelDisputeProof <= 256 B`)**:
@@ -29,12 +29,13 @@
 use std::fmt;
 
 use crate::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader};
+use crate::blake3::Domain;
 use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_u128};
 use crate::field::{
     PRIME_P, add_mod, fill_os_random, mul_mod, random_nonzero_field_elem, zeroize_slice,
     zeroize_u128,
 };
-use crate::keccak::{Sha3_256, Shake256Xof, ct_eq_32, sha3_256_domain};
+use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 use crate::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, TxDomain,
     verify_ots_signature,
@@ -213,16 +214,22 @@ fn stream_anchor_from_ots_root(
     sha3_256_domain(b"VRNM_CH_ANCHOR_V5", &pre)
 }
 
+// Every payment in a channel uses these BLAKE3 domains. The WOTS+ signatures that open, checkpoint
+// and close a channel, and everything they sign, stay on SHA3-256.
+const SEGMENT_CHAIN_STEP: Domain = Domain::new("Vernam channel segment hashchain step V5");
+const HASHCHAIN_STEP: Domain = Domain::new("Vernam channel hashchain step V2");
+const CHANNEL_PADS: Domain = Domain::new("Vernam channel one-time pads V3");
+
 /// Domain-separated per-checkpoint segment hash step (C-03): binds `(channel_id, segment_id)` so
 /// hashchain preimages revealed under a later checkpoint segment `k` can NEVER verify against a
 /// superseded earlier checkpoint `j < k` with a higher `unit_amount`!
 #[inline]
-fn stream_segment_step_hash(channel_id: u64, segment_id: u16, x: &[u8; 32]) -> [u8; 32] {
+pub fn stream_segment_step_hash(channel_id: u64, segment_id: u16, x: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 8 + 2 + 32];
     buf[0..8].copy_from_slice(&channel_id.to_le_bytes());
     buf[8..10].copy_from_slice(&segment_id.to_le_bytes());
     buf[10..42].copy_from_slice(x);
-    sha3_256_domain(b"VRNM_HCHAIN_SEG_V4", &buf)
+    SEGMENT_CHAIN_STEP.hash(&buf)
 }
 
 #[inline]
@@ -1353,7 +1360,7 @@ impl Drop for StreamPayerOtsTreePq256 {
 ///
 /// Carries:
 /// - `cw_tag`: 128-bit single-use Carter-Wegman MAC (`P = NP`-proof fast-path unforgeability),
-/// - `payer_preimage`: 256-bit reverse `SHA3-256` hashchain preimage known ONLY to the payer, AND
+/// - `payer_preimage`: 256-bit reverse `BLAKE3` hashchain preimage known ONLY to the payer, AND
 /// - `checkpoint`: payer-only asymmetric 128-bit WOTS+ Merkle checkpoint binding
 ///   `(channel_id, checkpoint_seq, checkpoint_cumulative, unit_amount, checkpoint_tip)` so a
 ///   malicious payee holding symmetric `(cw_r, pads)` can NEVER forge an inflated `cumulative_paid`
@@ -1557,7 +1564,7 @@ impl ChannelTickBatch {
     }
 }
 
-/// Zero-tape Minicrypt hashchain micropayment channel (PayWord-style `SHA3-256` reverse chain).
+/// Zero-tape Minicrypt hashchain micropayment channel (PayWord-style `BLAKE3` reverse chain).
 ///
 /// L-02: Redacts private preimage `chain` in `fmt::Debug` and volatile-zeroizes every preimage
 /// on `Drop`.
@@ -1608,7 +1615,7 @@ impl HashchainStream {
         let mut buf = [0u8; 40];
         buf[0..8].copy_from_slice(&channel_id.to_le_bytes());
         buf[8..40].copy_from_slice(x);
-        sha3_256_domain(b"VRNM_HCHAIN_V1", &buf)
+        HASHCHAIN_STEP.hash(&buf)
     }
 
     /// Generate a fresh `max_steps`-length hashchain from a 32-byte secret seed with checked bounds (H-21).
@@ -1743,7 +1750,7 @@ pub struct ChannelSettlement {
 /// 3. The payer-only asymmetric 128-bit WOTS+ Merkle checkpoint `newer_checkpoint` binding
 ///    `(channel_id, checkpoint_seq, max_seq, checkpoint_cumulative, unit_amount, checkpoint_tip)`
 ///    to an isolated per-checkpoint hashchain segment (closing C-03 & L-08), AND
-/// 4. The bounded per-segment reverse `SHA3-256` hashchain
+/// 4. The bounded per-segment reverse `BLAKE3` hashchain
 ///    `H_seg^{newer_seq - cp_seq}(newer_payer_preimage) == cp.checkpoint_tip`.
 ///
 /// SECURITY NOTE FOR L1 CALLERS: Always pass the registered on-chain `expected_payer_anchor`
@@ -2138,40 +2145,41 @@ pub struct ItStreamChannel {
 
 impl ItStreamChannel {
     /// Expand `tape_capacity` cryptographically independent `F_(2^127 - 1)` one-time pads from
-    /// fresh 256-bit OS entropy via NIST FIPS 202 `SHAKE256` XOF with unbiased rejection sampling
+    /// fresh 256-bit OS entropy via `BLAKE3` extendable output with unbiased rejection sampling
     /// (C-24: completely replaces the broken algebraic field LCG!).
-    fn generate_shake256_otp_pads(
+    fn generate_blake3_otp_pads(
         channel_id: u64,
         payer_addr: &[u8; 32],
         payee_addr: &[u8; 32],
         tape_capacity: usize,
     ) -> ZeroizeU128Vec {
-        let mut os_seed = [0u8; 32];
-        fill_os_random(&mut os_seed);
-        let mut xof = Shake256Xof::new();
-        xof.update(b"VRNM_IT_STREAM_OTP_V2");
-        xof.update(&channel_id.to_le_bytes());
-        xof.update(payer_addr);
-        xof.update(payee_addr);
-        xof.update(&os_seed);
-        zeroize_slice(&mut os_seed);
-        let mut reader = xof.finalize_xof();
+        let mut input = [0u8; 112];
+        input[0..8].copy_from_slice(&channel_id.to_le_bytes());
+        input[8..40].copy_from_slice(payer_addr);
+        input[40..72].copy_from_slice(payee_addr);
+        fill_os_random(&mut input[72..104]);
 
         let mut pads = ZeroizeU128Vec::with_capacity(tape_capacity);
-        let mut raw = [0u8; 16];
+        let mut raw = [0u8; 2048];
+        let mut page = 0u64;
         while pads.len() < tape_capacity {
-            reader.squeeze(&mut raw);
-            let cand = u128::from_le_bytes(raw) & PRIME_P;
-            if cand < PRIME_P {
-                pads.push(cand);
+            input[104..112].copy_from_slice(&page.to_le_bytes());
+            CHANNEL_PADS.fill(&input, &mut raw);
+            for bytes in raw.as_chunks::<16>().0 {
+                let cand = u128::from_le_bytes(*bytes) & PRIME_P;
+                if cand < PRIME_P && pads.len() < tape_capacity {
+                    pads.push(cand);
+                }
             }
+            page += 1;
         }
         zeroize_slice(&mut raw);
+        zeroize_slice(&mut input);
         pads
     }
 
     /// Open a new streaming channel at `current_epoch` with `tape_capacity` cryptographically
-    /// expanded single-use `SHAKE256` OTP pads AND a payer-only non-repudiable WOTS+ Merkle +
+    /// expanded single-use `BLAKE3` OTP pads AND a payer-only non-repudiable WOTS+ Merkle +
     /// hashchain commitment (enforcing `delegation.epoch_start..=epoch_end` and
     /// `payer_addr == delegation.session_key_root`; closing C-03, H-06, L-09, H-18).
     #[allow(clippy::too_many_arguments)]
@@ -2198,7 +2206,7 @@ impl ItStreamChannel {
                 "tape_capacity must be in 1..=MAX_HASHCHAIN_STEPS",
             ));
         }
-        let pads = Self::generate_shake256_otp_pads(
+        let pads = Self::generate_blake3_otp_pads(
             channel_id,
             &payer_addr,
             &payee_addr,
@@ -2643,7 +2651,7 @@ impl ItStreamChannel {
             .last_verified_checkpoint
             .is_some_and(|prev| prev == tick.checkpoint);
         if cp_already_verified {
-            // Fast path within the same isolated checkpoint segment (O(delta) SHA3-256).
+            // Fast path within the same isolated checkpoint segment (O(delta) BLAKE3).
             let delta = tick.seq - self.last_seq;
             if delta > MAX_HASHCHAIN_VERIFY_DELTA {
                 return Err(ChannelError::StepDeltaExceeded {
@@ -3224,8 +3232,8 @@ pub struct L2StreamBenchResult {
 
 /// Measure HONEST end-to-end L2 streaming micro-settlement throughput across `num_threads`
 /// independent channels without silently clamping `ticks_per_thread` below the `32,768` WOTS+
-/// checkpoint cadence (`B-05`): every timed tick executes real `SHAKE256` pad expansion, real
-/// Carter-Wegman MAC computation & verification, real `SHA3-256` reverse hashchain verification,
+/// checkpoint cadence (`B-05`): every timed tick executes real `BLAKE3` pad expansion, real
+/// Carter-Wegman MAC computation & verification, real `BLAKE3` reverse hashchain verification,
 /// real WOTS+ checkpoint generation/validation across `STREAM_CHECKPOINT_INTERVAL` boundaries,
 /// and real monotonic state updates.
 pub fn benchmark_l2_stream_ticks_per_sec_detailed(
@@ -3347,10 +3355,10 @@ mod tests {
         let total_ns = t0.elapsed().as_nanos() as f64;
         let ns_per_tick = total_ns / (num_ticks as f64);
         eprintln!(
-            "[it_stream_channel] Pure-IT CW-MAC + non-repudiable SHA3-256 emit+verify latency: {ns_per_tick:.1} ns/tick"
+            "[it_stream_channel] Pure-IT CW-MAC + non-repudiable BLAKE3 emit+verify latency: {ns_per_tick:.1} ns/tick"
         );
         // Strictly < 25 us/tick on release even under heavy 16-way parallel test contention
-        // (uncontended latency is ~1 us/tick for full CW-MAC + SHA3-256 per tick).
+        // (uncontended latency is ~1 us/tick for full CW-MAC + BLAKE3 per tick).
         #[cfg(not(debug_assertions))]
         assert!(
             ns_per_tick < 25_000.0,
@@ -3398,7 +3406,7 @@ mod tests {
         batch.tags.l0[5] ^= 1;
         assert!(!batch.verify_8x(99, &r_8x, &pads, 0, 0, 1_000));
 
-        // Zero-tape PayWord SHA3-256 hashchain verification.
+        // Zero-tape PayWord BLAKE3 hashchain verification.
         let hs = HashchainStream::new(42, 5, 64, [0x77u8; 32]).unwrap();
         let t1 = hs.emit_tick(1).unwrap();
         HashchainStream::verify_tick_incremental(42, 0, &hs.anchor, &t1).unwrap();
@@ -3412,8 +3420,8 @@ mod tests {
             Err(ChannelError::InvalidHashchainPreimage)
         );
 
-        // Quick honest end-to-end L2 streaming throughput measurement (real SHAKE256 + WOTS+ +
-        // SHA3-256 hashchain + CW-MAC + state updates on every tick!).
+        // Quick honest end-to-end L2 streaming throughput measurement (real BLAKE3 pads + WOTS+ +
+        // BLAKE3 hashchain + CW-MAC + state updates on every tick!).
         let tps = benchmark_l2_stream_ticks_per_sec(4, 2_000);
         eprintln!("[it_stream_channel] 4-thread honest end-to-end ticks/sec: {:.2}k", tps / 1e3);
         assert!(tps > 1_000.0);
@@ -3579,7 +3587,7 @@ mod tests {
             revealed_r: ch.cw_r,
             revealed_newer_pad: forged_pad,
             payer_hash_anchor: ch.payer_hash_anchor,
-            newer_payer_preimage: [0xDE; 32], // payee cannot invert SHA3-256!
+            newer_payer_preimage: [0xDE; 32], // payee cannot invert BLAKE3!
             newer_checkpoint: tk2.checkpoint,
             stale_close_claim: genuine_close,
         };

@@ -18,8 +18,8 @@
 //!   stops ONLY after proposer V0 commits on CommitQC AND `>= 2` followers actually confirm
 //!   committing wave `w` onto their `committed_accounts` (`KIND_DAG_COMMIT_ACK`, B-01).
 //! - Frame MACs and Mode A batch tags use Carter-Wegman polynomial hashing over `F_(2^127 - 1)`;
-//!   key derivation, per-sender auth tags, peer vote tags, and 32-byte batch digests use
-//!   domain-separated `SHA3-256` (computational cryptography, B-07).
+//!   per-sender auth tags and 32-byte batch digests use domain-separated `BLAKE3`, while link key
+//!   derivation and peer vote tags use `SHA3-256` (all computational cryptography, B-07).
 //!
 //! # Wire Envelope (`VRM3`, 40-Byte Fixed Framing Overhead)
 //! - Header (24B): `magic[4]("VRM3") | ver(1) | kind(1) | flags(2) | payload_len(4) | sender_id(4) | seq_no(8)`
@@ -39,12 +39,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::blake3::Domain;
 use crate::field::{
     add_mod, ct_eq_16, ct_eq_u128, fill_os_random, mul_mod, random_field_elem,
     random_nonzero_field_elem, reduce, zeroize_slice,
 };
 use crate::hyper_engine::{AccountSlot, ModeAVerifierKey, compute_batch_poly_words_scalar};
-use crate::keccak::sha3_256;
 use crate::safety_finality::domain_digest_256;
 use crate::simd_field::cw_mac_bytes_simd_checked;
 
@@ -58,7 +58,7 @@ pub const MAX_STAGED_WAVES: usize = 128;
 pub const VRM3_MAGIC: [u8; 4] = *b"VRM3";
 
 /// Protocol version byte.
-pub const VRM3_VERSION: u8 = 3;
+pub const VRM3_VERSION: u8 = 4;
 
 /// Fixed wire header length in bytes (24B).
 pub const VRM3_HEADER_LEN: usize = 24;
@@ -231,6 +231,13 @@ pub fn encode_vrm3_frame(
     Ok(())
 }
 
+/// BLAKE3 domain of per-sender transaction authorization tags.
+const WIRE_TX_SENDER_AUTH: Domain = Domain::new("Vernam pipelined per-sender wire tag V3");
+/// BLAKE3 domain of the transaction columns of a batch.
+const BATCH_TXS: Domain = Domain::new("Vernam pipelined batch transactions V3");
+/// BLAKE3 domain of a whole batch: its header fields and [`BATCH_TXS`] digest.
+const BATCH_DIGEST: Domain = Domain::new("Vernam pipelined batch digest V3");
+
 /// Decoded `VRM3` frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vrm3Header {
@@ -242,7 +249,7 @@ pub struct Vrm3Header {
 }
 
 /// Compute one validator's independent 16-byte per-sender transaction authorization tag (C-26).
-/// Fits inside one 136-byte SHA3-256 block (72 bytes) with zero heap allocation.
+/// Fits inside one 64-byte BLAKE3 block with zero heap allocation.
 #[inline(always)]
 pub fn compute_wire_tx_sender_auth(
     validator_id: u32,
@@ -253,16 +260,15 @@ pub fn compute_wire_tx_sender_auth(
     amount: u64,
     page_id: u64,
 ) -> [u8; 16] {
-    let mut buf = [0u8; 72];
-    buf[0..8].copy_from_slice(b"VRNMWTA2");
-    buf[8..12].copy_from_slice(&validator_id.to_le_bytes());
-    buf[12..44].copy_from_slice(sender_verifier_key);
-    buf[44..48].copy_from_slice(&shard_id.to_le_bytes());
-    buf[48..52].copy_from_slice(&sender_id.to_le_bytes());
-    buf[52..56].copy_from_slice(&recipient_id.to_le_bytes());
-    buf[56..64].copy_from_slice(&amount.to_le_bytes());
-    buf[64..72].copy_from_slice(&page_id.to_le_bytes());
-    let digest = sha3_256(&buf);
+    let mut buf = [0u8; 64];
+    buf[0..4].copy_from_slice(&validator_id.to_le_bytes());
+    buf[4..36].copy_from_slice(sender_verifier_key);
+    buf[36..40].copy_from_slice(&shard_id.to_le_bytes());
+    buf[40..44].copy_from_slice(&sender_id.to_le_bytes());
+    buf[44..48].copy_from_slice(&recipient_id.to_le_bytes());
+    buf[48..56].copy_from_slice(&amount.to_le_bytes());
+    buf[56..64].copy_from_slice(&page_id.to_le_bytes());
+    let digest = WIRE_TX_SENDER_AUTH.hash_secret(&mut buf);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&digest[..16]);
     tag
@@ -717,7 +723,7 @@ enum AvxVerifyOutcome {
     InvalidMac,
 }
 
-/// Compute the canonical 32-byte `SHA3-256` batch content digest over `(tx_count, shard_id,
+/// Compute the canonical 32-byte `BLAKE3` batch content digest over `(tx_count, shard_id,
 /// wave_id, senders, recipients, amounts)` excluding per-validator `folded_tag` `[16..32]` and
 /// per-validator `sender_tags` `[32 + 16*n .. 32 + 32*n]` so all 4 validators compute the exact
 /// same digest to bind into `KIND_DAG_VOTE` and `KIND_DAG_COMMIT` (M-11 / C-26).
@@ -742,13 +748,10 @@ pub fn compute_soa_batch_content_digest(payload: &[u8]) -> Result<[u8; 32], Pipe
     if payload.len() != total_len {
         return Err(PipelinedTcpError::InvalidFrame("DagBatchPayload length mismatch"));
     }
-    let mut raw = Vec::with_capacity(16 + n * 16);
-    raw.extend_from_slice(&payload[0..16]);
-    raw.extend_from_slice(&payload[32..body_end]);
-    Ok(crate::keccak::sha3_256_domain(
-        b"VRNM_TCP_BATCH_DIGEST_V2",
-        &raw,
-    ))
+    let mut raw = [0u8; 48];
+    raw[0..16].copy_from_slice(&payload[0..16]);
+    raw[16..48].copy_from_slice(&BATCH_TXS.hash(&payload[32..body_end]));
+    Ok(BATCH_DIGEST.hash(&raw))
 }
 
 /// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
@@ -984,7 +987,7 @@ pub fn verify_and_execute_wire_soa_batch(
         }
     }
 
-    // Portable scalar fallback (M-14: fold & verify Mode A MAC BEFORE running per-sender SHA3 or
+    // Portable scalar fallback (M-14: fold & verify Mode A MAC BEFORE running per-sender BLAKE3 or
     // exposing ANY balance/overflow/bounds error!).
     let mut acc0 = 0u128;
     let mut acc1 = 0u128;
@@ -1045,7 +1048,7 @@ pub fn verify_and_execute_wire_soa_batch(
     }
 
     // M-14: Verify Mode A batch MAC FIRST! Unauthenticated callers NEVER learn state errors or
-    // trigger O(n) SHA3 per-sender verification work.
+    // trigger O(n) BLAKE3 per-sender verification work.
     let computed = key.finalize_tag(acc0, acc1);
     if !ct_eq_u128(computed, expected_tag) {
         for (idx, prev) in undo_log.into_iter().rev() {
@@ -1292,7 +1295,7 @@ unsafe fn verify_wire_soa_avx512(
         i += 1;
     }
 
-    // M-14: Verify Mode A batch MAC BEFORE per-sender SHA3 or returning ANY state error!
+    // M-14: Verify Mode A batch MAC BEFORE per-sender BLAKE3 or returning ANY state error!
     let computed = key.finalize_tag(acc0, acc1);
     if !ct_eq_u128(computed, expected_tag) {
         return AvxVerifyOutcome::InvalidMac;
@@ -3992,7 +3995,7 @@ pub fn run_pipelined_tcp_consensus(
         is_userspace_delay_queue_over_loopback: cfg.wan_one_way_ms > 0,
         is_one_hop_pipelined_replication: false,
         follower_convergence_verified: true,
-        benchmark_scope_note: "4-node star-topology loopback TCP 2-phase BFT (symmetric SHA3-256 PRF sender/vote tags, Mode-A CW batch MAC, in-memory RAM account array, zero disk/fsync/Merkle root, verified cross-node follower state convergence)",
+        benchmark_scope_note: "4-node star-topology loopback TCP 2-phase BFT (BLAKE3 PRF sender tags, SHA3-256 PRF vote tags, Mode-A CW batch MAC, in-memory RAM account array, zero disk/fsync/Merkle root, verified cross-node follower state convergence)",
     })
 }
 

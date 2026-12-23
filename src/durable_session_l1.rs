@@ -11,8 +11,8 @@
 //! 2. **Information-Theoretic Per-Tx Authentication (`F_(2^127 - 1)` Carter-Wegman MAC + AVX-512IFMA)**:
 //!    - Every single transaction inside an active session is authenticated with a canonical 127-bit
 //!      Carter-Wegman MAC over `F_(2^127 - 1)` using per-session keys `(r1, r2)` and a unique,
-//!      strictly monotonically consumed per-`(session_id, tx_nonce)` one-time pad `s` squeezed in
-//!      136-pad `SHAKE256` pages (`8.5` pads per `Keccak-f[1600]` permutation).
+//!      strictly monotonically consumed per-`(session_id, tx_nonce)` one-time pad `s` drawn from
+//!      136-pad `BLAKE3` pages (4 pads per 64-byte output block).
 //!    - Verified in 8-lane AVX-512IFMA SIMD via [`crate::simd_field::verify_wc_tx_batch_8x`] with
 //!      strict monotonic nonces, checked cumulative spend caps, epoch bounds, cross-shard domain
 //!      separation, checked balance accounting, and exact supply conservation (`sum + burned == genesis`).
@@ -22,7 +22,7 @@
 //!      external runtime crates).
 //!    - Every wave writes an immutable (`create_new`) CW-MAC-authenticated shard state snapshot
 //!      (`session_state_{seq}.bin` + `sync_all` + dir `sync_all`) and cryptographically anchors its
-//!      `wave_state_root` (committing the snapshot SHA3-256 digest and an AVX-512IFMA `F_(2^127 - 1)`
+//!      `wave_state_root` (committing the snapshot BLAKE3 digest and an AVX-512IFMA `F_(2^127 - 1)`
 //!      polynomial commitment over all wave transactions) inside a real `vernam_persist::DurableKernel`
 //!      commit gated by a real 3-of-4 BFT committee WOTS+ `VerifiedQuorumCert<PhaseHeaderFinality>`,
 //!      atomic `MANIFEST.current`, `MANIFEST.anchor`, `sync_all()`, and read-back verification.
@@ -53,6 +53,7 @@ use vernam_primitives::proof_tokens::{
 };
 use vernam_primitives::supply::{MIN_BASE_FEE_VERN, split_fee_burn};
 
+use crate::blake3::Domain;
 use crate::field::fill_os_random;
 use crate::keccak::Shake256Xof;
 use crate::simd_field::{
@@ -76,14 +77,20 @@ pub const MAX_SESSION_NONCE: u64 = (1u64 << 48) - 1;
 /// Maximum per-tx `fee_vern` encodable in `w1` (`< 2^56`, > 34x total 21M VRNM max supply).
 pub const MAX_SESSION_FEE_VERN: u64 = (1u64 << 56) - 1;
 
-/// Number of unique 128-bit pads squeezed per `SHAKE256` page (`136 * 16 = 2,176 = 16 * 136` bytes,
-/// i.e. 16 full `Keccak-f[1600]` rate blocks yielding exactly `8.5` pads per permutation with zero
-/// wasted squeeze bytes).
+/// Number of unique 128-bit pads per page (`136 * 16 = 2,176 = 34 * 64` bytes, i.e. 34 full `BLAKE3`
+/// output blocks with zero wasted bytes).
 const PAD_PAGE_LEN: usize = 136;
 
 /// Magic header for immutable CW-MAC-authenticated shard state snapshots (`session_state_{seq}.bin`).
 const SHARD_STATE_MAGIC: [u8; 8] = *b"VRNMSL1S";
-const SHARD_STATE_FORMAT_VERSION: u16 = 1;
+/// Version 2 replaced SHA3-256 with BLAKE3 in the pads, snapshot digest, and state root.
+const SHARD_STATE_FORMAT_VERSION: u16 = 2;
+
+const SESSION_PAD_PAGE: Domain = Domain::new("Vernam durable session pad page V2");
+const WAVE_POLY_CHALLENGE: Domain = Domain::new("Vernam durable wave polynomial challenge V2");
+const WAVE_POLY_DIGEST: Domain = Domain::new("Vernam durable wave polynomial digest V2");
+const SNAPSHOT_BODY: Domain = Domain::new("Vernam durable snapshot body V2");
+const SHARD_STATE_ROOT: Domain = Domain::new("Vernam durable shard state root V2");
 
 /// Baseline Track G numbers for honest speedup comparison in benchmark reports.
 pub const TRACK_G_ORIG_TPS: f64 = 2_140.0;
@@ -400,7 +407,7 @@ impl SessionSecretKey {
     }
 
     /// Authenticate a contiguous batch of transactions starting at `start_nonce` using aligned
-    /// 136-pad `SHAKE256` pages (zero wasted squeeze bytes).
+    /// 136-pad `BLAKE3` pages (zero wasted output bytes).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_tx_batch_into(
         &self,
@@ -535,7 +542,7 @@ fn zeroize_u128_vec(v: &mut [u128]) {
 }
 
 /// Derive a full aligned page of `PAD_PAGE_LEN` (`136`) unique canonical `F_(2^127 - 1)` one-time
-/// pads in `16` `Keccak-f[1600]` sponge blocks (`8.5` pads per permutation, zero wasted bytes).
+/// pads from `34` `BLAKE3` output blocks (zero wasted bytes).
 #[inline]
 fn derive_pad_page_136(
     chain_id: u64,
@@ -545,15 +552,14 @@ fn derive_pad_page_136(
     page_idx: u64,
     out_raw: &mut [u8; PAD_PAGE_LEN * 16],
 ) {
-    let mut xof = Shake256Xof::new();
-    xof.update(b"VRNM_SESS_PAD_PAGE136_V1");
-    xof.update(&chain_id.to_le_bytes());
-    xof.update(&shard_id.to_le_bytes());
-    xof.update(&session_id.to_le_bytes());
-    xof.update(pad_seed);
-    xof.update(&page_idx.to_le_bytes());
-    let mut reader = xof.finalize_xof();
-    reader.squeeze(out_raw);
+    let mut input = [0u8; 54];
+    input[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    input[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    input[10..14].copy_from_slice(&session_id.to_le_bytes());
+    input[14..46].copy_from_slice(pad_seed);
+    input[46..54].copy_from_slice(&page_idx.to_le_bytes());
+    SESSION_PAD_PAGE.fill(&input, out_raw);
+    volatile_zero_bytes(&mut input);
 }
 
 #[inline]
@@ -1271,7 +1277,7 @@ impl SessionDelegatedShard {
     }
 
     /// Verify every transaction in `txs` (session rules, monotonic nonces, spend caps, AVX-512IFMA
-    /// 8-lane `F_(2^127 - 1)` Carter-Wegman MACs with unique per-tx SHAKE256 one-time pads,
+    /// 8-lane `F_(2^127 - 1)` Carter-Wegman MACs with unique per-tx BLAKE3 one-time pads,
     /// balance sufficiency, and exact supply conservation), then atomically persist to disk via
     /// immutable CW-MAC snapshot + real `DurableKernel::commit_wave` + real 3-of-4 BFT WOTS+ QC
     /// + real `fsync`.
@@ -1480,7 +1486,7 @@ impl SessionDelegatedShard {
                     idx += 1;
                 }
 
-                // Derive unique per-(session_id, tx_nonce) one-time pads in 136-pad SHAKE256
+                // Derive unique per-(session_id, tx_nonce) one-time pads in 136-pad BLAKE3
                 // pages and verify ALL tags in this run via 8-lane AVX-512IFMA CW-MAC verifier!
                 let run_len = idx - run_start;
                 fill_pads_for_nonce_range(
@@ -1595,10 +1601,10 @@ impl SessionDelegatedShard {
             .collect();
 
         // Step 1 (Durability): Serialize immutable CW-MAC-authenticated `session_state_{new_seq}.bin`,
-        // compute its SHA3-256 digest and deterministic `wave_state_root`, write with `create_new`,
+        // compute its BLAKE3 digest and deterministic `wave_state_root`, write with `create_new`,
         // and `sync_all()` + parent dir `sync_all()` BEFORE `DurableKernel` advances `MANIFEST.current`!
         let balances_copy = self.scratch.work_balances.clone();
-        let snap_body_sha3 = compute_snapshot_body_digest_and_write(
+        let wave_state_root = compute_snapshot_body_digest_and_write(
             &self.storage_dir,
             chain_id,
             shard_id,
@@ -1618,8 +1624,6 @@ impl SessionDelegatedShard {
             &self.snapshot_mac_key,
             &mut self.scratch.snap_buf,
         )?;
-
-        let wave_state_root = snap_body_sha3;
 
         // Step 2 (Real DurableKernel + BFT WOTS+ QC + Atomic MANIFEST.current + fsync):
         // Anchor `wave_state_root` inside DurableKernel's `pop_submission` so it is persisted in
@@ -1924,7 +1928,7 @@ impl SessionDelegatedDurableL1 {
         })
     }
 
-    /// Execute, verify (AVX-512IFMA CW-MAC + SHAKE256 pad stream + spend caps + monotonic nonces +
+    /// Execute, verify (AVX-512IFMA CW-MAC + BLAKE3 pad stream + spend caps + monotonic nonces +
     /// supply conservation), and durably commit (`session_state` + `DurableKernel::commit_wave` +
     /// 3-of-4 BFT WOTS+ QC + real `fsync`) one wave across ALL shards in parallel!
     pub fn commit_parallel_wave(
@@ -2059,7 +2063,7 @@ fn derive_snapshot_mac_seed(manifest_seed: &[u8; 32], shard_id: u16) -> [u8; 32]
 }
 
 /// Fast AVX-512IFMA `F_(2^127 - 1)` universal polynomial commitment over all transactions in a wave,
-/// bound with a Fiat-Shamir SHA3-256 challenge derived from `(chain_id, shard_id, height, prev_root)`.
+/// bound with a Fiat-Shamir BLAKE3 challenge derived from `(chain_id, shard_id, height, prev_root)`.
 fn compute_wave_poly_commitment(
     chain_id: u64,
     shard_id: u16,
@@ -2068,14 +2072,13 @@ fn compute_wave_poly_commitment(
     all_w0: &[u128],
     all_w1: &[u128],
 ) -> [u8; 32] {
-    let mut ch = Sha3_256::new();
-    ch.update(b"VRNM_WAVE_POLY_CHALLENGE_V1");
-    ch.update(&chain_id.to_le_bytes());
-    ch.update(&shard_id.to_le_bytes());
-    ch.update(&height.to_le_bytes());
-    ch.update(prev_root);
-    ch.update(&(all_w0.len() as u64).to_le_bytes());
-    let challenge = ch.finalize();
+    let mut input = [0u8; 58];
+    input[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    input[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    input[10..18].copy_from_slice(&height.to_le_bytes());
+    input[18..50].copy_from_slice(prev_root);
+    input[50..58].copy_from_slice(&(all_w0.len() as u64).to_le_bytes());
+    let challenge = WAVE_POLY_CHALLENGE.hash(&input);
     let mut g0 = reduce(u128::from_le_bytes(challenge[0..16].try_into().unwrap()));
     if g0 == 0 {
         g0 = 1;
@@ -2089,12 +2092,11 @@ fn compute_wave_poly_commitment(
     let acc0 = horner_stride8_batch_f127(all_w0, &p0, r8_0);
     let acc1 = horner_stride8_batch_f127(all_w1, &p1, r8_1);
 
-    let mut out = Sha3_256::new();
-    out.update(b"VRNM_WAVE_POLY_DIGEST_V1");
-    out.update(&acc0.to_le_bytes());
-    out.update(&acc1.to_le_bytes());
-    out.update(&(all_w0.len() as u64).to_le_bytes());
-    out.finalize()
+    let mut out = [0u8; 40];
+    out[0..16].copy_from_slice(&acc0.to_le_bytes());
+    out[16..32].copy_from_slice(&acc1.to_le_bytes());
+    out[32..40].copy_from_slice(&(all_w0.len() as u64).to_le_bytes());
+    WAVE_POLY_DIGEST.hash(&out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2106,21 +2108,20 @@ fn compute_wave_state_root(
     total_burned: u64,
     genesis_supply: u64,
     tx_count_cumulative: u64,
-    snapshot_body_sha3: &[u8; 32],
+    snapshot_body_digest: &[u8; 32],
     wave_poly_commit: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_DURABLE_SHARD_STATE_V1");
-    h.update(&chain_id.to_le_bytes());
-    h.update(&shard_id.to_le_bytes());
-    h.update(&height.to_le_bytes());
-    h.update(&epoch.to_le_bytes());
-    h.update(&total_burned.to_le_bytes());
-    h.update(&genesis_supply.to_le_bytes());
-    h.update(&tx_count_cumulative.to_le_bytes());
-    h.update(snapshot_body_sha3);
-    h.update(wave_poly_commit);
-    h.finalize()
+    let mut buf = [0u8; 114];
+    buf[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    buf[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    buf[10..18].copy_from_slice(&height.to_le_bytes());
+    buf[18..26].copy_from_slice(&epoch.to_le_bytes());
+    buf[26..34].copy_from_slice(&total_burned.to_le_bytes());
+    buf[34..42].copy_from_slice(&genesis_supply.to_le_bytes());
+    buf[42..50].copy_from_slice(&tx_count_cumulative.to_le_bytes());
+    buf[50..82].copy_from_slice(snapshot_body_digest);
+    buf[82..114].copy_from_slice(wave_poly_commit);
+    SHARD_STATE_ROOT.hash(&buf)
 }
 
 /// Serialize full shard state (balances, pubkeys, used WOTS+ leaves, active sessions + nonces +
@@ -2216,7 +2217,7 @@ fn compute_snapshot_body_digest_and_write(
         buf.push(u8::from(sess.revoked));
     }
 
-    let body_sha3 = sha3_256(&buf[body_start..]);
+    let body_digest = SNAPSHOT_BODY.hash(&buf[body_start..]);
     let wave_state_root = compute_wave_state_root(
         chain_id,
         shard_id,
@@ -2225,7 +2226,7 @@ fn compute_snapshot_body_digest_and_write(
         total_burned,
         genesis_supply,
         tx_count_cumulative,
-        &body_sha3,
+        &body_digest,
         wave_poly_commit,
     );
     buf.extend_from_slice(&wave_state_root);
@@ -2350,7 +2351,7 @@ fn decode_and_verify_snapshot(
 
     // Verify deterministic wave_state_root matches body bytes!
     let body_start = off;
-    let body_sha3 = sha3_256(&raw[body_start..root_off]);
+    let body_digest = SNAPSHOT_BODY.hash(&raw[body_start..root_off]);
     let computed_root = compute_wave_state_root(
         chain_id,
         shard_id,
@@ -2359,7 +2360,7 @@ fn decode_and_verify_snapshot(
         total_burned,
         genesis_supply,
         tx_count_cumulative,
-        &body_sha3,
+        &body_digest,
         &wave_poly_commit,
     );
     if !ct_eq_32(&computed_root, &stored_root) {
@@ -2560,7 +2561,7 @@ impl Durable100xReport {
             "[H] {} (Real Multi-Shard DurableKernel + AVX-512IFMA CW-MAC + WOTS+ Delegation + fsync + Cold Reboot):\n\
              \x20   Filesystem / Path      : {} (is_tmpfs={}) | SIMD: {} | dir: {}\n\
              \x20   Topology               : {} shards x {} threads | {} accounts | {} WOTS+ sessions\n\
-             \x20   Workload               : {} waves x {} txs/wave = {} total txs (100% live SHAKE256 pads + CW-MAC + DurableKernel fsync)\n\
+             \x20   Workload               : {} waves x {} txs/wave = {} total txs (100% live BLAKE3 pads + CW-MAC + DurableKernel fsync)\n\
              \x20   Durable L1 TPS         : {:>12.0} TPS ({:.1}x vs {}, {:.1}x vs orig 2,140 TPS)\n\
              \x20   Amortized (+WOTS Certs): {:>12.0} TPS (WOTS+ cert verify+register: {:.2} ms for {} certs)\n\
              \x20   Latency                : p50={:.2} ms | p99={:.2} ms | reboot_verify={:.2} ms | total_wall={:.3} s\n\
@@ -2798,7 +2799,7 @@ pub fn run_durable_100x_bench_in_dir(
             .map_err(|e| format!("register_sessions_parallel: {e}"))?;
         let wots_cert_setup_secs = t_wots.elapsed().as_secs_f64();
 
-        // Timed Phase B: Parallel per-tx CW-MAC + SHAKE256 pad verify + DurableKernel + fsync!
+        // Timed Phase B: Parallel per-tx CW-MAC + BLAKE3 pad verify + DurableKernel + fsync!
         let mut wave_latencies_ms = Vec::with_capacity(cfg.waves);
         let t_waves = Instant::now();
         for wave_shard_txs in &per_wave_txs {
@@ -3029,7 +3030,7 @@ mod tests {
         assert_eq!(reg, num_shards);
 
         // Commit 2 waves of 320 txs per shard across all 4 shards (2,560 txs total, crossing
-        // multiple 136-pad SHAKE256 page boundaries and 8-lane AVX-512IFMA chunks!).
+        // multiple 136-pad BLAKE3 page boundaries and 8-lane AVX-512IFMA chunks!).
         for wave in 0..2u64 {
             let mut batch = Vec::with_capacity(num_shards);
             for s in 0..num_shards {

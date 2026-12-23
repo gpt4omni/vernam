@@ -1091,7 +1091,7 @@ fn cmd_trillion_bench() -> Result<(), String> {
             &dual.fast_cw_lane,
         ),
         (
-            "Full ItStreamChannel (SHA3 chain + CW-MAC + pad burn + WOTS+)",
+            "Full ItStreamChannel (BLAKE3 chain + CW-MAC + pad burn + WOTS+)",
             &dual.full_it_channel,
         ),
     ] {

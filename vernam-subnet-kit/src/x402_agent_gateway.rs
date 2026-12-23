@@ -8,7 +8,7 @@
 //!    deterministically BEFORE signing on [`X402AgentClient`] and re-verified on [`X402McpServer`],
 //!    defeating prompt-injection cap-bypass attacks.
 //! 2. [`ItStreamChannel`] (`vernam-stream-v1`): feeless micro-ticks carrying Pure-IT Carter-Wegman
-//!    MACs over `F_(2^127 - 1)` plus payer-only WOTS+ Merkle checkpoints and reverse `SHA3-256`
+//!    MACs over `F_(2^127 - 1)` plus payer-only WOTS+ Merkle checkpoints and reverse `BLAKE3`
 //!    hashchains, bound to each `quote_id` via a constant-time keyed binding tag.
 //! 3. Post-quantum WOTS+ [`SignedTx`] (`vernam-ots-v1`): one-shot pay-per-call settlement without
 //!    opening a payment channel, with `payload_hash` bound to `(quote_id, asset_id, resource_path)`
@@ -35,7 +35,7 @@ use vernam_rs::ct_hardening::{ZeroizeU128Vec, ct_eq_bytes, zeroize_bytes};
 use vernam_rs::field::{PRIME_P, fill_os_random, zeroize_u128};
 use vernam_rs::it_stream_channel::{
     ChannelDisputeProof, ChannelError, ItCwTick, ItStreamChannel, MAX_HASHCHAIN_VERIFY_DELTA,
-    StreamAmountCheckpoint, UnilateralCloseClaim,
+    StreamAmountCheckpoint, UnilateralCloseClaim, stream_segment_step_hash,
 };
 use vernam_rs::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
@@ -1509,17 +1509,6 @@ impl X402PaymentReceipt {
 // Detached Payee-Side Stream Channel Verifier (Zero Shared Memory Across Hosts)
 // ============================================================================
 
-/// Local mirror of `it_stream_channel::stream_segment_step_hash` for O(delta) incremental
-/// hashchain verification inside [`DetachedPayeeChannel`] (`M-06`).
-#[inline]
-fn detached_segment_step_hash(channel_id: u64, segment_id: u16, x: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 8 + 2 + 32];
-    buf[0..8].copy_from_slice(&channel_id.to_le_bytes());
-    buf[8..10].copy_from_slice(&segment_id.to_le_bytes());
-    buf[10..42].copy_from_slice(x);
-    sha3_256_domain(b"VRNM_HCHAIN_SEG_V4", &buf)
-}
-
 /// Standalone payee-side verifier for [`ItCwTick`] micro-ticks when payer and server run in
 /// separate processes without sharing an in-memory `Arc<Mutex<ItStreamChannel>>`.
 ///
@@ -1748,13 +1737,13 @@ impl DetachedPayeeChannel {
             && prev_cp == tick.checkpoint
         {
             // M-06: O(delta_seq) incremental hashchain verification within the same already-verified
-            // WOTS+ checkpoint segment (avoids O(32,768) SHA3 + WOTS+ recomputation on every tick).
+            // WOTS+ checkpoint segment (avoids O(32,768) BLAKE3 + WOTS+ recomputation on every tick).
             if !tick.checkpoint.matches_payout(tick.seq, tick.cumulative_paid) {
                 return Err(ChannelError::InvalidAmountCheckpoint);
             }
             let mut cur = tick.payer_preimage;
             for _ in 0..delta_seq {
-                cur = detached_segment_step_hash(channel_id, tick.checkpoint.leaf_index, &cur);
+                cur = stream_segment_step_hash(channel_id, tick.checkpoint.leaf_index, &cur);
             }
             if !ct_eq_32(&cur, &prev_pre) {
                 return Err(ChannelError::InvalidHashchainPreimage);
@@ -3342,7 +3331,7 @@ impl X402ServerState {
                     (nt, ne, rem, *tracked.cert.agent_pubkey.address().as_bytes())
                 };
 
-                // Execute real Pure-IT CW-MAC + WOTS+ checkpoint + SHA3-256 hashchain verification.
+                // Execute real Pure-IT CW-MAC + WOTS+ checkpoint + BLAKE3 hashchain verification.
                 let new_cumulative = {
                     let ch = self
                         .stream_channels
