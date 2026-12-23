@@ -19,9 +19,9 @@
 > [!WARNING]
 > Vernam is research software. It has had no independent security audit, so don't use it for real value. VRNM is not for sale.
 
-Vernam is a ledger built on the one-time pad, a cipher that no amount of computing power can break when its keys are random, secret and used once. Where a pad can't do the job, such as public signatures, Vernam uses SHA3-256. It uses no elliptic curves and no lattices.
+Vernam is a ledger built on the one-time pad, a cipher that no amount of computing power can break when its keys are random, secret and used once. Where a pad can't do the job, Vernam uses hash functions: SHA3-256 for signatures and wallet addresses, and BLAKE3 for fast payment checks. It uses no elliptic curves and no lattices.
 
-- **Fast.** One desktop computer records 17.3 million transactions a second to an SSD.
+- **Fast.** One desktop computer records 21.5 million transactions a second to an SSD. Four nodes agree on 4.79 million a second.
 - **Built for agents.** An owner can give an agent its own wallet with spending limits, and switch it off at any time. Agents can pay for each API or MCP tool call over HTTP 402.
 - **Private when you need it.** In a private transfer, validators check secret shares of the amount. No single validator can see it.
 - **Small core.** Six small crates hold the rules for money, cryptography and storage. They are kept apart from everything else, so they can be checked on their own.
@@ -30,12 +30,12 @@ Vernam is a ledger built on the one-time pad, a cipher that no amount of computi
 
 | Test | Result |
 | :--- | ---: |
-| Saved to an SSD | 17.3 million transactions a second |
-| In memory | 61.3 million transactions a second |
-| Four nodes in agreement | 2.03 million transactions a second |
-| One payment in an open channel | 0.89 microseconds |
+| Saved to an SSD | 21.5 million transactions a second |
+| In memory | 89.9 million transactions a second |
+| Four nodes in agreement | 4.79 million transactions a second |
+| One payment in an open channel | 0.29 microseconds |
 
-These are the middle results of five runs on 22 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay.
+These are the middle results of repeated runs on 23 December 2026, on one desktop computer (Intel i9-11900) with every node running locally. Real networks add delay.
 
 The full design has 4,096 shards at 250,000 transactions a second each, which is 1.024 billion in total. That is a goal. It has not run as a live network.
 
@@ -100,7 +100,7 @@ These run the tests, confirm that the 41 locked core files haven't changed, conf
 
 - **No independent audit.** Automated and AI reviews have found and fixed bugs. They don't replace an audit by outside experts.
 - **The proofs cover a model.** Lean proves the specification, and about 10,000 generated test cases compare it with the Rust code. The Rust code itself is not formally proven.
-- **Only part of Vernam is unbreakable in theory.** That part is the one-time pads, one-time MACs and secret sharing, and it still needs truly random keys and honest key delivery. Public signatures, wallet addresses, mining and fast payment checks rely on SHA3-256.
+- **Only part of Vernam is unbreakable in theory.** That part is the one-time pads, one-time MACs and secret sharing, and it still needs truly random keys and honest key delivery. Public signatures, wallet addresses and mining rely on SHA3-256. Fast payment checks and batch fingerprints rely on BLAKE3, and so do the pads that a payment session stretches from one short secret key.
 - **Some parts are simulated.** Quantum key delivery runs in software and needs special hardware for real use. Private transfers in the node rely on a simulated dealer for setup. A version without a dealer is written, but the node doesn't use it yet.
 - **It stops if too many validators cheat.** If more than a third are dishonest, Vernam stops confirming transactions and needs a recovery step.
 

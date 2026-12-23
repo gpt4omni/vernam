@@ -11,8 +11,8 @@
 //! 2. **Information-Theoretic Per-Tx Authentication (`F_(2^127 - 1)` Carter-Wegman MAC + AVX-512IFMA)**:
 //!    - Every single transaction inside an active session is authenticated with a canonical 127-bit
 //!      Carter-Wegman MAC over `F_(2^127 - 1)` using per-session keys `(r1, r2)` and a unique,
-//!      strictly monotonically consumed per-`(session_id, tx_nonce)` one-time pad `s` squeezed in
-//!      136-pad `SHAKE256` pages (`8.5` pads per `Keccak-f[1600]` permutation).
+//!      strictly monotonically consumed per-`(session_id, tx_nonce)` one-time pad `s` drawn from
+//!      136-pad `BLAKE3` pages (4 pads per 64-byte output block).
 //!    - Verified in 8-lane AVX-512IFMA SIMD via [`crate::simd_field::verify_wc_tx_batch_8x`] with
 //!      strict monotonic nonces, checked cumulative spend caps, epoch bounds, cross-shard domain
 //!      separation, checked balance accounting, and exact supply conservation (`sum + burned == genesis`).
@@ -21,8 +21,8 @@
 //!    - Shards execute and commit in parallel across CPU cores via `std::thread::scope` (zero
 //!      external runtime crates).
 //!    - Every wave writes an immutable (`create_new`) CW-MAC-authenticated shard state snapshot
-//!      (`session_state_{seq}.bin` + `sync_all` + dir `sync_all`) and cryptographically anchors its
-//!      `wave_state_root` (committing the snapshot SHA3-256 digest and an AVX-512IFMA `F_(2^127 - 1)`
+//!      (`session_state_{seq}.bin` + `sync_all`, next to the kernel's own files) and anchors its
+//!      `wave_state_root` (committing the snapshot BLAKE3 digest and an AVX-512IFMA `F_(2^127 - 1)`
 //!      polynomial commitment over all wave transactions) inside a real `vernam_persist::DurableKernel`
 //!      commit gated by a real 3-of-4 BFT committee WOTS+ `VerifiedQuorumCert<PhaseHeaderFinality>`,
 //!      atomic `MANIFEST.current`, `MANIFEST.anchor`, `sync_all()`, and read-back verification.
@@ -53,6 +53,7 @@ use vernam_primitives::proof_tokens::{
 };
 use vernam_primitives::supply::{MIN_BASE_FEE_VERN, split_fee_burn};
 
+use crate::blake3::Domain;
 use crate::field::fill_os_random;
 use crate::keccak::Shake256Xof;
 use crate::simd_field::{
@@ -76,14 +77,33 @@ pub const MAX_SESSION_NONCE: u64 = (1u64 << 48) - 1;
 /// Maximum per-tx `fee_vern` encodable in `w1` (`< 2^56`, > 34x total 21M VRNM max supply).
 pub const MAX_SESSION_FEE_VERN: u64 = (1u64 << 56) - 1;
 
-/// Number of unique 128-bit pads squeezed per `SHAKE256` page (`136 * 16 = 2,176 = 16 * 136` bytes,
-/// i.e. 16 full `Keccak-f[1600]` rate blocks yielding exactly `8.5` pads per permutation with zero
-/// wasted squeeze bytes).
+/// Number of unique 128-bit pads per page (`136 * 16 = 2,176 = 34 * 64` bytes, i.e. 34 full `BLAKE3`
+/// output blocks with zero wasted bytes).
 const PAD_PAGE_LEN: usize = 136;
 
 /// Magic header for immutable CW-MAC-authenticated shard state snapshots (`session_state_{seq}.bin`).
 const SHARD_STATE_MAGIC: [u8; 8] = *b"VRNMSL1S";
-const SHARD_STATE_FORMAT_VERSION: u16 = 1;
+/// Version 2 replaced SHA3-256 with BLAKE3 in the pads, snapshot digest, and state root.
+const SHARD_STATE_FORMAT_VERSION: u16 = 2;
+/// Directory of the shard's `DurableKernel`, which also holds the shard state snapshots.
+///
+/// `DurableKernel` syncs this directory after writing its own payloads and before it renames
+/// `MANIFEST.current`. That also makes the snapshot's directory entry durable before anything can
+/// refer to it, so a wave needs no directory sync of its own.
+const KERNEL_DIR: &str = "kernel";
+
+/// Path of the shard state snapshot for `seq`.
+fn snapshot_path(shard_dir: &Path, seq: u64) -> PathBuf {
+    shard_dir
+        .join(KERNEL_DIR)
+        .join(format!("session_state_{seq}.bin"))
+}
+
+const SESSION_PAD_PAGE: Domain = Domain::new("Vernam durable session pad page V2");
+const WAVE_POLY_CHALLENGE: Domain = Domain::new("Vernam durable wave polynomial challenge V2");
+const WAVE_POLY_DIGEST: Domain = Domain::new("Vernam durable wave polynomial digest V2");
+const SNAPSHOT_BODY: Domain = Domain::new("Vernam durable snapshot body V2");
+const SHARD_STATE_ROOT: Domain = Domain::new("Vernam durable shard state root V2");
 
 /// Baseline Track G numbers for honest speedup comparison in benchmark reports.
 pub const TRACK_G_ORIG_TPS: f64 = 2_140.0;
@@ -400,7 +420,7 @@ impl SessionSecretKey {
     }
 
     /// Authenticate a contiguous batch of transactions starting at `start_nonce` using aligned
-    /// 136-pad `SHAKE256` pages (zero wasted squeeze bytes).
+    /// 136-pad `BLAKE3` pages (zero wasted output bytes).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_tx_batch_into(
         &self,
@@ -535,7 +555,7 @@ fn zeroize_u128_vec(v: &mut [u128]) {
 }
 
 /// Derive a full aligned page of `PAD_PAGE_LEN` (`136`) unique canonical `F_(2^127 - 1)` one-time
-/// pads in `16` `Keccak-f[1600]` sponge blocks (`8.5` pads per permutation, zero wasted bytes).
+/// pads from `34` `BLAKE3` output blocks (zero wasted bytes).
 #[inline]
 fn derive_pad_page_136(
     chain_id: u64,
@@ -545,15 +565,14 @@ fn derive_pad_page_136(
     page_idx: u64,
     out_raw: &mut [u8; PAD_PAGE_LEN * 16],
 ) {
-    let mut xof = Shake256Xof::new();
-    xof.update(b"VRNM_SESS_PAD_PAGE136_V1");
-    xof.update(&chain_id.to_le_bytes());
-    xof.update(&shard_id.to_le_bytes());
-    xof.update(&session_id.to_le_bytes());
-    xof.update(pad_seed);
-    xof.update(&page_idx.to_le_bytes());
-    let mut reader = xof.finalize_xof();
-    reader.squeeze(out_raw);
+    let mut input = [0u8; 54];
+    input[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    input[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    input[10..14].copy_from_slice(&session_id.to_le_bytes());
+    input[14..46].copy_from_slice(pad_seed);
+    input[46..54].copy_from_slice(&page_idx.to_le_bytes());
+    SESSION_PAD_PAGE.fill(&input, out_raw);
+    volatile_zero_bytes(&mut input);
 }
 
 #[inline]
@@ -884,7 +903,7 @@ impl SessionDelegatedShard {
         }
         let dir = storage_dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let kernel_dir = dir.join("kernel");
+        let kernel_dir = dir.join(KERNEL_DIR);
 
         let mut balances = Vec::with_capacity(genesis_accounts.len());
         let mut account_pubkeys = Vec::with_capacity(genesis_accounts.len());
@@ -974,7 +993,7 @@ impl SessionDelegatedShard {
         committee: Option<ShardCommittee>,
     ) -> Result<Self, DurableSessionError> {
         let dir = storage_dir.as_ref().to_path_buf();
-        let kernel_dir = dir.join("kernel");
+        let kernel_dir = dir.join(KERNEL_DIR);
         let kernel = DurableKernel::open_existing(&kernel_dir, chain_id, manifest_seed, boot_nonce)?;
         if kernel.header().shard_id() != shard_id {
             return Err(DurableSessionError::ShardIdMismatch {
@@ -988,8 +1007,7 @@ impl SessionDelegatedShard {
         let snapshot_seed = derive_snapshot_mac_seed(&manifest_seed, shard_id);
         let snapshot_mac_key = RotatingManifestKey::new(snapshot_seed);
 
-        let snap_path = dir.join(format!("session_state_{committed_seq}.bin"));
-        let raw = fs::read(&snap_path)?;
+        let raw = fs::read(snapshot_path(&dir, committed_seq))?;
         let decoded = decode_and_verify_snapshot(
             &raw,
             chain_id,
@@ -1029,7 +1047,7 @@ impl SessionDelegatedShard {
         }
 
         // Prune any uncommitted orphan session_state_{k}.bin strictly above committed_seq.
-        cleanup_orphan_session_snapshots(&dir, committed_seq)?;
+        cleanup_orphan_session_snapshots(&kernel_dir, committed_seq)?;
 
         Ok(Self {
             chain_id,
@@ -1271,7 +1289,7 @@ impl SessionDelegatedShard {
     }
 
     /// Verify every transaction in `txs` (session rules, monotonic nonces, spend caps, AVX-512IFMA
-    /// 8-lane `F_(2^127 - 1)` Carter-Wegman MACs with unique per-tx SHAKE256 one-time pads,
+    /// 8-lane `F_(2^127 - 1)` Carter-Wegman MACs with unique per-tx BLAKE3 one-time pads,
     /// balance sufficiency, and exact supply conservation), then atomically persist to disk via
     /// immutable CW-MAC snapshot + real `DurableKernel::commit_wave` + real 3-of-4 BFT WOTS+ QC
     /// + real `fsync`.
@@ -1480,7 +1498,7 @@ impl SessionDelegatedShard {
                     idx += 1;
                 }
 
-                // Derive unique per-(session_id, tx_nonce) one-time pads in 136-pad SHAKE256
+                // Derive unique per-(session_id, tx_nonce) one-time pads in 136-pad BLAKE3
                 // pages and verify ALL tags in this run via 8-lane AVX-512IFMA CW-MAC verifier!
                 let run_len = idx - run_start;
                 fill_pads_for_nonce_range(
@@ -1595,10 +1613,10 @@ impl SessionDelegatedShard {
             .collect();
 
         // Step 1 (Durability): Serialize immutable CW-MAC-authenticated `session_state_{new_seq}.bin`,
-        // compute its SHA3-256 digest and deterministic `wave_state_root`, write with `create_new`,
-        // and `sync_all()` + parent dir `sync_all()` BEFORE `DurableKernel` advances `MANIFEST.current`!
+        // compute its BLAKE3 digest and deterministic `wave_state_root`, and write with `create_new`.
+        // Step 2 makes it durable BEFORE `DurableKernel` advances `MANIFEST.current`!
         let balances_copy = self.scratch.work_balances.clone();
-        let snap_body_sha3 = compute_snapshot_body_digest_and_write(
+        let (wave_state_root, snapshot) = compute_snapshot_body_digest_and_write(
             &self.storage_dir,
             chain_id,
             shard_id,
@@ -1618,8 +1636,6 @@ impl SessionDelegatedShard {
             &self.snapshot_mac_key,
             &mut self.scratch.snap_buf,
         )?;
-
-        let wave_state_root = snap_body_sha3;
 
         // Step 2 (Real DurableKernel + BFT WOTS+ QC + Atomic MANIFEST.current + fsync):
         // Anchor `wave_state_root` inside DurableKernel's `pop_submission` so it is persisted in
@@ -1648,33 +1664,44 @@ impl SessionDelegatedShard {
             epoch_barrier: None,
         };
 
-        let commit_res = (|| -> Result<[u8; 32], DurableSessionError> {
-            let candidate = self.kernel.preview_candidate_header(&proposal)?;
-            let header_digest = candidate.compute_header_hash();
-            proposal.proposed_header_hash = header_digest;
-            proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
+        let commit_res = std::thread::scope(|scope| -> Result<[u8; 32], DurableSessionError> {
+            // The snapshot reaches the disk while the committee signs. Nothing signed here leaves
+            // this process, and the kernel commits only after both have succeeded.
+            let snapshot_sync = scope.spawn(move || snapshot.sync_all());
+            let signed = (|| {
+                let candidate = self.kernel.preview_candidate_header(&proposal)?;
+                let header_digest = candidate.compute_header_hash();
+                proposal.proposed_header_hash = header_digest;
+                proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
 
-            let qc = self
-                .committee
-                .as_mut()
-                .expect("checked committee is_some")
-                .sign_and_mint_finality_qc(
-                    chain_id,
-                    shard_id,
-                    self.kernel.header().epoch(),
-                    new_height,
-                    0,
-                    header_digest,
-                )?;
-            let committed_header = self.kernel.commit_wave(&proposal, &qc)?;
+                self.committee
+                    .as_mut()
+                    .expect("checked committee is_some")
+                    .sign_and_mint_finality_qc(
+                        chain_id,
+                        shard_id,
+                        self.kernel.header().epoch(),
+                        new_height,
+                        0,
+                        header_digest,
+                    )
+            })();
+            snapshot_sync
+                .join()
+                .map_err(|_| DurableSessionError::Io("snapshot sync thread panicked".into()))??;
+            let committed_header = self.kernel.commit_wave(&proposal, &signed?)?;
             Ok(committed_header.compute_header_hash())
-        })();
+        });
 
         let kernel_header_hash = match commit_res {
             Ok(h) => h,
             Err(err) => {
                 // Clean up uncommitted snapshot file and staged markers (zero RAM mutation!).
-                let _ = fs::remove_file(self.storage_dir.join(format!("session_state_{new_seq}.bin")));
+                // A halted kernel may already have moved `MANIFEST.current` to `new_seq`, so its
+                // snapshot stays: reopening needs it, or removes it as an orphan.
+                if !self.kernel.is_io_halted() {
+                    let _ = fs::remove_file(snapshot_path(&self.storage_dir, new_seq));
+                }
                 for &sid in &self.scratch.staged_touched_sessions {
                     self.scratch.staged_session_seen[sid as usize] = false;
                 }
@@ -1724,7 +1751,7 @@ impl SessionDelegatedShard {
         balances: &[u64],
         staged_overrides: Option<&[(u32, u64, u64)]>,
     ) -> Result<[u8; 32], DurableSessionError> {
-        compute_snapshot_body_digest_and_write(
+        let (wave_state_root, snapshot) = compute_snapshot_body_digest_and_write(
             &self.storage_dir,
             self.chain_id,
             self.shard_id,
@@ -1743,7 +1770,13 @@ impl SessionDelegatedShard {
             staged_overrides,
             &self.snapshot_mac_key,
             &mut self.scratch.snap_buf,
-        )
+        )?;
+        snapshot.sync_all()?;
+        // Genesis has no kernel commit after it, so sync the snapshot's directory entry here, and
+        // the entry of the kernel directory itself.
+        File::open(self.storage_dir.join(KERNEL_DIR))?.sync_all()?;
+        File::open(&self.storage_dir)?.sync_all()?;
+        Ok(wave_state_root)
     }
 }
 
@@ -1924,7 +1957,7 @@ impl SessionDelegatedDurableL1 {
         })
     }
 
-    /// Execute, verify (AVX-512IFMA CW-MAC + SHAKE256 pad stream + spend caps + monotonic nonces +
+    /// Execute, verify (AVX-512IFMA CW-MAC + BLAKE3 pad stream + spend caps + monotonic nonces +
     /// supply conservation), and durably commit (`session_state` + `DurableKernel::commit_wave` +
     /// 3-of-4 BFT WOTS+ QC + real `fsync`) one wave across ALL shards in parallel!
     pub fn commit_parallel_wave(
@@ -2059,7 +2092,7 @@ fn derive_snapshot_mac_seed(manifest_seed: &[u8; 32], shard_id: u16) -> [u8; 32]
 }
 
 /// Fast AVX-512IFMA `F_(2^127 - 1)` universal polynomial commitment over all transactions in a wave,
-/// bound with a Fiat-Shamir SHA3-256 challenge derived from `(chain_id, shard_id, height, prev_root)`.
+/// bound with a Fiat-Shamir BLAKE3 challenge derived from `(chain_id, shard_id, height, prev_root)`.
 fn compute_wave_poly_commitment(
     chain_id: u64,
     shard_id: u16,
@@ -2068,14 +2101,13 @@ fn compute_wave_poly_commitment(
     all_w0: &[u128],
     all_w1: &[u128],
 ) -> [u8; 32] {
-    let mut ch = Sha3_256::new();
-    ch.update(b"VRNM_WAVE_POLY_CHALLENGE_V1");
-    ch.update(&chain_id.to_le_bytes());
-    ch.update(&shard_id.to_le_bytes());
-    ch.update(&height.to_le_bytes());
-    ch.update(prev_root);
-    ch.update(&(all_w0.len() as u64).to_le_bytes());
-    let challenge = ch.finalize();
+    let mut input = [0u8; 58];
+    input[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    input[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    input[10..18].copy_from_slice(&height.to_le_bytes());
+    input[18..50].copy_from_slice(prev_root);
+    input[50..58].copy_from_slice(&(all_w0.len() as u64).to_le_bytes());
+    let challenge = WAVE_POLY_CHALLENGE.hash(&input);
     let mut g0 = reduce(u128::from_le_bytes(challenge[0..16].try_into().unwrap()));
     if g0 == 0 {
         g0 = 1;
@@ -2089,12 +2121,11 @@ fn compute_wave_poly_commitment(
     let acc0 = horner_stride8_batch_f127(all_w0, &p0, r8_0);
     let acc1 = horner_stride8_batch_f127(all_w1, &p1, r8_1);
 
-    let mut out = Sha3_256::new();
-    out.update(b"VRNM_WAVE_POLY_DIGEST_V1");
-    out.update(&acc0.to_le_bytes());
-    out.update(&acc1.to_le_bytes());
-    out.update(&(all_w0.len() as u64).to_le_bytes());
-    out.finalize()
+    let mut out = [0u8; 40];
+    out[0..16].copy_from_slice(&acc0.to_le_bytes());
+    out[16..32].copy_from_slice(&acc1.to_le_bytes());
+    out[32..40].copy_from_slice(&(all_w0.len() as u64).to_le_bytes());
+    WAVE_POLY_DIGEST.hash(&out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2106,27 +2137,28 @@ fn compute_wave_state_root(
     total_burned: u64,
     genesis_supply: u64,
     tx_count_cumulative: u64,
-    snapshot_body_sha3: &[u8; 32],
+    snapshot_body_digest: &[u8; 32],
     wave_poly_commit: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_DURABLE_SHARD_STATE_V1");
-    h.update(&chain_id.to_le_bytes());
-    h.update(&shard_id.to_le_bytes());
-    h.update(&height.to_le_bytes());
-    h.update(&epoch.to_le_bytes());
-    h.update(&total_burned.to_le_bytes());
-    h.update(&genesis_supply.to_le_bytes());
-    h.update(&tx_count_cumulative.to_le_bytes());
-    h.update(snapshot_body_sha3);
-    h.update(wave_poly_commit);
-    h.finalize()
+    let mut buf = [0u8; 114];
+    buf[0..8].copy_from_slice(&chain_id.to_le_bytes());
+    buf[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    buf[10..18].copy_from_slice(&height.to_le_bytes());
+    buf[18..26].copy_from_slice(&epoch.to_le_bytes());
+    buf[26..34].copy_from_slice(&total_burned.to_le_bytes());
+    buf[34..42].copy_from_slice(&genesis_supply.to_le_bytes());
+    buf[42..50].copy_from_slice(&tx_count_cumulative.to_le_bytes());
+    buf[50..82].copy_from_slice(snapshot_body_digest);
+    buf[82..114].copy_from_slice(wave_poly_commit);
+    SHARD_STATE_ROOT.hash(&buf)
 }
 
 /// Serialize full shard state (balances, pubkeys, used WOTS+ leaves, active sessions + nonces +
 /// spent caps) into `buf`, compute deterministic `wave_state_root`, authenticate with a fresh
-/// salted rotating `OneTimeCwKey` MAC, write immutably via `create_new(true)`, and `sync_all()`
-/// both file and parent directory!
+/// salted rotating `OneTimeCwKey` MAC, and write immutably via `create_new(true)`.
+///
+/// The returned file is NOT durable yet: the caller must `sync_all()` it before `DurableKernel`
+/// commits `seq`.
 #[allow(clippy::too_many_arguments)]
 fn compute_snapshot_body_digest_and_write(
     dir: &Path,
@@ -2147,7 +2179,7 @@ fn compute_snapshot_body_digest_and_write(
     staged_overrides: Option<&[(u32, u64, u64)]>,
     mac_key: &RotatingManifestKey,
     buf: &mut Vec<u8>,
-) -> Result<[u8; 32], DurableSessionError> {
+) -> Result<([u8; 32], File), DurableSessionError> {
     buf.clear();
     let mut mac_salt = [0u8; 16];
     fill_os_random(&mut mac_salt);
@@ -2216,7 +2248,7 @@ fn compute_snapshot_body_digest_and_write(
         buf.push(u8::from(sess.revoked));
     }
 
-    let body_sha3 = sha3_256(&buf[body_start..]);
+    let body_digest = SNAPSHOT_BODY.hash(&buf[body_start..]);
     let wave_state_root = compute_wave_state_root(
         chain_id,
         shard_id,
@@ -2225,7 +2257,7 @@ fn compute_snapshot_body_digest_and_write(
         total_burned,
         genesis_supply,
         tx_count_cumulative,
-        &body_sha3,
+        &body_digest,
         wave_poly_commit,
     );
     buf.extend_from_slice(&wave_state_root);
@@ -2237,17 +2269,12 @@ fn compute_snapshot_body_digest_and_write(
         .map_err(|_| DurableSessionError::SnapshotMacVerificationFailed)?;
     buf.extend_from_slice(&mac);
 
-    let snap_path = dir.join(format!("session_state_{seq}.bin"));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&snap_path)?;
-        f.write_all(buf)?;
-        f.sync_all()?;
-    }
-    File::open(dir)?.sync_all()?;
-    Ok(wave_state_root)
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(snapshot_path(dir, seq))?;
+    file.write_all(buf)?;
+    Ok((wave_state_root, file))
 }
 
 struct DecodedSnapshot {
@@ -2350,7 +2377,7 @@ fn decode_and_verify_snapshot(
 
     // Verify deterministic wave_state_root matches body bytes!
     let body_start = off;
-    let body_sha3 = sha3_256(&raw[body_start..root_off]);
+    let body_digest = SNAPSHOT_BODY.hash(&raw[body_start..root_off]);
     let computed_root = compute_wave_state_root(
         chain_id,
         shard_id,
@@ -2359,7 +2386,7 @@ fn decode_and_verify_snapshot(
         total_burned,
         genesis_supply,
         tx_count_cumulative,
-        &body_sha3,
+        &body_digest,
         &wave_poly_commit,
     );
     if !ct_eq_32(&computed_root, &stored_root) {
@@ -2560,7 +2587,7 @@ impl Durable100xReport {
             "[H] {} (Real Multi-Shard DurableKernel + AVX-512IFMA CW-MAC + WOTS+ Delegation + fsync + Cold Reboot):\n\
              \x20   Filesystem / Path      : {} (is_tmpfs={}) | SIMD: {} | dir: {}\n\
              \x20   Topology               : {} shards x {} threads | {} accounts | {} WOTS+ sessions\n\
-             \x20   Workload               : {} waves x {} txs/wave = {} total txs (100% live SHAKE256 pads + CW-MAC + DurableKernel fsync)\n\
+             \x20   Workload               : {} waves x {} txs/wave = {} total txs (100% live BLAKE3 pads + CW-MAC + DurableKernel fsync)\n\
              \x20   Durable L1 TPS         : {:>12.0} TPS ({:.1}x vs {}, {:.1}x vs orig 2,140 TPS)\n\
              \x20   Amortized (+WOTS Certs): {:>12.0} TPS (WOTS+ cert verify+register: {:.2} ms for {} certs)\n\
              \x20   Latency                : p50={:.2} ms | p99={:.2} ms | reboot_verify={:.2} ms | total_wall={:.3} s\n\
@@ -2798,7 +2825,7 @@ pub fn run_durable_100x_bench_in_dir(
             .map_err(|e| format!("register_sessions_parallel: {e}"))?;
         let wots_cert_setup_secs = t_wots.elapsed().as_secs_f64();
 
-        // Timed Phase B: Parallel per-tx CW-MAC + SHAKE256 pad verify + DurableKernel + fsync!
+        // Timed Phase B: Parallel per-tx CW-MAC + BLAKE3 pad verify + DurableKernel + fsync!
         let mut wave_latencies_ms = Vec::with_capacity(cfg.waves);
         let t_waves = Instant::now();
         for wave_shard_txs in &per_wave_txs {
@@ -3029,7 +3056,7 @@ mod tests {
         assert_eq!(reg, num_shards);
 
         // Commit 2 waves of 320 txs per shard across all 4 shards (2,560 txs total, crossing
-        // multiple 136-pad SHAKE256 page boundaries and 8-lane AVX-512IFMA chunks!).
+        // multiple 136-pad BLAKE3 page boundaries and 8-lane AVX-512IFMA chunks!).
         for wave in 0..2u64 {
             let mut batch = Vec::with_capacity(num_shards);
             for s in 0..num_shards {
@@ -3443,7 +3470,7 @@ mod tests {
         }
 
         // Flip 1 bit in persisted `session_state_1.bin` on disk -> cold reboot MUST fail closed!
-        let snap_path = dir.join("session_state_1.bin");
+        let snap_path = snapshot_path(&dir, 1);
         let mut bytes = fs::read(&snap_path).unwrap();
         bytes[140] ^= 0x01;
         fs::write(&snap_path, &bytes).unwrap();
@@ -3460,5 +3487,124 @@ mod tests {
         .expect("tampered snapshot must fail closed");
         assert_eq!(err, DurableSessionError::SnapshotMacVerificationFailed);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One shard with a registered session, and a function that signs its next payments.
+    fn shard_with_session(
+        dir: &Path,
+    ) -> (SessionDelegatedShard, impl Fn(u64) -> SessionTx + use<>) {
+        let (chain_id, shard_id) = (0x5652_4E4D, 0u16);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 3).unwrap();
+        let bob = PqSignerKey::from_seed([0xB2u8; 32], 2).unwrap();
+        let committee = ShardCommittee::derive_for_shard(chain_id, shard_id, 3).unwrap();
+        let secret = SessionSecretKey::derive_from_seed(&[0xEEu8; 32], chain_id, shard_id, 0, 0);
+        let payload = SessionDelegationPayload {
+            version: SESSION_CERT_VERSION,
+            chain_id,
+            shard_id,
+            account_id: 0,
+            session_id: 0,
+            start_epoch: 1,
+            expiry_epoch: 10,
+            max_spend_cap_vern: 50_000_000,
+            nonce_floor: 1,
+            nonce_ceil: 10_000,
+            cw_mac_key_commitment: secret.compute_commitment(chain_id, shard_id, 0, 0, 1, 10),
+        };
+        let cert = SessionDelegationCert::sign(&alice, 0, payload).unwrap();
+        let mut shard = SessionDelegatedShard::create_genesis(
+            dir,
+            chain_id,
+            shard_id,
+            committee,
+            [0x42u8; 32],
+            1,
+            &[
+                (alice.public_key(), 100_000_000),
+                (bob.public_key(), 10_000_000),
+            ],
+        )
+        .unwrap();
+        shard.register_session(&cert, secret.duplicate()).unwrap();
+        let pay = move |nonce| {
+            secret
+                .sign_tx(chain_id, shard_id, 0, 0, 1, 2_500, MIN_BASE_FEE_VERN, nonce)
+                .unwrap()
+        };
+        (shard, pay)
+    }
+
+    fn reopen(dir: &Path) -> Result<SessionDelegatedShard, DurableSessionError> {
+        SessionDelegatedShard::reopen_existing(
+            dir,
+            0x5652_4E4D,
+            0,
+            [0x42u8; 32],
+            [0xEEu8; 32],
+            None,
+        )
+    }
+
+    #[test]
+    fn failure_after_the_commit_point_keeps_the_snapshot_needed_to_reopen() {
+        let dir = std::env::temp_dir().join(format!("vernam_after_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+
+        // A directory in place of `MANIFEST.anchor` fails the step right after `MANIFEST.current`
+        // has moved to wave 2, so wave 2 is committed although the call reports an error.
+        let anchor = dir.join(KERNEL_DIR).join("MANIFEST.anchor");
+        let saved = fs::read(&anchor).unwrap();
+        fs::remove_file(&anchor).unwrap();
+        fs::create_dir(&anchor).unwrap();
+        assert!(shard.commit_session_wave(&[pay(2)]).is_err());
+        drop(shard);
+
+        fs::remove_dir(&anchor).unwrap();
+        fs::write(&anchor, saved).unwrap();
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 2);
+        assert_eq!(shard.balances[1], 10_000_000 + 2 * 2_500);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failure_before_the_commit_point_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("vernam_before_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+
+        // A leftover payload file stops the kernel before it touches `MANIFEST.current`.
+        let blocker = dir.join(KERNEL_DIR).join("delta_2.bin");
+        fs::write(&blocker, b"in the way").unwrap();
+        assert!(shard.commit_session_wave(&[pay(2)]).is_err());
+        assert!(!blocker.exists() && !snapshot_path(&dir, 2).exists());
+        assert_eq!(shard.balances[1], 10_000_000 + 2_500);
+
+        shard.commit_session_wave(&[pay(2)]).unwrap();
+        drop(shard);
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 2);
+        assert_eq!(shard.balances[1], 10_000_000 + 2 * 2_500);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_snapshot_of_a_crashed_wave_is_ignored_and_removed() {
+        let dir = std::env::temp_dir().join(format!("vernam_crashed_wave_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut shard, pay) = shard_with_session(&dir);
+        shard.commit_session_wave(&[pay(1)]).unwrap();
+        drop(shard);
+
+        // Power loss can leave a torn snapshot behind, but never one the manifest refers to.
+        fs::write(snapshot_path(&dir, 2), b"torn").unwrap();
+        let shard = reopen(&dir).unwrap();
+        assert_eq!(shard.height(), 1);
+        assert!(!snapshot_path(&dir, 2).exists());
+        assert!(snapshot_path(&dir, 1).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,8 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vernam_rs::address::Network;
+use vernam_rs::blake3::Domain;
 use vernam_rs::field::{fill_os_random, reduce};
-use vernam_rs::keccak::shake256;
 use vernam_rs::ots_session::{
     SESSION_DELEGATION_VERSION, SessionDelegationCert, SessionDelegationHeader, SessionLane,
 };
@@ -81,16 +81,15 @@ fn send_raw_http(addr: &str, req_bytes: &[u8]) -> (u16, String) {
 }
 
 #[test]
-fn test_derive_pad_block_8_matches_fips202_shake256_exact() {
+fn test_derive_pad_block_8_matches_blake3_output() {
     let pad_seed = [0x5Au8; 32];
     for blk_idx in [0u64, 1, 7, 42, 999_999] {
         let fast = derive_pad_block_8(&pad_seed, blk_idx);
-        let mut input = Vec::with_capacity(60);
-        input.extend_from_slice(b"VRNM_WAVE_PAD_BLK_V1");
+        let mut input = Vec::with_capacity(40);
         input.extend_from_slice(&pad_seed);
         input.extend_from_slice(&blk_idx.to_le_bytes());
         let mut ref_bytes = [0u8; 128];
-        shake256(&input, &mut ref_bytes);
+        Domain::new("Vernam wave payment pad block V2").fill(&input, &mut ref_bytes);
         for k in 0..8 {
             let expected = reduce(u128::from_le_bytes(
                 ref_bytes[k * 16..(k + 1) * 16].try_into().unwrap(),

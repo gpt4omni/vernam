@@ -2,8 +2,8 @@
 //!
 //! Zero external crates (`std`-only Rust edition 2024), combining information-theoretic additive
 //! `(N - 1)`-of-`N` secret sharing & SPDZ MAC arithmetic over `F_(2^127 - 1)` with a
-//! **post-quantum computational `SHA3-256` commit-then-reveal** layer (hybrid PQ + IT-SPDZ, B-02;
-//! not `P = NP`-proof against a rushing adversary unless `SHA3-256` commitments are replaced with
+//! **post-quantum computational `BLAKE3` commit-then-reveal** layer (hybrid PQ + IT-SPDZ, B-02;
+//! not `P = NP`-proof against a rushing adversary unless `BLAKE3` commitments are replaced with
 //! pairwise OTP+CW IT commitments).
 //!
 //! # Security & Performance Architecture
@@ -38,10 +38,10 @@ use vernam_mem::{
 use vernam_primitives::field::{
     PRIME_P, SecretField, add_mod, ct_eq_u128, mul_mod, reduce, sub_mod,
 };
-use vernam_primitives::keccak256::Sha3_256;
 use vernam_primitives::spdz::{EpochTaintLatch, verify_mac_residuals_with_token};
 
-use crate::ct_hardening::ct_nonzero_or_one;
+use crate::blake3::Domain;
+use crate::ct_hardening::{ZeroizeBytes, ct_nonzero_or_one};
 use crate::field::{fill_os_random, random_field_elem, random_nonzero_field_elem};
 use crate::simd_field::{Field8x, add_mod_8x, fma_mod_8x, mul_mod_8x, sub_mod_8x};
 
@@ -405,9 +405,42 @@ impl Drop for BufferedOsCsprng {
     }
 }
 
-/// 2-phase post-quantum computational `SHA3-256` commit-then-reveal joint coin-flip producing a
+/// BLAKE3 domains of the commitments and seals inside a private transfer.
+const STEP_DOMAIN: Domain = Domain::new("Vernam private transfer step domain V2");
+const COIN_COMMITMENT: Domain = Domain::new("Vernam private transfer coin commitment V2");
+const MAC_COMMITMENT: Domain = Domain::new("Vernam private transfer MAC residual commitment V2");
+const SESSION_DOMAIN: Domain = Domain::new("Vernam private transfer session domain V2");
+const SQUARE_SEAL: Domain = Domain::new("Vernam private transfer square seal V2");
+const TRIPLE_SEAL: Domain = Domain::new("Vernam private transfer triple seal V2");
+
+/// Commitment of party `p` to its coin share `r`.
+fn coin_commitment(domain: &[u8; 32], p: usize, r: u128, salt: &[u8; 32]) -> [u8; 32] {
+    let mut msg = [0u8; 84];
+    msg[0..32].copy_from_slice(domain);
+    msg[32..36].copy_from_slice(&(p as u32).to_le_bytes());
+    msg[36..52].copy_from_slice(&r.to_le_bytes());
+    msg[52..84].copy_from_slice(salt);
+    COIN_COMMITMENT.hash_secret(&mut msg)
+}
+
+/// Commitment of party `p` to its 8-lane MAC residual.
+fn mac_commitment(domain: &[u8; 32], p: usize, sigma: &Field8x, salt: &[u8; 32]) -> [u8; 32] {
+    let mut arr = sigma.to_u128_array();
+    let mut msg = [0u8; 196];
+    msg[0..32].copy_from_slice(domain);
+    msg[32..36].copy_from_slice(&(p as u32).to_le_bytes());
+    for (bytes, v) in msg[36..164].as_chunks_mut::<16>().0.iter_mut().zip(&arr) {
+        *bytes = v.to_le_bytes();
+    }
+    msg[164..196].copy_from_slice(salt);
+    volatile_zero_u128_slice(&mut arr);
+    MAC_COMMITMENT.hash_secret(&mut msg)
+}
+
+/// 2-phase post-quantum computational `BLAKE3` commit-then-reveal joint coin-flip producing a
 /// fresh non-zero challenge in `F_p^*` (C-04 / B-02).
 fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, TurboSpdzError> {
+    let domain = STEP_DOMAIN.hash(domain);
     let mut commits: Vec<[u8; 32]> = Vec::with_capacity(num_parties);
     let mut openings: Vec<(u128, [u8; 32])> = Vec::with_capacity(num_parties);
 
@@ -415,13 +448,7 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
         let r = random_field_elem();
         let mut salt = [0u8; 32];
         fill_os_random(&mut salt);
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM_TSPDZ_COIN_V1");
-        h.update(domain);
-        h.update(&(p as u32).to_le_bytes());
-        h.update(&r.to_le_bytes());
-        h.update(&salt);
-        commits.push(h.finalize());
+        commits.push(coin_commitment(&domain, p, r, &salt));
         openings.push((r, salt));
     }
 
@@ -429,13 +456,7 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
     let mut ok = true;
     for p in 0..num_parties {
         let (r, salt) = openings[p];
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM_TSPDZ_COIN_V1");
-        h.update(domain);
-        h.update(&(p as u32).to_le_bytes());
-        h.update(&r.to_le_bytes());
-        h.update(&salt);
-        if !ct_eq_bytes_barrier(&h.finalize(), &commits[p]) {
+        if !ct_eq_bytes_barrier(&coin_commitment(&domain, p, r, &salt), &commits[p]) {
             ok = false;
             break;
         }
@@ -452,12 +473,13 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
     Ok(ct_nonzero_or_one(acc))
 }
 
-/// 2-phase post-quantum computational `SHA3-256` commit-then-reveal verification that
+/// 2-phase post-quantum computational `BLAKE3` commit-then-reveal verification that
 /// `sum_p sigma_per_party[p] == 0` across all 8 lanes (closes C-04 rushing-adversary bypass, B-02).
 fn commit_and_verify_mac_residuals_8x_inner(
     domain: &[u8],
     sigma_per_party: &[Field8x],
 ) -> Result<[SecretField; 8], TurboSpdzError> {
+    let domain = STEP_DOMAIN.hash(domain);
     let n = sigma_per_party.len();
     let mut commits: Vec<[u8; 32]> = Vec::with_capacity(n);
     let mut salts: Vec<[u8; 32]> = Vec::with_capacity(n);
@@ -466,17 +488,7 @@ fn commit_and_verify_mac_residuals_8x_inner(
     for (p, sigma) in sigma_per_party.iter().enumerate() {
         let mut salt = [0u8; 32];
         fill_os_random(&mut salt);
-        let mut arr = sigma.to_u128_array();
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM_TSPDZ_MAC_V1");
-        h.update(domain);
-        h.update(&(p as u32).to_le_bytes());
-        for &v in &arr {
-            h.update(&v.to_le_bytes());
-        }
-        h.update(&salt);
-        volatile_zero_u128_slice(&mut arr);
-        commits.push(h.finalize());
+        commits.push(mac_commitment(&domain, p, sigma, &salt));
         salts.push(salt);
     }
 
@@ -484,17 +496,7 @@ fn commit_and_verify_mac_residuals_8x_inner(
     let mut residual = Field8x::ZERO;
     let mut ok = true;
     for (p, sigma) in sigma_per_party.iter().enumerate() {
-        let mut arr = sigma.to_u128_array();
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM_TSPDZ_MAC_V1");
-        h.update(domain);
-        h.update(&(p as u32).to_le_bytes());
-        for &v in &arr {
-            h.update(&v.to_le_bytes());
-        }
-        h.update(&salts[p]);
-        volatile_zero_u128_slice(&mut arr);
-        if !ct_eq_bytes_barrier(&h.finalize(), &commits[p]) {
+        if !ct_eq_bytes_barrier(&mac_commitment(&domain, p, sigma, &salts[p]), &commits[p]) {
             ok = false;
             break;
         }
@@ -630,60 +632,51 @@ impl TurboSpdzCommittee {
     #[inline]
     fn next_session_domain(&self, tag: &[u8]) -> [u8; 32] {
         let seq = self.session_seq.fetch_add(1, Ordering::Relaxed);
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM-TSPDZ-SID-V1");
-        h.update(&self.domain_nonce);
-        h.update(&seq.to_le_bytes());
-        h.update(tag);
-        h.finalize()
+        let mut msg = [0u8; 56];
+        msg[0..16].copy_from_slice(&self.domain_nonce);
+        msg[16..24].copy_from_slice(&seq.to_le_bytes());
+        msg[24..56].copy_from_slice(&STEP_DOMAIN.hash(tag));
+        SESSION_DOMAIN.hash_secret(&mut msg)
     }
 
-    fn hash_wire8x_into(h: &mut Sha3_256, w: &SpdzWire8x) {
-        h.update(&(w.val.len() as u64).to_le_bytes());
-        for v in &w.val {
-            for &x in &v.l0 {
-                h.update(&x.to_le_bytes());
-            }
-            for &x in &v.l1 {
-                h.update(&x.to_le_bytes());
-            }
-            for &x in &v.l2 {
-                h.update(&x.to_le_bytes());
-            }
-        }
-        h.update(&(w.mac.len() as u64).to_le_bytes());
-        for m in &w.mac {
-            for &x in &m.l0 {
-                h.update(&x.to_le_bytes());
-            }
-            for &x in &m.l1 {
-                h.update(&x.to_le_bytes());
-            }
-            for &x in &m.l2 {
-                h.update(&x.to_le_bytes());
+    /// Length of [`Self::write_wire8x`] output.
+    fn wire8x_len(w: &SpdzWire8x) -> usize {
+        16 + (w.val.len() + w.mac.len()) * 3 * 8 * 8
+    }
+
+    fn write_wire8x(out: &mut ZeroizeBytes, w: &SpdzWire8x) {
+        for shares in [&w.val, &w.mac] {
+            out.extend_from_slice(&(shares.len() as u64).to_le_bytes());
+            for share in shares.iter() {
+                for limbs in [&share.l0, &share.l1, &share.l2] {
+                    let mut bytes = [0u8; 64];
+                    for (dst, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(limbs) {
+                        *dst = limb.to_le_bytes();
+                    }
+                    out.extend_from_slice(&bytes);
+                }
             }
         }
+    }
+
+    /// Seal over `wires` that only this committee can compute.
+    fn seal_wires(&self, domain: &Domain, wires: &[&SpdzWire8x]) -> [u8; 32] {
+        let len = wires.iter().map(|w| Self::wire8x_len(w)).sum::<usize>();
+        let mut msg = ZeroizeBytes::with_capacity(40 + len);
+        msg.extend_from_slice(&self.seal_key);
+        msg.extend_from_slice(&(self.num_parties as u64).to_le_bytes());
+        for w in wires {
+            Self::write_wire8x(&mut msg, w);
+        }
+        domain.hash(&msg)
     }
 
     fn compute_square8x_seal(&self, sq: &SpdzBeaverSquare8x) -> [u8; 32] {
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM-TSPDZ-SQ8X-SAC-SEAL-V1");
-        h.update(&self.seal_key);
-        h.update(&(self.num_parties as u64).to_le_bytes());
-        Self::hash_wire8x_into(&mut h, &sq.a);
-        Self::hash_wire8x_into(&mut h, &sq.a_sq);
-        h.finalize()
+        self.seal_wires(&SQUARE_SEAL, &[&sq.a, &sq.a_sq])
     }
 
     fn compute_triple8x_seal(&self, tr: &SpdzBeaverTriple8x) -> [u8; 32] {
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM-TSPDZ-TR8X-SAC-SEAL-V1");
-        h.update(&self.seal_key);
-        h.update(&(self.num_parties as u64).to_le_bytes());
-        Self::hash_wire8x_into(&mut h, &tr.a);
-        Self::hash_wire8x_into(&mut h, &tr.b);
-        Self::hash_wire8x_into(&mut h, &tr.c);
-        h.finalize()
+        self.seal_wires(&TRIPLE_SEAL, &[&tr.a, &tr.b, &tr.c])
     }
 
     /// Verify in constant time that `sq` was sacrifice-verified under THIS committee and has

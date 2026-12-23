@@ -6,10 +6,11 @@
 //! - **Information-Theoretic Components**: Mode A pairwise Stride-8 Poly-CW batch tags and Mode B
 //!   linear folded-USS batch authenticators operate over `F_(2^127 - 1)` accelerated via
 //!   [`crate::simd_field`] AVX-512IFMA `(52,52,23)`.
-//! - **Computational `SHA3-256` Components**: Per-sender L1 transaction auth tags, per-owner
+//! - **Computational `BLAKE3` Components**: Per-sender L1 transaction auth tags, per-owner
 //!   `OwnedObject` auth tags (distinct key namespaces, C-27), Fiat-Shamir Mode B batch challenge
 //!   `gamma`, per-validator split-verifier key derivation, and deterministic public consensus
-//!   `block_digest` / `tip_digest` commitments (H-05) use domain-separated `SHA3-256`.
+//!   `block_digest` / `tip_digest` commitments (H-05) use domain-separated `BLAKE3`
+//!   (`crate::blake3`). Nothing here is signed by a wallet; wallet signatures stay on `SHA3-256`.
 //!
 //! # Security & Execution Properties
 //! 1. **Single-Pass Fused AVX-512IFMA / Portable Register Pipeline**:
@@ -22,7 +23,7 @@
 //!    - State rollbacks restore account/object state cleanly without permanently freezing honest
 //!      nonces or versions (C-12), and L1 vs Owned-Object verifier keys live in isolated namespaces.
 //! 3. **Deterministic Consensus `tip_digest` & Monetary Conservation (H-05)**:
-//!    - `block_digest`/`tip_digest` commits strictly to public block content via `SHA3-256`
+//!    - `block_digest`/`tip_digest` commits strictly to public block content via `BLAKE3`
 //!      (never folding validator-private `seal_word`).
 //!    - Monetary `OwnedObjectSlot`s enforce strict zero-sum conservation (`sum(deltas) == 0`);
 //!      non-monetary state counters must be explicitly tagged `OWNED_FLAG_NON_MONETARY_STATE`.
@@ -35,8 +36,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
+use crate::blake3::Domain;
 use crate::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, reduce, zeroize_u128};
-use crate::keccak::sha3_256_domain;
 use crate::simd_field::active_field_simd_backend;
 
 #[cfg(target_arch = "x86_64")]
@@ -150,8 +151,22 @@ pub struct CrossShardCredit {
     pub amount: u64,
 }
 
+// BLAKE3 domains. Their contexts replace the labels that used to be part of each message, so every
+// per-payment tag fits in one 64-byte block. Bump the version when the bytes under a tag change.
+const MODE_B_GAMMA: Domain = Domain::new("Vernam hyper Mode B batch challenge V3");
+const SPLIT_L1_VERIFIER: Domain = Domain::new("Vernam hyper split L1 verifier key V4");
+const SPLIT_OWNED_VERIFIER: Domain = Domain::new("Vernam hyper split owned-object verifier key V4");
+const CSPRNG_L1_VERIFIER: Domain = Domain::new("Vernam hyper cluster L1 verifier key V4");
+const CSPRNG_OWNED_VERIFIER: Domain =
+    Domain::new("Vernam hyper cluster owned-object verifier key V4");
+const OWNER_OBJECT_TAG: Domain = Domain::new("Vernam hyper per-owner object tag V4");
+const OWNER_TRANSFER_TAG: Domain = Domain::new("Vernam hyper per-owner transfer tag V5");
+const SENDER_TX_TAG: Domain = Domain::new("Vernam hyper per-sender payment tag V4");
+const SHARD_PUBLIC_COMMIT: Domain = Domain::new("Vernam hyper shard public commitment V5");
+const PUBLIC_BLOCK_DIGEST: Domain = Domain::new("Vernam hyper public block digest V5");
+
 // ============================================================================
-// Dishonest-Majority Batch Authenticators (Mode A IT Poly-CW & Mode B Hybrid PQ SHA3-256 Fiat-Shamir)
+// Dishonest-Majority Batch Authenticators (Mode A IT Poly-CW & Mode B Hybrid PQ BLAKE3 Fiat-Shamir)
 // ============================================================================
 
 /// Mode A (`#46`/`#50`): Pairwise Stride-8 Poly-CW verifier key `(r_h, s_batch_h)` held by
@@ -382,7 +397,7 @@ enum ResolvedShardAuth {
 
 /// Deterministically derive the post-commit Mode B folding challenge `gamma in [2, PRIME_P - 1]`
 /// from the full committed batch `(senders, recipients, amounts, pages)` via domain-separated
-/// `SHA3-256` (C-04: prevents untrusted/unbound `folded_poly.gamma` forgery and `gamma == 1` swap).
+/// `BLAKE3` (C-04: prevents untrusted/unbound `folded_poly.gamma` forgery and `gamma == 1` swap).
 pub fn derive_mode_b_batch_gamma(
     senders: &[u32],
     recipients: &[u32],
@@ -402,7 +417,7 @@ pub fn derive_mode_b_batch_gamma(
         raw.extend_from_slice(&amounts[i].to_le_bytes());
         raw.extend_from_slice(&pages[i].to_le_bytes());
     }
-    let h = sha3_256_domain(b"VRNM_MODE_B_GAMMA_V2", &raw);
+    let h = MODE_B_GAMMA.hash(&raw);
     let g = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if g < 2 { 2 } else { g }
 }
@@ -427,7 +442,7 @@ pub fn derive_validator_l1_verifier_key(
     buf[0..4].copy_from_slice(&validator_id.to_le_bytes());
     buf[4..8].copy_from_slice(&account_id.to_le_bytes());
     buf[8..40].copy_from_slice(user_master_secret);
-    let h = sha3_256_domain(b"VRNM_HYPER_SPLIT_L1_VERIFIER_V3", &buf);
+    let h = SPLIT_L1_VERIFIER.hash_secret(&mut buf);
     let k = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if k == 0 { 1 } else { k }
 }
@@ -443,12 +458,12 @@ pub fn derive_validator_owned_verifier_key(
     buf[0..4].copy_from_slice(&validator_id.to_le_bytes());
     buf[4..8].copy_from_slice(&account_id.to_le_bytes());
     buf[8..40].copy_from_slice(user_master_secret);
-    let h = sha3_256_domain(b"VRNM_HYPER_SPLIT_OWNED_VERIFIER_V3", &buf);
+    let h = SPLIT_OWNED_VERIFIER.hash_secret(&mut buf);
     let k = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if k == 0 { 1 } else { k }
 }
 
-/// Compute a keyed `SHA3-256` per-owner authentication tag for a non-monetary `OwnedObject`
+/// Compute a keyed `BLAKE3` per-owner authentication tag for a non-monetary `OwnedObject`
 /// fast-path mutation binding `(owned_verifier_key_r, shard_id, object_id, owner_id, expected_version, delta)`.
 ///
 /// For monetary `OwnedObject` transfers, callers MUST use [`compute_per_owner_transfer_tag`]
@@ -466,21 +481,19 @@ pub fn compute_per_owner_object_tag(
     if r == 0 {
         return 0;
     }
-    let mut msg = [0u8; 64];
-    msg[0..16].copy_from_slice(b"VRNMHYP_OWN_V3!!");
-    msg[16..32].copy_from_slice(&r.to_le_bytes());
-    msg[32..36].copy_from_slice(&(shard_id as u32).to_le_bytes());
-    msg[36..44].copy_from_slice(&object_id.to_le_bytes());
-    msg[44..48].copy_from_slice(&owner_id.to_le_bytes());
-    msg[48..56].copy_from_slice(&expected_version.to_le_bytes());
-    msg[56..64].copy_from_slice(&delta.to_le_bytes());
-    let h = crate::keccak::sha3_256(&msg);
-    crate::ct_hardening::zeroize_bytes(&mut msg);
+    let mut msg = [0u8; 48];
+    msg[0..16].copy_from_slice(&r.to_le_bytes());
+    msg[16..20].copy_from_slice(&(shard_id as u32).to_le_bytes());
+    msg[20..28].copy_from_slice(&object_id.to_le_bytes());
+    msg[28..32].copy_from_slice(&owner_id.to_le_bytes());
+    msg[32..40].copy_from_slice(&expected_version.to_le_bytes());
+    msg[40..48].copy_from_slice(&delta.to_le_bytes());
+    let h = OWNER_OBJECT_TAG.hash_secret(&mut msg);
     let tag = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if tag == 0 { 1 } else { tag }
 }
 
-/// C-09: Compute a recipient/counterparty-bound keyed `SHA3-256` per-owner authentication tag for
+/// C-09: Compute a recipient/counterparty-bound keyed `BLAKE3` per-owner authentication tag for
 /// a monetary `OwnedObject` fast-path transfer leg, cryptographically binding
 /// `(owned_verifier_key_r, shard_id, object_id, owner_id, expected_version, delta, counterparty_object_id, counterparty_owner_id)`
 /// so a malicious batch proposer can NEVER redirect a signed debit to a different recipient object!
@@ -500,23 +513,21 @@ pub fn compute_per_owner_transfer_tag(
     if r == 0 {
         return 0;
     }
-    let mut msg = [0u8; 76];
-    msg[0..16].copy_from_slice(b"VRNMHYP_OWNX_V4!");
-    msg[16..32].copy_from_slice(&r.to_le_bytes());
-    msg[32..36].copy_from_slice(&(shard_id as u32).to_le_bytes());
-    msg[36..44].copy_from_slice(&object_id.to_le_bytes());
-    msg[44..48].copy_from_slice(&owner_id.to_le_bytes());
-    msg[48..56].copy_from_slice(&expected_version.to_le_bytes());
-    msg[56..64].copy_from_slice(&delta.to_le_bytes());
-    msg[64..72].copy_from_slice(&counterparty_object_id.to_le_bytes());
-    msg[72..76].copy_from_slice(&counterparty_owner_id.to_le_bytes());
-    let h = crate::keccak::sha3_256(&msg);
-    crate::ct_hardening::zeroize_bytes(&mut msg);
+    let mut msg = [0u8; 60];
+    msg[0..16].copy_from_slice(&r.to_le_bytes());
+    msg[16..20].copy_from_slice(&(shard_id as u32).to_le_bytes());
+    msg[20..28].copy_from_slice(&object_id.to_le_bytes());
+    msg[28..32].copy_from_slice(&owner_id.to_le_bytes());
+    msg[32..40].copy_from_slice(&expected_version.to_le_bytes());
+    msg[40..48].copy_from_slice(&delta.to_le_bytes());
+    msg[48..56].copy_from_slice(&counterparty_object_id.to_le_bytes());
+    msg[56..60].copy_from_slice(&counterparty_owner_id.to_le_bytes());
+    let h = OWNER_TRANSFER_TAG.hash_secret(&mut msg);
     let tag = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if tag == 0 { 1 } else { tag }
 }
 
-/// Compute a keyed `SHA3-256` per-sender L1 transaction authentication tag binding ALL fields
+/// Compute a keyed `BLAKE3` per-sender L1 transaction authentication tag binding ALL fields
 /// `(l1_verifier_key_r, sender, recipient, amount, page)` inside the hash so same-page retries
 /// with different `(recipient, amount)` leak ZERO bits of the key (C-27).
 #[inline]
@@ -531,14 +542,13 @@ pub fn compute_per_sender_tx_tag(
     if r == 0 {
         return 0;
     }
-    let mut msg = [0u8; 56];
-    msg[0..16].copy_from_slice(b"VRNMHYP_L1TX_V3!");
-    msg[16..32].copy_from_slice(&r.to_le_bytes());
-    msg[32..36].copy_from_slice(&sender.to_le_bytes());
-    msg[36..40].copy_from_slice(&recipient.to_le_bytes());
-    msg[40..48].copy_from_slice(&amount.to_le_bytes());
-    msg[48..56].copy_from_slice(&page.to_le_bytes());
-    let h = crate::keccak::sha3_256(&msg);
+    let mut msg = [0u8; 40];
+    msg[0..16].copy_from_slice(&r.to_le_bytes());
+    msg[16..20].copy_from_slice(&sender.to_le_bytes());
+    msg[20..24].copy_from_slice(&recipient.to_le_bytes());
+    msg[24..32].copy_from_slice(&amount.to_le_bytes());
+    msg[32..40].copy_from_slice(&page.to_le_bytes());
+    let h = SENDER_TX_TAG.hash_secret(&mut msg);
     let tag = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
     if tag == 0 { 1 } else { tag }
 }
@@ -616,7 +626,7 @@ pub fn compute_batch_poly_words_scalar(
 /// `Sigma_batch(X) = A_0(X) + acc_w0 * A_1(X) + acc_w1 * A_2(X) mod PRIME_P`
 /// alongside verifier `V_h`'s private evaluation share (`verifier_x in 1..=N`).
 ///
-/// C-04: Deterministically derives `gamma` via post-commit Fiat-Shamir `SHA3-256` over the
+/// C-04: Deterministically derives `gamma` via post-commit Fiat-Shamir `BLAKE3` over the
 /// committed batch `(senders, recipients, amounts, pages)` (ignoring any arbitrary input `gamma`).
 #[allow(clippy::too_many_arguments)]
 pub fn sign_mode_b_folded_uss(
@@ -1373,7 +1383,7 @@ pub struct HyperShardedCluster {
     shared: Arc<SharedClusterState>,
     workers: Vec<JoinHandle<()>>,
     height: u64,
-    /// Full 256-bit `SHA3-256` consensus tip commitment (H-23).
+    /// Full 256-bit `BLAKE3` consensus tip commitment (H-23).
     tip_digest: [u8; 32],
     total_committed_txs: u64,
     initial_supply: u128,
@@ -1416,7 +1426,7 @@ impl Drop for BatchDispatchGuard<'_> {
 pub struct HyperBlockReceipt {
     pub height: u64,
     pub txs_committed: usize,
-    /// Full 256-bit `SHA3-256` consensus block commitment (H-23).
+    /// Full 256-bit `BLAKE3` consensus block commitment (H-23).
     pub block_digest: [u8; 32],
     pub simd_backend: &'static str,
 }
@@ -1473,12 +1483,12 @@ impl HyperShardedCluster {
                 msg[0..32].copy_from_slice(&cluster_key_seed);
                 msg[32..36].copy_from_slice(&g.to_le_bytes());
                 // C-27: Strictly separate L1 transaction vs Owned-Object verifier key namespaces!
-                let kh = sha3_256_domain(b"VRNM_HYPER_CSPRNG_L1_VERIFIER_V3", &msg);
+                let kh = CSPRNG_L1_VERIFIER.hash(&msg);
                 let raw = u128::from_le_bytes(kh[0..16].try_into().unwrap()) & ((1u128 << 127) - 1);
                 let kr = reduce(raw);
                 sender_keys.push(if kr == 0 { 1 } else { kr });
 
-                let okh = sha3_256_domain(b"VRNM_HYPER_CSPRNG_OWNED_VERIFIER_V3", &msg);
+                let okh = CSPRNG_OWNED_VERIFIER.hash_secret(&mut msg);
                 let oraw =
                     u128::from_le_bytes(okh[0..16].try_into().unwrap()) & ((1u128 << 127) - 1);
                 let okr = reduce(oraw);
@@ -2084,7 +2094,7 @@ impl HyperShardedCluster {
             });
         }
 
-        // H-05 & H-23: Compute full 256-bit `SHA3-256` consensus `block_digest` / `tip_digest`
+        // H-05 & H-23: Compute full 256-bit `BLAKE3` consensus `block_digest` / `tip_digest`
         // strictly from deterministic public commitments (domain-separating explicit vs implicit
         // batches so empty batches never collide, and NEVER truncating to 127 bits!).
         let next_height = self.height + 1;
@@ -2107,10 +2117,10 @@ impl HyperShardedCluster {
                     shard_raw.extend_from_slice(&p.to_le_bytes());
                 }
             }
-            let sh = sha3_256_domain(b"VRNM_HYPER_SHARD_PUBLIC_COMMIT_V4", &shard_raw);
+            let sh = SHARD_PUBLIC_COMMIT.hash(&shard_raw);
             digest_in.extend_from_slice(&sh);
         }
-        let block_digest = sha3_256_domain(b"VRNM_HYPER_PUBLIC_BLOCK_DIGEST_V4", &digest_in);
+        let block_digest = PUBLIC_BLOCK_DIGEST.hash(&digest_in);
 
         self.height = next_height;
         self.tip_digest = block_digest;
@@ -2129,7 +2139,7 @@ impl HyperShardedCluster {
     /// Hardened against C-12, C-27 & H-05:
     /// - Unconditionally burns registered linear `owned_mode_a_key` on entry BEFORE verification/rollback.
     /// - Uses isolated `owned_owner_keys` namespace (strictly separate from L1 `sender_keys`).
-    /// - Verifies per-owner keyed `SHA3-256` PRF tags BEFORE exposing state-dependent owner/version
+    /// - Verifies per-owner keyed `BLAKE3` PRF tags BEFORE exposing state-dependent owner/version
     /// Execute a fast-path `OwnedObject` mutation batch for **non-monetary** state objects (`C-09`).
     ///
     /// - Enforces cluster shutdown/panic checks on entry (`L-06`).
@@ -2379,7 +2389,7 @@ impl HyperShardedCluster {
             });
         }
 
-        // Pass 2 (C-09, H-05 & C-12): Verify per-owner keyed SHA3-256 PRF auth against pre-state
+        // Pass 2 (C-09, H-05 & C-12): Verify per-owner keyed BLAKE3 PRF auth against pre-state
         // BEFORE exposing any owner/version/balance state errors!
         if let Some(otags) = owner_tags {
             for i in 0..n {

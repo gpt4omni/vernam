@@ -3,7 +3,7 @@
 //! Strictly separates every execution domain and reports honest wall-clock measurements without
 //! inflating throughput, hiding setup costs, or conflating extrapolations with live runs:
 //! - **(A1) Per-Sender Authenticated L1 Execution (In-Memory Microbenchmark)**:
-//!   Every transaction verifies an individual per-sender keyed SHA3-256 PRF tag + registered batch
+//!   Every transaction verifies an individual per-sender keyed BLAKE3 PRF tag + registered batch
 //!   Mode A MAC + real balance debit/credit + monotonic anti-replay + cross-shard scatter-gather.
 //!   Reports both exec-only and `prep+exec (in-memory)` TPS over aligned timed rounds and explicitly
 //!   notes working-set size (`32 KiB/shard`, L1d-hot; no disk persistence, networking, or Merkle tree).
@@ -209,7 +209,7 @@ impl HyperBenchmarkReport {
             / self.tcp_wan_100ms.total_waves_committed.max(1);
         format!(
             "=== VERNAM (VRNM) v5.1 (The Vernam Nest) HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
-             [A1] L1 Per-Sender Keyed SHA3-256 Auth Execution (In-Memory RAM Microbench, {} Shards, 32 KiB/shard L1d-hot; Symmetric PRF, NOT WOTS+/USS):\n\
+             [A1] L1 Per-Sender Keyed BLAKE3 Auth Execution (In-Memory RAM Microbench, {} Shards, 32 KiB/shard L1d-hot; Symmetric PRF, NOT WOTS+/USS):\n\
              \x20    Per-Sender TPS  : {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no network/disk/fsync/Merkle)\n\
              [A2] L1 Proposer-Batch-Sealed Execution (In-Memory RAM Microbench, {} Shards, 32 KiB/shard L1d-hot; Batch Mode-A MAC Only, NOT WOTS+/USS):\n\
              \x20    Batch-Sealed TPS: {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no per-sender sigs/disk/fsync)\n\
@@ -290,7 +290,7 @@ impl HyperBenchmarkReport {
 }
 
 /// Measure Track (A1): Per-Sender Authenticated L1 Execution (every tx verifies a per-sender
-/// keyed SHA3-256 PRF tag + registered single-use batch Mode A MAC + balance debit/credit + anti-replay, B-05).
+/// keyed BLAKE3 PRF tag + registered single-use batch Mode A MAC + balance debit/credit + anti-replay, B-05).
 pub fn bench_l1_per_sender_authenticated(
     num_shards: usize,
     txs_per_shard_per_round: usize,

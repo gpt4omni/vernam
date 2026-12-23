@@ -1902,9 +1902,9 @@ pub mod live_wave {
     use std::time::{Duration, Instant};
 
     use crate::address::VernamAddress;
-    use crate::ct_hardening::zeroize_u64_slice;
+    use crate::blake3::Domain;
     use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce, zeroize_slice, zeroize_u128};
-    use crate::keccak::{Sha3_256, ct_eq_32, keccak_f1600};
+    use crate::keccak::{Sha3_256, ct_eq_32};
     use crate::ots_session::{MAX_COMPACT_AMOUNT, SessionDelegationCert, SessionLane};
     use crate::ots_sig::SpentLeafRegistry;
     use crate::safety_finality::{ValidatorAuthRegistry, domain_digest_256};
@@ -1917,8 +1917,12 @@ pub mod live_wave {
     /// Compact binary wave magic (`"VRWV"`).
     pub const WAVE_MAGIC: [u8; 4] = *b"VRWV";
 
-    /// Current binary wave wire version.
-    pub const WAVE_VERSION: u8 = 1;
+    /// Current binary wave wire version. Version 2 replaced SHA3-256 and SHAKE256 with BLAKE3 in
+    /// payment pads and wave hashes.
+    pub const WAVE_VERSION: u8 = 2;
+
+    /// Oldest wave version still accepted from this node's own WAL, never from the network.
+    const OLDEST_LOGGED_WAVE_VERSION: u8 = 1;
 
     /// Fixed wave header length in bytes.
     pub const WAVE_HEADER_LEN: usize = 36;
@@ -1956,8 +1960,22 @@ pub mod live_wave {
     /// Maximum deduplicated wave hashes/IDs retained in RAM (bounded ring buffer).
     pub const MAX_SEEN_WAVES: usize = 65_536;
 
-    /// Append-only group-commit WAL record magic (`"VWAL"`).
-    pub const WAVE_WAL_MAGIC: [u8; 4] = *b"VWAL";
+    /// Append-only group-commit WAL record magic (`"VWL2"`, BLAKE3 checksum).
+    pub const WAVE_WAL_MAGIC: [u8; 4] = *b"VWL2";
+
+    /// Magic of WAL records written before BLAKE3 (`"VWAL"`, SHA3-256 checksum). They are still
+    /// replayed, because an unknown record makes replay cut the file off at that point.
+    const WAVE_WAL_MAGIC_SHA3: [u8; 4] = *b"VWAL";
+
+    const WAVE_PAD_BLOCK: Domain = Domain::new("Vernam wave payment pad block V2");
+    const WAVE_TXS: Domain = Domain::new("Vernam wave transactions V2");
+    const WAVE_HASH: Domain = Domain::new("Vernam wave hash V2");
+    const P2P_WAVE_AUTH: Domain = Domain::new("Vernam wave P2P envelope V2");
+    const P2P_SESSION_AUTH: Domain = Domain::new("Vernam session P2P envelope V2");
+    const P2P_SESSION_CORE: Domain = Domain::new("Vernam session P2P payload V2");
+    const WAL_PAYLOAD: Domain = Domain::new("Vernam wave WAL payload V2");
+    const WAL_RECORD: Domain = Domain::new("Vernam wave WAL record V2");
+    const WAVE_STATE: Domain = Domain::new("Vernam wave state digest V2");
 
     /// WAL record kind: genesis funding allocation.
     const WAL_KIND_GENESIS_FUND: u8 = 1;
@@ -2335,31 +2353,20 @@ pub mod live_wave {
     }
 
     /// Derive 8 strictly independent canonical `F_(2^127 - 1)` one-time additive pads for nonces
-    /// `block_idx * 8 .. block_idx * 8 + 8` using ONE zero-allocation NIST FIPS 202 SHAKE256
-    /// `Keccak-f[1600]` permutation (60-byte input < 136-byte rate, 128-byte output <= 136-byte rate).
+    /// `block_idx * 8 .. block_idx * 8 + 8` from two 64-byte `BLAKE3` output blocks.
     #[inline]
     pub fn derive_pad_block_8(pad_seed: &[u8; 32], block_idx: u64) -> [u128; 8] {
-        let mut input = [0u8; 64];
-        input[0..20].copy_from_slice(b"VRNM_WAVE_PAD_BLK_V1");
-        input[20..52].copy_from_slice(pad_seed);
-        input[52..60].copy_from_slice(&block_idx.to_le_bytes());
-        // FIPS 202 SHAKE256 domain separation byte `0x1F` at offset 60.
-        input[60] = 0x1F;
-
-        let mut state = [0u64; 25];
-        for i in 0..8 {
-            state[i] = u64::from_le_bytes(input[i * 8..(i + 1) * 8].try_into().unwrap());
-        }
-        // Final padding bit `0x80` at byte 135 (`KECCAK_RATE_256 - 1`), which is MSB of lane 16.
-        state[16] ^= 0x80u64 << 56;
-        keccak_f1600(&mut state);
+        let mut input = [0u8; 40];
+        input[0..32].copy_from_slice(pad_seed);
+        input[32..40].copy_from_slice(&block_idx.to_le_bytes());
+        let mut raw = [0u8; 128];
+        WAVE_PAD_BLOCK.fill(&input, &mut raw);
 
         let mut pads = [0u128; 8];
-        for k in 0..8 {
-            let raw = (state[2 * k] as u128) | ((state[2 * k + 1] as u128) << 64);
-            pads[k] = reduce(raw);
+        for (pad, bytes) in pads.iter_mut().zip(raw.as_chunks::<16>().0) {
+            *pad = reduce(u128::from_le_bytes(*bytes));
         }
-        zeroize_u64_slice(&mut state);
+        zeroize_slice(&mut raw);
         zeroize_slice(&mut input);
         pads
     }
@@ -2380,7 +2387,7 @@ pub mod live_wave {
     }
 
     /// Sign a slice of transactions belonging to the same session in place, caching 8 pads per
-    /// Keccak block for maximal client / benchmark signing speed.
+    /// pad block for maximal client / benchmark signing speed.
     pub fn sign_wave_txs_for_session(
         r1: u128,
         r2: u128,
@@ -2411,15 +2418,20 @@ pub mod live_wave {
     }
 
     /// Compute the per-`seq_no` single-use Carter-Wegman P2P MAC binding `(domain, validator_id,
-    /// seq_no, core_bytes)` under `key`.
+    /// seq_no, core_digest)` under `key`. `core_digest` is the BLAKE3 digest of the payload without
+    /// its envelope.
     pub fn compute_p2p_envelope_mac(
         key: &WireLinkKey,
-        domain: &[u8],
+        domain: &Domain,
         validator_id: u64,
         seq_no: u64,
-        core_bytes: &[u8],
+        core_digest: &[u8; 32],
     ) -> [u8; 16] {
-        let digest = domain_digest_256(domain, &[&validator_id.to_le_bytes(), &seq_no.to_le_bytes(), core_bytes]);
+        let mut bound = [0u8; 48];
+        bound[0..8].copy_from_slice(&validator_id.to_le_bytes());
+        bound[8..16].copy_from_slice(&seq_no.to_le_bytes());
+        bound[16..48].copy_from_slice(core_digest);
+        let digest = domain.hash(&bound);
         let (mut r, mut s) = key.derive_frame_scalars(validator_id as u32, seq_no, WireMsgKind::DagBatch);
         let mut hdr = [0u8; 16];
         hdr[0..8].copy_from_slice(&validator_id.to_le_bytes());
@@ -2430,7 +2442,7 @@ pub mod live_wave {
         tag
     }
 
-    /// Decoded compact binary wave (`Magic = "VRWV"`, version `1`).
+    /// Decoded compact binary wave (`Magic = "VRWV"`, version `2`).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BinaryWave {
         pub wave_id: u64,
@@ -2478,10 +2490,10 @@ pub mod live_wave {
             let mut out = self.encode_core();
             let mac = compute_p2p_envelope_mac(
                 key,
-                b"VRNM_P2P_WAVE_AUTH_V1",
+                &P2P_WAVE_AUTH,
                 validator_id,
                 seq_no,
-                &out,
+                &Self::wave_hash_from_core(&out),
             );
             out[5] |= WAVE_FLAG_P2P_AUTH;
             WaveP2pAuth {
@@ -2493,20 +2505,37 @@ pub mod live_wave {
             out
         }
 
-        /// Compute canonical SHA3-256 wave hash over the un-enveloped core bytes.
+        /// Compute canonical BLAKE3 wave hash over the un-enveloped core bytes.
         pub fn wave_hash(&self) -> [u8; 32] {
             let core = self.encode_core();
             Self::wave_hash_from_core(&core)
         }
 
-        /// Compute canonical SHA3-256 wave hash directly from encoded core bytes.
+        /// Compute canonical BLAKE3 wave hash directly from encoded core bytes: a hash of the
+        /// 36-byte header (with `flags = 0`, so the P2P envelope never matters) and the digest of
+        /// all transactions.
         pub fn wave_hash_from_core(core: &[u8]) -> [u8; 32] {
-            domain_digest_256(b"VRNM_WAVE_HASH_V1", &[core])
+            let (header, txs) = core.split_at(core.len().min(WAVE_HEADER_LEN));
+            let mut buf = [0u8; WAVE_HEADER_LEN + 32];
+            buf[..header.len()].copy_from_slice(header);
+            buf[5] = 0;
+            buf[WAVE_HEADER_LEN..].copy_from_slice(&WAVE_TXS.hash(txs));
+            WAVE_HASH.hash(&buf)
         }
 
         /// Strictly decode a binary `VRWV` wave, enforcing hard size and tx-count bounds BEFORE
         /// allocating the transaction vector.
         pub fn decode(bytes: &[u8]) -> Result<(Self, [u8; 32]), WaveError> {
+            Self::decode_since(bytes, WAVE_VERSION)
+        }
+
+        /// Decode a wave from this node's own WAL, which may predate the current version. Its
+        /// payments were verified before they were logged.
+        fn decode_logged(bytes: &[u8]) -> Result<(Self, [u8; 32]), WaveError> {
+            Self::decode_since(bytes, OLDEST_LOGGED_WAVE_VERSION)
+        }
+
+        fn decode_since(bytes: &[u8], oldest: u8) -> Result<(Self, [u8; 32]), WaveError> {
             if bytes.len() > MAX_WAVE_BODY_BYTES {
                 return Err(WaveError::PayloadTooLarge {
                     actual: bytes.len(),
@@ -2519,7 +2548,7 @@ pub mod live_wave {
             if bytes[0..4] != WAVE_MAGIC {
                 return Err(WaveError::Malformed("invalid wave magic (expected VRWV)".into()));
             }
-            if bytes[4] != WAVE_VERSION {
+            if !(oldest..=WAVE_VERSION).contains(&bytes[4]) {
                 return Err(WaveError::Malformed(format!(
                     "unsupported wave version {}",
                     bytes[4]
@@ -2573,12 +2602,7 @@ pub mod live_wave {
             };
 
             // Compute canonical wave_hash with `flags = 0` (independent of P2P auth envelope).
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_WAVE_HASH_V1");
-            h.update(&bytes[0..5]);
-            h.update(&[0u8]);
-            h.update(&bytes[6..core_len]);
-            let wave_hash = h.finalize();
+            let wave_hash = Self::wave_hash_from_core(&bytes[..core_len]);
 
             Ok((
                 Self {
@@ -2602,15 +2626,12 @@ pub mod live_wave {
                 return false;
             }
             let core_len = raw_bytes.len() - WAVE_P2P_AUTH_LEN;
-            let mut core = Vec::with_capacity(core_len);
-            core.extend_from_slice(&raw_bytes[..core_len]);
-            core[5] = 0;
             let expected = compute_p2p_envelope_mac(
                 key,
-                b"VRNM_P2P_WAVE_AUTH_V1",
+                &P2P_WAVE_AUTH,
                 auth.validator_id,
                 auth.seq_no,
-                &core,
+                &Self::wave_hash_from_core(&raw_bytes[..core_len]),
             );
             ct_eq_16(&expected, &auth.mac)
         }
@@ -2658,10 +2679,10 @@ pub mod live_wave {
             let mut out = self.encode_core();
             let mac = compute_p2p_envelope_mac(
                 key,
-                b"VRNM_P2P_SESSION_AUTH_V1",
+                &P2P_SESSION_AUTH,
                 validator_id,
                 seq_no,
-                &out,
+                &P2P_SESSION_CORE.hash(&out),
             );
             out[5] |= WAVE_FLAG_P2P_AUTH;
             WaveP2pAuth {
@@ -2749,10 +2770,10 @@ pub mod live_wave {
             core[5] = 0;
             let expected = compute_p2p_envelope_mac(
                 key,
-                b"VRNM_P2P_SESSION_AUTH_V1",
+                &P2P_SESSION_AUTH,
                 auth.validator_id,
                 auth.seq_no,
-                &core,
+                &P2P_SESSION_CORE.hash(&core),
             );
             ct_eq_16(&expected, &auth.mac)
         }
@@ -3042,9 +3063,11 @@ pub mod live_wave {
                 file.read_to_end(&mut raw)?;
                 let mut pos = 0usize;
                 while pos + 9 <= raw.len() {
-                    if raw[pos..pos + 4] != WAVE_WAL_MAGIC {
-                        break;
-                    }
+                    let checksum: fn(u8, &[u8]) -> [u8; 32] = match &raw[pos..pos + 4] {
+                        magic if *magic == WAVE_WAL_MAGIC => Self::record_checksum,
+                        magic if *magic == WAVE_WAL_MAGIC_SHA3 => Self::record_checksum_sha3,
+                        _ => break,
+                    };
                     let kind = raw[pos + 4];
                     let plen =
                         u32::from_le_bytes(raw[pos + 5..pos + 9].try_into().unwrap()) as usize;
@@ -3058,7 +3081,7 @@ pub mod live_wave {
                     let payload = &raw[pos + 9..pos + 9 + plen];
                     let stored_mac: [u8; 32] =
                         raw[pos + 9 + plen..rec_end].try_into().unwrap();
-                    let expected_mac = Self::record_checksum(kind, payload);
+                    let expected_mac = checksum(kind, payload);
                     if !ct_eq_32(&stored_mac, &expected_mac) {
                         break;
                     }
@@ -3084,6 +3107,15 @@ pub mod live_wave {
         }
 
         fn record_checksum(kind: u8, payload: &[u8]) -> [u8; 32] {
+            let mut buf = [0u8; 37];
+            buf[0] = kind;
+            buf[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf[5..].copy_from_slice(&WAL_PAYLOAD.hash(payload));
+            WAL_RECORD.hash(&buf)
+        }
+
+        /// Checksum of records written before BLAKE3 ([`WAVE_WAL_MAGIC_SHA3`]).
+        fn record_checksum_sha3(kind: u8, payload: &[u8]) -> [u8; 32] {
             let mut h = Sha3_256::new();
             h.update(b"VRNM_WAL_REC_V1");
             h.update(&[kind]);
@@ -3277,7 +3309,7 @@ pub mod live_wave {
                         }
                     }
                     WAL_KIND_WAVE_COMMIT => {
-                        if let Ok((wave, wave_hash)) = BinaryWave::decode(&payload) {
+                        if let Ok((wave, wave_hash)) = BinaryWave::decode_logged(&payload) {
                             if let Ok(outcome) =
                                 self.apply_verified_wave_inner(&wave, wave_hash, current_epoch, false)
                             {
@@ -3786,28 +3818,29 @@ pub mod live_wave {
                 .saturating_add(self.total_validator_fees)
         }
 
-        /// Deterministic order-independent canonical SHA3-256 state digest over all balances,
+        /// Deterministic order-independent canonical BLAKE3 state digest over all balances,
         /// session nonces/spend totals, supply, and committed tx count.
         pub fn canonical_state_digest(&self) -> [u8; 32] {
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_WAVE_STATE_ROOT_V1");
-            h.update(&self.total_supply.to_le_bytes());
-            h.update(&self.total_burned.to_le_bytes());
-            h.update(&self.total_validator_fees.to_le_bytes());
-            h.update(&self.wave_txs_committed.to_le_bytes());
-            h.update(&(self.nonzero_accounts.len() as u64).to_le_bytes());
+            let mut buf = Vec::with_capacity(
+                48 + self.nonzero_accounts.len() * 12 + self.sessions.len() * 24,
+            );
+            buf.extend_from_slice(&self.total_supply.to_le_bytes());
+            buf.extend_from_slice(&self.total_burned.to_le_bytes());
+            buf.extend_from_slice(&self.total_validator_fees.to_le_bytes());
+            buf.extend_from_slice(&self.wave_txs_committed.to_le_bytes());
+            buf.extend_from_slice(&(self.nonzero_accounts.len() as u64).to_le_bytes());
             for &acct in &self.nonzero_accounts {
-                h.update(&acct.to_le_bytes());
-                h.update(&self.balances[acct as usize].to_le_bytes());
+                buf.extend_from_slice(&acct.to_le_bytes());
+                buf.extend_from_slice(&self.balances[acct as usize].to_le_bytes());
             }
-            h.update(&(self.sessions.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&(self.sessions.len() as u64).to_le_bytes());
             for (&sid, sess) in &self.sessions {
-                h.update(&sid.to_le_bytes());
-                h.update(&sess.account_id.to_le_bytes());
-                h.update(&sess.next_nonce.to_le_bytes());
-                h.update(&sess.spent_so_far.to_le_bytes());
+                buf.extend_from_slice(&sid.to_le_bytes());
+                buf.extend_from_slice(&sess.account_id.to_le_bytes());
+                buf.extend_from_slice(&sess.next_nonce.to_le_bytes());
+                buf.extend_from_slice(&sess.spent_so_far.to_le_bytes());
             }
-            h.finalize()
+            WAVE_STATE.hash(&buf)
         }
     }
 
@@ -4275,6 +4308,92 @@ mod tests {
             assert_eq!(active.next_p2p_seq(), 5);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wave_wal_written_before_blake3_is_replayed_and_not_cut_off() {
+        use super::live_wave::{BinaryWave, WaveGroupCommitWal, WaveLedgerEngine};
+        use crate::keccak::Sha3_256;
+        use crate::ots_sig::SpentLeafRegistry;
+        use crate::uss_it::UssVerifierKeyStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vrnm_wave_old_wal_{}_{}",
+            std::process::id(),
+            random_field_elem()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // One record exactly as versions before BLAKE3 wrote it.
+        let old_record = |kind: u8, payload: &[u8]| {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_WAL_REC_V1");
+            h.update(&[kind]);
+            h.update(&(payload.len() as u32).to_le_bytes());
+            h.update(payload);
+            let mut rec = b"VWAL".to_vec();
+            rec.push(kind);
+            rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            rec.extend_from_slice(payload);
+            rec.extend_from_slice(&h.finalize());
+            rec
+        };
+        let fund = |account: u32, amount: u64| {
+            old_record(
+                1,
+                &[&account.to_le_bytes()[..], &amount.to_le_bytes()].concat(),
+            )
+        };
+        let old_log = [fund(1, 10), fund(2, 20)].concat();
+        let path = dir.join("waves.wal");
+        std::fs::write(&path, &old_log).unwrap();
+
+        let uss = UssVerifierKeyStore::new(1).unwrap();
+        let open = || {
+            let mut engine = WaveLedgerEngine::new();
+            engine
+                .enable_wal(&dir, 2, 0, &mut SpentLeafRegistry::default(), &uss)
+                .unwrap();
+            engine
+        };
+        let mut engine = open();
+        assert_eq!((engine.balance_of(1), engine.balance_of(2)), (10, 20));
+        engine.fund_genesis_account(3, 30).unwrap();
+        drop(engine);
+        assert!(std::fs::read(&path).unwrap().starts_with(&old_log));
+        // The file now holds old and new records, and both kinds are still checked.
+        assert_eq!(open().wal_records_written(), 3);
+        assert_eq!(open().balance_of(3), 30);
+        let mut damaged = old_log.clone();
+        damaged[10] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(
+            WaveGroupCommitWal::open_and_replay(&dir)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Old waves are read from this node's own log only, never from the network.
+        let tx = super::live_wave::WaveTx {
+            session_id: 1,
+            recipient_id: 2,
+            amount: 3,
+            nonce: 0,
+            fee_vern: 1,
+            mac_tag: [0; 16],
+        };
+        let mut wave = BinaryWave {
+            wave_id: 1,
+            chain_id: 2,
+            timestamp_secs: 0,
+            txs: vec![tx],
+            p2p_auth: None,
+        }
+        .encode();
+        assert!(BinaryWave::decode(&wave).is_ok());
+        wave[4] = 1;
+        assert!(BinaryWave::decode(&wave).is_err());
     }
 
     #[test]
